@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import copy
 import io
+import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -932,6 +934,44 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         self.assertLess(evidence.max_ee_rotation_error_rad, 1e-9)
         self.assertFalse(evidence.self_motion_allowed)
         self.assertEqual(evidence.as_dict()["joint_limit_margin_rad"], 0.02)
+
+    def test_refuses_to_start_on_a_moving_arm(self):
+        shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
+        moving = FakeXArmAPI()
+        moving.physical_q[:6] = shadow[0]
+        moving.state = 1  # another program is executing a move
+        with self.assertRaisesRegex(SafetyGateError, "in motion"):
+            self._run(moving, shadow)
+        jogged = FakeXArmAPI()
+        jogged.physical_q[:6] = shadow[0]
+        read = jogged.get_servo_angle
+
+        def slow_jog(is_radian=True):
+            jogged.physical_q[0] += 0.001  # hand guiding or a slow jog between moves (state not 1)
+            return read(is_radian)
+
+        jogged.get_servo_angle = slow_jog
+        with self.assertRaisesRegex(SafetyGateError, "joints moved"):
+            self._run(jogged, shadow)
+        for fake in (moving, jogged):
+            names = [call[0] for call in fake.calls]
+            self.assertNotIn("motion_enable", names)
+            self.assertNotIn("set_simulation_robot", names)
+
+    def test_report_is_strict_json_when_nothing_comes_near(self):
+        # A vacuum empty grasp keeps every geometry pair beyond the query margin: min_distance is inf.
+        fake = FakeXArmAPI()
+        shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
+                             np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 3)
+        checker = CollisionChecker(MODELS_ROOT / "xarm6" / "scene.xml", ignore_pairs=[("link_base", "world")],
+                                   query_margin=1e-9)
+        evidence = run_sdk_simulation(fake, robot="xarm6", calibration=CALIB_PATH, shadow_joint_stream_rad=shadow,
+                                      checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0)
+        self.assertTrue(evidence.passed, evidence.failures)
+        self.assertEqual(evidence.min_distance_m, math.inf)
+        payload = evidence.as_dict()
+        self.assertIsNone(payload["min_distance_m"])
+        self.assertEqual(json.loads(json.dumps(payload, allow_nan=False))["samples"], 3)
 
     def test_rotation_and_joint_limit_margin_are_enforced(self):
         fake = FakeXArmAPI()

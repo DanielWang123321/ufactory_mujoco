@@ -245,5 +245,33 @@ class FreeJointModelTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0, "kinematics demo reported FAIL")
 
 
+class UnderactuatedIkTests(unittest.TestCase):
+    """A calibrated xArm5 cannot point exactly down; IK keeps the position exact and accepts the tilt."""
+
+    def test_tilted_xarm5_converges_with_position_priority(self):
+        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm5" / "xarm5.xml"))
+        data = mujoco.MjData(model)
+        target, down = np.array([0.3, 0.0, 0.25]), np.array([0.0, 1.0, 0.0, 0.0])
+        q_nominal, ok = solve_ik(model, data, "attachment_site", target, down, q_init=model.qpos0.copy())
+        self.assertTrue(ok)
+        # Tilt joint 1 by 2.6 mrad about x, the size of a per-unit compensation (genesis b501765).
+        link1 = model.body("link1").id
+        tilt, tilted = np.empty(4), np.empty(4)
+        mujoco.mju_axisAngle2Quat(tilt, np.array([1.0, 0.0, 0.0]), 0.0026)
+        mujoco.mju_mulQuat(tilted, tilt, model.body_quat[link1].copy())
+        model.body_quat[link1] = tilted
+        _, strict_ok = solve_ik(model, data, "attachment_site", target, down, q_init=model.qpos0.copy(),
+                                underactuated_rot_tol=0.0)
+        self.assertFalse(strict_ok)
+        q, ok = solve_ik(model, data, "attachment_site", target, down, q_init=model.qpos0.copy())
+        self.assertTrue(ok)
+        pos, quat = fk_pose(model, data, "attachment_site", q)
+        self.assertLess(float(np.max(np.abs(pos - target))), 1e-6)
+        residual = float(np.linalg.norm(quat_error(quat, down)))
+        self.assertGreater(residual, 1e-3)
+        self.assertLess(residual, 5e-3)
+        self.assertLess(float(np.max(np.abs(q - q_nominal))), 0.05)
+
+
 if __name__ == "__main__":
     unittest.main()

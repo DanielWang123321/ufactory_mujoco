@@ -37,6 +37,9 @@ REPORT_STATE_SLEEPING = 2
 REPORT_STATE_PAUSED = 3
 REPORT_STATE_STOPPING = 4
 REPORT_STATE_READY = 5
+# sdk-sim starts only on a still arm: target angles of an idle controller are constant.
+STILLNESS_WINDOW_S = 0.5
+STILLNESS_TOL_RAD = 1e-4
 
 
 class SafetyGateError(RuntimeError):
@@ -103,7 +106,14 @@ class SdkSimEvidence:
     joint_limit_margin_rad: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
-        """JSON-ready copy of the evidence."""
+        """JSON-ready copy of the evidence; a non-finite value is ``None``.
+
+        ``min_distance_m`` is ``None`` when no geometry pair came within the checker's query margin.
+        """
+
+        def finite(value: float) -> float | None:
+            return float(value) if math.isfinite(value) else None
+
         return {
             "schema_version": self.schema_version,
             "passed": self.passed,
@@ -115,13 +125,13 @@ class SdkSimEvidence:
             "shadow_stream_sha256": self.shadow_stream_sha256,
             "firmware_stream_sha256": self.firmware_stream_sha256,
             "samples": self.samples,
-            "max_joint_error_rad": self.max_joint_error_rad,
-            "max_ee_error_m": self.max_ee_error_m,
-            "max_ee_rotation_error_rad": self.max_ee_rotation_error_rad,
+            "max_joint_error_rad": finite(self.max_joint_error_rad),
+            "max_ee_error_m": finite(self.max_ee_error_m),
+            "max_ee_rotation_error_rad": finite(self.max_ee_rotation_error_rad),
             "self_motion_allowed": self.self_motion_allowed,
             "joint_limit_margin_rad": self.joint_limit_margin_rad,
-            "min_distance_m": self.min_distance_m,
-            "physical_joint_drift_rad": self.physical_joint_drift_rad,
+            "min_distance_m": finite(self.min_distance_m),
+            "physical_joint_drift_rad": finite(self.physical_joint_drift_rad),
             "created_at_unix_s": self.created_at_unix_s,
             "failures": list(self.failures),
         }
@@ -506,8 +516,21 @@ def run_sdk_simulation(
     site_name = ARMS[calib.robot_key].tcp_site
     _ = read_tcp_offset(arm)
 
+    # Never take over an arm that is moving (another program, UFACTORY Studio, or hand guiding).
+    code_state, state_now = arm.get_state()
+    if int(code_state) == 0 and int(state_now) == REPORT_STATE_IN_MOTION:
+        raise SafetyGateError("controller reports state 1 (in motion); sdk-sim refused until the arm is still")
+    q_probe = read_arm_joint_positions(arm, dof)
+    if step_dt_s > 0.0:
+        time.sleep(STILLNESS_WINDOW_S)
+
     # Record physical joint positions BEFORE switching to simulation mode
     q_physical_before = read_arm_joint_positions(arm, dof)
+    moved = float(np.max(np.abs(q_physical_before - q_probe)))
+    if moved > STILLNESS_TOL_RAD:
+        raise SafetyGateError(
+            f"joints moved {moved:.3g} rad within {STILLNESS_WINDOW_S:g} s; sdk-sim refused until the arm is still"
+        )
     start_q = shadow[0].copy()
 
     def _require_ok(label: str, code: int) -> None:

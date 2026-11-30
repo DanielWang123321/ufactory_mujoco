@@ -14,6 +14,9 @@ _POS_TOL = 1e-4      # m
 _ROT_TOL = 1e-3      # rad
 _MAX_ITER = 100
 _DAMPING = 1e-3
+# Per-unit axis tilts leave a calibrated 5-DOF arm (xArm5) an irreducible rotation residual of
+# about 0.3-5 mrad on a 6D target; genesis b501765 accepts up to 5 mrad.
+_UNDERACTUATED_ROT_TOL = 5e-3  # rad
 
 
 def _set_qpos(model: mujoco.MjModel, data: mujoco.MjData,
@@ -129,11 +132,14 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
              q_init: np.ndarray | None = None, *,
              pos_tol: float = _POS_TOL, rot_tol: float = _ROT_TOL,
              max_iter: int = _MAX_ITER, damping: float = _DAMPING,
-             nullspace_ref: np.ndarray | None = None) -> tuple[np.ndarray, bool]:
+             nullspace_ref: np.ndarray | None = None,
+             underactuated_rot_tol: float = _UNDERACTUATED_ROT_TOL) -> tuple[np.ndarray, bool]:
     """Solve IK for the named site. Returns (q, converged).
 
     quat is wxyz. When target_quat is None only position is tracked.
     nullspace_ref: optional secondary-task posture the solution stays close to.
+    A 5-DOF chain that misses a 6D target falls back to position-priority IK and converges with a
+    rotation residual up to ``max(rot_tol, underactuated_rot_tol)``.
     """
     site_id = model.site(site_name).id
     q = data.qpos.copy() if q_init is None else q_init.astype(float).copy()
@@ -220,7 +226,61 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
         mujoco.mju_mat2Quat(quat, data.site_xmat[site_id])
         rot_err_vec = quat_error(quat, target_quat)
         converged = converged and bool(np.all(np.abs(rot_err_vec) < rot_tol))
+        if not converged:
+            dof_idx = _site_chain_dof_indices(model, site_id)
+            if dof_idx.size == 5:
+                q_pp, converged = _position_priority_ik(
+                    model, data, site_id, target_pos, target_quat, q, dof_idx, pos_tol=pos_tol,
+                    rot_tol=max(rot_tol, underactuated_rot_tol), max_iter=max_iter, clamp=_clamp_hinge_slide)
+                if converged:
+                    q = q_pp
+                data.qpos[:] = q
+                mujoco.mj_kinematics(model, data)
+                mujoco.mj_comPos(model, data)
     return q.copy(), converged
+
+
+def _position_priority_ik(model: mujoco.MjModel, data: mujoco.MjData, site_id: int,
+                          target_pos: np.ndarray, target_quat: np.ndarray, q: np.ndarray,
+                          dof_idx: np.ndarray, *, pos_tol: float, rot_tol: float, max_iter: int,
+                          clamp) -> tuple[np.ndarray, bool]:
+    """Exact position, then least-squares orientation inside the position nullspace (5-DOF chains)."""
+    n = dof_idx.size
+    jacp = np.zeros((3, model.nv))
+    jacr = np.zeros((3, model.nv))
+    quat = np.empty(4)
+    dq = np.zeros(model.nv)
+    q = q.copy()
+    for _ in range(max_iter):
+        data.qpos[:] = q
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        dp = target_pos - data.site_xpos[site_id]
+        mujoco.mju_mat2Quat(quat, data.site_xmat[site_id])
+        dw = quat_error(quat, target_quat)
+        mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
+        jp, jr = jacp[:, dof_idx], jacr[:, dof_idx]
+        jp_pinv = jp.T @ np.linalg.inv(jp @ jp.T + 1e-10 * np.eye(3))
+        dq_pos = jp_pinv @ dp
+        null_p = np.eye(n) - jp_pinv @ jp
+        jr_null = jr @ null_p
+        dq_ori = null_p @ np.linalg.solve(jr_null.T @ jr_null + 1e-6 * np.eye(n), jr_null.T @ (dw - jr @ dq_pos))
+        if np.all(np.abs(dp) < pos_tol) and np.linalg.norm(dq_ori) < 1e-7:
+            break
+        step = dq_pos + dq_ori
+        largest = float(np.max(np.abs(step)))
+        if largest > 0.15:
+            step *= 0.15 / largest
+        dq[:] = 0.0
+        dq[dof_idx] = step
+        mujoco.mj_integratePos(model, q, dq, 1.0)
+        clamp(q)
+    data.qpos[:] = q
+    mujoco.mj_kinematics(model, data)
+    mujoco.mju_mat2Quat(quat, data.site_xmat[site_id])
+    converged = bool(np.all(np.abs(target_pos - data.site_xpos[site_id]) < pos_tol)
+                     and np.linalg.norm(quat_error(quat, target_quat)) <= rot_tol)
+    return q, converged
 
 
 def solve_ik_trajectory(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,

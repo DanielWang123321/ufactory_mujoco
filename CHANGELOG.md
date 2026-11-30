@@ -15,6 +15,7 @@ Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their
 ### Changed
 
 - **sdk-sim evidence schema 2**: adds end-effector rotation error (≤ 0.05 rad), a 0.02 rad joint-limit margin, and pose-only comparison for the redundant xArm 7.
+- **sdk-sim** refuses to start while the arm is moving (controller state 1, or joints changing by more than 1e-4 rad within 0.5 s).
 - **F/T stacking**: a camera stand on an AI1500 now sits on the sensor's output face instead of the arm flange, and Bio Gripper G2 and Robotiq grippers may stack on the sensor.
 - **Mounting base plates** use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis `da33fc9`).
 
@@ -23,6 +24,8 @@ Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their
 - The Pinocchio reference URDFs are found in the categorized `ufactory_genesis` asset layout (`assets/urdf/robots/<arm>/`); the reference test fails instead of skipping when a checkout is present.
 - `SimRobot` no longer counts a scene prop's free joint as an arm joint when the tool has no actuator.
 - Preflight falls back to a lower IK seed when a long tool (Robotiq 2F-140) cannot reach the default seed pose.
+- IK on a calibrated xArm 5: a 5-DOF chain that misses a 6D target falls back to position-priority IK and accepts up to 5 mrad of rotation residual (genesis `b501765`); converging solves are unchanged.
+- sdk-sim reports write `null` for non-finite evidence values, such as `min_distance_m` when nothing comes within the query margin, instead of failing to write.
 
 ## [0.2.0] - 2026-11-27
 
