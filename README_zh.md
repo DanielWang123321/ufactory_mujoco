@@ -38,6 +38,8 @@ python examples/simulation/01_load_and_view.py --model xarm6_with_gripper --pose
 
 命名模型覆盖 5 款裸臂、7 款末端工具（`gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`lite6_gripper`、`lite6_vacuum_gripper`）、`robotiq_mounting` 法兰转接板、4 款深度相机（`d405`、`d435`、`gemini_305`、`zed_x_nano`）、相机支架、AI1500 六维力矩传感器、安装底板（`{xarm,uf850,lite6}_base_plate`）、AL0700 直线滑轨（`al0700` 与 `xarm{5,6,7}_with_al0700`，并支持 `--linear-motor` 动态叠装末端配件）及各类机械臂+配件组合。`ufactory-mujoco export-model --list` 列出全部名称；用 `01_load_and_view.py --model <名称>` 加载，或用 `ufactory-mujoco export-model <名称> --out-dir <目录>` 导出独立 MJCF；模型命名规则见 [examples/simulation/README_zh.md](examples/simulation/README_zh.md#模型)。
 
+xArm 5/6/7 与 UF850 可用 `--gripper` 换任务夹爪：`robotiq_2f_85`、`robotiq_2f_140`（pick-place 与 box-pack，可仿真）；`bio_gripper_g2`、`vacuum_gripper`（仅 pick-place 的 `--mode dry-run`/`sdk-sim`/`real`，空抓，不模拟抓取物理）。真机只接受经实机验证的组合：`xarm6` 上的 `robotiq_2f_85` 与 `bio_gripper_g2`，以及四款机械臂上的 `vacuum_gripper`（`--vacuum-hardware-version 1|2`）。
+
 ## 安装
 
 | 组件 | 支持范围 | 已验证版本 | 说明 |
@@ -85,7 +87,12 @@ ufactory-mujoco dynamics --robot all --headless --report reports/dynamics.json
 ufactory-mujoco export-model xarm6_with_ft_sensor_and_gripper --out-dir exported/xarm6_ft_g2
 ufactory-mujoco export-calibration <ROBOT_IP> --output-dir calibrations
 ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --calibration calibrations/xarm6_kinematics_<SN>.yaml
+ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
+
+- `export-calibration` 按控制器自身的正运动学识别单机关节原点（只读，约 140 次 FK 查询，机械臂不动），并在 100 个留出姿态上校验（1 mm / 0.5°）。`--source register8` 改为复制 502 端口寄存器块，该数据在 xArm 5、UF850 与 Lite 6 上有误。
+- `ft-sensor` 读取并控制真机 AI1500：`status`、`enable`、`disable`、`zero`，以及会让机械臂运动、须加 `--confirm-real` 的 `identify-load`、`admittance-test`、`force-test`。
+- 真机运行会校验控制器机型（`device_type`），并比对控制器 TCP 偏移与所选工具（10 mm / 2°；`real` 不符即拒绝，`sdk-sim` 只告警）。
 
 - `python -m ufactory_mujoco <命令>` 与之等价；示例 `05`、`08`、`10` 运行的是同一份代码。
 - `pick-place`、`box-pack` 与 `dynamics` 会打开视窗，加 `--headless` 则不开视窗运行。
@@ -127,11 +134,11 @@ ruff check .                      # 与 CI 相同的静态检查（pip install r
 
 ## 已知限制
 
-- 对齐 `ufactory_genesis` Schema v4 的裸臂 20 姿态真机静态力矩验证（`dynamics-hardware-check`，真机关节运动速度硬限制 `<= 40 °/s`）已在 Python 3.14.6、MuJoCo 4.0.1 下完成全部五款机型实测：xArm 5（固件 v2.8.2，`--nominal-model`，20/20 PASS，L2 力矩误差 0.520–0.780 Nm —— 因控制盒 502 端口 `0x08` 在平行轴构型下返回退化参数，`export-calibration` 返回退出码 `2` 跳过，验证改用名义 MJCF 模型，静态力矩与标定前一致，仅相对控制盒 POE 存在约 `2.6–4.2 mm` 笛卡尔正运动学差异）、xArm 6（固件 v2.8.0，20/20 PASS，L2 力矩误差 0.470–0.765 Nm；另基于更新后的 `UJ_BR_2403` 惯量在 `XI130505L56A01` / 固件 v2.8.2 上复测 20 姿态：20/20 PASS，L2 力矩误差 0.029–0.183 Nm，均值 0.097 Nm）、xArm 7（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.816–3.303 Nm）、Lite 6（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.028–0.156 Nm）与 UF850（固件 v2.8.100，20/20 PASS，L2 力矩误差 0.086–0.569 Nm）各一台；抓放/装箱真机模式已在 xArm 6（v2.8.0）上验证，3 kg 负载静态力矩比对（≤ 2.5 %）为单次历史实测。
-- 真空吸盘（`lite6_vacuum_gripper`、`vacuum_gripper` 及其机械臂组合）为静态模型，不含吸附模型。它们与独立相机、`camera_stand*`、`<机械臂>_with_d435`、`ft_sensor`、`<机械臂>_with_ft_sensor`、`robotiq_mounting`、`*_base_plate`、`<机械臂>_with_base_plate`、`al0700` 与 `xarm*_with_al0700` 都没有夹爪执行器，`04_gripper_control.py` 会拒绝这些模型（退出码 `2`）。`robotiq_2f_85` 与 `robotiq_2f_140` 仅支持仿真控制（`SimRobot`），`XArmRobot` 对 Robotiq 夹爪接口直接抛出 `NotImplementedError`。`SimRobot` 显式拒绝滑轨模型（`ValueError`），请改用 `RailSimulation` / `RailController`（`12_linear_motor.py`）。
+- 对齐 `ufactory_genesis` Schema v4 的裸臂 20 姿态真机静态力矩验证（`dynamics-hardware-check`，真机关节运动速度硬限制 `<= 40 °/s`）已在 Python 3.14.6、MuJoCo 4.0.1 下完成全部五款机型实测：xArm 5（固件 v2.8.2，`--nominal-model`，20/20 PASS，L2 力矩误差 0.520–0.780 Nm —— 因控制盒 502 端口 `0x08` 在平行轴构型下返回退化参数，当时基于寄存器的导出（现为 `--source register8`）返回退出码 `2` 跳过，验证改用名义 MJCF 模型，静态力矩与标定前一致，仅相对控制盒 POE 存在约 `2.6–4.2 mm` 笛卡尔正运动学差异）、xArm 6（固件 v2.8.0，20/20 PASS，L2 力矩误差 0.470–0.765 Nm；另基于更新后的 `UJ_BR_2403` 惯量在 `XI130505L56A01` / 固件 v2.8.2 上复测 20 姿态：20/20 PASS，L2 力矩误差 0.029–0.183 Nm，均值 0.097 Nm）、xArm 7（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.816–3.303 Nm）、Lite 6（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.028–0.156 Nm）与 UF850（固件 v2.8.100，20/20 PASS，L2 力矩误差 0.086–0.569 Nm）各一台；抓放/装箱真机模式已在 xArm 6（v2.8.0）上验证，3 kg 负载静态力矩比对（≤ 2.5 %）为单次历史实测。
+- 真空吸盘（`lite6_vacuum_gripper`、`vacuum_gripper` 及其机械臂组合）为静态模型，不含吸附模型；真机上由 `XArmRobot.set_suction` 驱动 TGPIO 输出。它们与独立相机、`camera_stand*`、`<机械臂>_with_d435`、`ft_sensor`、`<机械臂>_with_ft_sensor`、`robotiq_mounting`、`*_base_plate`、`<机械臂>_with_base_plate`、`al0700` 与 `xarm*_with_al0700` 都没有夹爪执行器，`04_gripper_control.py` 会拒绝这些模型（退出码 `2`）。`XArmRobot` 可驱动 Robotiq 2F-85/2F-140（状态检查含通信超时重读、只激活不复位、寄存器位置指令）；任务在真机上仍只允许 `xarm6` + `robotiq_2f_85`。`SimRobot` 显式拒绝滑轨模型（`ValueError`），请改用 `RailSimulation` / `RailController`（`12_linear_motor.py`）。
 - AL0700 直线滑轨（`al0700`）：仅支持 `xarm5`、`xarm6`、`xarm7`（与 `*_base_plate` 互斥，拒绝 `lite6` 与 `uf850`）。动力学按凸包体积分配官方 `20 kg` 总重（固定体 `17.3515 kg`、滑块 `2.6485 kg`）并按包围盒估算惯量，伺服（`kp=20000 N/m`、`dampratio=1`、峰值推力 `±160 N`、`1 ms` 步长、`2 ms` 限位时间常数）未经实物标定，未模拟热保护与 `62 N` 持续推力限制。CAD 安装高度保持 `107.02 mm`（未按规格 `114.6 mm` 缩放），拖链 `part_35` 仅做连续网格视觉形变（链长约 `920 mm` 未经实物核实，无链节动力学）；通用 XML 查看器不执行运行时拖链形变。
 - 深度相机与 `camera_stand` 模型提供外观几何、安装面/螺钉孔 `<site>`（`group=4`）、近似碰撞体（`group=3`）及真实质量与惯量参数（`camera_stand` `48 g`、`d405` `58 g`、`d435` `75 g`、`gemini_305` `68 g`、`zed_x_nano` `75 g`），不含 MuJoCo `<camera>` 光学成像传感器。
-- `ft_sensor` 系列模型以实测参数对 UFACTORY AI1500 建模（总质量 `0.6 kg` 拆分为 `0.45 kg` 底座与 `0.15 kg` 浮动端头，`ft_sensor_site` 位于法兰 `+32.0 mm`、浮动端质心超前 `+3.87 mm`、输出端面偏置 `+58.6 mm`，`1 ms` 物理步长 / `200 Hz` IEEE-754 `fp32` 采样保持，`±400 N / ±20 Nm` 超量程、`±600 N / ±30 Nm` 过载），输出与真机一致的符号极性（`+` = 施加于输出面的外力/力矩）及 `raw`（含浮动头与下游重力）/ `ext`（动态重力与零偏补偿）双通道、可选实测噪声（`noise_std="calibrated"`），并打通 `XArmRobot` 只读真机读取与防裸臂误运动预检门控（`--gripper ft_sensor*`，避免 `SERVO_R16B` 触发状态退化）；未模拟滞后、串扰、温漂与硬件低通滤波动态。`lite6`（物理/通信不兼容）、`bio_gripper_g2` 与 Robotiq（`robotiq_2f_85`、`robotiq_2f_140`）未构建 `ft_sensor` 组合。
+- `ft_sensor` 系列模型以实测参数对 UFACTORY AI1500 建模（总质量 `0.6 kg` 拆分为 `0.45 kg` 底座与 `0.15 kg` 浮动端头，`ft_sensor_site` 位于法兰 `+32.0 mm`、浮动端质心超前 `+3.87 mm`、输出端面偏置 `+58.6 mm`，`1 ms` 物理步长 / `200 Hz` IEEE-754 `fp32` 采样保持，`±400 N / ±20 Nm` 超量程、`±600 N / ±30 Nm` 过载），输出与真机一致的符号极性（`+` = 施加于输出面的外力/力矩）及 `raw`（含浮动头与下游重力）/ `ext`（动态重力与零偏补偿）双通道、可选实测噪声（`noise_std="calibrated"`），并打通 `XArmRobot` 只读真机读取与防裸臂误运动预检门控（`--gripper ft_sensor*`，避免 `SERVO_R16B` 触发状态退化）；未模拟滞后、串扰、温漂与硬件低通滤波动态。`lite6`（物理/通信不兼容）没有 `ft_sensor` 组合；Bio Gripper G2 与 Robotiq 可在自定义组合中叠装在传感器上（`--ft-sensor --gripper ...`），相机支架装在传感器输出面上。
 - 跨后端契约差异（`RobotInterface`）：`SimRobot.move_tcp` 执行笛卡尔直线与 SLERP 插值，而 `XArmRobot.move_tcp` 求解目标位姿 IK 后走关节空间运动（`XArmRobot.move_joints` 受 `max_joint_speed_rad_s` 限速约束，`SimRobot` 中 `wait=False` 仅跳过末尾 `settle`）；需跨仿真与真机严格走同一空间直线时请统一调用 `plan_cartesian_trajectory` + `execute_trajectory`。Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 传入 `speed_percent=0` 会暂停夹爪运动并维持接触预紧，后续省略 `speed_percent` 的指令会自动恢复上一次正速度。
 - 安装底板（`*_base_plate`）碰撞网格（`group=3`）采用填孔凸棱柱以便在默认步长下稳定接触；视觉网格（`group=2`）保留完整通孔与安装槽，因此碰撞检测不适用于模拟螺栓穿孔。`<机械臂>_with_base_plate` 中的 `link_base` 采用安装孔/底面最小二乘拟合位姿，因此法兰/TCP 相对裸臂原点存在毫米级几何拟合偏移（如 `xarm5`/`xarm6`/`xarm7` `Δx ≈ -0.12 mm, Δy ≈ -0.39 mm`；`lite6` `Δx ≈ +2.99 mm`）。
 - 任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同。

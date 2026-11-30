@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2。`--dry-run` 只做预检，`--report <文件>` 输出 JSON 报告。
+- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见主 README）。`--dry-run` 只做预检，`--report <文件>` 输出 JSON 报告。
 - 对齐 `ufactory_genesis` 的静态力矩验证有单独的命令：仿真用 `dynamics-sim-check`，真机用 `dynamics-hardware-check`，比较两份报告用 `dynamics-report-compare`。
 
 ## 模型
@@ -85,7 +85,7 @@ dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require
 ```
 
 - `--mode real` 只运行一个周期，并且要同时满足三个条件才会启动：传入 `--confirm-real`、控制器没有报错、从实测关节角出发的预检通过。`05` 与 `10` 还会驱动夹爪开合。
-- 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号、xArm 5）用 `--nominal-model` 运行这些检查。
+- 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号）用 `--nominal-model` 运行这些检查。
 - 装有工具时，给 `08` 传 `--gripper <名称>`，让预检把工具考虑进去。
 
 ## 视窗操作

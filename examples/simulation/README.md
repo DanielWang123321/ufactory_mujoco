@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`, `08` and `10` run the same code as `ufactory-mujoco pick-place`, `dynamics` and `box-pack`. `--robot` selects the arm (`lite6`, `xarm5`, `xarm6`, `xarm7`, `uf850`); `05` and `10` mount the Lite 6 gripper on `lite6` and Gripper G2 on the others. `--dry-run` runs only the preflight, and `--report <file>` writes a JSON report.
+- `05`, `08` and `10` run the same code as `ufactory-mujoco pick-place`, `dynamics` and `box-pack`. `--robot` selects the arm (`lite6`, `xarm5`, `xarm6`, `xarm7`, `uf850`); `05` and `10` mount the Lite 6 gripper on `lite6` and Gripper G2 on the others; `--gripper` selects another task gripper (see the main README). `--dry-run` runs only the preflight, and `--report <file>` writes a JSON report.
 - Static torque checks aligned with `ufactory_genesis` have their own commands: `dynamics-sim-check` in simulation, `dynamics-hardware-check` on a real arm, and `dynamics-report-compare` to compare two reports.
 
 ## Models
@@ -85,7 +85,7 @@ dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require
 ```
 
 - `--mode real` runs a single cycle. It starts only with `--confirm-real`, a controller without errors, and a preflight that passes from the measured joint pose. In `05` and `10` it also drives the gripper.
-- The hardware dynamics checks limit joint speed to 40 °/s. Arms whose calibration export is skipped (older serial numbers, the xArm 5) run them with `--nominal-model`.
+- The hardware dynamics checks limit joint speed to 40 °/s. Arms whose calibration export is skipped (older serial numbers) run them with `--nominal-model`.
 - When a tool is mounted, pass `--gripper <name>` to `08` so that its preflight includes the tool.
 
 ## Viewer Controls

@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their `config_sha256`.
+
+### Added
+
+- **Per-unit calibration from controller forward kinematics** (`ufactory_mujoco.controller_fk`, genesis `f404ee9`): `export-calibration` now identifies joint origins from a zero pose and single-joint sweeps (31–43 read-only FK queries), verifies them on 100 held-out poses (rigid chain ≤ 10 µm, model ≤ 1 mm / 0.5°), removes the controller TCP offset, and refuses a non-zero world offset or an unknown controller model. The register-8 export, which misses the joint-1 tilt compensation on UF850 / Lite 6 and uses other frames on xArm 5, stays available as `--source register8`.
+- **AI1500 control on real controllers** (`ufactory_mujoco.ft_control`, `ufactory-mujoco ft-sensor`): enable, zero, load identification, admittance, force control and F/T collision settings with SDK 1.18.4 bounds; motion needs `--confirm-real`, sessions always return to F/T mode 0, and read-only queries avoid `get_ft_sensor_error`.
+- **Task grippers**: `--gripper robotiq_2f_85|robotiq_2f_140` in `pick-place` / `box-pack` (simulation and dry-run on xArm 5/6/7, UF850), `bio_gripper_g2` and `vacuum_gripper` in `pick-place` (dry-run, sdk-sim, real; no grasp physics), with per-gripper preset overlays (`presets.<task>.<arm>.grippers`). Real controllers accept `robotiq_2f_85` and `bio_gripper_g2` on `xarm6` and `vacuum_gripper` on all four arms (`--vacuum-hardware-version 1|2`).
+- **`XArmRobot`**: Robotiq 2F-85 / 2F-140 control (communication-timeout re-reads, activation without reset), `set_suction` / `shutdown_suction` for the vacuum gripper (TGPIO 0/1 or 3/4, direct output writes when the controller is paused), and `tool_load()`.
+- **Real-robot gates**: controller model check by `device_type` on every hardware entry point; tool TCP offset check (10 mm / 2°; `real` refuses, `sdk-sim` warns) with a warn-only `tcp_load` comparison.
+
+### Changed
+
+- **sdk-sim evidence schema 2**: adds end-effector rotation error (≤ 0.05 rad), a 0.02 rad joint-limit margin, and pose-only comparison for the redundant xArm 7.
+- **F/T stacking**: a camera stand on an AI1500 now sits on the sensor's output face instead of the arm flange, and Bio Gripper G2 and Robotiq grippers may stack on the sensor.
+- **Mounting base plates** use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis `da33fc9`).
+
+### Fixed
+
+- The Pinocchio reference URDFs are found in the categorized `ufactory_genesis` asset layout (`assets/urdf/robots/<arm>/`); the reference test fails instead of skipping when a checkout is present.
+- `SimRobot` no longer counts a scene prop's free joint as an arm joint when the tool has no actuator.
+- Preflight falls back to a lower IK seed when a long tool (Robotiq 2F-140) cannot reach the default seed pose.
+
 ## [0.2.0] - 2026-11-27
 
 Added the UFACTORY AL0700 700 mm direct-drive linear motor (`al0700`) with runtime stacking, drag-chain deformation, and servo controller; integrated Robotiq 2F-85/2F-140 grippers and the 11 mm `robotiq_mounting` adapter with a pure-NumPy controller; enabled Lite 6 depth-camera compositions, 3-hull `link6` collision geometry, and `z = 0` base alignment; and synced explicit inertials and frosted anodized aluminum materials across xArm 5/6/7, UF850, depth cameras, stands, and base plates. All 11 task `config_sha256` hashes, all 10 `--dry-run` reports, and all 4 `lite6` simulation reports remain byte-identical to 0.1.9, while the 16 `xarm5`/`xarm6`/`xarm7`/`uf850` physics reports reflect sub-micrometer deltas from the updated `link_base` inertials.
