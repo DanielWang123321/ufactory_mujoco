@@ -374,6 +374,19 @@ def test_base_plate_inertials(plate):
     assert eig.min() > 0.0 and eig[0] + eig[1] > eig[2]
 
 
+@pytest.mark.parametrize("plate", tuple(PLATES))
+def test_base_plate_material_matches_flange_aluminum(plate):
+    """Plates use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis da33fc9)."""
+    plate_model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / f"{plate}_base_plate" / "scene.xml"))
+    stand_model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "camera_stand" / "camera_stand.xml"))
+    mat = plate_model.material(f"{plate}_plate_material").id
+    ref = stand_model.material("stand_anodized_aluminum").id
+    for attr in ("mat_rgba", "mat_specular", "mat_shininess", "mat_reflectance", "mat_metallic", "mat_roughness"):
+        np.testing.assert_allclose(getattr(plate_model, attr)[mat], getattr(stand_model, attr)[ref], atol=1e-6,
+                                   err_msg=attr)
+    np.testing.assert_allclose(plate_model.vis.headlight.specular, [0.35, 0.35, 0.38], atol=1e-6)
+
+
 @pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
 def test_arm_on_base_plate_inertials_and_dynamics_invariance(arm):
     """Verify arm+base_plate total mass adds the plate mass while fixed-base arm dynamics stay invariant."""
