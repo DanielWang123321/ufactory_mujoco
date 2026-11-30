@@ -40,7 +40,8 @@ class CommandTests(unittest.TestCase):
     def test_help_and_unknown_commands(self):
         for args in (["--help"], ["pick-place", "--help"], ["box-pack", "--help"],
                      ["dynamics", "--help"], ["export-model", "--help"],
-                     ["export-calibration", "--help"], ["kinematics-check", "--help"]):
+                     ["export-calibration", "--help"], ["kinematics-check", "--help"],
+                     ["ft-sensor", "--help"]):
             with self.subTest(args=args):
                 self.assertEqual(exit_code(args), 0)
         for args in ([], ["unknown"], ["pick-place", "--bogus"]):

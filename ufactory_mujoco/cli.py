@@ -13,6 +13,7 @@ _TASK_COMMANDS = {
     "dynamics": ("ufactory_mujoco.tasks.dynamics", "main"),
     "export-calibration": ("ufactory_mujoco.dynamics.cli", "cli_export_calibration"),
     "kinematics-check": ("ufactory_mujoco.kinematics_validation", "main"),
+    "ft-sensor": ("ufactory_mujoco.ft_control", "main"),
 }
 _ALL_COMMANDS = (*_TASK_COMMANDS, "export-model")
 

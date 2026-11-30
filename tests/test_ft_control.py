@@ -1,0 +1,204 @@
+"""Offline tests of the AI1500 real-controller wrapper and ``ufactory-mujoco ft-sensor`` CLI."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+from ufactory_mujoco.ft_control import (
+    DEFAULT_ADMITTANCE,
+    FT_MODE_ADMITTANCE,
+    FT_MODE_FORCE,
+    FTAdmittanceParams,
+    FTForceControlParams,
+    FTLoadOffset,
+    XArmFTSensor,
+    main,
+    validate_collision_rebound_distance,
+    validate_collision_thresholds,
+)
+from ufactory_mujoco.safety import SafetyGateError
+
+
+class FakeFTArm:
+    """Records every SDK call; F/T state follows the commands."""
+
+    axis, device_type, connected = 6, 6, True
+
+    def __init__(self, *, ft_error: int = 0, iden_code: int = 0):
+        self.state, self.mode, self.error_code, self.warn_code = 2, 0, 0, 0
+        self.ft_mode, self.ft_enabled, self.ft_error, self.iden_code = 0, False, ft_error, iden_code
+        self.calls: list[tuple] = []
+
+    def _log(self, name, *args):
+        self.calls.append((name, *args))
+        return 0
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+    def get_err_warn_code(self):
+        return 0, [self.error_code, self.warn_code]
+
+    def get_state(self):
+        return 0, self.state
+
+    def motion_enable(self, enable=True):
+        return self._log("motion_enable", enable)
+
+    def set_mode(self, mode=0):
+        self.mode = mode
+        return self._log("set_mode", mode)
+
+    def set_state(self, state=0):
+        self.state = 2 if state == 0 else state
+        return self._log("set_state", state)
+
+    def get_ft_sensor_error(self):
+        self._log("get_ft_sensor_error")
+        return 0, self.ft_error
+
+    def get_ft_sensor_mode(self):
+        return 0, self.ft_mode
+
+    def get_ft_sensor_config(self):
+        return 0, [self.ft_mode, int(self.ft_enabled), 1, 1, 200, 0.6, 0.0, [0.0, 0.0, 0.022], [0.0] * 6]
+
+    def get_ft_sensor_data(self, is_raw=False):
+        return 0, [0.1, -0.2, -5.9, 0.01, 0.0, 0.0] if is_raw else [0.0] * 6
+
+    def set_ft_sensor_enable(self, on):
+        self.ft_enabled = bool(on)
+        return self._log("set_ft_sensor_enable", bool(on))
+
+    def set_ft_sensor_mode(self, mode):
+        self.ft_mode = mode
+        if mode:
+            self.state = 5  # entering an F/T mode leaves the controller in state 5
+        return self._log("set_ft_sensor_mode", mode)
+
+    def set_ft_sensor_zero(self):
+        return self._log("set_ft_sensor_zero")
+
+    def iden_ft_sensor_load_offset(self):
+        self._log("iden_ft_sensor_load_offset")
+        return self.iden_code, [0.75, 0.0, 0.0, 48.0, 0.1, 0.2, 0.3, 0.01, 0.02, 0.03]
+
+    def set_ft_sensor_load_offset(self, values, association_setting_tcp_load=False):
+        return self._log("set_ft_sensor_load_offset", tuple(values), association_setting_tcp_load)
+
+    def set_ft_sensor_admittance_parameters(self, **kwargs):
+        return self._log("set_ft_sensor_admittance_parameters", kwargs)
+
+    def set_ft_sensor_force_parameters(self, **kwargs):
+        return self._log("set_ft_sensor_force_parameters", kwargs)
+
+    def set_ft_collision_threshold(self, values):
+        return self._log("set_ft_collision_threshold", tuple(values))
+
+    def set_ft_collision_detection(self, on):
+        return self._log("set_ft_collision_detection", on)
+
+    def disconnect(self):
+        self._log("disconnect")
+
+
+def test_parameter_bounds_follow_sdk_1_18_4():
+    FTAdmittanceParams(**{**DEFAULT_ADMITTANCE.__dict__})
+    with pytest.raises(ValueError, match="M"):
+        FTAdmittanceParams(coord=1, c_axis=(1,) * 6, M=(0.01,) * 6, K=(0.0,) * 6, B=(0.0,) * 6)
+    with pytest.raises(ValueError, match="c_axis"):
+        FTAdmittanceParams(coord=1, c_axis=(True,) * 6, M=(0.1,) * 3 + (0.002,) * 3, K=(0.0,) * 6, B=(0.0,) * 6)
+    with pytest.raises(ValueError, match="kp"):
+        FTForceControlParams(coord=1, c_axis=(0, 0, 1, 0, 0, 0), f_ref=(0.0,) * 6, limits=(0.0,) * 6,
+                             kp=(0.06,) * 6, ki=(0.0,) * 6, kd=(0.0,) * 6, xe_limit=(10.0,) * 6)
+    with pytest.raises(ValueError, match="f_ref"):
+        FTForceControlParams(coord=1, c_axis=(0, 0, 1, 0, 0, 0), f_ref=(0.0, 0.0, -250.0, 0.0, 0.0, 0.0),
+                             limits=(0.0,) * 6, kp=(0.001,) * 6, ki=(0.0,) * 6, kd=(0.0,) * 6, xe_limit=(10.0,) * 6)
+    validate_collision_thresholds((5.0, 5.0, 5.0, 0.1, 0.1, 0.1))
+    with pytest.raises(ValueError):
+        validate_collision_thresholds((4.0, 5.0, 5.0, 0.1, 0.1, 0.1))
+    with pytest.raises(ValueError):
+        validate_collision_rebound_distance((2.0, 2.0, 2.0, 1.0, 1.0, 1.0))  # 1 rad > 50 deg
+    assert FTLoadOffset.from_sdk_list([0.6, 0, 0, 22, *(0.0,) * 6]).to_sdk_list()[:4] == [0.6, 0.0, 0.0, 22.0]
+    with pytest.raises(ValueError):
+        XArmFTSensor(FakeFTArm(), robot="lite6")
+
+
+def test_read_only_queries_never_touch_the_error_register_or_the_arm():
+    arm = FakeFTArm()
+    sensor = XArmFTSensor(arm, robot="xarm6")
+    status = sensor.read_status()
+    assert status["mode"] == 0 and status["enabled"] is False
+    assert sensor.read_wrench()["source"] == "hardware"
+    assert arm.calls == [] and arm.state == 2
+
+
+def test_active_paths_need_confirmation_and_a_healthy_sensor():
+    arm = FakeFTArm()
+    sensor = XArmFTSensor(arm, robot="xarm6")
+    for call in (lambda: sensor.identify_load_offset(),
+                 lambda: sensor.set_mode(FT_MODE_FORCE),
+                 lambda: sensor.admittance_session(DEFAULT_ADMITTANCE).__enter__()):
+        with pytest.raises(SafetyGateError, match="confirm_real"):
+            call()
+    assert arm.calls == []
+    faulty = FakeFTArm(ft_error=66)
+    with pytest.raises(SafetyGateError, match="66"):
+        XArmFTSensor(faulty).set_mode(FT_MODE_ADMITTANCE, confirm_real=True)
+    assert "set_ft_sensor_mode" not in faulty.names()
+    with pytest.raises(SafetyGateError, match="code 10"):
+        XArmFTSensor(FakeFTArm(iden_code=10)).identify_load_offset(confirm_real=True)
+
+
+def test_mode_switch_prepares_the_arm_and_restores_state():
+    arm = FakeFTArm()
+    XArmFTSensor(arm).set_mode(FT_MODE_ADMITTANCE, confirm_real=True)
+    names = arm.names()
+    assert names[names.index("get_ft_sensor_error"):] == [
+        "get_ft_sensor_error", "motion_enable", "set_mode", "set_state", "set_ft_sensor_mode", "set_state"]
+    assert arm.state == 2
+
+
+def test_sessions_always_end_in_mode_zero():
+    arm = FakeFTArm()
+    sensor = XArmFTSensor(arm, robot="uf850")
+    with pytest.raises(RuntimeError, match="operator"):
+        with sensor.force_control_session(FTForceControlParams(
+                coord=1, c_axis=(0, 0, 1, 0, 0, 0), f_ref=(0.0, 0.0, -2.0, 0.0, 0.0, 0.0), limits=(0.0,) * 6,
+                kp=(0.001,) * 6, ki=(0.0,) * 6, kd=(0.0,) * 6, xe_limit=(10.0,) * 6),
+                confirm_real=True, zero_on_enter=True, disable_on_exit=True):
+            raise RuntimeError("operator abort")
+    modes = [c[1] for c in arm.calls if c[0] == "set_ft_sensor_mode"]
+    assert modes == [FT_MODE_FORCE, 0]
+    assert arm.ft_mode == 0 and arm.ft_enabled is False
+    assert "set_ft_sensor_zero" in arm.names()
+
+
+def test_load_identification_applies_without_touching_tcp_load():
+    arm = FakeFTArm()
+    sensor = XArmFTSensor(arm)
+    offset = sensor.identify_load_offset(confirm_real=True)
+    assert offset.mass_kg == pytest.approx(0.75)
+    sensor.set_load_offset(offset)
+    assert arm.calls[-1][2] is False
+
+
+def test_cli_refuses_before_connecting_and_reports_json(capsys):
+    def never(_ip):
+        raise AssertionError("connected")
+
+    assert main(["identify-load", "--robot", "xarm6", "--ip", "192.0.2.1"], connect=never) == 2
+    assert main(["status", "--robot", "xarm6"], connect=never) == 2  # no IP
+    arm = FakeFTArm()
+    with patch("ufactory_mujoco.ft_control.time.sleep", return_value=None):
+        assert main(["status", "--robot", "xarm6", "--ip", "192.0.2.1", "--json"], connect=lambda _ip: arm) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"]["mode"] == 0 and len(out["samples"]) == 1
+    assert arm.names()[-1] == "disconnect"
+    wrong = FakeFTArm()
+    wrong.device_type = 12  # a UF850 controller answering for --robot xarm6
+    assert main(["status", "--robot", "xarm6", "--ip", "192.0.2.1"], connect=lambda _ip: wrong) == 1
+    assert wrong.names() == ["disconnect"]

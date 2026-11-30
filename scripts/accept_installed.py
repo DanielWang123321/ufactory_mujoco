@@ -289,7 +289,8 @@ def _run_installed_command_checks(args, summary):
     (out / "pip-check.log").write_text(check.stdout, encoding="utf-8")
     assert check.returncode == 0, check.stdout
     run("help", ["--help"])
-    for cmd_name in ("pick-place", "box-pack", "dynamics", "export-model", "export-calibration", "kinematics-check"):
+    for cmd_name in ("pick-place", "box-pack", "dynamics", "export-model", "export-calibration", "kinematics-check",
+                     "ft-sensor"):
         run(f"{cmd_name}-help", [cmd_name, "--help"])
     run("export-model-list", ["export-model", "--list"])
     run("export-model-ft", ["export-model", "xarm6_with_ft_sensor_and_gripper", "--out-dir", "exported-ft"])
