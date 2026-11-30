@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import time
 from typing import Any
 
@@ -21,10 +22,12 @@ from .calibration import (
     get_robot_sn,
     load_kinematics_calibration,
     read_tcp_offset,
+    read_tcp_offset_settled,
+    rpy_to_matrix,
 )
 from .planning import CollisionChecker
 from .kinematics import fk_pose
-from .robots import ARMS
+from .robots import ARMS, CONTROLLER_DEVICE_TYPES, FT_SENSOR_LIFT, STAND_FLANGE_LIFT, TOOL_TCP_OFFSET_MM_DEG
 
 _ISSUER = object()
 
@@ -95,6 +98,9 @@ class SdkSimEvidence:
     physical_joint_drift_rad: float
     created_at_unix_s: float
     failures: tuple[str, ...] = ()
+    max_ee_rotation_error_rad: float = math.inf
+    self_motion_allowed: bool = False
+    joint_limit_margin_rad: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-ready copy of the evidence."""
@@ -111,6 +117,9 @@ class SdkSimEvidence:
             "samples": self.samples,
             "max_joint_error_rad": self.max_joint_error_rad,
             "max_ee_error_m": self.max_ee_error_m,
+            "max_ee_rotation_error_rad": self.max_ee_rotation_error_rad,
+            "self_motion_allowed": self.self_motion_allowed,
+            "joint_limit_margin_rad": self.joint_limit_margin_rad,
             "min_distance_m": self.min_distance_m,
             "physical_joint_drift_rad": self.physical_joint_drift_rad,
             "created_at_unix_s": self.created_at_unix_s,
@@ -171,6 +180,47 @@ def assert_controller_healthy(arm: Any) -> None:
         )
 
 
+def _reported_positive_int(value: Any) -> int | None:
+    """A positive integer reported by the SDK, else ``None`` (bools and placeholders do not count)."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        return None
+    return int(value) if int(value) > 0 else None
+
+
+def robot_name_for_controller(axis: int | None, device_type: int | None) -> str | None:
+    """Arm key of a controller reporting ``(axis, device_type)``, or ``None`` when it matches no arm."""
+    matches = [key for key, dtype in CONTROLLER_DEVICE_TYPES.items()
+               if dtype == device_type and ARMS[key].dof == axis]
+    return matches[0] if len(matches) == 1 else None
+
+
+def verify_controller_robot(arm: Any, robot: str, *, strict: bool = False) -> str | None:
+    """Refuse a controller whose axis count or model (``device_type``) differs from ``robot``.
+
+    Returns the arm key the controller reports. An unknown or unreadable model returns ``None``
+    with a warning that ``robot`` is trusted; ``strict=True`` refuses it instead.
+    """
+    robot_key = canonical_robot_key(robot)
+    expected_dof = ARMS[robot_key].dof
+    axis = _reported_positive_int(getattr(arm, "axis", None))
+    if axis is not None and axis != expected_dof:
+        raise SafetyGateError(f"connected robot DOF ({axis}) does not match {robot_key} ({expected_dof})")
+    device_type = _reported_positive_int(getattr(arm, "device_type", None))
+    reported = robot_name_for_controller(axis, device_type)
+    if reported is None:
+        detail = f"controller model is unknown or unreadable (axis={axis}, device_type={device_type})"
+        if strict:
+            raise SafetyGateError(f"{detail}; refusing to treat it as {robot_key}")
+        print(f"[WARN] {detail}; trusting the selected robot {robot_key!r}", file=sys.stderr)
+        return None
+    if reported != robot_key:
+        raise SafetyGateError(
+            f"controller reports {reported} (axis={axis}, device_type={device_type}) "
+            f"but {robot_key} was selected; refusing to continue"
+        )
+    return reported
+
+
 def verify_hardware_identity_and_calibration(
     arm: Any,
     *,
@@ -189,12 +239,7 @@ def verify_hardware_identity_and_calibration(
     except CalibrationError as exc:
         raise SafetyGateError(str(exc)) from exc
 
-    expected_dof = ARMS[robot_key].dof
-    axis = int(getattr(arm, "axis", expected_dof) or expected_dof)
-    if axis != expected_dof:
-        raise SafetyGateError(
-            f"connected robot DOF ({axis}) does not match {robot_key} ({expected_dof})"
-        )
+    verify_controller_robot(arm, robot_key)
 
     try:
         if isinstance(calibration_path, KinematicsCalibration):
@@ -215,6 +260,135 @@ def verify_hardware_identity_and_calibration(
         raise SafetyGateError(f"calibration check failed: {exc}") from exc
 
     return sn, calibration
+
+
+TCP_CHECK_POS_TOL_MM = 10.0
+TCP_CHECK_ROT_TOL_DEG = 2.0
+TCP_LOAD_WARN_MASS_KG = 0.1
+TCP_LOAD_WARN_COM_MM = 20.0
+
+
+def expected_tool_tcp_offset(tool: str | None, *, ft_sensor: bool = False, camera: bool = False) -> np.ndarray:
+    """Studio TCP offset ``[x_mm, y_mm, z_mm, roll_deg, pitch_deg, yaw_deg]`` of a flange tool stack.
+
+    ``tool=None`` is the bare flange. The AI1500 F/T sensor and the camera stand lift the stack along
+    flange +Z by ``FT_SENSOR_LIFT`` and ``STAND_FLANGE_LIFT``.
+    """
+    if tool is not None and tool not in TOOL_TCP_OFFSET_MM_DEG:
+        raise ValueError(f"no reference TCP offset for tool {tool!r}")
+    offset = np.array(TOOL_TCP_OFFSET_MM_DEG[tool] if tool is not None else (0.0,) * 6, dtype=np.float64)
+    offset[2] += 1000.0 * ((FT_SENSOR_LIFT if ft_sensor else 0.0) + (STAND_FLANGE_LIFT if camera else 0.0))
+    return offset
+
+
+def tcp_offset_difference(controller_mm_rad: Any, expected_mm_deg: Any) -> tuple[float, float]:
+    """Position (mm) and geodesic rotation (deg) between a controller ``[mm, rad]`` and a reference ``[mm, deg]``."""
+    ctrl = np.asarray(controller_mm_rad, dtype=np.float64).reshape(6)
+    ref = np.asarray(expected_mm_deg, dtype=np.float64).reshape(6)
+    pos_mm = float(np.linalg.norm(ctrl[:3] - ref[:3]))
+    rel = rpy_to_matrix(*ctrl[3:]).T @ rpy_to_matrix(*np.radians(ref[3:]))
+    cos_angle = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+    return pos_mm, float(np.degrees(math.acos(cos_angle)))
+
+
+def tool_load_in_flange(model: mujoco.MjModel, data: mujoco.MjData, flange_body: str) -> tuple[float, np.ndarray]:
+    """Mass (kg) and CoM (mm, flange frame) of everything mounted below ``flange_body``."""
+    mujoco.mj_forward(model, data)
+    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, flange_body)
+    if bid < 0:
+        raise ValueError(f"model has no body {flange_body!r}")
+    tool_mass = float(model.body_subtreemass[bid] - model.body_mass[bid])
+    if tool_mass <= 1e-9:
+        return 0.0, np.zeros(3)
+    subtree_moment = data.subtree_com[bid] * model.body_subtreemass[bid]
+    com_world = (subtree_moment - data.xipos[bid] * model.body_mass[bid]) / tool_mass
+    rot = data.xmat[bid].reshape(3, 3)
+    return tool_mass, 1000.0 * (rot.T @ (com_world - data.xpos[bid]))
+
+
+def tool_stack_for_gripper_key(gripper: str | None) -> tuple[str | None, bool]:
+    """``(tool, ft_sensor)`` of a model gripper key such as ``ft_sensor_and_gripper``."""
+    stacks = {
+        "ft_sensor": (None, True),
+        "ft_sensor_and_gripper": ("gripper_g2", True),
+        "ft_sensor_and_vacuum_gripper": ("vacuum_gripper", True),
+    }
+    return stacks.get(gripper, (gripper, False)) if gripper is not None else (None, False)
+
+
+def check_controller_tcp_offset(
+    arm: Any,
+    *,
+    tool: str | None,
+    mode: str,
+    ft_sensor: bool = False,
+    camera: bool = False,
+    expected_load: tuple[float, Any] | None = None,
+    enforce: bool = True,
+    pos_tol_mm: float = TCP_CHECK_POS_TOL_MM,
+    rot_tol_deg: float = TCP_CHECK_ROT_TOL_DEG,
+    settle_timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Compare the controller TCP offset with the selected tool stack before any motion.
+
+    A mismatch beyond ``pos_tol_mm`` / ``rot_tol_deg`` means the mounted tool or its Studio TCP
+    does not match ``tool``: it refuses ``mode="real"`` when ``enforce`` and only warns otherwise.
+    ``expected_load`` ``(mass_kg, com_mm)`` adds a warn-only ``tcp_load`` comparison.
+    """
+    expected = expected_tool_tcp_offset(tool, ft_sensor=ft_sensor, camera=camera)
+    controller = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
+    pos_mm, rot_deg = tcp_offset_difference(controller, expected)
+    passed = pos_mm <= pos_tol_mm and rot_deg <= rot_tol_deg
+    result: dict[str, Any] = {
+        "tool": tool,
+        "ft_sensor": bool(ft_sensor),
+        "camera": bool(camera),
+        "expected_tcp_offset_mm_deg": expected.tolist(),
+        "controller_tcp_offset_mm_rad": controller.tolist(),
+        "position_difference_mm": pos_mm,
+        "rotation_difference_deg": rot_deg,
+        "pos_tol_mm": float(pos_tol_mm),
+        "rot_tol_deg": float(rot_tol_deg),
+        "passed": passed,
+    }
+    label = tool or "bare flange"
+    if not passed:
+        detail = (
+            f"controller tcp_offset {np.round(controller, 4).tolist()} [mm, rad] differs from the {label} "
+            f"reference {expected.tolist()} [mm, deg] by {pos_mm:.1f} mm / {rot_deg:.2f} deg "
+            f"(limits {pos_tol_mm:g} mm / {rot_tol_deg:g} deg)"
+        )
+        if mode == "real" and enforce:
+            raise SafetyGateError(
+                f"real motion refused: {detail}; check that the mounted end effector and the UFACTORY Studio "
+                "TCP offset match --gripper"
+            )
+        print(f"[WARN] {detail}", file=sys.stderr)
+    if expected_load is not None:
+        raw_load = getattr(arm, "tcp_load", None)
+        try:
+            ctrl_mass = float(raw_load[0])
+            ctrl_com = np.asarray(raw_load[1], dtype=np.float64).reshape(3)
+        except (TypeError, ValueError, IndexError):
+            ctrl_mass, ctrl_com = math.nan, np.full(3, math.nan)
+        exp_mass, exp_com = float(expected_load[0]), np.asarray(expected_load[1], dtype=np.float64).reshape(3)
+        mass_diff = abs(ctrl_mass - exp_mass)
+        com_diff = float(np.linalg.norm(ctrl_com - exp_com))
+        load_ok = bool(mass_diff <= TCP_LOAD_WARN_MASS_KG and com_diff <= TCP_LOAD_WARN_COM_MM)
+        result.update(
+            expected_tcp_load_kg=exp_mass,
+            expected_tcp_load_com_mm=exp_com.tolist(),
+            controller_tcp_load_kg=ctrl_mass,
+            controller_tcp_load_com_mm=ctrl_com.tolist(),
+            tcp_load_matches=load_ok,
+        )
+        if not load_ok:
+            print(
+                f"[WARN] controller tcp_load {ctrl_mass:.3f} kg @ {np.round(ctrl_com, 1).tolist()} mm differs from "
+                f"the {label} model {exp_mass:.3f} kg @ {np.round(exp_com, 1).tolist()} mm",
+                file=sys.stderr,
+            )
+    return result
 
 
 def authorize_real_motion(
@@ -300,9 +474,17 @@ def run_sdk_simulation(
     step_dt_s: float = 0.01,
     max_joint_error_tol_rad: float = 0.05,
     max_ee_error_tol_m: float = 0.005,
+    max_ee_rotation_error_tol_rad: float = 0.05,
+    joint_limit_margin_rad: float = 0.02,
     physical_drift_tol_rad: float = 1e-3,
 ) -> SdkSimEvidence:
-    """Replay a joint trajectory in controller internal simulation (physical joints stationary)."""
+    """Replay a joint trajectory in controller internal simulation (physical joints stationary).
+
+    The firmware stream must match the shadow end-effector pose (position and rotation) and stay
+    ``joint_limit_margin_rad`` inside the joint limits. Joint-by-joint agreement is enforced for
+    arms with at most six joints; a redundant arm (xArm 7) may resolve its elbow differently, so
+    only its end-effector pose is compared.
+    """
     enforce_single_cycle(cycles, "sdk-sim")
     sn, calib = verify_hardware_identity_and_calibration(
         arm, robot=robot, calibration_path=calibration
@@ -421,22 +603,33 @@ def run_sdk_simulation(
     if firmware.shape != shadow.shape:
         failures.append(f"firmware shape {firmware.shape} != shadow shape {shadow.shape}")
 
+    self_motion_allowed = dof > 6
     max_joint_err = float(np.max(np.abs(firmware - shadow))) if firmware.shape == shadow.shape else math.inf
-    if max_joint_err > max_joint_error_tol_rad:
+    if max_joint_err > max_joint_error_tol_rad and not self_motion_allowed:
         failures.append(
             f"max joint error {max_joint_err:.6g} rad exceeds {max_joint_error_tol_rad:.6g} rad"
         )
 
+    lo = checker.q_lo[:dof] + joint_limit_margin_rad
+    hi = checker.q_hi[:dof] - joint_limit_margin_rad
+    outside = (firmware[:, :dof] < lo) | (firmware[:, :dof] > hi)
+    if np.any(outside):
+        sample, joint = (int(v) for v in np.argwhere(outside)[0])
+        failures.append(
+            f"firmware stream leaves the joint limits less {joint_limit_margin_rad:g} rad margin at "
+            f"{int(np.count_nonzero(np.any(outside, axis=1)))} sample(s) (first: sample {sample}, joint{joint + 1})"
+        )
+
     ee_errors: list[float] = []
+    rot_errors: list[float] = []
     distances: list[float] = []
     for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware)):
         fk_data.qpos[:dof] = q_sh
-        pos_sh, _ = fk_pose(fk_model, fk_data, site_name)
+        pos_sh, quat_sh = fk_pose(fk_model, fk_data, site_name)
         fk_data.qpos[:dof] = q_fw
-        pos_fw, _ = fk_pose(fk_model, fk_data, site_name)
+        pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
         ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
-        if np.any(q_fw < checker.q_lo - 1e-6) or np.any(q_fw > checker.q_hi + 1e-6):
-            failures.append(f"sample {idx}: firmware joint position outside limits")
+        rot_errors.append(2.0 * math.acos(min(1.0, abs(float(np.dot(quat_sh, quat_fw))))))
         dist = float(checker.min_distance(q_fw))
         distances.append(dist)
         if checker.in_collision(q_fw):
@@ -446,6 +639,11 @@ def run_sdk_simulation(
     if max_ee_err > max_ee_error_tol_m:
         failures.append(
             f"max EE error {max_ee_err:.6g} m exceeds {max_ee_error_tol_m:.6g} m"
+        )
+    max_rot_err = max(rot_errors, default=math.inf)
+    if max_rot_err > max_ee_rotation_error_tol_rad:
+        failures.append(
+            f"max EE rotation error {max_rot_err:.6g} rad exceeds {max_ee_rotation_error_tol_rad:.6g} rad"
         )
     min_dist = min(distances, default=math.inf)
 
@@ -460,7 +658,7 @@ def run_sdk_simulation(
     prog_hash = program_sha256 or sh_hash
 
     return SdkSimEvidence(
-        schema_version=1,
+        schema_version=2,
         passed=not failures,
         robot=calib.robot_key,
         serial_number=sn,
@@ -476,4 +674,7 @@ def run_sdk_simulation(
         physical_joint_drift_rad=physical_drift,
         created_at_unix_s=time.time(),
         failures=tuple(failures),
+        max_ee_rotation_error_rad=max_rot_err,
+        self_motion_allowed=self_motion_allowed,
+        joint_limit_margin_rad=float(joint_limit_margin_rad),
     )

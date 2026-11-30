@@ -228,6 +228,8 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
             _mount(spec, _part(tool_cfg.adapter, root), tool_cfg.adapter, site=tool_site,
                    pos=adapter_pos, quat=None, site_rgba=site_style[1])
             spec.add_exclude(bodyname1=flange, bodyname2=tool_cfg.adapter)
+            if recipe.ft_sensor:
+                spec.add_exclude(bodyname1="ft_sensor_base", bodyname2=tool_cfg.adapter)
             if recipe.camera is not None:
                 spec.add_exclude(bodyname1="camera_stand", bodyname2=tool_cfg.adapter)
             spec.body(tool_cfg.adapter).add_site(name="_adapter_tool_mount", pos=[0, 0, robots.ROBOTIQ_MOUNTING_LIFT])
@@ -255,7 +257,11 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         stand = _part("camera_stand", root)
         stand.body("camera_stand").quat = list(robots.STAND_FLANGE_QUAT)
         _mount_camera(stand, recipe.camera, root)
-        _attach(spec, stand, frame=spec.body(flange).add_frame(), site_rgba=site_style[1])
+        # The AI1500 skirt wraps the arm flange, so with the sensor the stand sits on its output face.
+        stand_parent = "ft_sensor_output" if recipe.ft_sensor else flange
+        _attach(spec, stand, frame=spec.body(stand_parent).add_frame(), site_rgba=site_style[1])
+        if recipe.ft_sensor:
+            spec.add_exclude(bodyname1="ft_sensor_base", bodyname2="camera_stand")
     if (recipe.tool is not None or recipe.camera is not None) and not recipe.linear_motor:
         scene["statistic"] = robots.COMBO_STATISTIC[arm]
 
@@ -340,7 +346,7 @@ def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, g
         raise ValueError(f"{arm!r} does not support gripper {gripper!r}")
     if gripper == "bio_gripper_g2" and camera is not None:
         raise ValueError("camera_stand does not fit with 'bio_gripper_g2'")
-    if ft_sensor and gripper not in (None, "gripper_g2", "vacuum_gripper"):
+    if ft_sensor and gripper is not None and gripper not in robots.FT_SENSOR_TOOLS:
         raise ValueError(f"ft_sensor composition does not support gripper {gripper!r}")
     parts = [p for p, on in (("al0700", linear_motor), ("base_plate", base_plate), ("ft_sensor", ft_sensor)) if on]
     parts += [p for p in (gripper, camera) if p]
@@ -400,17 +406,23 @@ def compose_model(name: str | None = None, *, scene: bool = True, **components) 
     return compose_spec(name, scene=scene, **components).compile()
 
 
-def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None) -> mujoco.MjSpec:
-    """Pick-place or box-pack scene of ``robot`` with props placed from task ``params``."""
+def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None,
+                    gripper: str | None = None) -> mujoco.MjSpec:
+    """Pick-place or box-pack scene of ``robot`` with props placed from task ``params``.
+
+    ``gripper`` defaults to the arm's task gripper (``robots.TASK_GRIPPERS``).
+    """
     root = Path(models_root) if models_root is not None else MODELS_ROOT
-    return mujoco.MjSpec.from_string(_task_xml(robot, task, params, root))
+    return mujoco.MjSpec.from_string(_task_xml(robot, task, params, root, gripper or robots.TASK_GRIPPERS[robot]))
 
 
-def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None = None) -> Path:
+def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None = None,
+                    gripper: str | None = None) -> Path:
     """Export ``task_scene_spec(...)`` to the cache and return its path."""
     root = Path(models_root) if models_root is not None else MODELS_ROOT
-    name = robots.combo_name(robot, robots.TASK_GRIPPERS[robot])
-    return cached_xml_path(name, _task_xml(robot, task, params, root), f"scene_{task}.xml", root)
+    gripper = gripper or robots.TASK_GRIPPERS[robot]
+    name = robots.combo_name(robot, gripper)
+    return cached_xml_path(name, _task_xml(robot, task, params, root, gripper), f"scene_{task}.xml", root)
 
 
 # MuJoCo's soft friction lets a held prop creep out of the fingers; the noslip pass stops it.
@@ -418,8 +430,8 @@ _TASK_NOSLIP_ITERATIONS = 3
 
 
 @functools.lru_cache(maxsize=32)
-def _task_xml(robot: str, task: str, params: Any, root: Path) -> str:
-    name = robots.combo_name(robot, robots.TASK_GRIPPERS[robot])
+def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str) -> str:
+    name = robots.combo_name(robot, gripper)
     spec, _ = _build_robot(RECIPES[name], name, root)
     spec.modelname = f"{name} {task} scene"
     env = _env(robot, root)
@@ -568,7 +580,7 @@ def select_arm_scene(robot: str, gripper: str | None, scene: str) -> tuple[Path 
             raise ConfigError(f"scene {scene!r} is only available for the bare xarm6")
         return _require_file(MODELS_ROOT / "xarm6" / "scene_obstacles.xml"), None
     if scene in robots.TASK_SCENES:
-        if robots.TASK_GRIPPERS.get(robot) != gripper:
+        if gripper is None or (scene, gripper) not in robots.TASK_GRIPPER_MODES:
             raise ConfigError(f"scene {scene!r} has no task scene for {robot} + {gripper}")
         _require_parts(robot, gripper)
         return None, robots.combo_name(robot, gripper)

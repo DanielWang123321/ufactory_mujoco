@@ -26,9 +26,11 @@ from ufactory_mujoco.robots import ARMS, MODELS_ROOT
 from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_real_motion,
+    check_controller_tcp_offset,
     resolve_xarm_ip,
     run_sdk_simulation,
     stream_sha256,
+    tool_stack_for_gripper_key,
 )
 from ufactory_mujoco.sim_robot import SimRobot, _quintic
 from ufactory_mujoco.trajectory import plan_ptp_quintic
@@ -617,6 +619,14 @@ def run_hardware_dynamics_validation(
                     f"controller reports attached tool (tcp_load={mass_kg:.3f} kg, "
                     f"|tcp_offset_xyz|={offset_xyz_norm_mm:.1f} mm) while --gripper is omitted; "
                     "pass --gripper (e.g. --gripper gripper_g2) so collision preflight includes the end effector"
+                )
+
+            if mode in ("sdk-sim", "real") and gripper is not None:
+                tool, tool_on_ft = tool_stack_for_gripper_key(gripper)
+                # Joint-space dynamics runs only warn: earlier AI1500 runs kept the controller TCP at zero.
+                report["tcp_offset_check"] = check_controller_tcp_offset(
+                    hw_robot._arm, tool=tool, ft_sensor=tool_on_ft, mode=mode,
+                    expected_load=hw_robot.tool_load(), enforce=False,
                 )
 
             tcp_load_info: dict[str, object] = {"mass_kg": mass_kg, "com_m": com_m}

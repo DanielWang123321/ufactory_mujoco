@@ -60,8 +60,50 @@ ARMS: dict[str, ArmSpec] = {
 # Firmware / URDF variant keys of the same arms.
 ROBOT_KEY_ALIASES = {"xarm5_1305": "xarm5", "xarm6_1305": "xarm6", "xarm7_1305": "xarm7"}
 
-# Gripper used by the pick-place and box-pack task scenes of each arm.
+# Controller ``device_type`` of each arm as reported by firmware v2.8.x together with ``axis``
+# (xArm6, Lite 6 and UF850 all report 6 axes; only the device type tells them apart).
+CONTROLLER_DEVICE_TYPES = {"xarm5": 5, "xarm6": 6, "xarm7": 7, "lite6": 9, "uf850": 12}
+
+# UFACTORY Studio default TCP offset of each end effector on the bare flange,
+# [x_mm, y_mm, z_mm, roll_deg, pitch_deg, yaw_deg]. Robotiq values include the 11 mm adapter.
+# Real runs compare the controller TCP offset with these (plus FT_SENSOR_LIFT / STAND_FLANGE_LIFT).
+TOOL_TCP_OFFSET_MM_DEG: dict[str, tuple[float, float, float, float, float, float]] = {
+    "gripper_g2": (0.0, 0.0, 178.6, 0.0, 0.0, 0.0),
+    "bio_gripper_g2": (157.64, 0.0, 59.5, 0.0, 0.0, 0.0),
+    "robotiq_2f_85": (0.0, 0.0, 173.8, 0.0, 0.0, 0.0),
+    "robotiq_2f_140": (0.0, 0.0, 246.1, 0.0, 0.0, 0.0),
+    "vacuum_gripper": (0.0, 0.0, 126.0, 0.0, 0.0, 0.0),
+    "lite6_gripper": (0.0, 0.0, 75.3, 0.0, 0.0, 0.0),
+    "lite6_vacuum_gripper": (0.0, 0.0, 61.0, 0.0, 0.0, 0.0),
+}
+FT_SENSOR_LIFT = 0.0586  # AI1500 output face above the arm flange (m)
+# End effectors that mount on the AI1500 output face (every xArm-flange tool).
+FT_SENSOR_TOOLS = ("gripper_g2", "vacuum_gripper", "bio_gripper_g2", "robotiq_2f_85", "robotiq_2f_140")
+
+# Default gripper of the pick-place and box-pack task scenes of each arm.
 TASK_GRIPPERS = {"lite6": "lite6_gripper", **{arm: "gripper_g2" for arm in _XARM_SERIES}}
+# Grippers the task scenes accept (any arm that carries them) and the modes each supports
+# (ufactory_genesis 0.3.11). Bio Gripper G2 and the vacuum gripper have no grasp physics in
+# these scenes, so they plan (dry-run) and drive a controller but do not simulate.
+_ALL_MODES = ("sim", "dry-run", "sdk-sim", "real")
+_PLAN_AND_CONTROLLER = ("dry-run", "sdk-sim", "real")
+TASK_GRIPPER_MODES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("pick_place", "gripper_g2"): _ALL_MODES,
+    ("pick_place", "lite6_gripper"): _ALL_MODES,
+    ("pick_place", "robotiq_2f_85"): _ALL_MODES,
+    ("pick_place", "robotiq_2f_140"): ("sim", "dry-run"),
+    ("pick_place", "bio_gripper_g2"): _PLAN_AND_CONTROLLER,
+    ("pick_place", "vacuum_gripper"): _PLAN_AND_CONTROLLER,
+    ("box_pack", "gripper_g2"): _ALL_MODES,
+    ("box_pack", "lite6_gripper"): _ALL_MODES,
+    ("box_pack", "robotiq_2f_85"): ("sim", "dry-run"),
+    ("box_pack", "robotiq_2f_140"): ("sim", "dry-run"),
+}
+# sdk-sim / real runs are limited to the arms these grippers were validated on with hardware.
+TASK_HARDWARE_ARMS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("pick_place", "robotiq_2f_85"): ("xarm6",),
+    ("pick_place", "bio_gripper_g2"): ("xarm6",),
+}
 
 
 def combo_name(robot: str, gripper: str) -> str:

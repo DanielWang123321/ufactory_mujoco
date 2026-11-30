@@ -1065,7 +1065,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.hold_current_only:
-            session = RealRobotSession(args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos)
+            session = RealRobotSession(
+                args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
+            )
             return _run_hold_current_only(session, reference)
 
         if args.dry_run:
@@ -1083,7 +1085,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 )
             completed_without_interrupt = True
         else:
-            session = RealRobotSession(args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos)
+            session = RealRobotSession(
+                args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
+            )
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
             session.configure_for_dynamics(clear_tcp_offset=args.clear_tcp_offset)
@@ -1418,7 +1422,9 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     print(f"speed          : {args.speed:.4f} rad/s")
     print(f"move_strategy  : {args.move_strategy}")
 
-    session = RealRobotSession(args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos)
+    session = RealRobotSession(
+        args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
+    )
     cleanup_errors: list[str] = []
     results: list[SimCollisionResult] = []
     physical_drift = float("nan")
@@ -1426,10 +1432,6 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     sim_completed = False
     q_physical_before: np.ndarray | None = None
     try:
-        axis = int(getattr(session.arm, "axis", runtime.model.dof) or runtime.model.dof)
-        if axis != runtime.model.dof:
-            print(f"[FAIL] Connected controller DOF ({axis}) does not match {runtime.model.key} ({runtime.model.dof})")
-            return 1
         try:
             sn = get_robot_sn(session.arm)
             expected_robot = _SN_PREFIX_TO_ROBOT.get(sn[:2].upper())
@@ -1533,17 +1535,25 @@ def _parse_ipv4(value: str) -> str:
 
 
 def cli_export_calibration(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export per-robot kinematics YAML from xArm port 502")
+    parser = argparse.ArgumentParser(
+        description="Export per-robot kinematics YAML from an xArm controller (read-only; the arm does not move)"
+    )
     parser.add_argument("robot_ip", type=_parse_ipv4, help="xArm controller IPv4 address")
     parser.add_argument("--suffix", default=None, help="Filename suffix (default: last 6 chars of SN)")
     parser.add_argument("--output-dir", default=str(DEFAULT_CALIBRATIONS_DIR), help="Target directory")
     parser.add_argument("--force", action="store_true", help="Export even if SN has nominal kinematics")
+    parser.add_argument(
+        "--source", choices=("fk", "register8"), default="fk",
+        help="fk (default): identify joint origins from controller forward kinematics; "
+             "register8: copy the port-502 register block (wrong on xArm 5, UF850 and Lite 6)",
+    )
     args = parser.parse_args(argv)
     return export_kinematics_calibration(
         args.robot_ip,
         args.output_dir,
         suffix=args.suffix,
         force=args.force,
+        source=args.source,
     )
 
 

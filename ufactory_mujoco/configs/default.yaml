@@ -46,12 +46,38 @@ presets:
         flange_grasp_z_m: 0.095
     xarm5:
       gripper: gripper_g2
+      # --gripper overlays. Robotiq flange heights follow the TCP so the grasp TCP stays at the
+      # G2 height. Bio Gripper G2 and the vacuum gripper have no grasp physics in simulation:
+      # their real-controller runs are empty grasps as in ufactory_genesis 0.3.11 (Bio G2 TCP
+      # 100 mm and vacuum cup 50 mm above the floor; Bio G2 uses its offset-TCP layout).
+      grippers: &pick_place_grippers
+        robotiq_2f_85:
+          pick_place:
+            flange_grasp_z_m: 0.1869
+        robotiq_2f_140:
+          pick_place:
+            flange_grasp_z_m: 0.2591
+            lift_z_m: 0.372
+        bio_gripper_g2:
+          pick_place:
+            cube_xy: [0.38, -0.12]
+            target_xy: [0.38, 0.12]
+            grasp_gap_m: 0.071
+            flange_grasp_z_m: 0.1575
+        vacuum_gripper:
+          pick_place:
+            grasp_gap_m: 0.0
+            flange_grasp_z_m: 0.176
+            lift_z_m: 0.2525
     xarm6:
       gripper: gripper_g2
+      grippers: *pick_place_grippers
     xarm7:
       gripper: gripper_g2
+      grippers: *pick_place_grippers
     uf850:
       gripper: gripper_g2
+      grippers: *pick_place_grippers
   box_pack:
     lite6:
       gripper: lite6_gripper
@@ -71,20 +97,31 @@ presets:
         flange_grasp_z_m: 0.115
     xarm5:
       gripper: gripper_g2
+      grippers: &box_pack_grippers
+        robotiq_2f_85:
+          box_pack:
+            flange_grasp_z_m: 0.1869
+        robotiq_2f_140:
+          box_pack:
+            flange_grasp_z_m: 0.2591
+            lift_z_m: 0.372
       box_pack:
         feed_xy: [[0.19, -0.16], [0.28, -0.16], [0.37, -0.16]]
         drop_xy: [[0.235, 0.20], [0.28, 0.20], [0.325, 0.20]]
         box_center_xy: [0.28, 0.20]
     xarm6:
       gripper: gripper_g2
+      grippers: *box_pack_grippers
     xarm7:
       gripper: gripper_g2
+      grippers: *box_pack_grippers
       box_pack:
         feed_xy: [[0.23, -0.16], [0.32, -0.16], [0.41, -0.16]]
         drop_xy: [[0.275, 0.20], [0.32, 0.20], [0.365, 0.20]]
         box_center_xy: [0.32, 0.20]
     uf850:
       gripper: gripper_g2
+      grippers: *box_pack_grippers
       box_pack:
         feed_xy: [[0.26, -0.18], [0.35, -0.18], [0.44, -0.18]]
         drop_xy: [[0.305, 0.25], [0.35, 0.25], [0.395, 0.25]]

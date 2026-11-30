@@ -22,6 +22,7 @@ from pathlib import Path
 import socket
 import struct
 import sys
+import time
 from typing import Any
 
 import mujoco
@@ -129,6 +130,26 @@ def read_tcp_offset(arm: Any) -> np.ndarray:
     if arr.shape != (6,) or not np.all(np.isfinite(arr)):
         raise CalibrationError(f"invalid controller tcp_offset: {raw!r}")
     return arr.copy()
+
+
+def read_tcp_offset_settled(arm: Any, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> np.ndarray:
+    """Read the controller TCP offset once the SDK report stream has filled it in.
+
+    Right after connecting the SDK can still report zeros. A non-zero offset is returned after a
+    second read confirms it; an offset that stays zero until ``timeout_s`` is returned as zero.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    offset = read_tcp_offset(arm)
+    while True:
+        if np.any(offset != 0.0):
+            confirm = read_tcp_offset(arm)
+            if np.allclose(confirm, offset, rtol=0.0, atol=1e-6):
+                return confirm
+            offset = confirm
+        if time.monotonic() >= deadline:
+            return offset
+        time.sleep(poll_s)
+        offset = read_tcp_offset(arm)
 
 
 def _validate_joints(
@@ -479,8 +500,20 @@ def export_kinematics_calibration(
     suffix: str | None = None,
     force: bool = False,
     timeout: float = 10.0,
+    source: str = "fk",
 ) -> int:
-    """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2)."""
+    """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
+
+    ``source="fk"`` (default) identifies the joint origins from the controller's own forward
+    kinematics (``ufactory_mujoco.controller_fk``). ``source="register8"`` copies the port-502
+    register-8 block, which is wrong on xArm 5, UF850 and Lite 6.
+    """
+    if source == "fk":
+        from .controller_fk import export_controller_fk_calibration
+
+        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force)
+    if source != "register8":
+        raise ValueError(f"source must be 'fk' or 'register8', got {source!r}")
     try:
         sn = fetch_robot_sn_from_ip(robot_ip)
     except Exception as exc:

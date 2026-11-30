@@ -140,18 +140,30 @@ def _patch_urdf_xml_with_calibration(urdf_path: Path, calibration: KinematicsCal
     return ET.tostring(root, encoding="unicode")
 
 
-def default_urdf_for_robot(robot_key: str) -> Path | None:
-    """Locate sibling or UFACTORY_GENESIS_ROOT URDF if available on this machine."""
-    name = canonical_robot_name(robot_key)
+def genesis_urdf_root() -> Path:
+    """Return ``assets/urdf`` of the UFACTORY_GENESIS_ROOT or sibling ``ufactory_genesis`` checkout."""
     env_root = (os.environ.get("UFACTORY_GENESIS_ROOT") or "").strip()
     genesis_root = (
         Path(env_root).expanduser()
         if env_root
         else Path(__file__).resolve().parents[3] / "ufactory_genesis"
     )
+    return genesis_root / "assets" / "urdf"
+
+
+def default_urdf_for_robot(robot_key: str) -> Path | None:
+    """Locate the robot URDF in a ufactory_genesis checkout if one is available on this machine.
+
+    ufactory_genesis 0.3.11 moved arms to ``assets/urdf/robots/<name>/``; older checkouts keep
+    ``assets/urdf/<name>/``. Both layouts are searched, newest first.
+    """
+    name = canonical_robot_name(robot_key)
     urdf_name = f"{name}_1305.urdf" if name in {"xarm5", "xarm6", "xarm7"} else f"{name}.urdf"
-    candidate = genesis_root / "assets" / "urdf" / name / urdf_name
-    return candidate if candidate.is_file() else None
+    root = genesis_urdf_root()
+    for candidate in (root / "robots" / name / urdf_name, root / name / urdf_name):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def load_reference_backend(

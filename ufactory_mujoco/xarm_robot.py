@@ -18,6 +18,7 @@ import mujoco
 import numpy as np
 
 from .bio_g2 import (
+    MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
     MIN_SPEED_RPM as BIO_G2_MIN_SPEED_RPM,
     bio_g2_speed_mm_s_from_percent,
     speed_rpm_from_mm_s as bio_g2_speed_rpm_from_mm_s,
@@ -45,9 +46,10 @@ from .grippers import (
     gap_to_position,
     identify_gripper,
     position_to_gap,
+    vacuum_io_pins,
 )
 from .robot_interface import RobotInterface
-from .robotiq import ROBOTIQ_ADAPTERS
+from .robotiq import ROBOTIQ_ADAPTERS, get_robotiq_spec, robotiq_percent_to_register
 from .compose import load_model
 from .config import arm_scene_spec
 from .robots import ARMS
@@ -59,9 +61,23 @@ from .safety import (
     SafetyGateError,
     assert_controller_healthy,
     read_arm_joint_positions,
+    tool_load_in_flange,
+    verify_controller_robot,
     verify_hardware_identity_and_calibration,
 )
 from .trajectory import JointTrajectory
+
+# Robotiq gFLT 0x09 ("no communication for at least 1 s") is reported by the first status poll
+# after an idle period and clears once polling resumes (2F-85 on xArm 6, ufactory_genesis 0.3.10).
+ROBOTIQ_COMM_TIMEOUT_FAULT = 0x09
+ROBOTIQ_COMM_TIMEOUT_REREADS = 3
+ROBOTIQ_COMM_TIMEOUT_REREAD_S = 0.1
+BIO_G2_DEDUP_TOL_MM = 0.05
+
+
+def _sdk_code(result: Any) -> int:
+    """SDK return code of ``code`` or ``(code, value)``."""
+    return int(result[0]) if isinstance(result, (tuple, list)) else int(result)
 
 
 def _connect_xarm_sdk(ip: str) -> Any:
@@ -98,7 +114,15 @@ class XArmRobot(RobotInterface):
         approval: MotionApproval | None = None,
         arm_api: Any | None = None,
         max_joint_speed_rad_s: float = 1.0,
+        vacuum_hardware_version: int = 1,
     ) -> None:
+        self._vacuum_pins = vacuum_io_pins(vacuum_hardware_version)
+        self._vacuum_hardware_version = int(vacuum_hardware_version)
+        self._suction_on: bool | None = None
+        self._suction_used = False
+        self._robotiq_ready = False
+        self._bio_last_pos_mm: int | None = None
+        self._bio_position_cached = False
         max_speed = float(max_joint_speed_rad_s)
         if not np.isfinite(max_speed) or max_speed <= 0.0:
             raise ValueError(
@@ -128,6 +152,7 @@ class XArmRobot(RobotInterface):
                 self._calibration = calib
             else:
                 assert_controller_healthy(self._arm)
+                verify_controller_robot(self._arm, self.robot_key)
                 try:
                     self.serial_number = get_robot_sn(self._arm)
                 except CalibrationError as exc:
@@ -200,6 +225,10 @@ class XArmRobot(RobotInterface):
     def tcp_offset(self) -> np.ndarray:
         """Controller TCP offset as reported by the SDK."""
         return read_tcp_offset(self._arm)
+
+    def tool_load(self) -> tuple[float, np.ndarray]:
+        """Model mass (kg) and CoM (mm, flange frame) of everything mounted on the arm flange."""
+        return tool_load_in_flange(self.model, self.eval_data, f"link{self.n_arm}")
 
     @property
     def has_ft_sensor(self) -> bool:
@@ -510,9 +539,14 @@ class XArmRobot(RobotInterface):
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
         if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
-            raise NotImplementedError(
-                "Robotiq hardware control via XArmRobot is not supported; use SimRobot for simulation"
-            )
+            getter = getattr(self._arm, "robotiq_get_status", None)
+            if callable(getter):
+                code = _sdk_code(getter(number_of_registers=3))
+                status = getattr(self._arm, "robotiq_status", {}) or {}
+                if code == 0 and "gPO" in status:
+                    gap_m = get_robotiq_spec(self._gripper_spec.name).register_to_gap_m(int(status["gPO"]))
+                    return gap_to_position(self._gripper_spec, gap_m)
+            return self._commanded_gripper_pos
         if self._gripper_spec is not None and self._gripper_spec.name == "bio_gripper_g2":
             bio_getter = getattr(self._arm, "get_bio_gripper_g2_position", None)
             if callable(bio_getter):
@@ -551,15 +585,33 @@ class XArmRobot(RobotInterface):
         self._require_motion_unlocked("set_gripper")
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
-        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
-            raise NotImplementedError(
-                "Robotiq hardware control via XArmRobot is not supported; use SimRobot for simulation"
-            )
         if not np.isfinite(float(pos)):
             raise ValueError(f"gripper position must be finite, got {pos!r}")
         pos_clamped = float(np.clip(pos, 0.0, 1.0))
 
+        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
+            self._prepare_robotiq()
+            spec = get_robotiq_spec(self._gripper_spec.name)
+            register = spec.gap_m_to_register(position_to_gap(self._gripper_spec, pos_clamped))
+            spd = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
+            frc = 50.0 if force_percent is None else checked(force_percent, 0.0, 100.0, "force_percent")
+            code = _sdk_code(self._arm.robotiq_set_position(
+                register,
+                speed=robotiq_percent_to_register(spd),
+                force=robotiq_percent_to_register(frc),
+                wait=True,
+                auto_enable=False,
+            ))
+            if code != 0:
+                raise SafetyGateError(f"robotiq_set_position failed with SDK code {code}")
+            self._commanded_gripper_pos = pos_clamped
+            return
+
         if self._gripper_spec is not None and self._gripper_spec.name == "bio_gripper_g2":
+            gap_cmd_mm = int(round(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0))
+            if self._bio_last_pos_mm is not None and abs(gap_cmd_mm - self._bio_last_pos_mm) < BIO_G2_DEDUP_TOL_MM:
+                self._commanded_gripper_pos = pos_clamped
+                return
             err_fn = getattr(self._arm, "get_bio_gripper_error", None)
             if callable(err_fn):
                 code, err = err_fn()
@@ -570,20 +622,26 @@ class XArmRobot(RobotInterface):
                 code = int(bio_enable(True))
                 if code != 0:
                     raise SafetyGateError(f"set_bio_gripper_enable failed with SDK code {code}")
-            gap_mm = float(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0)
             spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
             frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
             spd_mm = bio_g2_speed_mm_s_from_percent(spd_pct)
             spd_rpm = (
                 int(round(BIO_G2_MIN_SPEED_RPM))
                 if spd_mm <= 0.0
-                else int(round(bio_g2_speed_rpm_from_mm_s(spd_mm)))
+                else int(round(np.clip(bio_g2_speed_rpm_from_mm_s(spd_mm), BIO_G2_MIN_SPEED_RPM,
+                                       BIO_G2_MAX_SPEED_RPM)))
             )
             bio_pos_fn = getattr(self._arm, "set_bio_gripper_g2_position", None)
             if callable(bio_pos_fn):
+                if not self._bio_position_cached:
+                    # Reading the position once caches the SDK's Bio G2 version and mode before commands.
+                    getter = getattr(self._arm, "get_bio_gripper_g2_position", None)
+                    if callable(getter):
+                        getter()
+                    self._bio_position_cached = True
                 code = int(
                     bio_pos_fn(
-                        int(round(gap_mm)),
+                        gap_cmd_mm,
                         speed=spd_rpm,
                         force=int(round(frc_pct)),
                         wait=True,
@@ -591,6 +649,7 @@ class XArmRobot(RobotInterface):
                 )
                 if code != 0:
                     raise SafetyGateError(f"set_bio_gripper_g2_position failed with SDK code {code}")
+                self._bio_last_pos_mm = gap_cmd_mm
                 self._commanded_gripper_pos = pos_clamped
                 return
             fallback_fn = getattr(
@@ -668,6 +727,81 @@ class XArmRobot(RobotInterface):
                 raise SafetyGateError(f"set_gripper_position failed with SDK code {code}")
         self._commanded_gripper_pos = pos_clamped
 
+    def _robotiq_status(self) -> tuple[int, dict[str, Any], int]:
+        code = _sdk_code(self._arm.robotiq_get_status(number_of_registers=3))
+        status = getattr(self._arm, "robotiq_status", {}) or {}
+        fault = int(status.get("gFLT", getattr(self._arm, "robotiq_error_code", 0)) or 0)
+        return code, status, fault
+
+    def _prepare_robotiq(self) -> None:
+        """Check the Robotiq gripper once per session and activate it if needed; never resets it."""
+        if self._robotiq_ready:
+            return
+        code, status, fault = self._robotiq_status()
+        for _ in range(ROBOTIQ_COMM_TIMEOUT_REREADS):
+            if code != 0 or fault != ROBOTIQ_COMM_TIMEOUT_FAULT:
+                break
+            time.sleep(ROBOTIQ_COMM_TIMEOUT_REREAD_S)
+            code, status, fault = self._robotiq_status()
+        if code != 0:
+            raise SafetyGateError(f"robotiq_get_status failed with SDK code {code}")
+        if fault != 0:
+            raise SafetyGateError(
+                f"Robotiq gripper reports fault gFLT={fault:#04x}; recover it manually (robotiq_reset is never sent)"
+            )
+        if not (bool(getattr(self._arm, "robotiq_is_activated", False)) or int(status.get("gSTA", 0)) == 3):
+            code = _sdk_code(self._arm.robotiq_set_activate(wait=True))
+            if code != 0:
+                raise SafetyGateError(f"robotiq_set_activate failed with SDK code {code}")
+        self._robotiq_ready = True
+
+    def set_suction(self, on: bool) -> None:
+        """Switch the vacuum gripper suction on or off (requires MotionApproval); repeats are skipped."""
+        self._require_motion_unlocked("set_suction")
+        if self.gripper_kind != "vacuum":
+            raise NotImplementedError("This robot has no vacuum gripper")
+        if not isinstance(on, (bool, np.bool_)):
+            raise ValueError(f"on must be a boolean, got {on!r}")
+        on = bool(on)
+        if self._suction_on is on:
+            return
+        # Keep the SDK default sync=True: with sync=False firmware v2.8.2 can drop one of the two
+        # back-to-back TGPIO writes in servo mode and leave both outputs energized.
+        code = int(self._arm.set_vacuum_gripper(on, wait=False, hardware_version=self._vacuum_hardware_version))
+        self._suction_used = True
+        if code != 0:
+            raise SafetyGateError(f"set_vacuum_gripper({on}) failed with SDK code {code}")
+        self._suction_on = on
+
+    def shutdown_suction(self) -> int:
+        """Release suction without blocking on a paused or stopped controller; returns the SDK code."""
+        if not self._suction_used:
+            return 0
+        suction_pin, release_pin = self._vacuum_pins
+        getter = getattr(self._arm, "get_tgpio_output_digital", None)
+        if callable(getter):
+            code, outputs = getter()
+            values = list(outputs) if int(code) == 0 else []
+            if len(values) > release_pin and (int(values[suction_pin]), int(values[release_pin])) == (0, 1):
+                self._suction_on = False
+                return 0
+        state = getattr(self._arm, "state", None)
+        if isinstance(state, int) and not isinstance(state, bool) and state in (REPORT_STATE_PAUSED,
+                                                                                REPORT_STATE_STOPPING):
+            # set_vacuum_gripper waits until the arm leaves the paused state; write the outputs directly
+            # (the SDK numbers TGPIO outputs from 1).
+            tgpio_set = getattr(getattr(getattr(self._arm, "_arm", None), "arm_cmd", None), "tgpio_set_digital", None)
+            if not callable(tgpio_set):
+                return -1
+            code = _sdk_code(tgpio_set(suction_pin + 1, 0, sync=True))
+            code = _sdk_code(tgpio_set(release_pin + 1, 1, sync=True)) or code
+        else:
+            code = int(self._arm.set_vacuum_gripper(False, wait=False,
+                                                    hardware_version=self._vacuum_hardware_version))
+        if code == 0:
+            self._suction_on = False
+        return code
+
     def get_gripper_gap(self, *, measured: bool = False) -> float:
         """Finger gap in meters from the SDK position readback (commanded and measured are the same reading)."""
         del measured
@@ -728,6 +862,11 @@ class XArmRobot(RobotInterface):
                     pass
             if state_val == REPORT_STATE_IN_MOTION:
                 self.stop()
+        if self._suction_used and self._arm is not None and bool(getattr(self._arm, "connected", False)):
+            try:
+                self.shutdown_suction()
+            except Exception:
+                pass
         if self._owns_connection and self._arm is not None:
             try:
                 self._arm.disconnect()

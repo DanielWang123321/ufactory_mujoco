@@ -14,7 +14,14 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ..config import ConfigError, EXECUTORS, ModelResourceError, _read_yaml, load_task_config
+from ..config import (
+    EXECUTORS,
+    ConfigError,
+    ModelResourceError,
+    _read_yaml,
+    load_task_config,
+    task_gripper_mode_error,
+)
 from ..preflight import (
     GRIP_DOWN_QUAT,
     make_box_pack_checker,
@@ -27,6 +34,7 @@ from ..safety import (
     resolve_xarm_ip,
     SafetyGateError,
     authorize_real_motion,
+    check_controller_tcp_offset,
     enforce_single_cycle,
     run_sdk_simulation,
     stream_sha256,
@@ -230,6 +238,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         model_path=config.scene_spec(),
         calibration=args.calibration,
         read_only=True,
+        vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1),
     ) as robot:
         if command == "pick-place":
             report = preflight_pick_place(robot, config)
@@ -240,6 +249,9 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             checker = make_box_pack_checker(config.scene_spec())
             task_cfg = config.box_pack
 
+        tcp_check = check_controller_tcp_offset(
+            robot._arm, tool=config.gripper, mode=mode, expected_load=robot.tool_load()
+        )
         shadow_q = _build_shadow_stream(report, robot.n_arm)
         prog_hash = stream_sha256(shadow_q)
 
@@ -268,6 +280,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
                 program_sha256=prog_hash,
                 preflight_ok=report.ok,
                 requested_cycles=args.cycles,
+                tcp_offset_check=tcp_check,
                 sdk_sim=evidence.as_dict(),
                 ok=ok,
                 success=ok,
@@ -296,22 +309,35 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         grasp_gap_m = float(task_cfg.grasp_gap_m)
         gripper_actuated = False
         measured_grasp_gap_m: float | None = None
-        if robot.gripper_kind == "jaw":
-            robot.open_gripper(wait=True)
-            robot.settle(0.3)
-            gripper_actuated = True
-        for seg_name, seg in report.segments.items():
-            w = np.asarray(seg.waypoints, dtype=np.float64)
-            for i in range(1, len(w)):
-                robot.move_joints(w[i, : robot.n_arm], duration=1.5, wait=True)
+        vacuum = robot.gripper_kind == "vacuum"
+        try:
             if robot.gripper_kind == "jaw":
-                if seg_name == "approach_grasp" or seg_name.startswith("approach_grasp#"):
-                    robot.set_gripper_gap(grasp_gap_m)
+                robot.open_gripper(wait=True)
+                robot.settle(0.3)
+                gripper_actuated = True
+            elif vacuum:
+                robot.set_suction(False)
+                gripper_actuated = True
+            for seg_name, seg in report.segments.items():
+                w = np.asarray(seg.waypoints, dtype=np.float64)
+                for i in range(1, len(w)):
+                    robot.move_joints(w[i, : robot.n_arm], duration=1.5, wait=True)
+                grasp_done = seg_name == "approach_grasp" or seg_name.startswith("approach_grasp#")
+                release = seg_name == "放置" or seg_name.startswith("释放#")
+                if robot.gripper_kind == "jaw":
+                    if grasp_done:
+                        robot.set_gripper_gap(grasp_gap_m)
+                        robot.settle(0.5)
+                        measured_grasp_gap_m = float(robot.get_gripper_gap(measured=True))
+                    elif release:
+                        robot.open_gripper(wait=True)
+                        robot.settle(0.5)
+                elif vacuum and (grasp_done or release):
+                    robot.set_suction(grasp_done)
                     robot.settle(0.5)
-                    measured_grasp_gap_m = float(robot.get_gripper_gap(measured=True))
-                elif seg_name == "放置" or seg_name.startswith("释放#"):
-                    robot.open_gripper(wait=True)
-                    robot.settle(0.5)
+        finally:
+            if vacuum:
+                robot.shutdown_suction()
         q_end = robot.get_joint_positions()
         home_err_rad = float(np.max(np.abs(q_end - shadow_q[-1])))
         ok = bool(report.ok and home_err_rad < 0.05)
@@ -331,9 +357,11 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             program_sha256=prog_hash,
             preflight_ok=report.ok,
             requested_cycles=1,
+            tcp_offset_check=tcp_check,
             confirm_real=True,
             gripper_actuated=gripper_actuated,
-            commanded_grasp_gap_m=grasp_gap_m if gripper_actuated else None,
+            vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1) if vacuum else None,
+            commanded_grasp_gap_m=grasp_gap_m if gripper_actuated and not vacuum else None,
             measured_grasp_gap_m=measured_grasp_gap_m,
             object_grasped_inferred=object_grasped_inferred,
             final_joint_error_rad=home_err_rad,
@@ -370,6 +398,10 @@ def manipulation_main(command, argv=None):
     if command == "box-pack":
         parser.add_argument("--speed", type=positive_float,
                             help="motion speed multiplier (default: the preset speed_scale, 1.0)")
+    else:
+        parser.add_argument("--vacuum-hardware-version", type=int, choices=(1, 2), default=1,
+                            help="vacuum gripper hardware version for real runs: 1 plug-in (TGPIO 0/1, "
+                                 "default) or 2 contact (TGPIO 3/4)")
     args = parser.parse_args(argv)
 
     if args.dry_run and args.mode not in (None, "dry-run"):
@@ -394,6 +426,9 @@ def manipulation_main(command, argv=None):
             )
         if command == "box-pack" and args.cycles > len(config.box_pack.feed_xy):
             raise ConfigError(f"cycles must be in 1..{len(config.box_pack.feed_xy)}")
+        mode_error = task_gripper_mode_error(expected_scene, config.robot, config.gripper, effective_mode)
+        if mode_error is not None:
+            raise ConfigError(mode_error)
     except ModelResourceError as exc:
         payload = {"error": str(exc)}
     except (ConfigError, ValueError, TypeError, KeyError) as exc:

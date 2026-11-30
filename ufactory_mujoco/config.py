@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import copy
 from dataclasses import asdict, dataclass
 import functools
 import hashlib
@@ -15,7 +16,7 @@ import mujoco
 import yaml
 
 from .compose import compose_spec, resolve_model_path, select_arm_scene, task_scene_path, task_scene_spec
-from .robots import CONFIGS_ROOT, TASK_SCENES, ConfigError
+from .robots import CONFIGS_ROOT, TASK_GRIPPER_MODES, TASK_HARDWARE_ARMS, TASK_SCENES, ConfigError
 from .robots import ModelResourceError as ModelResourceError
 
 DEFAULT_CONFIG_PATH = CONFIGS_ROOT / "default.yaml"
@@ -130,8 +131,39 @@ def get_task_preset(task: str, robot: str) -> dict[str, Any]:
 
 
 def _preset_overlay(task: str, robot: str, entry: Mapping[str, Any]) -> dict[str, Any]:
-    """A preset selects its robot (the key) and its task scene; the YAML holds the rest."""
-    return {"robot": robot, "scene": task, **entry}
+    """A preset selects its robot (the key) and its task scene; the YAML holds the rest.
+
+    ``grippers`` holds per-gripper task overlays and is applied by ``_gripper_overlay``.
+    """
+    return {"robot": robot, "scene": task, **{key: value for key, value in entry.items() if key != "grippers"}}
+
+
+def _gripper_overlay(task: str, robot: str, entry: Mapping[str, Any], gripper: str | None) -> dict[str, Any] | None:
+    """Task geometry overlay of ``gripper`` in a preset entry (``grippers: {<gripper>: {...}}``), if any."""
+    grippers = entry.get("grippers", {})
+    if not isinstance(grippers, Mapping):
+        raise ConfigError(f"preset {task}/{robot} grippers must be a mapping")
+    overlay = grippers.get(gripper) if gripper is not None else None
+    if overlay is not None and not isinstance(overlay, Mapping):
+        raise ConfigError(f"preset {task}/{robot}/{gripper} must be a mapping")
+    if overlay is not None and set(overlay) - {task}:
+        raise ConfigError(f"preset {task}/{robot}/{gripper} may only set {task}")
+    return dict(overlay) if overlay is not None else None
+
+
+def task_gripper_mode_error(task: str, robot: str, gripper: str | None, mode: str) -> str | None:
+    """Why ``mode`` is not available for ``robot`` + ``gripper`` in ``task``, or ``None``."""
+    modes = TASK_GRIPPER_MODES.get((task, gripper))
+    if modes is None:
+        return f"{task} has no task scene for {robot} + {gripper}"
+    if mode not in modes:
+        return (f"{task} with {gripper} supports --mode {', '.join(modes)}"
+                + (" (no grasp physics in simulation)" if "sim" not in modes else ""))
+    arms = TASK_HARDWARE_ARMS.get((task, gripper))
+    if mode in ("sdk-sim", "real") and arms is not None and robot not in arms:
+        return (f"{task} with {gripper} on a real controller has only been validated on "
+                f"{', '.join(arms)}; use --mode dry-run on {robot}")
+    return None
 
 
 def list_task_presets() -> dict[str, tuple[str, ...]]:
@@ -244,6 +276,8 @@ def load_task_config(
     """Load ``configs/default.yaml`` and apply an optional built-in preset and strict overlays."""
     base, presets = _read_defaults_and_presets()
     sources = [str(DEFAULT_CONFIG_PATH)]
+    layers: list[tuple[str | None, Mapping[str, Any]]] = []
+    preset_key: tuple[str, str, Mapping[str, Any]] | None = None
     if preset is not None:
         if isinstance(preset, str):
             task, sep, robot = preset.partition("/")
@@ -254,15 +288,27 @@ def load_task_config(
         task_map = presets.get(task)
         if not isinstance(task_map, dict) or robot not in task_map:
             raise ConfigError(f"unknown task preset: {task}/{robot}")
-        _merge_strict(base, _preset_overlay(task, robot, task_map[robot]))
-        sources.append(f"preset:{task}/{robot}")
+        preset_key = (task, robot, task_map[robot])
+        layers.append((f"preset:{task}/{robot}", _preset_overlay(task, robot, task_map[robot])))
+    later: list[tuple[str | None, Mapping[str, Any]]] = []
     if overlay is not None:
         overlay_paths = [Path(overlay)] if isinstance(overlay, str | Path) else [Path(p) for p in overlay]
-        for overlay_path in overlay_paths:
-            _merge_strict(base, _read_yaml(overlay_path))
-            sources.append(str(overlay_path))
+        later.extend((str(path), _read_yaml(path)) for path in overlay_paths)
     if overrides:
-        _merge_strict(base, overrides)
+        later.append((None, overrides))
+    if preset_key is not None:
+        # The effective gripper (after overlays and overrides) selects the preset's gripper overlay.
+        probe = copy.deepcopy(base)
+        for _, layer in layers + later:
+            _merge_strict(probe, layer)
+        task, robot, entry = preset_key
+        gripper_layer = _gripper_overlay(task, robot, entry, probe["gripper"])
+        if gripper_layer is not None:
+            layers.append((f"preset:{task}/{robot}/{probe['gripper']}", gripper_layer))
+    for source, layer in layers + later:
+        _merge_strict(base, layer)
+        if source is not None:
+            sources.append(source)
     schema_version = base["schema_version"]
     robot = base["robot"]
     gripper = base["gripper"]
@@ -297,10 +343,14 @@ def load_task_config(
 
 
 @functools.lru_cache(maxsize=None)
-def _preset_task(task: str, robot: str) -> PickPlaceConfig | BoxPackConfig:
-    """Task geometry of the built-in preset; task scenes are generated from it."""
+def _preset_task(task: str, robot: str, gripper: str | None = None) -> PickPlaceConfig | BoxPackConfig:
+    """Task geometry of the built-in preset (and its ``gripper`` overlay); task scenes are generated from it."""
     base, presets = _read_defaults_and_presets()
-    _merge_strict(base, _preset_overlay(task, robot, presets[task][robot]))
+    entry = presets[task][robot]
+    _merge_strict(base, _preset_overlay(task, robot, entry))
+    gripper_layer = _gripper_overlay(task, robot, entry, gripper)
+    if gripper_layer is not None:
+        _merge_strict(base, gripper_layer)
     return _require_pick_place(base[task]) if task == "pick_place" else _require_box_pack(base[task])
 
 
@@ -310,7 +360,7 @@ def resolve_arm_scene(robot: str, gripper: str | None, scene: str) -> Path:
     if path is not None:
         return path
     if scene in TASK_SCENES:
-        return task_scene_path(robot, scene, _preset_task(scene, robot))
+        return task_scene_path(robot, scene, _preset_task(scene, robot, gripper), gripper=gripper)
     return resolve_model_path(name, scene=True)
 
 
@@ -320,5 +370,5 @@ def arm_scene_spec(robot: str, gripper: str | None, scene: str) -> mujoco.MjSpec
     if path is not None:
         return mujoco.MjSpec.from_file(str(path))
     if scene in TASK_SCENES:
-        return task_scene_spec(robot, scene, _preset_task(scene, robot))
+        return task_scene_spec(robot, scene, _preset_task(scene, robot, gripper), gripper=gripper)
     return compose_spec(name, scene=True)

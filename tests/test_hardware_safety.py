@@ -36,7 +36,17 @@ from ufactory_mujoco.calibration import (
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
 from ufactory_mujoco.robots import MODELS_ROOT
-from ufactory_mujoco.safety import authorize_real_motion, run_sdk_simulation
+from ufactory_mujoco.safety import (
+    authorize_real_motion,
+    check_controller_tcp_offset,
+    expected_tool_tcp_offset,
+    robot_name_for_controller,
+    run_sdk_simulation,
+    tcp_offset_difference,
+    tool_stack_for_gripper_key,
+    verify_controller_robot,
+    verify_hardware_identity_and_calibration,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 CALIB_PATH = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
@@ -49,6 +59,7 @@ class FakeXArmAPI:
     def __init__(self, ip: str = "192.168.1.60", *, dof: int = 6, sn: str = SN):
         self.ip = ip
         self.axis = dof
+        self.device_type = {5: 5, 6: 6, 7: 7}.get(dof)
         self.sn = sn
         self.connected = True
         self.state = 5
@@ -90,6 +101,13 @@ class FakeXArmAPI:
             "set_gripper_position",
             "clean_error",
             "clean_warn",
+            "set_vacuum_gripper",
+            "tgpio_set_digital",
+            "robotiq_set_position",
+            "robotiq_set_activate",
+            "robotiq_reset",
+            "set_bio_gripper_enable",
+            "set_bio_gripper_g2_position",
         }
         return [c for c in self.calls if c[0] in motion_names]
 
@@ -209,6 +227,63 @@ class FakeXArmAPI:
         # Emulate v2.8.0 SERVO_R16B quirk: drops ready controller state to 5.
         self.state = 5
         return 0, 0
+
+    # -- vacuum gripper (TGPIO) -------------------------------------------------
+    tgpio_outputs = [0, 1, 0, 0, 1]
+
+    def set_vacuum_gripper(self, on, wait=False, hardware_version=1, **kwargs):
+        self.calls.append(("set_vacuum_gripper", (bool(on), int(hardware_version), tuple(sorted(kwargs)))))
+        suction, release = {1: (0, 1), 2: (3, 4)}[hardware_version]
+        self.tgpio_outputs = list(self.tgpio_outputs)
+        self.tgpio_outputs[suction], self.tgpio_outputs[release] = (1, 0) if on else (0, 1)
+        return 0
+
+    def get_tgpio_output_digital(self):
+        self.calls.append(("get_tgpio_output_digital", ()))
+        return 0, list(self.tgpio_outputs)
+
+    # -- Robotiq over RS-485 -------------------------------------------------------
+    robotiq_faults: list[int] = []
+    robotiq_is_activated = True
+
+    def robotiq_get_status(self, number_of_registers=3):
+        self.calls.append(("robotiq_get_status", (int(number_of_registers),)))
+        fault = self.robotiq_faults.pop(0) if self.robotiq_faults else 0
+        self.robotiq_status = {"gFLT": fault, "gSTA": 3 if self.robotiq_is_activated else 0,
+                               "gPO": getattr(self, "_robotiq_pos", 0)}
+        return 0, [0, 0, 0]
+
+    def robotiq_set_position(self, pos, speed=255, force=255, wait=True, **kwargs):
+        self.calls.append(("robotiq_set_position", (int(pos), int(speed), int(force), bool(wait))))
+        self._robotiq_pos = int(pos)
+        return 0, [0]
+
+    def robotiq_set_activate(self, wait=True):
+        self.calls.append(("robotiq_set_activate", (bool(wait),)))
+        self.robotiq_is_activated = True
+        return 0, [0]
+
+    def robotiq_reset(self):
+        self.calls.append(("robotiq_reset", ()))
+        return 0
+
+    # -- Bio Gripper G2 --------------------------------------------------------------
+    def get_bio_gripper_error(self):
+        self.calls.append(("get_bio_gripper_error", ()))
+        return 0, 0
+
+    def set_bio_gripper_enable(self, enable=True):
+        self.calls.append(("set_bio_gripper_enable", (bool(enable),)))
+        return 0
+
+    def get_bio_gripper_g2_position(self):
+        self.calls.append(("get_bio_gripper_g2_position", ()))
+        return 0, getattr(self, "_bio_pos_mm", 150.0)
+
+    def set_bio_gripper_g2_position(self, pos, speed=2000, force=50, wait=True, **kwargs):
+        self.calls.append(("set_bio_gripper_g2_position", (int(pos), int(speed), int(force))))
+        self._bio_pos_mm = float(pos)
+        return 0
 
     def disconnect(self):
         self.calls.append(("disconnect", ()))
@@ -724,6 +799,336 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertGreater(grav_l2, 2.0)
             self.assertEqual([c for c in fake.calls if c[0] == "get_ft_sensor_error"], [])
             self.assertEqual(fake.state, 2)
+
+
+def _nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Path) -> Path:
+    """Write a schema-v1 calibration YAML holding the nominal joint origins of ``robot``."""
+    from ufactory_mujoco.calibration import quat_wxyz_to_rpy
+    from ufactory_mujoco.robots import ARMS
+
+    model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / robot / f"{robot}.xml"))
+    joints = {}
+    for idx in range(1, ARMS[robot].dof + 1):
+        body = int(model.jnt_bodyid[model.joint(f"joint{idx}").id])
+        roll, pitch, yaw = (float(v) for v in quat_wxyz_to_rpy(model.body_quat[body]))
+        x, y, z = (float(v) for v in model.body_pos[body])
+        joints[f"joint{idx}"] = {"x": x, "y": y, "z": z, "roll": roll, "pitch": pitch, "yaw": yaw}
+    payload = {"schema_version": 1, "robot_key": robot_key, "serial_number": sn,
+               "units": {"position": "m", "angle": "rad"}, "joints": joints}
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return path
+
+
+class ControllerIdentityTests(unittest.TestCase):
+    def test_device_type_table_tells_six_axis_arms_apart(self):
+        self.assertEqual(robot_name_for_controller(5, 5), "xarm5")
+        self.assertEqual(robot_name_for_controller(6, 6), "xarm6")
+        self.assertEqual(robot_name_for_controller(7, 7), "xarm7")
+        self.assertEqual(robot_name_for_controller(6, 9), "lite6")
+        self.assertEqual(robot_name_for_controller(6, 12), "uf850")
+        self.assertIsNone(robot_name_for_controller(6, 99))
+        self.assertIsNone(robot_name_for_controller(7, 9))
+
+    def test_verify_controller_robot_refuses_other_models_and_warns_on_unknown(self):
+        fake = FakeXArmAPI()
+        self.assertEqual(verify_controller_robot(fake, "xarm6_1305"), "xarm6")
+        fake.device_type = 9
+        with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
+            verify_controller_robot(fake, "xarm6")
+        with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
+            verify_hardware_identity_and_calibration(fake, robot="xarm6", calibration_path=CALIB_PATH)
+        fake.device_type = None
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertIsNone(verify_controller_robot(fake, "xarm6"))
+        self.assertIn("[WARN]", err.getvalue())
+        with self.assertRaisesRegex(SafetyGateError, "unknown or unreadable"):
+            verify_controller_robot(fake, "xarm6", strict=True)
+        fake.device_type, fake.axis = 7, 7
+        with self.assertRaisesRegex(SafetyGateError, "DOF"):
+            verify_controller_robot(fake, "xarm6")
+
+    def test_read_only_session_without_calibration_checks_the_model(self):
+        fake = FakeXArmAPI()
+        fake.device_type = 12
+        with self.assertRaisesRegex(SafetyGateError, "controller reports uf850"):
+            XArmRobot(robot="xarm6", read_only=True, arm_api=fake)
+
+
+class ToolTcpOffsetTests(unittest.TestCase):
+    def test_reference_offsets_include_ft_sensor_and_stand_lifts(self):
+        np.testing.assert_allclose(expected_tool_tcp_offset("gripper_g2"), [0, 0, 178.6, 0, 0, 0])
+        np.testing.assert_allclose(expected_tool_tcp_offset(None, ft_sensor=True), [0, 0, 58.6, 0, 0, 0])
+        np.testing.assert_allclose(
+            expected_tool_tcp_offset("gripper_g2", ft_sensor=True, camera=True), [0, 0, 240.2, 0, 0, 0])
+        np.testing.assert_allclose(expected_tool_tcp_offset("bio_gripper_g2"), [157.64, 0, 59.5, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            expected_tool_tcp_offset("unknown_tool")
+        self.assertEqual(tool_stack_for_gripper_key("ft_sensor_and_gripper"), ("gripper_g2", True))
+        self.assertEqual(tool_stack_for_gripper_key("robotiq_2f_85"), ("robotiq_2f_85", False))
+        self.assertEqual(tool_stack_for_gripper_key(None), (None, False))
+
+    def test_difference_uses_mm_rad_controller_and_mm_deg_reference(self):
+        pos, rot = tcp_offset_difference([0, 0, 180.46, 0, 0, 0], [0, 0, 178.6, 0, 0, 0])
+        self.assertAlmostEqual(pos, 1.86, places=6)
+        self.assertAlmostEqual(rot, 0.0, places=6)
+        pos, rot = tcp_offset_difference([0, 0, 178.6, np.radians(3.0), 0, 0], [0, 0, 178.6, 0, 0, 0])
+        self.assertAlmostEqual(rot, 3.0, places=6)
+
+    def test_real_mode_refuses_mismatch_and_sdk_sim_only_warns(self):
+        fake = FakeXArmAPI()
+        fake.tcp_offset = [0.0, 0.0, 180.46, 0.0, 0.0, 0.0]
+        self.assertTrue(check_controller_tcp_offset(fake, tool="gripper_g2", mode="real")["passed"])
+        for offset in ([0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 188.7, 0.0, 0.0, 0.0],
+                       [0.0, 0.0, 178.6, float(np.radians(3.0)), 0.0, 0.0]):
+            fake.tcp_offset = offset
+            with self.assertRaisesRegex(SafetyGateError, "real motion refused"):
+                check_controller_tcp_offset(fake, tool="vacuum_gripper" if offset[2] == 172.0 else "gripper_g2",
+                                            mode="real")
+        fake.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
+        err = io.StringIO()
+        with redirect_stderr(err):
+            result = check_controller_tcp_offset(fake, tool="vacuum_gripper", mode="sdk-sim")
+            relaxed = check_controller_tcp_offset(fake, tool="vacuum_gripper", mode="real", enforce=False)
+        self.assertFalse(result["passed"])
+        self.assertFalse(relaxed["passed"])
+        self.assertIn("[WARN]", err.getvalue())
+
+    def test_tool_load_comes_from_the_mounted_model(self):
+        fake = FakeXArmAPI()
+        with XArmRobot(robot="xarm6", gripper="gripper_g2", calibration=CALIB_PATH,
+                       read_only=True, arm_api=fake) as robot:
+            mass, com_mm = robot.tool_load()
+            self.assertAlmostEqual(mass, 0.75142, places=4)
+            self.assertGreater(com_mm[2], 30.0)
+            self.assertLess(com_mm[2], 70.0)
+            fake.tcp_load = [mass, com_mm.tolist()]
+            result = check_controller_tcp_offset(fake, tool="gripper_g2", mode="real",
+                                                 expected_load=robot.tool_load())
+            self.assertTrue(result["tcp_load_matches"])
+            fake.tcp_load = [1.5, [0.0, 0.0, 48.0]]
+            err = io.StringIO()
+            with redirect_stderr(err):
+                result = check_controller_tcp_offset(fake, tool="gripper_g2", mode="real",
+                                                     expected_load=robot.tool_load())
+            self.assertTrue(result["passed"])
+            self.assertFalse(result["tcp_load_matches"])
+            self.assertIn("tcp_load", err.getvalue())
+
+
+class SdkSimEvidenceV2Tests(unittest.TestCase):
+    def _run(self, fake, shadow, robot="xarm6", calibration=CALIB_PATH, **kwargs):
+        checker = CollisionChecker(MODELS_ROOT / robot / "scene.xml", ignore_pairs=[("link_base", "world")])
+        return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
+                                  checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
+
+    def test_schema_two_records_rotation_and_flags(self):
+        fake = FakeXArmAPI()
+        shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
+                             np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 6)
+        evidence = self._run(fake, shadow)
+        self.assertTrue(evidence.passed, evidence.failures)
+        self.assertEqual(evidence.schema_version, 2)
+        self.assertLess(evidence.max_ee_rotation_error_rad, 1e-9)
+        self.assertFalse(evidence.self_motion_allowed)
+        self.assertEqual(evidence.as_dict()["joint_limit_margin_rad"], 0.02)
+
+    def test_rotation_and_joint_limit_margin_are_enforced(self):
+        fake = FakeXArmAPI()
+        base = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+        shadow = np.linspace(base, base + np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), 5)
+        original = fake.set_servo_angle_j
+
+        def twisted(angles=None, **kwargs):
+            q = np.asarray(angles, dtype=float).copy()
+            q[5] += 0.04  # rotate about the flange axis: TCP position unchanged
+            return original(angles=q.tolist(), **kwargs)
+
+        fake.set_servo_angle_j = twisted
+        evidence = self._run(fake, shadow, max_ee_rotation_error_tol_rad=0.03)
+        self.assertFalse(evidence.passed)
+        self.assertTrue(any("rotation" in f for f in evidence.failures), evidence.failures)
+        self.assertFalse(any("max joint error" in f for f in evidence.failures), evidence.failures)
+
+        fake = FakeXArmAPI()
+        fake.physical_q[:6] = [0.0, -0.5, 0.18, 0.0, 0.9, 0.0]
+        near_limit = np.tile(np.array([0.0, -0.5, 0.18, 0.0, 0.9, 0.0]), (3, 1))  # J3 upper 0.19198
+        evidence = self._run(fake, near_limit)
+        self.assertFalse(evidence.passed)
+        self.assertTrue(any("joint limits less" in f for f in evidence.failures), evidence.failures)
+        self.assertTrue(self._run(fake, near_limit, joint_limit_margin_rad=0.0).passed)
+
+    def test_redundant_xarm7_is_compared_by_end_effector_pose(self):
+        from ufactory_mujoco.kinematics import solve_ik
+
+        sn7 = "XS130502TEST01"
+        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm7" / "xarm7.xml"))
+        data = mujoco.MjData(model)
+
+        def elbow_shift(q):
+            pos, quat = fk_pose(model, data, "attachment_site", q)
+            seed = q + np.array([0.0, 0.0, 0.17, 0.0, 0.0, 0.0, 0.0])
+            q_alt, ok = solve_ik(model, data, "attachment_site", pos, quat, q_init=seed, nullspace_ref=seed)
+            self.assertTrue(ok)
+            return q_alt
+
+        ready = np.array([0.0, -0.612697406, 0.0, 0.831413847, 0.0, 1.444111253, 0.0])
+        shadow = np.linspace(ready, ready + np.array([0.15, 0.05, 0.0, -0.05, 0.0, 0.05, 0.1]), 5)
+        shifted = [elbow_shift(q) for q in shadow]
+        self.assertGreater(max(float(np.max(np.abs(a - b))) for a, b in zip(shifted, shadow)), 0.05)
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            calib7 = _nominal_calibration_yaml("xarm7", "xarm7_1305", sn7, Path(tmp) / "xarm7.yaml")
+            for alter, expect_pass in ((elbow_shift, True), (lambda q: q + np.r_[0, 0, 0, 0, 0, 0.06, 0], False)):
+                fake = FakeXArmAPI(dof=7, sn=sn7)
+                fake.physical_q[:] = ready
+                original = fake.set_servo_angle_j
+
+                def firmware(angles=None, _orig=original, _alter=alter, **kwargs):
+                    return _orig(angles=_alter(np.asarray(angles, dtype=float)).tolist(), **kwargs)
+
+                fake.set_servo_angle_j = firmware
+                evidence = self._run(fake, shadow, robot="xarm7", calibration=calib7)
+                self.assertTrue(evidence.self_motion_allowed)
+                self.assertEqual(evidence.passed, expect_pass, evidence.failures)
+
+
+class TaskGripperHardwareTests(unittest.TestCase):
+    """Robotiq, Bio Gripper G2 and vacuum gripper on (fake) real controllers (ufactory_genesis 0.3.11)."""
+
+    def _run_cli(self, args: list[str]) -> int:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                return int(cli_main(args))
+            except SystemExit as exc:
+                return int(exc.code)
+
+    def _real_pick_place(self, fake, gripper: str, extra=()):
+        import json
+
+        def connect_fake(_ip: str):
+            fake.connected = True
+            return fake
+
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            tempfile.TemporaryDirectory(dir=ROOT) as tmp,
+        ):
+            report_path = Path(tmp) / "real.json"
+            rc = self._run_cli([
+                "pick-place", "--robot", "xarm6", "--gripper", gripper, "--mode", "real", "--confirm-real",
+                "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH), "--report", str(report_path), *extra,
+            ])
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        return rc, payload
+
+    def test_mode_gate_refuses_unvalidated_controller_runs_before_connecting(self):
+        with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=AssertionError("connected")):
+            for args in (
+                ["pick-place", "--robot", "xarm6", "--gripper", "vacuum_gripper", "--headless"],  # no suction sim
+                ["pick-place", "--robot", "xarm6", "--gripper", "bio_gripper_g2", "--headless"],
+                ["pick-place", "--robot", "xarm5", "--gripper", "robotiq_2f_85", "--mode", "sdk-sim",
+                 "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH)],
+                ["pick-place", "--robot", "xarm6", "--gripper", "robotiq_2f_140", "--mode", "real",
+                 "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH), "--confirm-real"],
+                ["box-pack", "--robot", "xarm6", "--gripper", "robotiq_2f_85", "--mode", "sdk-sim",
+                 "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH)],
+                ["pick-place", "--robot", "lite6", "--gripper", "robotiq_2f_85", "--dry-run"],
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(self._run_cli(args), 2)
+
+    def test_real_vacuum_pick_place_switches_suction_once_per_edge(self):
+        fake = FakeXArmAPI()
+        fake.tcp_offset = [0.0, 0.0, 126.0, 0.0, 0.0, 0.0]
+        fake.tcp_load = [0.61, [0.0, 0.0, 53.0]]
+        rc, payload = self._real_pick_place(fake, "vacuum_gripper", ["--vacuum-hardware-version", "2"])
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["tcp_offset_check"]["passed"])
+        self.assertTrue(payload["tcp_offset_check"]["tcp_load_matches"])
+        self.assertEqual(payload["vacuum_hardware_version"], 2)
+        suction = [c[1][:2] for c in fake.calls if c[0] == "set_vacuum_gripper"]
+        self.assertEqual(suction, [(False, 2), (True, 2), (False, 2)])
+        self.assertTrue(all(c[1][2] == () for c in fake.calls if c[0] == "set_vacuum_gripper"))  # sync stays default
+        self.assertEqual(fake.tgpio_outputs[3:5], [0, 1])
+
+    def test_vacuum_shutdown_writes_outputs_directly_when_paused(self):
+        fake = FakeXArmAPI()
+        tgpio = []
+
+        class _Cmd:
+            @staticmethod
+            def tgpio_set_digital(pin, value, sync=True):
+                tgpio.append((pin, value, sync))
+                fake.tgpio_outputs = list(fake.tgpio_outputs)
+                fake.tgpio_outputs[pin - 1] = value  # the SDK numbers outputs from 1
+                return 0
+
+        fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
+        approval = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+        with XArmRobot(robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True,
+                       arm_api=fake) as robot:
+            robot.unlock_motion(approval)
+            robot.set_suction(True)
+            robot.set_suction(True)  # repeated edge is not resent
+            self.assertEqual(len([c for c in fake.calls if c[0] == "set_vacuum_gripper"]), 1)
+            fake.state = 3  # paused: set_vacuum_gripper would block until resumed
+            self.assertEqual(robot.shutdown_suction(), 0)
+        self.assertEqual(tgpio, [(1, 0, True), (2, 1, True)])
+        with self.assertRaises(ValueError):
+            XArmRobot(robot="xarm6", gripper="vacuum_gripper", read_only=True, arm_api=FakeXArmAPI(),
+                      vacuum_hardware_version=3)
+
+    def test_real_robotiq_pick_place_rereads_comm_timeout_and_never_resets(self):
+        fake = FakeXArmAPI()
+        fake.tcp_offset = [0.0, 0.0, 173.8, 0.0, 0.0, 0.0]
+        fake.robotiq_faults = [0x09, 0]
+        rc, payload = self._real_pick_place(fake, "robotiq_2f_85")
+        self.assertEqual(rc, 0, payload)
+        positions = [c[1][0] for c in fake.calls if c[0] == "robotiq_set_position"]
+        self.assertEqual(positions[0], 0)  # open
+        self.assertEqual(positions[1], round((1.0 - 0.022 / 0.085) * 255))  # grasp gap 22 mm
+        self.assertEqual(positions[-1], 0)
+        self.assertEqual([c for c in fake.calls if c[0] in ("robotiq_reset", "robotiq_set_activate")], [])
+        self.assertAlmostEqual(payload["measured_grasp_gap_m"], 0.022, places=3)
+
+    def test_robotiq_faults_are_refused_and_inactive_grippers_activated(self):
+        approval_fake = FakeXArmAPI()
+        for faults, reads, message in (([0x09] * 4, 4, "0x09"), ([0x05], 1, "0x05")):
+            fake = FakeXArmAPI()
+            fake.robotiq_faults = list(faults)
+            approval = authorize_real_motion(
+                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+            with XArmRobot(robot="xarm6", gripper="robotiq_2f_85", calibration=CALIB_PATH, read_only=True,
+                           arm_api=fake) as robot:
+                robot.unlock_motion(approval)
+                with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+                    with self.assertRaisesRegex(SafetyGateError, message):
+                        robot.open_gripper()
+            self.assertEqual(len([c for c in fake.calls if c[0] == "robotiq_get_status"]), reads)
+            self.assertEqual([c for c in fake.calls if c[0] in ("robotiq_reset", "robotiq_set_position")], [])
+        approval_fake.robotiq_is_activated = False
+        approval = authorize_real_motion(
+            approval_fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+        with XArmRobot(robot="xarm6", gripper="robotiq_2f_140", calibration=CALIB_PATH, read_only=True,
+                       arm_api=approval_fake) as robot:
+            robot.unlock_motion(approval)
+            robot.close_gripper()
+            robot.close_gripper()
+        names = [c[0] for c in approval_fake.calls]
+        self.assertEqual(names.count("robotiq_set_activate"), 1)
+        self.assertNotIn("robotiq_reset", names)
+
+    def test_real_bio_g2_pick_place_dedups_and_caches_position(self):
+        fake = FakeXArmAPI()
+        fake.tcp_offset = [157.64, 0.0, 59.5, 0.0, 0.0, 0.0]
+        rc, payload = self._real_pick_place(fake, "bio_gripper_g2")
+        self.assertEqual(rc, 0, payload)
+        commands = [c[1] for c in fake.calls if c[0] == "set_bio_gripper_g2_position"]
+        self.assertEqual([c[0] for c in commands], [150, 71, 150])
+        self.assertTrue(all(500 <= c[1] <= 4000 and 1 <= c[2] <= 100 for c in commands))
+        self.assertEqual(len([c for c in fake.calls if c[0] == "get_bio_gripper_g2_position"]) >= 1, True)
 
 
 if __name__ == "__main__":

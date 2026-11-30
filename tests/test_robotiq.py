@@ -381,8 +381,10 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
             resolve_arm_scene("lite6", variant, "scene")
         with pytest.raises(ValueError):
             compose_model(arm="lite6", gripper=variant)
-        with pytest.raises(ValueError):
-            compose_model(arm="xarm6", ft_sensor=True, gripper=variant)
+        # The 11 mm adapter and gripper stack on the AI1500 output face (genesis schema 6).
+        ft_model = compose_model(arm="xarm6", ft_sensor=True, gripper=variant)
+        adapter = ft_model.body("robotiq_mounting").id
+        assert ft_model.body(int(ft_model.body_parentid[adapter])).name == "ft_sensor_output"
     with pytest.raises(ValueError):
         compose_model(arm="xarm6", gripper="robotiq_hand_e")
     with pytest.raises(FileNotFoundError):

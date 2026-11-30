@@ -228,7 +228,9 @@ class RealRobotSession:
         home_qpos: Sequence[float] | None = None,
         is_radian: bool = True,
         motion_mode: int = MODE_POSITION,
+        robot_key: str | None = None,
     ) -> None:
+        """Connect to ``ip``; with ``robot_key`` the controller model (axis + device_type) must match it."""
         try:
             from xarm.wrapper import XArmAPI
         except ImportError as exc:
@@ -253,6 +255,17 @@ class RealRobotSession:
             except Exception:
                 pass
             raise ConnectionError(f"Failed to connect to xArm at {ip}")
+        if robot_key is not None:
+            from ..safety import verify_controller_robot
+
+            try:
+                verify_controller_robot(self.arm, robot_key)
+            except Exception:
+                try:
+                    self.arm.disconnect()
+                except Exception:
+                    pass
+                raise
 
     def ensure_ready(self, mode: int | None = None) -> None:
         """Enable an already healthy controller without clearing or resetting faults."""

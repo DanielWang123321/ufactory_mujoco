@@ -143,6 +143,60 @@ class PickPlaceEndToEndTest(unittest.TestCase):
         self.assertEqual(r["executor"], "servo_cartesian")
         self.assertLess(r["place_error_mm"], 15.0)
 
+class TaskGripperMatrixTests(unittest.TestCase):
+    """Robotiq, Bio Gripper G2 and vacuum task scenes and presets (ufactory_genesis 0.3.11)."""
+
+    def test_mode_matrix_and_hardware_arms(self):
+        from ufactory_mujoco.config import task_gripper_mode_error
+
+        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm6", "robotiq_2f_85", "real"))
+        self.assertIsNone(task_gripper_mode_error("pick_place", "uf850", "robotiq_2f_140", "sim"))
+        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm5", "vacuum_gripper", "real"))
+        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm6", "bio_gripper_g2", "sdk-sim"))
+        self.assertIn("validated", task_gripper_mode_error("pick_place", "xarm7", "robotiq_2f_85", "sdk-sim"))
+        self.assertIn("validated", task_gripper_mode_error("pick_place", "uf850", "bio_gripper_g2", "real"))
+        self.assertIn("no grasp physics", task_gripper_mode_error("pick_place", "xarm6", "vacuum_gripper", "sim"))
+        self.assertIn("supports", task_gripper_mode_error("box_pack", "xarm6", "robotiq_2f_85", "real"))
+        self.assertIsNotNone(task_gripper_mode_error("box_pack", "xarm6", "vacuum_gripper", "dry-run"))
+
+    def test_gripper_overlays_keep_the_grasp_tcp_and_default_hashes(self):
+        base = load_task_config(preset=("pick_place", "xarm6"))
+        self.assertEqual(load_task_config(preset=("pick_place", "xarm6"),
+                                          overrides={"gripper": "gripper_g2"}).sha256, base.sha256)
+        tcp_len = {"gripper_g2": 0.1735, "robotiq_2f_85": 0.173253, "robotiq_2f_140": 0.245466,
+                   "vacuum_gripper": 0.126, "bio_gripper_g2": 0.05752}
+        for arm in ("xarm5", "xarm6", "xarm7", "uf850"):
+            for gripper, length in tcp_len.items():
+                with self.subTest(arm=arm, gripper=gripper):
+                    cfg = load_task_config(preset=("pick_place", arm), overrides={"gripper": gripper})
+                    grasp_tcp_z = cfg.pick_place.flange_grasp_z_m - length
+                    expected = {"vacuum_gripper": 0.05, "bio_gripper_g2": 0.10}.get(gripper, 0.0136)
+                    self.assertAlmostEqual(grasp_tcp_z, expected, delta=3e-4)
+                    scene = resolve_arm_scene(arm, gripper, "pick_place")
+                    self.assertTrue(scene.is_file())
+        bio = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": "bio_gripper_g2"})
+        self.assertEqual(bio.pick_place.cube_xy, (0.38, -0.12))
+        self.assertEqual(bio.sources[-1], "preset:pick_place/xarm6/bio_gripper_g2")
+
+    def test_dry_run_plans_every_new_gripper(self):
+        for gripper in ("robotiq_2f_85", "robotiq_2f_140", "bio_gripper_g2", "vacuum_gripper"):
+            with self.subTest(gripper=gripper):
+                config = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": gripper})
+                with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+                    report = preflight_pick_place(robot, config)
+                    self.assertEqual(robot.n_arm, 6)
+                self.assertTrue(report.ok, report.phases)
+
+    def test_robotiq_pick_place_headless(self):
+        config = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": "robotiq_2f_85"})
+        with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+            results = pick_place.run_pick_place(robot, config, cycles=1)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["cube_lifted"])
+        self.assertLess(results[0]["place_error_mm"], 15.0)
+        self.assertLess(results[0]["home_drift_mm"], 10.0)
+
+
 class MultiArmPickPlaceTests(unittest.TestCase):
     ARMS = ("xarm5", "xarm6", "xarm7", "uf850", "lite6")
 

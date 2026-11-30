@@ -28,6 +28,7 @@ from ufactory_mujoco import (
 from ufactory_mujoco.compose import initial_keyframe, is_composed_model
 from ufactory_mujoco.ft_sensor import EXT_NOISE_STD, RAW_NOISE_STD
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from ufactory_mujoco.robots import FT_SENSOR_TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEV_SOURCES = REPO_ROOT / "dev" / "asserts" / "ai1500" / "sources"
@@ -227,6 +228,37 @@ def test_assembly_preserves_arm_tool_and_offsets_tcp(robot, tool):
         new_tcp = _name_id(target, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
         np.testing.assert_allclose(new_data.site_xpos[new_tcp], expected_pos, atol=1e-6, rtol=0)
         np.testing.assert_allclose(new_data.site_xmat[new_tcp].reshape(3, 3), expected_mat, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("robot,tool,camera", tuple(
+    (robot, tool, camera)
+    for robot, tool, camera in itertools.product(ROBOTS, (None, *FT_SENSOR_TOOLS), (None, "d435"))
+    if not (tool == "bio_gripper_g2" and camera)
+))
+def test_ft_sensor_stacks_stand_adapter_and_every_xarm_tool(robot, tool, camera):
+    """Flange -> AI1500 (+58.6) -> [stand (+3) + camera] -> [Robotiq adapter (+11)] -> tool (genesis schema 6)."""
+    from ufactory_mujoco.compose import compose_model
+
+    plain = compose_model(arm=robot, gripper=tool, camera=camera, scene=False)
+    stacked = compose_model(arm=robot, ft_sensor=True, gripper=tool, camera=camera, scene=False)
+    assert float(stacked.body_subtreemass[0] - plain.body_subtreemass[0]) == pytest.approx(0.6, abs=1e-9)
+    if camera:
+        stand = _name_id(stacked, mujoco.mjtObj.mjOBJ_BODY, "camera_stand")
+        assert stacked.body(int(stacked.body_parentid[stand])).name == "ft_sensor_output"
+
+    plain_data, stacked_data = _key_data(plain, "ready"), _key_data(stacked, "ready")
+    flange = _name_id(stacked, mujoco.mjtObj.mjOBJ_BODY, FLANGE_BODY[robot])
+    rot = stacked_data.xmat[flange].reshape(3, 3)
+
+    def tcp_in_flange(model, data):
+        site = _name_id(model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
+        return rot.T @ (data.site_xpos[site] - data.xpos[flange])
+
+    np.testing.assert_allclose(tcp_in_flange(stacked, stacked_data),
+                               tcp_in_flange(plain, plain_data) + [0.0, 0.0, 0.0586], atol=1e-6)
+    assert stacked_data.ncon == 0
+    init = _key_data(stacked)  # init keyframe when the tool would reach the floor at home
+    assert init.ncon == 0
 
 
 @pytest.mark.parametrize("robot", ROBOTS)

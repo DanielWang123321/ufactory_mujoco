@@ -59,7 +59,7 @@ from ufactory_mujoco.dynamics.profiles import (
     load_dynamics_poses,
     parse_joint_limits,
 )
-from ufactory_mujoco.dynamics.backends import default_urdf_for_robot, load_reference_backend
+from ufactory_mujoco.dynamics.backends import default_urdf_for_robot, genesis_urdf_root, load_reference_backend
 from ufactory_mujoco.dynamics.report import (
     ABS_ERR_LIMITS,
     DEFAULT_REPORT_ROOT,
@@ -830,6 +830,8 @@ def test_mujoco_rnea_matches_pinocchio_urdf_reference(robot_key: str, tmp_path: 
     pytest.importorskip("pinocchio")
     urdf = default_urdf_for_robot(robot_key)
     if urdf is None:
+        if genesis_urdf_root().is_dir():
+            pytest.fail(f"ufactory_genesis checkout at {genesis_urdf_root()} has no {robot_key} URDF (layout changed?)")
         pytest.skip(f"Sibling URDF not found for {robot_key}")
 
     mj_ref = load_reference_backend(robot_key, backend="mujoco-rnea", required=True)
@@ -1022,7 +1024,7 @@ def test_port502_calibration_decode_and_xarm5_degeneracy_skip(tmp_path: Path, mo
     monkeypatch.setattr("ufactory_mujoco.calibration.fetch_kinematics_bytes", lambda _ip, timeout=10.0: bad_pkt)
     out_dir = tmp_path / "out_cal"
     capsys.readouterr()
-    rc = export_kinematics_calibration("192.0.2.76", out_dir)
+    rc = export_kinematics_calibration("192.0.2.76", out_dir, source="register8")
     captured = capsys.readouterr()
     assert rc == 2
     assert "[Skipped]" in captured.err

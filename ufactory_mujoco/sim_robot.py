@@ -118,23 +118,24 @@ class SimRobot(RobotInterface):
                 break
 
         # Compute arm qpos/dof boundary from arm actuator joint targets.
-        # Arm actuators always map to the first N joints in the kinematic tree.
+        # Arm actuators always map to the first N joints in the kinematic tree; scene props
+        # (the task cube's free joint) follow them, also when no gripper actuator exists.
         self._n_arm_qpos: int = self.model.nq
         self._n_arm_dof: int = self.model.nv
         self._gripper_open_ctrl: float = 0.0
         self._gripper_close_ctrl: float = 0.0
-        if self._gripper_actuator_id is not None:
-            max_qpos = 0
-            max_dof = 0
-            for i in range(self._n_arm_actuators):
-                trntype = self.model.actuator_trntype[i]
-                if trntype == mujoco.mjtTrn.mjTRN_JOINT:
-                    jnt_id = self.model.actuator_trnid[i, 0]
-                    max_qpos = max(max_qpos, self.model.jnt_qposadr[jnt_id] + 1)
-                    max_dof = max(max_dof, self.model.jnt_dofadr[jnt_id] + 1)
+        max_qpos = 0
+        max_dof = 0
+        for i in range(self._n_arm_actuators):
+            trntype = self.model.actuator_trntype[i]
+            if trntype == mujoco.mjtTrn.mjTRN_JOINT:
+                jnt_id = self.model.actuator_trnid[i, 0]
+                max_qpos = max(max_qpos, self.model.jnt_qposadr[jnt_id] + 1)
+                max_dof = max(max_dof, self.model.jnt_dofadr[jnt_id] + 1)
+        if self._gripper_actuator_id is not None or max_qpos > 0:
             self._n_arm_qpos = max_qpos
             self._n_arm_dof = max_dof
-
+        if self._gripper_actuator_id is not None:
             lo, hi = self._gripper_ctrl_range
             open_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "open")
             close_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "close")

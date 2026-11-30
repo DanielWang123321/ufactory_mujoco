@@ -40,6 +40,20 @@ from .robotiq import (
 
 _CONTACT_DIST_M = 1e-4
 
+# xArm / UF850 vacuum gripper TGPIO outputs (suction, release) per hardware version:
+# 1 = plug-in, 2 = contact (ufactory_genesis 0.3.11, validated on xArm 5 with version 1).
+VACUUM_IO_PINS: dict[int, tuple[int, int]] = {1: (0, 1), 2: (3, 4)}
+
+
+def vacuum_io_pins(hardware_version: int) -> tuple[int, int]:
+    """``(suction_pin, release_pin)`` TGPIO numbers of vacuum gripper ``hardware_version`` (1 or 2)."""
+    if isinstance(hardware_version, bool) or not isinstance(hardware_version, int):
+        raise ValueError(f"hardware_version must be the integer 1 or 2, got {hardware_version!r}")
+    try:
+        return VACUUM_IO_PINS[hardware_version]
+    except KeyError as exc:
+        raise ValueError(f"unsupported vacuum gripper hardware_version={hardware_version}; expected 1 or 2") from exc
+
 # MJCF actuator names that drive a gripper (excluded from the arm joints).
 GRIPPER_ACTUATOR_NAMES = (
     "gripper",

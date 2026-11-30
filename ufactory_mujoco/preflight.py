@@ -58,6 +58,8 @@ def _close_until_contact(robot, object_body: str, gap_m: float, *, hold_s: float
 def _flange_tcp_offset(robot: SimRobot, x: float, y: float, lift_z: float) -> tuple[float, np.ndarray]:
     """Solve a grip-down pose above ``(x, y)`` and return the TCP-minus-flange z offset and its joints."""
     q_seed, ok = robot.solve_tcp([x, y, lift_z + 0.15], GRIP_DOWN_QUAT, q_init=robot.model.qpos0.copy())
+    if not ok:  # a long tool (Robotiq 2F-140) cannot reach 150 mm higher; seed at the lift height
+        q_seed, ok = robot.solve_tcp([x, y, lift_z], GRIP_DOWN_QUAT, q_init=robot.model.qpos0.copy())
     if not ok:
         raise RuntimeError("IK failed while reaching the seed pose")
     q, ok = robot.solve_tcp([x, y, lift_z], GRIP_DOWN_QUAT, q_init=q_seed)
@@ -299,7 +301,9 @@ def preflight_pick_place(robot, config) -> PreflightReport:
     phases.append(_phase("接近", approach_reasons))
 
     spec = robot._gripper_spec
-    if spec is None or spec.kind != "jaw":
+    if spec is not None and spec.kind == "vacuum":
+        phases.append(PhaseResult("闭合", "ok", None))  # suction on, no jaw gap to check
+    elif spec is None or spec.kind != "jaw":
         phases.append(PhaseResult("闭合", "fail", "ik"))
     elif not spec.closed_gap_m - 1e-9 <= task.grasp_gap_m <= spec.open_gap_m + 1e-9:
         phases.append(PhaseResult("闭合", "fail", "joint_limit"))
