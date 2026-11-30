@@ -47,7 +47,7 @@ from ufactory_mujoco.robotiq import (
     robotiq_speed_mm_s,
 )
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
-from ufactory_mujoco.safety import authorize_real_motion
+from ufactory_mujoco.safety import SafetyGateError, authorize_real_motion
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
@@ -65,7 +65,7 @@ def _stl_vertices(path: Path) -> np.ndarray:
 
 
 class _StubXArmAPI:
-    """Minimal connected xArm SDK stub for fail-closed XArmRobot Robotiq tests."""
+    """Minimal connected xArm SDK stub with the Robotiq Modbus helpers XArmRobot uses."""
 
     def __init__(self, *, dof: int = 6, sn: str = SN) -> None:
         self.connected = True
@@ -79,6 +79,17 @@ class _StubXArmAPI:
         self.tcp_load = [0.0, [0.0, 0.0, 0.0]]
         self.ft_sensor_is_enable = False
         self.physical_q = np.zeros(dof, dtype=float)
+        self.robotiq_is_activated = True
+        self.robotiq_status = {"gFLT": 0, "gSTA": 3, "gPO": 0}
+        self.robotiq_commands: list[tuple[int, dict]] = []
+
+    def robotiq_get_status(self, number_of_registers: int = 3):
+        del number_of_registers
+        return 0, []
+
+    def robotiq_set_position(self, pos, **kwargs):
+        self.robotiq_commands.append((int(pos), kwargs))
+        return 0, []
 
     def get_robot_sn(self):
         return 0, self.sn
@@ -390,24 +401,31 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
     with pytest.raises(FileNotFoundError):
         resolve_model_path("robotiq_hand_e")
 
-    # XArmRobot fails closed on Robotiq grippers in both read-only and unlocked states.
+    # XArmRobot reads gPO and drives the Robotiq through the SDK (open = register 0, closed = 255);
+    # commands need an unlocked session.
     for variant in ("robotiq_2f_85", "robotiq_2f_140"):
         stub = _StubXArmAPI()
         robot = XArmRobot(robot="xarm6", gripper=variant, read_only=True, arm_api=stub)
         try:
             assert robot.has_gripper
             assert robot.gripper_kind == "jaw"
-            with pytest.raises(NotImplementedError):
-                robot.get_gripper_position()
-            with pytest.raises(NotImplementedError):
-                robot.get_gripper_gap()
+            stub.robotiq_status["gPO"] = 255
+            assert robot.get_gripper_position() == pytest.approx(1.0)
+            assert robot.get_gripper_gap() == pytest.approx(0.0)
+            stub.robotiq_status["gPO"] = 0
+            assert robot.get_gripper_position() == pytest.approx(0.0)
+            assert robot.get_gripper_gap() == pytest.approx(get_robotiq_spec(variant).register_to_gap_m(0))
+            with pytest.raises(SafetyGateError, match="read-only"):
+                robot.set_gripper(0.5)
+            assert stub.robotiq_commands == []
             if CALIB_PATH.is_file():
+                rw_stub = _StubXArmAPI()
                 robot_rw = XArmRobot(
                     robot="xarm6",
                     gripper=variant,
                     calibration=CALIB_PATH,
                     read_only=True,
-                    arm_api=_StubXArmAPI(),
+                    arm_api=rw_stub,
                 )
                 try:
                     approval = authorize_real_motion(
@@ -418,10 +436,11 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
                         confirm_real=True,
                     )
                     robot_rw.unlock_motion(approval)
-                    with pytest.raises(NotImplementedError):
-                        robot_rw.set_gripper(0.5)
-                    with pytest.raises(NotImplementedError):
-                        robot_rw.set_gripper_gap(0.04)
+                    robot_rw.set_gripper(1.0)
+                    robot_rw.set_gripper(0.0)
+                    assert [cmd[0] for cmd in rw_stub.robotiq_commands] == [255, 0]
+                    assert all(cmd[1]["wait"] is True and cmd[1]["auto_enable"] is False
+                               for cmd in rw_stub.robotiq_commands)
                 finally:
                     robot_rw.close()
         finally:
