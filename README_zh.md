@@ -102,6 +102,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 - 退出码：`0` 成功；`1` 运行、预检、安全门、模型资源缺失（`UFACTORY_MUJOCO_MODELS`）或报告失败；`2` 参数或配置非法（含任务与场景类型不匹配）。
 - `--report` 路径相对当前目录，自动创建父目录。
 - 真机模式（`--mode sdk-sim` / `real`，`dynamics` 另有 `real-read-only`）需要 `--ip`（或 `XARM_IP`）和匹配的 `--calibration` 标定文件；`real` 还需 `--confirm-real`；`sdk-sim` 与 `real` 只运行一个周期。
+- `sdk-sim` 与 `real` 模式下，`pick-place` 和 `box-pack` 的 TCP 走直线：先从实测位姿点到点移到起始位，之后每段动作都在标定模型上逐点求逆解，以 50 Hz 用 `set_servo_angle_j` 下发（报告记为 `executor: servo_j`，不受 `--executor` 影响）。`real` 会先在 sdk-sim 中重放同一条关节流，通过后才运动；报告另含 `hardware_program`、`hardware_execution`、`gripper_status` 与 `object_detected` / `object_held_until_release`。
 
 | 环境变量 | 作用 |
 | :--- | :--- |

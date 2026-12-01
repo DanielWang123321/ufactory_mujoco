@@ -422,9 +422,14 @@ def plan_cartesian_line(
     q_init: np.ndarray | None = None,
     dt: float = 0.002,
     eval_data: mujoco.MjData | None = None,
+    *,
+    ik_pos_tol: float = 2e-4,
+    ik_rot_tol: float = 1e-3,
 ) -> tuple[JointTrajectory, bool]:
     """Plan a Cartesian straight-line trajectory with SLERP orientation and IK.
 
+    ``ik_pos_tol`` (m) and ``ik_rot_tol`` (rad) bound the per-sample IK residual; a hardware
+    joint stream uses tighter values than the defaults so the residual does not show up as jitter.
     Returns (JointTrajectory, ik_converged_and_continuous).
     """
     dt = _validate_dt(dt)
@@ -482,7 +487,8 @@ def plan_cartesian_line(
             raise ValueError(f"q_init must be a finite array of shape ({model.nq},), got {q_start.shape}")
 
     q_traj, ok = solve_ik_trajectory(
-        model, data, site_name, waypoints_pos, waypoints_quat, q_start
+        model, data, site_name, waypoints_pos, waypoints_quat, q_start,
+        pos_tol=float(ik_pos_tol), rot_tol=float(ik_rot_tol),
     )
 
     if ok and len(q_traj) > 1:

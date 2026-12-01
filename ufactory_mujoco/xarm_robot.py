@@ -10,6 +10,9 @@ By default, XArmRobot opens a strictly read-only session:
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -59,6 +62,7 @@ from .safety import (
     REPORT_STATE_PAUSED,
     REPORT_STATE_STOPPING,
     SafetyGateError,
+    _wait_for_servo_ready,
     assert_controller_healthy,
     read_arm_joint_positions,
     tool_load_in_flange,
@@ -72,7 +76,76 @@ from .trajectory import JointTrajectory
 ROBOTIQ_COMM_TIMEOUT_FAULT = 0x09
 ROBOTIQ_COMM_TIMEOUT_REREADS = 3
 ROBOTIQ_COMM_TIMEOUT_REREAD_S = 0.1
+ROBOTIQ_STATUS_KEYS = ("gACT", "gGTO", "gSTA", "gOBJ", "gFLT", "gPR", "gPO", "gCU")
+# gOBJ: what stopped the fingers.
+ROBOTIQ_OBJECT_STATES = {0: "moving", 1: "contact_while_opening", 2: "contact_while_closing",
+                         3: "at_requested_position"}
 BIO_G2_DEDUP_TOL_MM = 0.05
+
+# Joint streaming (set_servo_angle_j, mode 1); the monitor follows ufactory_genesis real execution.
+STREAM_MIN_DT_S = 0.004
+STREAM_MAX_DT_S = 0.04
+STREAM_START_TOL_RAD = 2e-3         # the stream starts where the arm is
+STREAM_TRACKING_TOL_RAD = 0.05      # measured joints against the nearest recent sample
+STREAM_LAG_WINDOW = 5               # samples (0.1 s at 50 Hz) the measured joints may trail the commands
+STREAM_SETTLE_TOL_RAD = 2e-3        # measured joints against the last sample after the stream
+STREAM_SETTLE_TIMEOUT_S = 1.0
+STREAM_MINOR_LATE_FRACTION = 0.25   # a sample later than this fraction of dt is a minor miss
+STREAM_MINOR_LATE_LIMIT = 3         # minor misses within one second that stop the stream
+
+
+def _read_measured_joints(arm: Any, dof: int) -> np.ndarray:
+    """Encoder joint angles (rad). ``get_servo_angle()`` alone returns the controller's target angles,
+    which follow every servo command at once and so cannot show the arm falling behind."""
+    try:
+        code, angles = arm.get_servo_angle(is_radian=True, is_real=True)
+    except TypeError:  # an SDK without measured angles
+        return read_arm_joint_positions(arm, dof)
+    if int(code) != 0:
+        raise SafetyGateError(f"get_servo_angle(is_real=True) failed with SDK code {code}")
+    q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
+    if q.shape != (dof,) or not np.all(np.isfinite(q)):
+        raise SafetyGateError(f"invalid measured joint feedback shape {q.shape} for dof={dof}")
+    return q.copy()
+
+
+class _SystemClock:
+    """Monotonic seconds and sleep; tests pass a stand-in with the same two methods."""
+
+    @staticmethod
+    def now() -> float:
+        return time.monotonic()
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        time.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class StreamStats:
+    """Timing and tracking of one ``stream_joint_positions`` run."""
+
+    sent_samples: int
+    dt_s: float
+    duration_s: float
+    max_lateness_s: float
+    minor_lateness_count: int
+    max_tracking_error_rad: float   # measured joints to the nearest of the recent samples
+    max_lag_error_rad: float        # measured joints to the sample just sent
+    settle_error_rad: float
+    feedback: np.ndarray = field(repr=False)  # (sent_samples, n) measured joints after each sample
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "sent_samples": self.sent_samples,
+            "dt_s": self.dt_s,
+            "duration_s": round(self.duration_s, 4),
+            "max_lateness_ms": round(self.max_lateness_s * 1000.0, 3),
+            "minor_lateness_count": self.minor_lateness_count,
+            "max_tracking_error_rad": self.max_tracking_error_rad,
+            "max_lag_error_rad": self.max_lag_error_rad,
+            "settle_error_rad": self.settle_error_rad,
+        }
 
 
 def _sdk_code(result: Any) -> int:
@@ -217,6 +290,11 @@ class XArmRobot(RobotInterface):
         return self._calibration
 
     @property
+    def max_joint_speed_rad_s(self) -> float:
+        """Joint speed cap of this session (rad/s) for commanded moves and streams."""
+        return self._max_joint_speed_rad_s
+
+    @property
     def motion_unlocked(self) -> bool:
         """True only when the session is writable and holds a verified ``MotionApproval``."""
         return (not self.read_only) and (self._approval is not None)
@@ -317,6 +395,10 @@ class XArmRobot(RobotInterface):
                 break
             time.sleep(0.01)
         self._motion_prepared_mode = mode
+
+    def enter_position_mode(self) -> None:
+        """Hold the arm in position mode (mode 0), where point-to-point moves and gripper commands run."""
+        self._prepare_mode(0)
 
     def _sync_qpos(self) -> None:
         self.get_joint_positions()
@@ -523,6 +605,134 @@ class XArmRobot(RobotInterface):
         if wait:
             self.settle(0.2)
         self.get_joint_positions()
+
+    def stream_joint_positions(
+        self,
+        q: np.ndarray,
+        dt: float,
+        *,
+        start_tol_rad: float = STREAM_START_TOL_RAD,
+        clock: Any = None,
+    ) -> StreamStats:
+        """Send ``q[1:]`` with ``set_servo_angle_j`` every ``dt`` seconds in servo mode (mode 1).
+
+        ``q[0]`` must be where the arm is (within ``start_tol_rad``). Samples follow a deadline
+        schedule that never catches up: a sample later than a quarter of ``dt`` is a minor miss;
+        three minor misses within one second, or one miss longer than ``dt``, stop the arm. After
+        every sample the encoder joints must lie within 0.05 rad of one of the last
+        ``STREAM_LAG_WINDOW`` samples sent, and the controller must report no error, warning,
+        pause or stop. At the end the encoder joints must settle on the last sample within 1 s;
+        the session then returns to position mode. Any failure stops the arm (state 4) and raises
+        ``SafetyGateError``.
+        """
+        self._require_motion_unlocked("stream_joint_positions")
+        q = np.asarray(q, dtype=np.float64)
+        if q.ndim != 2 or q.shape[1] != self.n_arm or len(q) < 2:
+            raise ValueError(f"q must have shape (N >= 2, {self.n_arm}), got {q.shape}")
+        if not np.all(np.isfinite(q)):
+            raise ValueError("stream joint positions must be finite")
+        dt = float(dt)
+        if not math.isfinite(dt) or not STREAM_MIN_DT_S <= dt <= STREAM_MAX_DT_S:
+            raise ValueError(f"dt must lie in [{STREAM_MIN_DT_S}, {STREAM_MAX_DT_S}] s, got {dt!r}")
+        peak = float(np.max(np.abs(np.diff(q, axis=0)))) / dt
+        if peak > self._max_joint_speed_rad_s * 1.05:
+            raise SafetyGateError(
+                f"stream peak joint speed {peak:.4f} rad/s exceeds "
+                f"max_joint_speed_rad_s {self._max_joint_speed_rad_s:.4f} rad/s"
+            )
+        if np.any(q < self._q_lo[None, :] - 1e-6) or np.any(q > self._q_hi[None, :] + 1e-6):
+            raise ValueError("stream contains joint positions outside arm joint limits")
+        q_now = self.get_joint_positions()
+        start_err = float(np.max(np.abs(q[0] - q_now)))
+        if start_err > start_tol_rad:
+            raise SafetyGateError(
+                f"stream start error {start_err:.4f} rad from the measured joints exceeds {start_tol_rad:.4f} rad"
+            )
+        clk = clock if clock is not None else _SystemClock()
+        n_sent = len(q) - 1
+        feedback = np.empty((n_sent, self.n_arm))
+        max_late = 0.0
+        minor = 0
+        recent: deque[float] = deque()
+        max_track = 0.0
+        max_lag = 0.0
+        try:
+            self._prepare_mode(1)
+            _wait_for_servo_ready(self._arm)
+            t_start = clk.now()
+            deadline = t_start + dt
+            for i in range(n_sent):
+                q_cmd = q[i + 1]
+                code = int(
+                    self._arm.set_servo_angle_j(
+                        angles=q_cmd.tolist(), speed=0, mvacc=0, mvtime=0, is_radian=True
+                    )
+                )
+                if code != 0:
+                    raise SafetyGateError(f"set_servo_angle_j failed with SDK code {code} at sample {i + 1}")
+                fb = _read_measured_joints(self._arm, self.n_arm)
+                feedback[i] = fb
+                max_lag = max(max_lag, float(np.max(np.abs(fb - q_cmd))))
+                # The arm trails its commands; it is off track only when it is far from all recent ones.
+                window = q[max(0, i + 1 - STREAM_LAG_WINDOW):i + 2]
+                err = float(np.min(np.max(np.abs(window - fb[None, :]), axis=1)))
+                max_track = max(max_track, err)
+                if err > STREAM_TRACKING_TOL_RAD:
+                    raise SafetyGateError(
+                        f"joint tracking error {err:.4f} rad exceeds {STREAM_TRACKING_TOL_RAD:g} rad at sample {i + 1}"
+                    )
+                self._check_stream_health(i + 1)
+                now = clk.now()
+                if now < deadline:
+                    clk.sleep(deadline - now)
+                    now = clk.now()
+                late = max(0.0, now - deadline)
+                max_late = max(max_late, late)
+                if late > dt:
+                    raise SafetyGateError(
+                        f"stream missed a full control period ({late * 1000.0:.1f} ms late at sample {i + 1})"
+                    )
+                if late > STREAM_MINOR_LATE_FRACTION * dt:
+                    minor += 1
+                    recent.append(now)
+                    while recent and recent[0] < now - 1.0:
+                        recent.popleft()
+                    if len(recent) >= STREAM_MINOR_LATE_LIMIT:
+                        raise SafetyGateError(
+                            f"{STREAM_MINOR_LATE_LIMIT} late samples within one second (sample {i + 1})"
+                        )
+                    deadline = now + dt
+                else:
+                    deadline += dt
+            duration = clk.now() - t_start
+            settle_deadline = clk.now() + STREAM_SETTLE_TIMEOUT_S
+            while True:
+                fb = _read_measured_joints(self._arm, self.n_arm)
+                settle_err = float(np.max(np.abs(fb - q[-1])))
+                if settle_err <= STREAM_SETTLE_TOL_RAD:
+                    break
+                if clk.now() >= settle_deadline:
+                    raise SafetyGateError(
+                        f"arm did not settle on the last stream sample ({settle_err:.4f} rad "
+                        f"after {STREAM_SETTLE_TIMEOUT_S:g} s)"
+                    )
+                clk.sleep(dt)
+            self._prepare_mode(0)
+        except BaseException:
+            self.stop()
+            raise
+        self.get_joint_positions()
+        return StreamStats(n_sent, dt, duration, max_late, minor, max_track, max_lag, settle_err, feedback)
+
+    def _check_stream_health(self, sample: int) -> None:
+        """Error, warning and state from the SDK report stream (no extra controller request)."""
+        err = int(getattr(self._arm, "error_code", 0) or 0)
+        warn = int(getattr(self._arm, "warn_code", 0) or 0)
+        state = int(getattr(self._arm, "state", 0) or 0)
+        if err or warn:
+            raise SafetyGateError(f"controller reported error_code={err} warn_code={warn} at sample {sample}")
+        if state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING):
+            raise SafetyGateError(f"controller entered state {state} at sample {sample}")
 
     # -- gripper control (gated) --------------------------------------------
     @property
@@ -733,16 +943,49 @@ class XArmRobot(RobotInterface):
         fault = int(status.get("gFLT", getattr(self._arm, "robotiq_error_code", 0)) or 0)
         return code, status, fault
 
-    def _prepare_robotiq(self) -> None:
-        """Check the Robotiq gripper once per session and activate it if needed; never resets it."""
-        if self._robotiq_ready:
-            return
+    def _robotiq_status_settled(self) -> tuple[int, dict[str, Any], int, int]:
+        """Status read that re-reads past the idle 0x09 fault; returns ``(code, status, fault, rereads)``."""
         code, status, fault = self._robotiq_status()
+        rereads = 0
         for _ in range(ROBOTIQ_COMM_TIMEOUT_REREADS):
             if code != 0 or fault != ROBOTIQ_COMM_TIMEOUT_FAULT:
                 break
             time.sleep(ROBOTIQ_COMM_TIMEOUT_REREAD_S)
             code, status, fault = self._robotiq_status()
+            rereads += 1
+        return code, status, fault, rereads
+
+    def gripper_status(self) -> dict[str, Any]:
+        """Read-only gripper readback for reports.
+
+        Robotiq: the status registers (gOBJ says what stopped the fingers; gCU is the motor current
+        in units of about 10 mA), the gap from gPO, and the current in mA. Other jaws: the gap.
+        """
+        spec = self._gripper_spec
+        if spec is None:
+            return {"gripper": None}
+        if spec.name in ROBOTIQ_ADAPTERS:
+            code, status, _, rereads = self._robotiq_status_settled()
+            if code != 0:
+                raise SafetyGateError(f"robotiq_get_status failed with SDK code {code}")
+            regs = {key: int(status[key]) for key in ROBOTIQ_STATUS_KEYS if key in status}
+            out: dict[str, Any] = {"gripper": spec.name, "registers": regs, "comm_timeout_rereads": rereads}
+            if "gPO" in regs:
+                out["gap_mm"] = round(get_robotiq_spec(spec.name).register_to_gap_m(regs["gPO"]) * 1000.0, 2)
+            if "gCU" in regs:
+                out["current_ma"] = 10 * regs["gCU"]
+            if "gOBJ" in regs:
+                out["object"] = ROBOTIQ_OBJECT_STATES.get(regs["gOBJ"], "unknown")
+            return out
+        if spec.kind == "jaw":
+            return {"gripper": spec.name, "gap_mm": round(self.get_gripper_gap(measured=True) * 1000.0, 2)}
+        return {"gripper": spec.name}
+
+    def _prepare_robotiq(self) -> None:
+        """Check the Robotiq gripper once per session and activate it if needed; never resets it."""
+        if self._robotiq_ready:
+            return
+        code, status, fault, _ = self._robotiq_status_settled()
         if code != 0:
             raise SafetyGateError(f"robotiq_get_status failed with SDK code {code}")
         if fault != 0:

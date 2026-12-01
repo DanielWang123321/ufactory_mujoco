@@ -37,7 +37,12 @@ from ufactory_mujoco.calibration import (
 )
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
+from ufactory_mujoco.preflight import make_checker, preflight_pick_place
+from ufactory_mujoco.robotiq import get_robotiq_spec
 from ufactory_mujoco.robots import MODELS_ROOT
+from ufactory_mujoco.tasks import hardware
+from ufactory_mujoco.tasks._common import TASK_START
+from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
 from ufactory_mujoco.safety import (
     authorize_real_motion,
     check_controller_tcp_offset,
@@ -125,8 +130,8 @@ class FakeXArmAPI:
         self.calls.append(("get_state", ()))
         return 0, self.state
 
-    def get_servo_angle(self, is_radian: bool = True):
-        del is_radian
+    def get_servo_angle(self, is_radian: bool = True, is_real: bool = False):
+        del is_radian, is_real  # target and encoder angles agree on this fake
         self.calls.append(("get_servo_angle", ()))
         q = self.virtual_q if self.is_simulation_robot else self.physical_q
         return 0, q.tolist()
@@ -192,6 +197,10 @@ class FakeXArmAPI:
             self.physical_q[: len(q)] = q
         return 0
 
+    # Called as hook(fake, n) after the n-th physical set_servo_angle_j, to inject faults mid-stream.
+    servo_j_hook = None
+    physical_servo_j = 0
+
     def set_servo_angle_j(self, angles=None, speed=0, mvacc=0, mvtime=0, is_radian=True):
         del speed, mvacc, mvtime, is_radian
         q = np.asarray(angles, dtype=float)
@@ -200,6 +209,9 @@ class FakeXArmAPI:
             self.virtual_q[: len(q)] = q
         else:
             self.physical_q[: len(q)] = q
+            self.physical_servo_j += 1
+            if self.servo_j_hook is not None:
+                self.servo_j_hook(self, self.physical_servo_j)
         return 0
 
     def get_gripper_position(self, **kwargs):
@@ -247,17 +259,34 @@ class FakeXArmAPI:
     # -- Robotiq over RS-485 -------------------------------------------------------
     robotiq_faults: list[int] = []
     robotiq_is_activated = True
+    # An object between the fingers stops a close at this register (gOBJ 2); None: no object.
+    robotiq_object_register: int | None = None
+    # After this many status reads with the object held, it slips out (fingers close, gOBJ 3).
+    robotiq_drop_after_reads: int | None = None
 
     def robotiq_get_status(self, number_of_registers=3):
         self.calls.append(("robotiq_get_status", (int(number_of_registers),)))
         fault = self.robotiq_faults.pop(0) if self.robotiq_faults else 0
-        self.robotiq_status = {"gFLT": fault, "gSTA": 3 if self.robotiq_is_activated else 0,
-                               "gPO": getattr(self, "_robotiq_pos", 0)}
+        obj = getattr(self, "_robotiq_obj", 3)
+        if obj == 2 and self.robotiq_drop_after_reads is not None:
+            self._robotiq_held_reads = getattr(self, "_robotiq_held_reads", 0) + 1
+            if self._robotiq_held_reads > self.robotiq_drop_after_reads:
+                obj = self._robotiq_obj = 3
+                self._robotiq_pos = getattr(self, "_robotiq_req", 0)
+        self.robotiq_status = {
+            "gACT": 1, "gGTO": 1, "gFLT": fault, "gSTA": 3 if self.robotiq_is_activated else 0,
+            "gOBJ": obj, "gPR": getattr(self, "_robotiq_req", 0), "gPO": getattr(self, "_robotiq_pos", 0),
+            "gCU": 30 if obj == 2 else 0,
+        }
         return 0, [0, 0, 0]
 
     def robotiq_set_position(self, pos, speed=255, force=255, wait=True, **kwargs):
         self.calls.append(("robotiq_set_position", (int(pos), int(speed), int(force), bool(wait))))
-        self._robotiq_pos = int(pos)
+        self._robotiq_req = int(pos)
+        if self.robotiq_object_register is not None and int(pos) > self.robotiq_object_register:
+            self._robotiq_pos, self._robotiq_obj = self.robotiq_object_register, 2
+        else:
+            self._robotiq_pos, self._robotiq_obj = int(pos), 3
         return 0, [0]
 
     def robotiq_set_activate(self, wait=True):
@@ -662,6 +691,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
 
         with (
             patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            patch("time.sleep"),  # the fake controller needs no real-time pacing
             tempfile.TemporaryDirectory(dir=ROOT) as tmp,
         ):
             report_path = Path(tmp) / "real_pp.json"
@@ -1052,6 +1082,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
 
         with (
             patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            patch("time.sleep"),  # the fake controller needs no real-time pacing
             tempfile.TemporaryDirectory(dir=ROOT) as tmp,
         ):
             report_path = Path(tmp) / "real.json"
@@ -1169,6 +1200,223 @@ class TaskGripperHardwareTests(unittest.TestCase):
         self.assertEqual([c[0] for c in commands], [150, 71, 150])
         self.assertTrue(all(500 <= c[1] <= 4000 and 1 <= c[2] <= 100 for c in commands))
         self.assertEqual(len([c for c in fake.calls if c[0] == "get_bio_gripper_g2_position"]) >= 1, True)
+
+
+class HardwareStreamTests(unittest.TestCase):
+    """sdk-sim and real task runs as TCP straight lines streamed with set_servo_angle_j (tasks.hardware)."""
+
+    # xArm 6 (.60) joints before the 2026-12-01 Robotiq run: TCP above the pick point
+    START_Q6 = [-0.006983, -0.553272, -0.448553, 0.00349, 1.001816, -0.003488]
+    CALIBS = {
+        "xarm5": ("XF130505D43A02", ROOT / "calibrations" / "xarm5_kinematics_D43A02.yaml"),
+        "xarm6": (SN, CALIB_PATH),
+        "xarm7": ("XS130510D43A04", ROOT / "calibrations" / "xarm7_kinematics_D43A04.yaml"),
+    }
+    REAL_ROBOTIQ = ["pick-place", "--robot", "xarm6", "--gripper", "robotiq_2f_85", "--mode", "real",
+                    "--confirm-real"]
+
+    def _read_only(self, fake, arm, gripper, overlay=None):
+        config = load_pick_place(arm, gripper, None, overlay)
+        robot = XArmRobot(robot=arm, gripper=config.gripper, scene=config.scene, model_path=config.scene_spec(),
+                          calibration=self.CALIBS[arm][1], read_only=True, arm_api=fake)
+        return config, robot
+
+    def _program(self, arm, gripper, start=None):
+        sn, _ = self.CALIBS[arm]
+        dof = {"xarm5": 5, "xarm6": 6, "xarm7": 7}[arm]
+        fake = FakeXArmAPI(sn=sn, dof=dof)
+        config, robot = self._read_only(fake, arm, gripper)
+        if start is None:
+            q, ok = robot.solve_tcp(np.array(TASK_START[0]), np.array(TASK_START[1]),
+                                    q_init=robot.model.qpos0.copy())
+            self.assertTrue(ok)
+            start = q[:dof]
+        fake.physical_q[:dof] = start
+        report = preflight_pick_place(robot, config)
+        self.assertTrue(report.ok)
+        program = hardware.compile_hardware_program(robot, report, config.pick_place, make_checker(config.scene_spec()))
+        return robot, program
+
+    def _robotiq_fake(self):
+        fake = FakeXArmAPI()
+        fake.tcp_offset = [0.0, 0.0, 173.8, 0.0, 0.0, 0.0]
+        fake.tcp_load = [1.035, [0.0, 0.0, 52.3]]
+        fake.physical_q[:6] = self.START_Q6
+        return fake
+
+    def _cli(self, fake, args):
+        def connect_fake(_ip: str):
+            fake.connected = True
+            return fake
+
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            patch("time.sleep"),  # the fake controller needs no real-time pacing
+            tempfile.TemporaryDirectory(dir=ROOT) as tmp,
+        ):
+            report = Path(tmp) / "run.json"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                try:
+                    rc = int(cli_main([*args, "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH),
+                                       "--report", str(report)]))
+                except SystemExit as exc:
+                    rc = int(exc.code)
+            payload = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+        return rc, payload
+
+    def test_programs_are_tcp_straight_lines_with_gripper_actions(self):
+        for arm, gripper, start in (("xarm6", "robotiq_2f_85", self.START_Q6), ("xarm5", "vacuum_gripper", None),
+                                    ("xarm7", "gripper_g2", None)):
+            with self.subTest(arm=arm, gripper=gripper):
+                robot, program = self._program(arm, gripper, start)
+                by_name = {seg.name: seg for seg in program.segments}
+                self.assertEqual(list(by_name), ["approach_pre", "approach_grasp", "抬起", "运送", "放置",
+                                                 "return_up", "return_home"])
+                for seg in program.segments:
+                    self.assertEqual(seg.kind, "line")
+                    self.assertLessEqual(seg.max_line_dev_m, hardware.LINE_POS_TOL_M)
+                self.assertEqual([(a.action, a.index) for a in program.actions],
+                                 [(hardware.GRASP, by_name["approach_grasp"].stop),
+                                  (hardware.RELEASE, by_name["放置"].stop)])
+                self.assertEqual([by_name[n].fingers for n in ("approach_grasp", "抬起", "放置", "return_up")],
+                                 ["open", "closed", "closed", "open"])
+                # Independent FK check: the transport keeps the TCP on its straight line.
+                seg = by_name["运送"]
+                data = mujoco.MjData(robot.model)
+                full = robot.eval_data.qpos.copy()
+                p0, p1 = np.asarray(seg.line_start_m), np.asarray(seg.line_end_m)
+                u = (p1 - p0) / np.linalg.norm(p1 - p0)
+                for q in program.stream[seg.start:seg.stop + 1]:
+                    full[:robot.n_arm] = q
+                    v = fk_pose(robot.model, data, robot._tcp_site_name(), full)[0] - p0
+                    self.assertLess(float(np.linalg.norm(v - (v @ u) * u)), 5e-4)
+                step = float(np.max(np.abs(np.diff(program.stream, axis=0)))) / program.dt
+                acc = float(np.max(np.abs(np.diff(program.stream, n=2, axis=0)))) / program.dt**2
+                self.assertLessEqual(step, robot.max_joint_speed_rad_s * 1.05)
+                self.assertLessEqual(acc, hardware.MAX_JOINT_ACC_RAD_S2)
+                self.assertEqual(program.finger_states_checked, gripper != "vacuum_gripper")
+                self.assertGreater(program.min_floor_clearance_m, 0.0)
+                chunks = program.chunks()
+                self.assertEqual([c[2] for c in chunks], [hardware.GRASP, hardware.RELEASE, None])
+                self.assertEqual((chunks[0][0], chunks[-1][1]), (0, len(program.stream) - 1))
+                self.assertTrue(all(a[1] == b[0] for a, b in zip(chunks, chunks[1:])))
+
+    def test_closed_fingers_are_checked_against_the_floor(self):
+        # 18.9 mm lower than the preset: the open 2F-85 fingers (12.9 mm above the TCP) still clear the
+        # floor, so preflight passes, but the closed fingertips (0.5 mm below the TCP) go into it.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            overlay = Path(tmp) / "low.yaml"
+            overlay.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
+            fake = self._robotiq_fake()
+            config, robot = self._read_only(fake, "xarm6", "robotiq_2f_85", str(overlay))
+            report = preflight_pick_place(robot, config)
+            self.assertTrue(report.ok)
+            with self.assertRaisesRegex(SafetyGateError, "closed fingers|collide where the arm stops"):
+                hardware.compile_hardware_program(robot, report, config.pick_place, make_checker(config.scene_spec()))
+
+    def test_real_run_replays_the_program_in_sdk_sim_then_streams_the_same_samples(self):
+        fake = self._robotiq_fake()
+        rc, payload = self._cli(fake, self.REAL_ROBOTIQ)
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual((payload["executor"], payload["requested_executor"]), ("servo_j", "servo_cartesian"))
+        self.assertTrue(payload["sdk_sim"]["passed"])
+        self.assertEqual(payload["sdk_sim"]["program_sha256"], payload["program_sha256"])
+        names = [c[0] for c in fake.calls]
+        sim_on = fake.calls.index(("set_simulation_robot", (True,)))
+        sim_off = fake.calls.index(("set_simulation_robot", (False,)))
+        virtual = [c[1][0] for c in fake.calls[sim_on:sim_off] if c[0] == "set_servo_angle_j"]
+        physical = [c[1][0] for c in fake.calls[sim_off:] if c[0] == "set_servo_angle_j"]
+        samples = payload["hardware_program"]["samples"]
+        self.assertEqual(len(physical), samples - 1)
+        self.assertEqual(physical, virtual)  # the arm gets exactly the stream sdk-sim replayed
+        self.assertEqual(names.count("set_servo_angle"), 2)  # virtual and physical deploy moves only
+        mode = None
+        for name, args in fake.calls:
+            if name == "set_mode":
+                mode = args[0]
+            elif name == "robotiq_set_position":
+                self.assertEqual(mode, 0)  # gripper commands only in position mode
+        execution = payload["hardware_execution"]
+        self.assertEqual(execution["sent_samples"], samples - 1)
+        self.assertEqual([s["action"] for s in execution["streams"]], ["grasp", "release", None])
+        self.assertTrue(all(row["max_line_dev_mm"] <= 0.5 for row in execution["tcp_line_deviation"]))
+        self.assertFalse(payload["object_detected"])
+
+    def test_robotiq_object_detection_and_drop_are_reported(self):
+        spec = get_robotiq_spec("robotiq_2f_85")
+        for drop_after, held in ((None, True), (2, False)):
+            with self.subTest(drop_after=drop_after):
+                fake = self._robotiq_fake()
+                fake.robotiq_object_register = spec.gap_m_to_register(0.030)  # a 30 mm cube
+                fake.robotiq_drop_after_reads = drop_after
+                rc, payload = self._cli(fake, self.REAL_ROBOTIQ)
+                self.assertEqual(rc, 0, payload)
+                self.assertTrue(payload["object_detected"])
+                self.assertTrue(payload["object_grasped_inferred"])
+                self.assertEqual(payload["object_held_until_release"], held)
+                after = payload["gripper_status"]["after_close"]
+                self.assertEqual(after["object"], "contact_while_closing")
+                self.assertAlmostEqual(after["gap_mm"], 30.0, delta=0.5)
+                self.assertEqual(after["current_ma"], 300)
+                self.assertEqual(payload["gripper_status"]["after_release"]["object"], "at_requested_position")
+
+    def test_compile_failure_refuses_before_any_motion(self):
+        fake = self._robotiq_fake()
+        planner = hardware.plan_cartesian_line
+
+        def no_converge(*args, **kwargs):
+            return planner(*args, **kwargs)[0], False
+
+        with patch("ufactory_mujoco.tasks.hardware.plan_cartesian_line", side_effect=no_converge):
+            rc, payload = self._cli(fake, self.REAL_ROBOTIQ)
+        self.assertEqual(rc, 1)
+        self.assertIn("did not converge", payload.get("error", ""))
+        self.assertEqual(fake.motion_calls, [])
+        self.assertNotIn("set_simulation_robot", [c[0] for c in fake.calls])
+
+    def test_stream_monitor_stops_the_arm(self):
+        dt = 0.02
+
+        class Clock:
+            def __init__(self, oversleep: float):
+                self.t, self.oversleep = 0.0, oversleep
+
+            def now(self) -> float:
+                return self.t
+
+            def sleep(self, seconds: float) -> None:
+                self.t += seconds + self.oversleep
+
+        def offset_joint1(fake, n):
+            if n == 3:
+                fake.physical_q[0] += 0.06
+
+        def controller_error(fake, n):
+            if n == 2:
+                fake.error_code = 31
+
+        cases = (
+            ("tracking", offset_joint1, 0.0, "tracking error"),
+            ("controller error", controller_error, 0.0, "error_code=31"),
+            ("minor lateness", None, 0.3 * dt, "late samples within one second"),
+            ("missed period", None, 1.5 * dt, "missed a full control period"),
+            ("start", None, 0.0, "stream start error"),
+        )
+        for label, hook, oversleep, message in cases:
+            with self.subTest(label), patch("time.sleep"):
+                fake = FakeXArmAPI()
+                fake.servo_j_hook = hook
+                approval = authorize_real_motion(fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True,
+                                                 confirm_real=True, cycles=1)
+                with XArmRobot(robot="xarm6", gripper="gripper_g2", calibration=CALIB_PATH, read_only=False,
+                               approval=approval, arm_api=fake) as robot:
+                    q0 = robot.get_joint_positions() + (0.01 if label == "start" else 0.0)
+                    q = q0 + np.outer(np.linspace(0.0, 0.05, 11), [1.0, 0, 0, 0, 0, 0])
+                    with self.assertRaisesRegex(SafetyGateError, message):
+                        robot.stream_joint_positions(q, dt, clock=Clock(oversleep))
+                    if label != "start":
+                        self.assertIn(("set_state", (4,)), fake.calls)
+                    self.assertEqual(fake.physical_servo_j > 0, label != "start")
 
 
 if __name__ == "__main__":

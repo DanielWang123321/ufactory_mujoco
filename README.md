@@ -102,6 +102,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 - Exit codes: `0` success, `1` runtime, preflight, safety-gate, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure, `2` invalid arguments or configuration (including task/scene mismatch).
 - `--report` paths are relative to the current directory; parent directories are created.
 - Hardware modes (`--mode sdk-sim` / `real`, and `real-read-only` for `dynamics`) need `--ip` (or `XARM_IP`) and a matching `--calibration` YAML. `real` also needs `--confirm-real`. `sdk-sim` and `real` run one cycle only.
+- In `sdk-sim` and `real`, `pick-place` and `box-pack` move the TCP in straight lines: after a point-to-point move from the measured pose, every motion is solved by IK on the calibrated model and streamed at 50 Hz with `set_servo_angle_j` (`executor: servo_j` in the report, whatever `--executor` says). `real` first replays the same stream in sdk-sim and refuses to move unless it passes; the report adds `hardware_program`, `hardware_execution`, `gripper_status` and `object_detected` / `object_held_until_release`.
 
 | Environment variable | Effect |
 | :--- | :--- |

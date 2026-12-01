@@ -38,10 +38,16 @@ from ..safety import (
     check_controller_tcp_offset,
     enforce_single_cycle,
     run_sdk_simulation,
-    stream_sha256,
 )
-from ..trajectory import JointTrajectory, plan_joint_waypoints, plan_ptp_quintic
+from ..trajectory import JointTrajectory, plan_joint_waypoints
 from ..xarm_robot import XArmRobot
+from .hardware import (
+    HARDWARE_EXECUTOR,
+    compile_hardware_program,
+    execute_hardware_program,
+    feedback_line_deviation,
+    object_flags,
+)
 
 MODES = ("sim", "dry-run", "sdk-sim", "real")
 
@@ -194,35 +200,28 @@ def positive_float(value):
     return number
 
 
-def _build_shadow_stream(
-    report,
-    n_arm: int,
-    *,
-    max_vel_rad_s: float = 0.8,
-    max_acc_rad_s2: float = 4.0,
-    min_seg_duration: float = 0.4,
-    dt: float = 0.02,
-) -> np.ndarray:
-    """Build a velocity- and acceleration-bounded joint trajectory array ``(N, n_arm)`` from preflight segments."""
-    chunks: list[np.ndarray] = []
-    for seg in report.segments.values():
-        w = np.asarray(seg.waypoints, dtype=np.float64)
-        for i in range(len(w) - 1):
-            q0 = w[i, :n_arm]
-            q1 = w[i + 1, :n_arm]
-            disp = float(np.max(np.abs(q1 - q0)))
-            t_v = disp * 1.875 / max_vel_rad_s
-            t_a = math.sqrt(5.7735 * disp / max_acc_rad_s2)
-            duration = max(min_seg_duration, t_v, t_a)
-            traj = plan_ptp_quintic(q0, q1, duration=duration, dt=dt)
-            chunks.append(traj.q if not chunks else traj.q[1:])
-    if not chunks:
-        return np.zeros((1, n_arm), dtype=np.float64)
-    return np.vstack(chunks)
+def _hardware_execution_summary(record: dict, robot, program, feedback) -> dict:
+    """Timing, tracking and measured TCP straightness of a real run, for the report."""
+    streams = record.get("streams", [])
+    return {
+        "preposition_error_rad": record.get("preposition_error_rad"),
+        "sent_samples": int(sum(s["sent_samples"] for s in streams)),
+        "max_lateness_ms": max((s["max_lateness_ms"] for s in streams), default=None),
+        "minor_lateness_count": int(sum(s["minor_lateness_count"] for s in streams)),
+        "max_tracking_error_rad": max((s["max_tracking_error_rad"] for s in streams), default=None),
+        "max_lag_error_rad": max((s["max_lag_error_rad"] for s in streams), default=None),
+        "streams": streams,
+        "tcp_line_deviation": feedback_line_deviation(robot, program, feedback),
+    }
 
 
 def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
-    """Execute sdk-sim or real mode with fail-closed calibration, preflight, and cycle gates."""
+    """Run sdk-sim or real mode with fail-closed calibration, preflight, and cycle gates.
+
+    Both modes compile the preflight motions into TCP straight lines streamed as joint positions
+    (``tasks.hardware``) and replay that stream in controller simulation. A real run then sends the
+    same program to the arm, refusing to move unless the replay passed.
+    """
     mode = args.mode
     enforce_single_cycle(args.cycles, mode)
     ip = resolve_xarm_ip(args.ip)
@@ -230,6 +229,8 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         raise SafetyGateError(f"mode={mode!r} requires --ip or XARM_IP")
     if not args.calibration:
         raise SafetyGateError(f"mode={mode!r} requires --calibration YAML")
+    if mode == "real" and not args.confirm_real:
+        raise SafetyGateError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
     with XArmRobot(
         ip,
@@ -243,54 +244,60 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
     ) as robot:
         if command == "pick-place":
             report = preflight_pick_place(robot, config)
-            checker = make_checker(config.scene_spec())
+            make_task_checker = make_checker
             task_cfg = config.pick_place
         else:
             report = preflight_box_pack(robot, config, cycles=1)
-            checker = make_box_pack_checker(config.scene_spec())
+            make_task_checker = make_box_pack_checker
             task_cfg = config.box_pack
 
         tcp_check = check_controller_tcp_offset(
             robot._arm, tool=config.gripper, mode=mode, expected_load=robot.tool_load()
         )
-        shadow_q = _build_shadow_stream(report, robot.n_arm)
-        prog_hash = stream_sha256(shadow_q)
-
+        program = compile_hardware_program(robot, report, task_cfg, make_task_checker(config.scene_spec()))
+        payload = report.as_dict(mode)
+        payload.update(
+            robot=config.robot,
+            gripper=config.gripper,
+            executor=HARDWARE_EXECUTOR,
+            requested_executor=config.executor,
+            serial_number=robot.serial_number,
+            calibration_sha256=robot.calibration.sha256,
+            config_sha256=config.sha256,
+            program_sha256=program.sha256,
+            preflight_ok=report.ok,
+            requested_cycles=args.cycles,
+            tcp_offset_check=tcp_check,
+            hardware_program=program.as_dict(),
+        )
+        evidence = run_sdk_simulation(
+            robot._arm,
+            robot=config.robot,
+            calibration=robot.calibration,
+            shadow_joint_stream_rad=program.stream,
+            checker=make_task_checker(config.scene_spec()),
+            preflight_ok=report.ok,
+            cycles=args.cycles,
+            config_sha256=config.sha256,
+            program_sha256=program.sha256,
+            step_dt_s=program.dt,
+        )
+        payload["sdk_sim"] = evidence.as_dict()
         if mode == "sdk-sim":
-            evidence = run_sdk_simulation(
-                robot._arm,
-                robot=config.robot,
-                calibration=robot.calibration,
-                shadow_joint_stream_rad=shadow_q,
-                checker=checker,
-                preflight_ok=report.ok,
-                cycles=args.cycles,
-                config_sha256=config.sha256,
-                program_sha256=prog_hash,
-                step_dt_s=0.02,
-            )
             ok = bool(report.ok and evidence.passed)
-            payload = report.as_dict("sdk-sim")
-            payload.update(
-                robot=config.robot,
-                gripper=config.gripper,
-                executor=config.executor,
-                serial_number=robot.serial_number,
-                calibration_sha256=robot.calibration.sha256,
-                config_sha256=config.sha256,
-                program_sha256=prog_hash,
-                preflight_ok=report.ok,
-                requested_cycles=args.cycles,
-                tcp_offset_check=tcp_check,
-                sdk_sim=evidence.as_dict(),
-                ok=ok,
-                success=ok,
-                completed=True,
-            )
+            payload.update(ok=ok, success=ok, completed=True)
             return (0 if ok else 1), payload
 
+        payload["confirm_real"] = True
+        if not evidence.passed:
+            payload["error"] = "sdk-sim replay of the program failed; real motion refused"
+            print(payload["error"], file=sys.stderr)
+            payload.update(ok=False, success=False, completed=False)
+            return 1, payload
+        if bool(getattr(robot._arm, "is_simulation_robot", False)):
+            raise SafetyGateError("controller still reports simulation mode after sdk-sim; refusing real motion")
         q_live = robot.get_joint_positions()
-        live_drift = float(np.max(np.abs(q_live - shadow_q[0])))
+        live_drift = float(np.max(np.abs(q_live - program.preposition[0])))
         if live_drift > 0.02:
             raise SafetyGateError(
                 f"joint positions drifted by {live_drift:.4f} rad since preflight (> 0.0200 rad); "
@@ -304,72 +311,42 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             confirm_real=bool(args.confirm_real),
             cycles=args.cycles,
             config_sha256=config.sha256,
-            program_sha256=prog_hash,
+            program_sha256=program.sha256,
+            sdk_evidence=evidence,
         )
         robot.unlock_motion(approval)
         grasp_gap_m = float(task_cfg.grasp_gap_m)
-        gripper_actuated = False
-        measured_grasp_gap_m: float | None = None
         vacuum = robot.gripper_kind == "vacuum"
+        error = None
         try:
-            if robot.gripper_kind == "jaw":
-                robot.open_gripper(wait=True)
-                robot.settle(0.3)
-                gripper_actuated = True
-            elif vacuum:
-                robot.set_suction(False)
-                gripper_actuated = True
-            for seg_name, seg in report.segments.items():
-                w = np.asarray(seg.waypoints, dtype=np.float64)
-                for i in range(1, len(w)):
-                    robot.move_joints(w[i, : robot.n_arm], duration=1.5, wait=True)
-                grasp_done = seg_name == "approach_grasp" or seg_name.startswith("approach_grasp#")
-                release = seg_name == "放置" or seg_name.startswith("释放#")
-                if robot.gripper_kind == "jaw":
-                    if grasp_done:
-                        robot.set_gripper_gap(grasp_gap_m)
-                        robot.settle(0.5)
-                        measured_grasp_gap_m = float(robot.get_gripper_gap(measured=True))
-                    elif release:
-                        robot.open_gripper(wait=True)
-                        robot.settle(0.5)
-                elif vacuum and (grasp_done or release):
-                    robot.set_suction(grasp_done)
-                    robot.settle(0.5)
-        finally:
-            if vacuum:
-                robot.shutdown_suction()
-        q_end = robot.get_joint_positions()
-        home_err_rad = float(np.max(np.abs(q_end - shadow_q[-1])))
-        ok = bool(report.ok and home_err_rad < 0.05)
-        object_grasped_inferred = (
-            bool(measured_grasp_gap_m > grasp_gap_m + 0.002)
-            if measured_grasp_gap_m is not None
-            else False
-        )
-        payload = report.as_dict("real")
+            record, feedback = execute_hardware_program(robot, program, grasp_gap_m=grasp_gap_m)
+        except Exception as exc:
+            record = getattr(exc, "hardware_record", {})
+            feedback = getattr(exc, "hardware_feedback", np.full(program.stream.shape, np.nan))
+            error = f"{type(exc).__name__}: {exc}"
+        try:
+            home_err_rad: float | None = float(
+                np.max(np.abs(robot.get_joint_positions() - program.stream[-1])))
+        except Exception:
+            home_err_rad = None
+        measured = record.get("measured_grasp_gap_m")
+        actuated = bool(record.get("gripper_actuated", False))
         payload.update(
-            robot=config.robot,
-            gripper=config.gripper,
-            executor=config.executor,
-            serial_number=robot.serial_number,
-            calibration_sha256=robot.calibration.sha256,
-            config_sha256=config.sha256,
-            program_sha256=prog_hash,
-            preflight_ok=report.ok,
-            requested_cycles=1,
-            tcp_offset_check=tcp_check,
-            confirm_real=True,
-            gripper_actuated=gripper_actuated,
+            gripper_actuated=actuated,
             vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1) if vacuum else None,
-            commanded_grasp_gap_m=grasp_gap_m if gripper_actuated and not vacuum else None,
-            measured_grasp_gap_m=measured_grasp_gap_m,
-            object_grasped_inferred=object_grasped_inferred,
+            commanded_grasp_gap_m=grasp_gap_m if actuated and not vacuum else None,
+            measured_grasp_gap_m=measured,
+            object_grasped_inferred=bool(measured > grasp_gap_m + 0.002) if measured is not None else False,
+            **object_flags(record, grasp_gap_m),
+            gripper_status=record.get("gripper_status", {}),
+            hardware_execution=_hardware_execution_summary(record, robot, program, feedback),
             final_joint_error_rad=home_err_rad,
-            ok=ok,
-            success=ok,
-            completed=True,
         )
+        ok = bool(error is None and report.ok and home_err_rad is not None and home_err_rad < 0.05)
+        if error is not None:
+            payload["error"] = error
+            print(error, file=sys.stderr)
+        payload.update(ok=ok, success=ok, completed=error is None)
         return (0 if ok else 1), payload
 
 
