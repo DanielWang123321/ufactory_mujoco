@@ -34,6 +34,15 @@ from .ft_sensor import (
 )
 from .g2 import G2Controller
 from .grippers import GraspError, GripperSpec, identify_gripper
+from .joint_dynamics import (
+    DynamicsCalibration,
+    JointDynamicsSelection,
+    JointDynamicsValues,
+    inject_joint_dynamics,
+    kt_output,
+    load_dynamics_calibration,
+    resolve_joint_dynamics,
+)
 from .kinematics import (
     fk_pose,
     manipulability,
@@ -106,6 +115,13 @@ __all__ = [
     # dynamics
     "ArmDynamics",
     "attach_payload",
+    "JointDynamicsSelection",
+    "JointDynamicsValues",
+    "DynamicsCalibration",
+    "load_dynamics_calibration",
+    "resolve_joint_dynamics",
+    "inject_joint_dynamics",
+    "kt_output",
     # force/torque sensor
     "AI1500Reader",
     "FTSensorReader",

@@ -29,6 +29,7 @@ from ..preflight import (
     preflight_box_pack,
     preflight_pick_place,
 )
+from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
 from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
     resolve_xarm_ip,
@@ -59,12 +60,12 @@ def write_report(path, payload):
     target.write_text(text + "\n", encoding="utf-8")
 
 
-def task_report(preflight, config, dry_run, requested_cycles, cycles=None):
-    """Build the task report from preflight results, config and per-cycle results."""
+def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, joint_dynamics=None):
+    """Build the task report from preflight results, config, per-cycle results and joint dynamics."""
     payload = preflight.as_dict("dry-run" if dry_run else "sim")
     payload.update(robot=config.robot, gripper=config.gripper, executor=config.executor,
-                   config_sha256=config.sha256, preflight_ok=preflight.ok,
-                   requested_cycles=requested_cycles)
+                   config_sha256=config.sha256, joint_dynamics=joint_dynamics,
+                   preflight_ok=preflight.ok, requested_cycles=requested_cycles)
     completed = preflight.ok if dry_run else len(cycles or []) == requested_cycles
     success = preflight.ok and completed
     if not dry_run:
@@ -387,6 +388,10 @@ def manipulation_main(command, argv=None):
                         help="execution mode: sim (default), dry-run, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
     parser.add_argument("--calibration", help="robot-bound kinematic calibration YAML")
+    parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
+                        help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
+    parser.add_argument("--dynamics-calibration",
+                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML for this robot model")
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
     parser.add_argument("--headless", action="store_true", help="run without a viewer")
@@ -429,6 +434,15 @@ def manipulation_main(command, argv=None):
         mode_error = task_gripper_mode_error(expected_scene, config.robot, config.gripper, effective_mode)
         if mode_error is not None:
             raise ConfigError(mode_error)
+        if effective_mode in ("sdk-sim", "real") and (
+            args.dynamics_calibration or args.dynamics_profile not in (None, PROFILE_COMPENSATED)
+        ):
+            raise ConfigError(
+                "--dynamics-profile and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
+                f"{effective_mode} runs on the controller"
+            )
+        joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration,
+                                             robot=config.robot)
     except ModelResourceError as exc:
         payload = {"error": str(exc)}
     except (ConfigError, ValueError, TypeError, KeyError) as exc:
@@ -450,7 +464,7 @@ def manipulation_main(command, argv=None):
         else:
             try:
                 with task.SimRobot(config.scene_spec(), viewer=not args.headless and not args.dry_run,
-                                   start=TASK_START) as robot:
+                                   start=TASK_START, joint_dynamics=joint_dynamics) as robot:
                     run = task.run_pick_place if command == "pick-place" else task.run_box_pack
                     outcome = run(robot, config, cycles=args.cycles,
                                   dry_run=args.dry_run, report_path=args.report)

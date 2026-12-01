@@ -1,0 +1,70 @@
+# Model-level arm joint dynamics, injected at runtime by ufactory_mujoco.joint_dynamics.
+# The joint attributes in the static MJCF files are a legacy baseline and are not edited.
+#
+# Values: ufactory_genesis 07b6d83 (assets/configs/runtime/robots/*.yaml), identified from
+# ufactory_dynamics_dataset motor currents with the official output torque constant
+# Kt_out = kt_motor * gear_ratio; xArm 7 averages the dataset unit and XS130510D43A04.
+#
+# Profiles:
+#   compensated (default): physical armature and damping, frictionloss 0
+#                          (the controller servo compensates dry friction)
+#   raw:                   compensated plus physical Coulomb frictionloss
+# Units: armature kg*m^2, damping N*m*s/rad, frictionloss N*m, kt_output_nm_per_a N*m/A.
+schema_version: 1
+source: ufactory_genesis 07b6d83
+arms:
+  xarm5:
+    kt_output_nm_per_a: [6.7, 6.7, 5.73, 5.6, 5.6]
+    profiles:
+      compensated:
+        armature: [0.781, 0.756, 0.485, 0.295, 0.305]
+        damping: [15.24, 11.82, 5.22, 2.65, 3.41]
+        frictionloss: [0.0, 0.0, 0.0, 0.0, 0.0]
+      raw:
+        armature: [0.781, 0.756, 0.485, 0.295, 0.305]
+        damping: [15.24, 11.82, 5.22, 2.65, 3.41]
+        frictionloss: [4.67, 4.58, 3.12, 1.55, 1.64]
+  xarm6:
+    kt_output_nm_per_a: [6.7, 6.7, 5.73, 5.73, 5.6, 5.6]
+    profiles:
+      compensated:
+        armature: [0.781, 0.806, 0.434, 0.469, 0.293, 0.291]
+        damping: [13.31, 6.24, 3.83, 5.85, 1.99, 2.04]
+        frictionloss: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      raw:
+        armature: [0.781, 0.806, 0.434, 0.469, 0.293, 0.291]
+        damping: [13.31, 6.24, 3.83, 5.85, 1.99, 2.04]
+        frictionloss: [4.53, 4.16, 3.17, 2.36, 1.40, 1.51]
+  xarm7:
+    kt_output_nm_per_a: [6.7, 6.7, 5.73, 5.73, 5.73, 5.6, 5.6]
+    profiles:
+      compensated:
+        armature: [0.752, 0.785, 0.547, 0.529, 0.439, 0.325, 0.305]
+        damping: [10.39, 8.15, 6.24, 6.72, 5.96, 3.37, 2.39]
+        frictionloss: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      raw:
+        armature: [0.752, 0.785, 0.547, 0.529, 0.439, 0.325, 0.305]
+        damping: [10.39, 8.15, 6.24, 6.72, 5.96, 3.37, 2.39]
+        frictionloss: [3.61, 4.03, 3.05, 3.44, 3.18, 1.75, 1.34]
+  lite6:
+    kt_output_nm_per_a: [6.12, 6.12, 6.78165, 0.67, 1.608, 0.67]
+    profiles:
+      compensated:
+        armature: [0.17, 0.048, 0.111, 0.002, 0.001, 0.001]
+        damping: [1.8, 1.79, 1.7, 0.002, 0.01, 0.002]
+        frictionloss: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      raw:
+        armature: [0.17, 0.048, 0.111, 0.002, 0.001, 0.001]
+        damping: [1.8, 1.79, 1.7, 0.002, 0.01, 0.002]
+        frictionloss: [2.43, 1.47, 1.79, 0.03, 0.19, 0.03]
+  uf850:
+    kt_output_nm_per_a: [14.0, 14.0, 12.51, 10.4286, 10.887, 10.887]
+    profiles:
+      compensated:
+        armature: [1.382, 1.008, 0.354, 0.429, 0.368, 0.286]
+        damping: [16.48, 9.71, 6.23, 4.53, 2.48, 1.92]
+        frictionloss: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      raw:
+        armature: [1.382, 1.008, 0.354, 0.429, 0.368, 0.286]
+        damping: [16.48, 9.71, 6.23, 4.53, 2.48, 1.92]
+        frictionloss: [5.67, 4.92, 4.81, 2.03, 1.78, 1.49]

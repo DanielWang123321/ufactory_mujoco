@@ -39,6 +39,8 @@ from .backends import (
     compute_ee_z_table_from_sim,
     find_colliding_configs,
     mujoco_pd_hold_torque_at_q,
+    read_joint_armature,
+    read_joint_damping,
     read_joint_frictionloss,
 )
 from .report import (
@@ -75,6 +77,20 @@ from ..calibration import (
     validate_ipv4_address,
 )
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
+from ..joint_dynamics import (
+    DEFAULT_JOINT_DYNAMICS,
+    PROFILE_COMPENSATED,
+    PROFILE_RAW,
+    PROFILES,
+    TORQUE_SOURCE_CURRENT,
+    TORQUE_SOURCE_ESTIMATED,
+    TORQUE_SOURCES,
+    JointDynamicsSelection,
+    band_excess,
+    kt_output,
+    measured_torque_model,
+    selection_from_args,
+)
 
 from ..safety import resolve_xarm_ip
 
@@ -485,12 +501,51 @@ def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--zero-joint-frictionloss",
         action="store_true",
-        help="Set per-joint frictionloss to 0 for this run",
+        help="Set per-joint frictionloss to 0 for this run (applied after the dynamics profile)",
+    )
+    parser.add_argument(
+        "--dynamics-profile",
+        choices=PROFILES,
+        default=PROFILE_COMPENSATED,
+        help="Arm joint dynamics profile: compensated (default; frictionloss 0) or raw (Coulomb friction)",
+    )
+    parser.add_argument(
+        "--dynamics-calibration",
+        type=str,
+        default=None,
+        help="Per-unit schema-v1 joint dynamics YAML (checked against the robot and the controller SN)",
     )
     parser.add_argument("--strict-static", action="store_true", help="Treat L2/L3 warnings as FAIL")
     parser.add_argument("--strict-static-layers", type=str, default=None, help="l2a,l2b,l3a,l3b or l2,l3,all")
     parser.add_argument("--report", type=str, default=None, help="CSV report output path")
     parser.add_argument("--jsonl-report", type=str, default=None, help="JSONL report output path")
+
+
+def _joint_dynamics_selection(
+    args: argparse.Namespace, runtime: Any, serial_number: str | None = None
+) -> JointDynamicsSelection:
+    return selection_from_args(
+        args.dynamics_profile,
+        args.dynamics_calibration,
+        robot=runtime.model.robot_name,
+        serial_number=serial_number,
+    )
+
+
+def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | None = None) -> None:
+    """Fill the run_config joint dynamics fields from the probe model and its selection."""
+    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
+    run_config.joint_armature = read_joint_armature(ctx).tolist()
+    run_config.joint_damping = read_joint_damping(ctx).tolist()
+    selection = getattr(ctx, "joint_dynamics", None)
+    run_config.dynamics_profile = selection.profile if selection is not None else None
+    calibration = selection.calibration if selection is not None else None
+    run_config.dynamics_calibration_path = calibration.source_path if calibration is not None else None
+    run_config.dynamics_calibration_sha256 = calibration.sha256 if calibration is not None else None
+    if torque_source is not None:
+        run_config.torque_source = torque_source
+        if torque_source == TORQUE_SOURCE_CURRENT:
+            run_config.kt_output_nm_per_a = kt_output(ctx.runtime_profile.model.robot_name).tolist()
 
 
 def _skipped_dynamics_sample(
@@ -519,7 +574,14 @@ def _skipped_dynamics_sample(
     )
 
 
-def _run_hold_current_only(session: Any, reference: Any) -> int:
+def _run_hold_current_only(
+    session: Any,
+    reference: Any,
+    *,
+    torque_source: str = TORQUE_SOURCE_ESTIMATED,
+    robot: str | None = None,
+    selection: JointDynamicsSelection | None = None,
+) -> int:
     session.print_config()
     raw_load = getattr(session.arm, "tcp_load", None)
     if isinstance(raw_load, (list, tuple)) and len(raw_load) >= 1:
@@ -550,10 +612,28 @@ def _run_hold_current_only(session: Any, reference: Any) -> int:
     print(f"joint_states effort: {format_torque_row(tau)}")
     if tau_direct is not None:
         print(f"get_joints_torque  : {format_torque_row(tau_direct)}")
+    g_cur = None
     if reference is not None:
         g_cur = reference.gravity(q)
         print(f"ref_G(current q)   : {format_torque_row(g_cur)}")
         print(f"L2(ref_G - tau)    : {float(np.linalg.norm(g_cur - tau)):.4f} Nm")
+    if torque_source == TORQUE_SOURCE_CURRENT:
+        current = session.read_joint_currents()
+        if current is None:
+            print("[FAIL] Controller reports no finite joint current telemetry")
+            return 1
+        tau_current = kt_output(robot) * current
+        print(f"joint current (A)  : {format_torque_row(current)}")
+        print(f"kt_out * current   : {format_torque_row(tau_current)}")
+        if g_cur is not None:
+            physical = (selection or DEFAULT_JOINT_DYNAMICS).physical_values(robot)
+            center, band = measured_torque_model(
+                g_cur, np.zeros_like(g_cur), source=TORQUE_SOURCE_CURRENT, values=physical
+            )
+            excess = band_excess(tau_current, center, band)
+            print(f"friction band (Nm) : {format_torque_row(band)}")
+            print(f"beyond band (Nm)   : {format_torque_row(excess)}")
+            print(f"L2(beyond band)    : {float(np.linalg.norm(excess)):.4f} Nm")
     return 0
 
 
@@ -714,24 +794,67 @@ def _sample_hardware_poses(
                 break
 
             ref_g = reference.gravity(real.q) if reference is not None else None
+            tau_compare = real.tau
+            tau_stats = (real.tau_median, real.tau_std, real.tau_min, real.tau_max)
+            current_fields: dict[str, Any] = {}
+            if getattr(args, "torque_source", TORQUE_SOURCE_ESTIMATED) == TORQUE_SOURCE_CURRENT:
+                if real.current is None:
+                    print(f"  [{pose.name}] repeat {repeat_i + 1}: no joint current telemetry")
+                    results.append(
+                        _skipped_dynamics_sample(
+                            pose,
+                            sim_sample,
+                            status=ValidationStatus.INSUFFICIENT_DATA,
+                            settled=real.settled,
+                            skip_reason="no_current_telemetry",
+                        )
+                    )
+                    continue
+                # Motor current includes Coulomb friction, which at standstill can be anywhere in
+                # +-frictionloss: compare only the part outside that band around the hold torque.
+                kt = kt_output(runtime.model.robot_name)
+                tau_current = kt * real.current
+                physical = (ctx.joint_dynamics or DEFAULT_JOINT_DYNAMICS).physical_values(runtime.model.robot_name)
+                center, band = measured_torque_model(
+                    sim_for_compare.pd_hold_tau,
+                    np.zeros_like(tau_current),
+                    source=TORQUE_SOURCE_CURRENT,
+                    values=physical,
+                )
+                tau_compare = center + band_excess(tau_current, center, band)
+                tau_stats = (None, kt * real.current_std if real.current_std is not None else None, None, None)
+                current_fields = {
+                    "current_a": real.current,
+                    "current_std_a": real.current_std,
+                    "tau_current": tau_current,
+                    "friction_band_nm": band,
+                }
             sample = build_dynamics_sample(
                 pose,
                 sim_for_compare,
                 runtime_profile=runtime,
-                tau_real=real.tau,
-                tau_real_median=real.tau_median,
-                tau_real_std=real.tau_std,
-                tau_real_min=real.tau_min,
-                tau_real_max=real.tau_max,
+                tau_real=tau_compare,
+                tau_real_median=tau_stats[0],
+                tau_real_std=tau_stats[1],
+                tau_real_min=tau_stats[2],
+                tau_real_max=tau_stats[3],
                 tau_direct=real.tau_direct,
                 n_real_samples=real.n_samples,
                 reference_gravity_tau=ref_g,
                 reference=reference,
                 skip_reason="" if real.settled else "not settled",
             )
+            for key, value in current_fields.items():
+                setattr(sample, key, value)
             if not real.settled and sample.status == ValidationStatus.INSUFFICIENT_DATA:
                 sample.status = ValidationStatus.NOT_SETTLED
-            print(f"  [{pose.name}] tau_real_mean={format_torque_row(real.tau)}  [{sample.status.value}]")
+            if current_fields:
+                print(
+                    f"  [{pose.name}] kt_out*current={format_torque_row(current_fields['tau_current'])}  "
+                    f"[{sample.status.value}]"
+                )
+            else:
+                print(f"  [{pose.name}] tau_real_mean={format_torque_row(real.tau)}  [{sample.status.value}]")
             results.append(sample)
     return motion_started, hardware_abort
 
@@ -831,6 +954,13 @@ def _parse_hardware_check_args(
     parser.add_argument("--sample-poll", type=float, default=0.1, help="Seconds between hold samples")
     parser.add_argument("--repeats", type=int, default=1, help="Hardware repeats per pose")
     parser.add_argument("--poses", type=str, default=None, help="Comma-separated pose names to run")
+    parser.add_argument(
+        "--torque-source",
+        choices=TORQUE_SOURCES,
+        default=TORQUE_SOURCE_ESTIMATED,
+        help="Hardware torque to compare: estimated (controller estimated torque, firmware friction "
+        "removed; default) or current (motor current x kt_out, judged outside a +-frictionloss band)",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run and args.hold_current_only:
@@ -891,7 +1021,7 @@ def _emit_hardware_check_reports(
                 report_root=DEFAULT_REPORT_ROOT,
                 stamp=stamp,
             )
-            run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
+            _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
             write_csv_report(results, csv_path, runtime_profile=runtime)
             write_jsonl_report(
                 results, jsonl_path, run_config=run_config, model_issues=model_issues, runtime_profile=runtime
@@ -911,7 +1041,7 @@ def _emit_hardware_check_reports(
         report_root=DEFAULT_REPORT_ROOT,
         stamp=stamp,
     )
-    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
+    _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
     write_csv_report(results, csv_path, runtime_profile=runtime)
     write_jsonl_report(results, jsonl_path, run_config=run_config, model_issues=model_issues, runtime_profile=runtime)
     plot_written = write_torque_plot(results, plot_path, runtime_profile=runtime)
@@ -954,6 +1084,7 @@ def _prepare_hardware_check_scene(
     runtime: Any,
     calibration: Any,
     kinematics_yaml_path: Any,
+    serial_number: str | None = None,
 ) -> tuple[Any, list[Any], list[Any], Any, dict[str, Any]] | None:
     print("=" * 78)
     print(f"{runtime.model.key} Static Dynamics Validation: MuJoCo PD hold vs Real Robot")
@@ -961,16 +1092,26 @@ def _prepare_hardware_check_scene(
     print(f"Scene: {runtime.model.scene_path}")
     if kinematics_yaml_path:
         print(f"Calib: {kinematics_yaml_path}")
+    selection = _joint_dynamics_selection(args, runtime, serial_number)
+    if selection.calibration is not None:
+        print(f"DynCl: {selection.calibration.source_path} (SN={selection.calibration.serial_number})")
     print(
         f"z_min: {args.z_min_mm:.1f} mm  speed: {args.speed:.4f} rad/s  move_strategy: {args.move_strategy}  "
-        f"zero_joint_frictionloss: {args.zero_joint_frictionloss}"
+        f"dynamics_profile: {selection.profile}  zero_joint_frictionloss: {args.zero_joint_frictionloss}  "
+        f"torque_source: {args.torque_source}"
     )
+    if selection.profile == PROFILE_RAW:
+        print(
+            "[WARN] --dynamics-profile raw adds Coulomb friction to the MuJoCo PD hold; the estimated torque "
+            "has the firmware friction removed, and --torque-source current already allows a +-frictionloss band"
+        )
 
     ctx = build_mujoco_scene(
         runtime.model.robot_name,
         runtime_profile=runtime,
         calibration=calibration,
         zero_joint_frictionloss=args.zero_joint_frictionloss,
+        joint_dynamics=selection,
     )
     model_issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
     errors = [i for i in model_issues if i.severity == "ERROR"]
@@ -1038,7 +1179,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         force_kinematics=args.force_kinematics,
     )
 
-    prepared = _prepare_hardware_check_scene(args, runtime, calibration, kinematics_yaml_path)
+    prepared = _prepare_hardware_check_scene(args, runtime, calibration, kinematics_yaml_path, resolved_sn)
     if prepared is None:
         return 1
     ctx, model_issues, safe_poses, reference, sim_data = prepared
@@ -1068,7 +1209,13 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             session = RealRobotSession(
                 args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
             )
-            return _run_hold_current_only(session, reference)
+            return _run_hold_current_only(
+                session,
+                reference,
+                torque_source=args.torque_source,
+                robot=runtime.model.robot_name,
+                selection=ctx.joint_dynamics,
+            )
 
         if args.dry_run:
             for pose in safe_poses:
@@ -1107,6 +1254,8 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             run_config.robot_sn = sn or run_config.robot_sn
             if calibration is not None and sn != calibration.serial_number:
                 raise RuntimeError(f"Connected SN {sn!r} != calibration SN {calibration.serial_number!r}")
+            if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
+                ctx.joint_dynamics.calibration.validate_serial(sn)
 
             joint_lower, joint_upper = parse_joint_limits(ctx.model, runtime.arm.joint_names)
             print("\n--- Hardware sampling ---")
@@ -1182,6 +1331,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         runtime_profile=runtime,
         calibration=calibration,
         zero_joint_frictionloss=args.zero_joint_frictionloss,
+        joint_dynamics=_joint_dynamics_selection(args, runtime, resolved_sn),
     )
     issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
     errors = [i for i in issues if i.severity == "ERROR"]
@@ -1257,7 +1407,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         report_root=DEFAULT_REPORT_ROOT,
         stamp=stamp,
     )
-    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
+    _record_joint_dynamics(run_config, ctx)
     write_csv_report(results, csv_path, runtime_profile=runtime)
     write_jsonl_report(results, jsonl_path, run_config=run_config, model_issues=issues, runtime_profile=runtime)
     plot_written = write_torque_plot(results, plot_path, runtime_profile=runtime)

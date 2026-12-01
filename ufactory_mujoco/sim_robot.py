@@ -51,6 +51,7 @@ from .robotiq import (
 )
 from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocity
 from .compose import initial_keyframe, load_model
+from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_for_model_name, model_name
 from .linear_motor import has_linear_motor
 from .robots import MODELS_ROOT
 from .robot_interface import RobotInterface
@@ -78,15 +79,24 @@ class SimRobot(RobotInterface):
     ``home``, the all-zero joints; see ``compose.initial_keyframe``). ``start`` overrides it with
     arm joint angles ``(n_arm,)`` or a TCP pose ``(pos, quat)`` (wxyz), solved by IK from the
     ``ready`` keyframe. It is applied before the viewer opens.
+
+    ``joint_dynamics`` selects the arm joint dynamics profile and optional per-unit calibration
+    (default: ``compensated``; see ``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint
+    values. It is not applied to an ``MjModel``.
     """
     def __init__(self, model_path: str | Path | mujoco.MjSpec | mujoco.MjModel = _MODEL_PATH,
                  timestep: float | None = None,
                  viewer: bool = False, *, viewer_hz: float = 30.0,
                  low_power_rendering: bool = False,
-                 start: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None):
+                 start: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
+                 joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS):
         if not np.isfinite(viewer_hz) or viewer_hz <= 0:
             raise ValueError("viewer_hz must be finite and positive")
-        self.model = load_model(model_path)
+        self.model = load_model(model_path, joint_dynamics=joint_dynamics)
+        arm = arm_for_model_name(model_name(self.model))
+        injected = joint_dynamics is not None and not isinstance(model_path, mujoco.MjModel)
+        #: JSON-ready record of the injected joint dynamics, None when the MJCF values are used
+        self.joint_dynamics_record = joint_dynamics.record(arm) if injected and arm is not None else None
         if has_linear_motor(self.model):
             raise ValueError(
                 "Models with the AL0700 linear motor are not supported by SimRobot; "

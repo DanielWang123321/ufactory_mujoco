@@ -1,0 +1,34 @@
+schema_version: 1
+robot_key: xarm7_1305
+serial_number: XS130510D43A04
+source: friction_sweep_4tier
+temperatures_c_ref:
+- 30.0
+- 33.0
+- 34.0
+- 34.0
+- 33.0
+- 37.0
+- 37.0
+joints:
+  joint1:
+    damping: 10.4697
+    frictionloss: 3.7272
+  joint2:
+    damping: 6.9663
+    frictionloss: 4.2215
+  joint3:
+    damping: 4.1819
+    frictionloss: 3.2752
+  joint4:
+    damping: 6.3692
+    frictionloss: 2.9729
+  joint5:
+    damping: 4.2183
+    frictionloss: 2.9468
+  joint6:
+    damping: 2.7312
+    frictionloss: 1.6423
+  joint7:
+    damping: 2.6486
+    frictionloss: 1.5314

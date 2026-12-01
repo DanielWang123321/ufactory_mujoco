@@ -89,6 +89,8 @@ class RealRobotSample:
     tau_direct_std: np.ndarray | None = None
     n_samples: int = 1
     duration_s: float = 0.0
+    current: np.ndarray | None = None
+    current_std: np.ndarray | None = None
 
 
 class RobotMotionError(RuntimeError):
@@ -476,6 +478,16 @@ class RealRobotSession:
         """Read per-joint servo current from the SDK report stream."""
         return np.asarray(self.arm.currents[: self.dof], dtype=np.float64)
 
+    def read_joint_currents(self) -> np.ndarray | None:
+        """``get_joint_currents``, or None when the SDK has no finite current telemetry."""
+        try:
+            current = self.get_joint_currents()
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if current.shape != (self.dof,) or not np.all(np.isfinite(current)):
+            return None
+        return current
+
     def wait_until_settled(
         self,
         *,
@@ -509,6 +521,7 @@ class RealRobotSession:
         qvels: list[np.ndarray] = []
         efforts: list[np.ndarray] = []
         direct_torques: list[np.ndarray] = []
+        currents: list[np.ndarray] = []
 
         while True:
             q, qvel, tau = self.get_joint_states()
@@ -518,6 +531,9 @@ class RealRobotSession:
             tau_direct = self.get_joints_torque()
             if tau_direct is not None:
                 direct_torques.append(tau_direct)
+            current = self.read_joint_currents()
+            if current is not None:
+                currents.append(current)
 
             if time.monotonic() >= deadline:
                 break
@@ -532,6 +548,11 @@ class RealRobotSession:
             direct_arr = np.vstack(direct_torques)
             tau_direct_mean = direct_arr.mean(axis=0)
             tau_direct_std = direct_arr.std(axis=0)
+        current_mean = current_std = None
+        if currents:
+            current_arr = np.vstack(currents)
+            current_mean = current_arr.mean(axis=0)
+            current_std = current_arr.std(axis=0)
 
         return RealRobotSample(
             q=q_arr.mean(axis=0),
@@ -546,6 +567,8 @@ class RealRobotSession:
             tau_direct_std=tau_direct_std,
             n_samples=len(efforts),
             duration_s=duration_s,
+            current=current_mean,
+            current_std=current_std,
         )
 
     def move_to(

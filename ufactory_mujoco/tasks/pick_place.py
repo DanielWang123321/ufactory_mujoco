@@ -49,7 +49,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     report = preflight_pick_place(robot, config)
     _common.print_phases(report)
     if dry_run or not report.ok:
-        write_report(report_path, task_report(report, config, dry_run, cycles))
+        write_report(report_path, task_report(report, config, dry_run, cycles,
+                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
         return report if dry_run else []
 
     task = config.pick_place
@@ -174,7 +175,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
         results.append(result)
         print(f"  cube_lifted={result['cube_lifted']} (z={cube_lift_z:.3f})  "
               f"place_error={place_error_mm:.1f} mm  home_drift={home_drift_mm:.1f} mm")
-    write_report(report_path, task_report(report, config, False, cycles, results))
+    write_report(report_path, task_report(report, config, False, cycles, results,
+                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
     return results
 
 

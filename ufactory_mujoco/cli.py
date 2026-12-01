@@ -20,6 +20,7 @@ _ALL_COMMANDS = (*_TASK_COMMANDS, "export-model")
 
 def _export_model_cli(argv: list[str]) -> int:
     from .compose import COMPOSED_MODELS, available_models, export_model
+    from .joint_dynamics import PROFILES, JointDynamicsError, arm_for_model_name, selection_from_args
     from .robots import ARMS
 
     parser = argparse.ArgumentParser(
@@ -50,6 +51,14 @@ def _export_model_cli(argv: list[str]) -> int:
     )
     parser.add_argument("--camera", default=None, help="custom composition camera (d405, d435, gemini_305, zed_x_nano)")
     parser.add_argument("--camera-stand", action="store_true", help="custom composition: include camera stand")
+    parser.add_argument(
+        "--dynamics-profile", choices=PROFILES, default=None,
+        help="arm joint dynamics written to the export: compensated (default) or raw (Coulomb friction)",
+    )
+    parser.add_argument(
+        "--dynamics-calibration", default=None,
+        help="per-unit schema-v1 joint dynamics YAML written to the export (must match the arm)",
+    )
     args = parser.parse_args(argv)
 
     if args.list:
@@ -69,6 +78,8 @@ def _export_model_cli(argv: list[str]) -> int:
     )
     out_dir = args.out_dir or Path(default_dir)
     try:
+        arm = args.arm or (arm_for_model_name(args.model) if args.model else None)
+        joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration, robot=arm)
         scene_path = export_model(
             args.model,
             out_dir,
@@ -80,8 +91,9 @@ def _export_model_cli(argv: list[str]) -> int:
             camera_stand=args.camera_stand,
             linear_motor=args.linear_motor,
             copy_meshes=args.copy_meshes,
+            joint_dynamics=joint_dynamics,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, JointDynamicsError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     print(f"Exported scene: {scene_path}")

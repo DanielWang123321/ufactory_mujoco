@@ -93,6 +93,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 - `export-calibration` 按控制器自身的正运动学识别单机关节原点（只读，约 140 次 FK 查询，机械臂不动），并在 100 个留出姿态上校验（1 mm / 0.5°）。`--source register8` 改为复制 502 端口寄存器块，该数据在 xArm 5、UF850 与 Lite 6 上有误。
 - `ft-sensor` 读取并控制真机 AI1500：`status`、`enable`、`disable`、`zero`，以及会让机械臂运动、须加 `--confirm-real` 的 `identify-load`、`admittance-test`、`force-test`。
 - 真机运行会校验控制器机型（`device_type`），并比对控制器 TCP 偏移与所选工具（10 mm / 2°；`real` 不符即拒绝，`sdk-sim` 只告警）。
+- `--dynamics-profile {compensated,raw}` 与 `--dynamics-calibration <YAML>` 选择机械臂关节动力学，适用于 `pick-place` / `box-pack` 仿真、`export-model` 与 `dynamics-*` 检查（见模型说明）。`dynamics-hardware-check --torque-source current` 改用电机电流 × `kt_output` 代替控制器估计力矩比对，静止时只计 ±frictionloss 区间之外的部分。
 
 - `python -m ufactory_mujoco <命令>` 与之等价；示例 `05`、`08`、`10` 运行的是同一份代码。
 - `pick-place`、`box-pack` 与 `dynamics` 会打开视窗，加 `--headless` 则不开视窗运行。
@@ -135,6 +136,7 @@ ruff check .                      # 与 CI 相同的静态检查（pip install r
 ## 已知限制
 
 - 对齐 `ufactory_genesis` Schema v4 的裸臂 20 姿态真机静态力矩验证（`dynamics-hardware-check`，真机关节运动速度硬限制 `<= 40 °/s`）已在 Python 3.14.6、MuJoCo 4.0.1 下完成全部五款机型实测：xArm 5（固件 v2.8.2，`--nominal-model`，20/20 PASS，L2 力矩误差 0.520–0.780 Nm —— 因控制盒 502 端口 `0x08` 在平行轴构型下返回退化参数，当时基于寄存器的导出（现为 `--source register8`）返回退出码 `2` 跳过，验证改用名义 MJCF 模型，静态力矩与标定前一致，仅相对控制盒 POE 存在约 `2.6–4.2 mm` 笛卡尔正运动学差异；另基于 `UJ_BR_2403` 惯量、吸盘与控制器 FK 标定在 `XF130505D43A02` 上复测 18 姿态（两个零位姿态工具会入地）：L2 力矩误差 0.026–0.244 Nm，均值 0.096 Nm，genesis v0.3.11 惯量为 0.514–0.762 Nm）、xArm 6（固件 v2.8.0，20/20 PASS，L2 力矩误差 0.470–0.765 Nm；另基于更新后的 `UJ_BR_2403` 惯量在 `XI130505L56A01` / 固件 v2.8.2 上复测 20 姿态：20/20 PASS，L2 力矩误差 0.029–0.183 Nm，均值 0.097 Nm）、xArm 7（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.816–3.303 Nm；另基于 `UJ_BR_2403` 惯量与控制器 FK 标定在 `XS130510D43A04`（固件 v2.8.100）上复测：20/20 PASS，L2 力矩误差 0.127–0.453 Nm，均值 0.244 Nm，genesis v0.3.11 惯量为 0.823–3.197 Nm）、Lite 6（固件 v2.8.2，20/20 PASS，L2 力矩误差 0.028–0.156 Nm）与 UF850（固件 v2.8.100，20/20 PASS，L2 力矩误差 0.086–0.569 Nm）各一台；抓放/装箱真机模式已在 xArm 6（v2.8.0）上验证，吸盘抓放真机模式已在 xArm 5（v2.8.2，吸盘硬件版本 1）上验证（4 次单周期空抓，现场确认吸放切换），3 kg 负载静态力矩比对（≤ 2.5 %）为单次历史实测。
+- `dynamics-hardware-check --torque-source current` 从 SDK 报告流（`arm.currents`）读取电机电流，目前只用模拟的控制器会话测试过，尚未在真机控制器上运行。
 - 真空吸盘（`lite6_vacuum_gripper`、`vacuum_gripper` 及其机械臂组合）为静态模型，不含吸附模型；真机上由 `XArmRobot.set_suction` 驱动 TGPIO 输出。它们与独立相机、`camera_stand*`、`<机械臂>_with_d435`、`ft_sensor`、`<机械臂>_with_ft_sensor`、`robotiq_mounting`、`*_base_plate`、`<机械臂>_with_base_plate`、`al0700` 与 `xarm*_with_al0700` 都没有夹爪执行器，`04_gripper_control.py` 会拒绝这些模型（退出码 `2`）。`XArmRobot` 可驱动 Robotiq 2F-85/2F-140（状态检查含通信超时重读、只激活不复位、寄存器位置指令）；任务在真机上仍只允许 `xarm6` + `robotiq_2f_85`。`SimRobot` 显式拒绝滑轨模型（`ValueError`），请改用 `RailSimulation` / `RailController`（`12_linear_motor.py`）。
 - AL0700 直线滑轨（`al0700`）：仅支持 `xarm5`、`xarm6`、`xarm7`（与 `*_base_plate` 互斥，拒绝 `lite6` 与 `uf850`）。动力学按凸包体积分配官方 `20 kg` 总重（固定体 `17.3515 kg`、滑块 `2.6485 kg`）并按包围盒估算惯量，伺服（`kp=20000 N/m`、`dampratio=1`、峰值推力 `±160 N`、`1 ms` 步长、`2 ms` 限位时间常数）未经实物标定，未模拟热保护与 `62 N` 持续推力限制。CAD 安装高度保持 `107.02 mm`（未按规格 `114.6 mm` 缩放），拖链 `part_35` 仅做连续网格视觉形变（链长约 `920 mm` 未经实物核实，无链节动力学）；通用 XML 查看器不执行运行时拖链形变。
 - 深度相机与 `camera_stand` 模型提供外观几何、安装面/螺钉孔 `<site>`（`group=4`）、近似碰撞体（`group=3`）及真实质量与惯量参数（`camera_stand` `48 g`、`d405` `58 g`、`d435` `75 g`、`gemini_305` `68 g`、`zed_x_nano` `75 g`），不含 MuJoCo `<camera>` 光学成像传感器。
@@ -149,7 +151,8 @@ ruff check .                      # 与 CI 相同的静态检查（pip install r
 calibrations/              单机运动学标定 YAML（绑定序列号并记录 SHA-256 指纹）
 ufactory_mujoco/
   models/                  原子部件 MJCF 及其网格，以及 xarm6 避障场景
-  configs/                 任务与验证配置：default.yaml（含各任务/机型预设）、dynamics_validation_pose.yaml
+  configs/                 任务与验证配置：default.yaml（含各任务/机型预设）、dynamics_validation_pose.yaml、
+                           joint_dynamics.yaml（机械臂关节动力学 profile）
   sim_robot.py             SimRobot：物理步进、关节/TCP/夹爪/力矩传感器控制、查看器
   xarm_robot.py            XArmRobot：xArm 真机，未获运动授权时只读
   robot_interface.py       SimRobot 与 XArmRobot 的共同接口
@@ -157,6 +160,7 @@ ufactory_mujoco/
   compose.py               MjSpec.attach 装配、任务场景、模型加载与导出
   config.py                严格 YAML 任务配置、预设加载与内容哈希
   calibration.py           单机标定、模型修补、TCP/法兰变换
+  joint_dynamics.py        机械臂关节动力学 profile、单机动力学标定、运行时注入
   safety.py                真机安全门与 sdk-sim 重放
   kinematics_validation.py 与控制器的只读 FK/IK 比对
   ft_sensor.py             AI1500 六维力矩传感器 200 Hz 读取器与局部力矩加载辅助
@@ -181,6 +185,7 @@ tests/                     测试套件（pytest）
 ## 模型说明
 
 - 运动学与惯量来自 UFACTORY 官方定义（[xarm_ros](https://github.com/xArm-Developer/xarm_ros)、[xarm_ros2](https://github.com/xArm-Developer/xarm_ros2)、[ufactory_genesis](https://github.com/xArm-Developer/ufactory_genesis)）；其中 xArm 5/6/7（`>= 1305`）连杆惯量采用官方 `UJ_BR_2403` 参数集。
+- 机械臂关节的 armature、damping 与 frictionloss 在运行时由 `ufactory_mujoco/configs/joint_dynamics.yaml` 注入（数值与 `ufactory_genesis` `07b6d83` 相同，由实测电机电流按官方 `kt_output` = 电机 kt × 减速比辨识）。`compensated`（默认）取物理 armature 与 damping，frictionloss 为 0，因为控制器伺服补偿了干摩擦；`raw` 另加物理库仑摩擦。单机标定 YAML（schema v1，即 `ufactory_genesis` 格式，绑定机型与完整序列号）覆盖 armature 与 damping，frictionloss 仅在 `raw` 下覆盖。`load_model`、`compose_model`、`SimRobot`、`ArmDynamics`、`RailSimulation`、动力学检查与 `export-model` 都会注入；随包 MJCF 文件中的关节值是旧版基线，因此请经由本包加载或用 `export-model` 导出以得到所选 profile。与真机比较时，控制器估计力矩已扣除固件摩擦（刚体 + armature，`ArmDynamics.expected_torque(..., source="estimated")`），电机电流 × `kt_output` 还包含阻尼与库仑摩擦（`source="current"`）。用 `ufactory_genesis` 记录的 xArm 5、xArm 6、xArm 7、UF850 各一台 40 s 激励数据在 MuJoCo 中回放，`raw` 预测电机电流比旧版 MJCF 值好 40–63 %，`compensated` 则没有改善。
 - 执行器参数遵循 [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) 规范；其中 Lite 6 关节位置执行器 PD 增益按统一时间常数 `0.04 s` 调优以提升笛卡尔直线跟踪精度，Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用实测/标定伺服模型。
 - 视觉网格（`group=2`，`contype=0 conaffinity=0`）与碰撞网格（`group=3`）分离；相机与支架安装基准及螺钉孔以 `group=4` 的 `<site>` 提供（D435 含 `0.055 mm` 法向间隙以避免 ROS 视觉网格越过支架安装面；安装在机械臂上的 `d435` 采用与人眼一致的正向视野朝向，工具朝下姿态下 USB-C 口位于法兰 `+Y` / 基座 `Y-` 侧）。
 

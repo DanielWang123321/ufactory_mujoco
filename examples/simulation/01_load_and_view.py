@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from ufactory_mujoco import resolve_model_path
+from ufactory_mujoco import load_model, resolve_model_path
 from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.viewer import launch
 
@@ -46,7 +46,7 @@ def main() -> None:
     args = parser.parse_args()
 
     model_path = resolve_model_path(args.model)
-    model = mujoco.MjModel.from_xml_path(str(model_path))
+    model = load_model(model_path)  # arm joints get the default compensated joint dynamics
     data = mujoco.MjData(model)
     if args.pose is None:
         key = initial_keyframe(model)

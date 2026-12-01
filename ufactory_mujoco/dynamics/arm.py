@@ -16,7 +16,12 @@ where inverse_dynamics / forward_dynamics return the *actuator* torque
 (viscous damping is subtracted because it acts on the joints without motor
 effort). Dry friction (frictionloss) is excluded from both — xArms
 compensate friction in firmware — which keeps forward_dynamics the exact
-inverse of inverse_dynamics. The individual terms gravity()/coriolis() are
+inverse of inverse_dynamics. To compare with a hardware reading use
+expected_torque: the controller's estimated torque already has the firmware
+friction model removed (rigid body + armature), while motor current times
+kt_output also contains damping and Coulomb friction. Arm joint armature,
+damping and frictionloss come from the selected joint dynamics profile
+(ufactory_mujoco.joint_dynamics), not from the MJCF files. The individual terms gravity()/coriolis() are
 pure RNE terms. Arm-only velocity and acceleration inputs pad gripper DOFs
 with zeros; a full position vector selects the gripper opening. Arm-only
 torque inputs solve the arm mass-matrix block with gripper acceleration
@@ -36,17 +41,36 @@ import numpy as np
 
 from ..compose import compose_spec, load_model
 from ..grippers import GRIPPER_ACTUATOR_NAMES
+from ..joint_dynamics import (
+    DEFAULT_JOINT_DYNAMICS,
+    TORQUE_SOURCE_CURRENT,
+    TORQUE_SOURCE_ESTIMATED,
+    JointDynamicsSelection,
+    JointDynamicsValues,
+    arm_for_model_name,
+    inject_joint_dynamics,
+    measured_torque_model,
+    model_name,
+)
 
 
 def attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com,
-                   site: str = "attachment_site") -> mujoco.MjModel:
+                   site: str = "attachment_site", *,
+                   joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS) -> mujoco.MjModel:
     """Load an arm model (MJCF path, model name or ``MjSpec``) with a point-mass payload at a site.
 
     mass is finite and nonnegative (kg); com contains three finite coordinates
     in meters relative to the specified site's origin and axes. Convert xArm
     tcp_load COM from mm before calling. A zero mass returns the base model.
-    The payload has zero rotational inertia about its own COM.
+    The payload has zero rotational inertia about its own COM. The arm joints
+    get ``joint_dynamics`` (default ``compensated``; None keeps MJCF values).
     """
+    model = _attach_payload(model_path, mass, com, site)
+    inject_joint_dynamics(model, joint_dynamics)
+    return model
+
+
+def _attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com, site: str) -> mujoco.MjModel:
     mass = float(mass)
     if not np.isfinite(mass) or mass < 0:
         raise ValueError("payload mass must be finite and nonnegative (kg)")
@@ -98,19 +122,25 @@ class ArmDynamics:
 
     def __init__(self, model: str | Path | mujoco.MjSpec | mujoco.MjModel,
                  payload: tuple[float, list] | None = None,
-                 site: str = "attachment_site"):
+                 site: str = "attachment_site", *,
+                 joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS):
         if isinstance(model, mujoco.MjModel):
             if payload is not None:
                 raise ValueError("payload injection requires an MJCF path, model name or MjSpec, not an MjModel")
-            self.model = model
+            self.model = load_model(model, joint_dynamics=joint_dynamics)  # validates; never modifies
         elif payload is not None:
             mass, com = payload
-            self.model = attach_payload(model, mass, com, site=site)
+            self.model = attach_payload(model, mass, com, site=site, joint_dynamics=joint_dynamics)
         else:
-            self.model = load_model(model)
+            self.model = load_model(model, joint_dynamics=joint_dynamics)
         self.data = mujoco.MjData(self.model)
         self.nv = self.model.nv
         self.n_arm = _detect_arm_nv(self.model)
+        #: package arm key from the model name (None for unknown models)
+        self.robot = arm_for_model_name(model_name(self.model))
+        #: the selection applied to the arm joints, None when the model's own values are used
+        injected = joint_dynamics is not None and not isinstance(model, mujoco.MjModel) and self.robot is not None
+        self.joint_dynamics = joint_dynamics if injected else None
 
     # -- internal state helpers ---------------------------------------------
     def _full(self, v: np.ndarray, n: int) -> np.ndarray:
@@ -194,6 +224,29 @@ class ArmDynamics:
         passive = self._passive(q, self._full(qd, self.nv))
         tau = M @ qdd + bias - passive
         return self._slice(tau, self.n_arm, full)
+
+    def expected_torque(self, q, qd, qdd, *, source: str = TORQUE_SOURCE_ESTIMATED,
+                        values: JointDynamicsValues | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Arm torque ``(center, half_band)`` that a hardware reading should match.
+
+        ``source="estimated"`` (controller estimated joint torque, firmware friction removed):
+        M(q) qdd + C(q,qd) qd + g(q) with armature in M and no passive terms; band 0.
+        ``source="current"`` (motor current times ``joint_dynamics.kt_output``): additionally
+        damping * qd and frictionloss * sign(qd) on moving joints, and a +-frictionloss band on
+        joints at standstill. ``values`` defaults to the ``raw`` profile, with the per-unit
+        calibration this model was built with. The gripper is held at zero acceleration.
+        """
+        qdd_full = self._full(qdd, self.nv)
+        if np.any(qdd_full[self.n_arm:] != 0):
+            raise ValueError("expected_torque holds the gripper at zero acceleration")
+        qd_full = self._full(qd, self.nv)
+        M = self.mass_matrix(q, full=True)
+        rigid = (M @ qdd_full + self._bias(q, qd_full))[: self.n_arm]
+        if source == TORQUE_SOURCE_CURRENT and values is None:
+            if self.robot is None:
+                raise ValueError("unknown arm model: pass values= for the current torque source")
+            values = (self.joint_dynamics or DEFAULT_JOINT_DYNAMICS).physical_values(self.robot)
+        return measured_torque_model(rigid, qd_full[: self.n_arm], source=source, values=values)
 
     def forward_dynamics(self, q, qd, tau, full: bool = False) -> np.ndarray:
         """Solve M qdd = tau - bias + passive.

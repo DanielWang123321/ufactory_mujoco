@@ -487,7 +487,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             self.assertGreater(float(eig[0] + eig[1]), float(eig[2]))
 
         for cam in CAMERAS:
-            m = compose_model(f"camera_stand_with_{cam}", scene=False)
+            m = compose_model(f"camera_stand_with_{cam}", scene=False, joint_dynamics=None)
             self.assertAlmostEqual(
                 float(np.sum(m.body_mass)),
                 EXPECTED_STAND_INERTIAL[0] + EXPECTED_CAMERA_INERTIALS[cam][0],
@@ -496,7 +496,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     def test_plan_a_xarm6_g2_camera_assemblies_weld_and_motion_clearances(self) -> None:
         """Plan A Rule 2: weld-aware clearance, +3 mm TCP shift, physical M(q) delta, and G2 stroke."""
-        base_m = compose_model("xarm6_with_gripper", scene=False)
+        base_m = compose_model("xarm6_with_gripper", scene=False, joint_dynamics=None)
         base_d = mujoco.MjData(base_m)
         mujoco.mj_resetDataKeyframe(base_m, base_d, 0)
         mujoco.mj_forward(base_m, base_d)
@@ -517,7 +517,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
     def test_multi_arm_d435_bare_and_gripper_assemblies(self) -> None:
         """Verify weld, mass/M(q)/gravity delta, +3 mm TCP shift, and clearances across D435 arm combos."""
         for arm in ("xarm5", "xarm7", "uf850"):
-            base_m = compose_model(f"{arm}_with_gripper", scene=False)
+            base_m = compose_model(f"{arm}_with_gripper", scene=False, joint_dynamics=None)
             base_d = mujoco.MjData(base_m)
             mujoco.mj_resetDataKeyframe(base_m, base_d, 0)
             mujoco.mj_forward(base_m, base_d)
@@ -647,7 +647,8 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                 sm = mujoco.MjModel.from_xml_path(str(resolve_model_path(name, scene=True)))
                 np.testing.assert_allclose(sm.vis.headlight.specular, [0.35, 0.35, 0.38], atol=1e-6)
 
-        ft_cam_m = compose_model(arm="xarm6", ft_sensor=True, gripper="gripper_g2", camera="d435", scene=True)
+        ft_cam_m = compose_model(arm="xarm6", ft_sensor=True, gripper="gripper_g2", camera="d435", scene=True,
+                                 joint_dynamics=None)
         np.testing.assert_allclose(ft_cam_m.vis.headlight.specular, [0.55, 0.57, 0.6], atol=1e-6)
 
     def test_lite6_camera_stand_and_tool_assemblies(self) -> None:
@@ -683,7 +684,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                         named = "lite6_with_d435" if gripper is None else "lite6_with_gripper_and_d435"
                         m = mujoco.MjModel.from_xml_path(str(resolve_model_path(named, scene=True)))
                     else:
-                        m = compose_model(arm="lite6", gripper=gripper, camera=cam, scene=True)
+                        m = compose_model(arm="lite6", gripper=gripper, camera=cam, scene=True, joint_dynamics=None)
                     d = mujoco.MjData(m)
                     for key_name in ("home", "ready"):
                         kid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, key_name)

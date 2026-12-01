@@ -92,6 +92,13 @@ class DynamicsRunConfig:
     tcp_load: list[Any] | None = None
     gravity_direction: list[float] | None = None
     joint_frictionloss: list[float] | None = None
+    joint_armature: list[float] | None = None
+    joint_damping: list[float] | None = None
+    dynamics_profile: str | None = None
+    dynamics_calibration_path: str | None = None
+    dynamics_calibration_sha256: str | None = None
+    torque_source: str | None = None
+    kt_output_nm_per_a: list[float] | None = None
     git_sha: str | None = None
     version: str = REPORT_SCHEMA_VERSION
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -159,6 +166,10 @@ class DynamicsSample:
     n_real_samples: int = 0
     skip_reason: str = ""
     notes: list[str] = field(default_factory=list)
+    current_a: np.ndarray | None = None
+    current_std_a: np.ndarray | None = None
+    tau_current: np.ndarray | None = None
+    friction_band_nm: np.ndarray | None = None
 
 
 def sha256_file(path: str | Path | None) -> str | None:

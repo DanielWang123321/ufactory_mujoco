@@ -226,7 +226,7 @@ def test_stacked_controls_and_incompatible_compositions() -> None:
 @pytest.mark.parametrize("arm", RAIL_ARMS)
 def test_mount_fk_original_inertia_mass_matrix_and_gravity(arm: str) -> None:
     """Mounted xArm 5/6/7 preserve link inertials, arm M(q) sub-block, gravity bias, and TCP FK."""
-    sim = RailSimulation(f"{arm}_with_al0700")
+    sim = RailSimulation(f"{arm}_with_al0700", joint_dynamics=None)  # compare MJCF with MJCF
     m, d = sim.model, sim.data
     original = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / arm / f"{arm}.xml"))
     reference = mujoco.MjData(original)

@@ -15,6 +15,7 @@ import numpy as np
 from . import viewer as viewer_mod
 from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
+from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
 from .grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, identify_gripper
 
 AL0700_STROKE_MM = 700.0
@@ -272,6 +273,7 @@ class RailSimulation:
         ft_sensor: bool = False,
         camera: str | None = None,
         config: RailConfig | None = None,
+        joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
     ):
         has_components = any((arm is not None, gripper is not None, ft_sensor, camera is not None))
         if model is not None and has_components:
@@ -290,11 +292,11 @@ class RailSimulation:
                 scene=True,
             )
             self.name = spec.modelname.removesuffix(" scene")
-            self.model = spec.compile()
+            self.model = load_model(spec, joint_dynamics=joint_dynamics)
         else:
             target: str | Path | mujoco.MjSpec | mujoco.MjModel = "al0700" if model is None else model
             self.name = _infer_model_name(target)
-            self.model = load_model(target, scene=True)
+            self.model = load_model(target, scene=True, joint_dynamics=joint_dynamics)
 
         if not has_linear_motor(self.model):
             raise ValueError(f"Model {self.name!r} does not contain the AL0700 linear motor")

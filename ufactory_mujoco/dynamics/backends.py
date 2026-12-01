@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from .report import (
     _effort_limits,
 )
 from ..calibration import KinematicsCalibration, apply_calibration_to_model
+from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, apply_joint_dynamics
 from ..planning import CollisionChecker
 from ..robots import MODELS_ROOT
 
@@ -246,6 +247,7 @@ class MujocoProbeContext:
     dof: int
     ee_site_id: int
     runtime_profile: RobotRuntimeProfile
+    joint_dynamics: JointDynamicsSelection | None = None
 
 
 def build_mujoco_scene(
@@ -255,8 +257,13 @@ def build_mujoco_scene(
     scene_path: str | Path | None = None,
     calibration: KinematicsCalibration | None = None,
     zero_joint_frictionloss: bool = False,
+    joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
 ) -> MujocoProbeContext:
-    """Build a MuJoCo scene + isolated CollisionChecker for closed-loop PD hold probes."""
+    """Build a MuJoCo scene + isolated CollisionChecker for closed-loop PD hold probes.
+
+    The arm joints get ``joint_dynamics`` (default ``compensated``; None keeps the MJCF values);
+    ``zero_joint_frictionloss`` then zeroes frictionloss as a final override.
+    """
     runtime = runtime_profile or get_robot_runtime_profile(robot_key)
     resolved_scene = Path(scene_path) if scene_path is not None else runtime.model.scene_path
     model = mujoco.MjModel.from_xml_path(str(resolved_scene))
@@ -274,7 +281,11 @@ def build_mujoco_scene(
         mujoco.mj_setConst(model, fk_data)
 
     dof = runtime.model.dof
-    if zero_joint_frictionloss:
+    if joint_dynamics is not None:
+        if zero_joint_frictionloss:
+            joint_dynamics = replace(joint_dynamics, zero_frictionloss=True)
+        apply_joint_dynamics(model, runtime.model.robot_name, joint_dynamics.values(runtime.model.robot_name))
+    elif zero_joint_frictionloss:
         model.dof_frictionloss[:dof] = 0.0
 
     ee_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, runtime.arm.ee_site)
@@ -291,12 +302,23 @@ def build_mujoco_scene(
         dof=dof,
         ee_site_id=ee_site_id,
         runtime_profile=runtime,
+        joint_dynamics=joint_dynamics,
     )
 
 
 def read_joint_frictionloss(ctx: MujocoProbeContext) -> np.ndarray:
     """Read per-joint frictionloss (Nm) applied in the MuJoCo probe model."""
     return np.asarray(ctx.model.dof_frictionloss[: ctx.dof], dtype=np.float64).copy()
+
+
+def read_joint_armature(ctx: MujocoProbeContext) -> np.ndarray:
+    """Read per-joint armature (kg*m^2) applied in the MuJoCo probe model."""
+    return np.asarray(ctx.model.dof_armature[: ctx.dof], dtype=np.float64).copy()
+
+
+def read_joint_damping(ctx: MujocoProbeContext) -> np.ndarray:
+    """Read per-joint damping (N*m*s/rad) applied in the MuJoCo probe model."""
+    return np.asarray(ctx.model.dof_damping[: ctx.dof], dtype=np.float64).copy()
 
 
 def capture_self_contacts(

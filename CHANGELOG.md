@@ -11,6 +11,8 @@ Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their
 - **Task grippers**: `--gripper robotiq_2f_85|robotiq_2f_140` in `pick-place` / `box-pack` (simulation and dry-run on xArm 5/6/7, UF850), `bio_gripper_g2` and `vacuum_gripper` in `pick-place` (dry-run, sdk-sim, real; no grasp physics), with per-gripper preset overlays (`presets.<task>.<arm>.grippers`). Real controllers accept `robotiq_2f_85` and `bio_gripper_g2` on `xarm6` and `vacuum_gripper` on all four arms (`--vacuum-hardware-version 1|2`).
 - **`XArmRobot`**: Robotiq 2F-85 / 2F-140 control (communication-timeout re-reads, activation without reset), `set_suction` / `shutdown_suction` for the vacuum gripper (TGPIO 0/1 or 3/4, direct output writes when the controller is paused), and `tool_load()`.
 - **Real-robot gates**: controller model check by `device_type` on every hardware entry point; tool TCP offset check (10 mm / 2°; `real` refuses, `sdk-sim` warns) with a warn-only `tcp_load` comparison.
+- **Arm joint dynamics profiles** (`ufactory_mujoco.joint_dynamics`, genesis `07b6d83`): `configs/joint_dynamics.yaml` holds the identified armature, damping and Coulomb frictionloss and the official `kt_output` (motor kt × gear ratio) of each arm, in a `compensated` profile (default, frictionloss 0) and a `raw` profile. A per-unit calibration YAML (schema v1, the genesis format, bound to the robot model and full serial number) overrides armature and damping, and frictionloss under `raw` only. `--dynamics-profile` and `--dynamics-calibration` on `pick-place`, `box-pack`, `export-model` and the `dynamics-*` checks; task reports and dynamics run configs record the profile, the values and the calibration hash.
+- **Motor-current torque check**: `dynamics-hardware-check --torque-source current` (also with `--hold-current-only`) compares motor current × `kt_output` with the model and judges only the part outside a ±frictionloss band at standstill; `ArmDynamics.expected_torque` returns the torque each hardware source should read. Not yet run on a real controller.
 
 ### Changed
 
@@ -18,6 +20,7 @@ Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their
 - **sdk-sim** refuses to start while the arm is moving (controller state 1, or joints changing by more than 1e-4 rad within 0.5 s).
 - **F/T stacking**: a camera stand on an AI1500 now sits on the sensor's output face instead of the arm flange, and Bio Gripper G2 and Robotiq grippers may stack on the sensor.
 - **Mounting base plates** use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis `da33fc9`).
+- **Arm joint dynamics are injected at runtime** into every model the package loads, composes or exports (`load_model`, `compose_model`, `export_model`, `SimRobot`, `ArmDynamics`, `RailSimulation`, dynamics probes): armature 0.1 → 0.29–1.38 (Lite 6: 0.05 → 0.001–0.17), per-joint damping instead of three classes, and frictionloss 1.0 / 2.0 → 0 by default. The joint values in the bundled MJCF files are unchanged as the legacy baseline (`joint_dynamics=None` keeps them), and an `MjModel` passed in is never modified. Task reports and dynamics results therefore differ numerically from 0.2.0.
 
 ### Fixed
 

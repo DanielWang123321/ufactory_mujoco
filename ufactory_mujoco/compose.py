@@ -24,6 +24,12 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from . import robots
+from .joint_dynamics import (
+    DEFAULT_JOINT_DYNAMICS,
+    JointDynamicsSelection,
+    inject_joint_dynamics,
+    inject_joint_dynamics_into_spec,
+)
 from .robots import ARMS, MODELS_ROOT, RECIPES, TOOLS, ConfigError, ModelResourceError, Recipe
 
 COMPOSED_MODELS: tuple[str, ...] = tuple(RECIPES)
@@ -401,9 +407,21 @@ def compose_spec(
     return mujoco.MjSpec.from_string(xml)
 
 
-def compose_model(name: str | None = None, *, scene: bool = True, **components) -> mujoco.MjModel:
-    """Compile ``compose_spec(name, ...)`` into an ``MjModel``."""
-    return compose_spec(name, scene=scene, **components).compile()
+def compose_model(
+    name: str | None = None,
+    *,
+    scene: bool = True,
+    joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+    **components,
+) -> mujoco.MjModel:
+    """Compile ``compose_spec(name, ...)`` into an ``MjModel`` with the arm joint dynamics injected.
+
+    ``joint_dynamics`` selects the profile and optional per-unit calibration
+    (``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint values.
+    """
+    model = compose_spec(name, scene=scene, **components).compile()
+    inject_joint_dynamics(model, joint_dynamics)
+    return model
 
 
 def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None,
@@ -544,15 +562,33 @@ def resolve_model_path(model_arg: str | Path, *, scene: bool = True) -> Path:
     )
 
 
-def load_model(model: str | Path | mujoco.MjSpec | mujoco.MjModel, *, scene: bool = True) -> mujoco.MjModel:
-    """Compile a model given by name, MJCF path, ``MjSpec`` or ``MjModel`` (returned as is)."""
+def load_model(
+    model: str | Path | mujoco.MjSpec | mujoco.MjModel,
+    *,
+    scene: bool = True,
+    joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+) -> mujoco.MjModel:
+    """Compile a model given by name, MJCF path, ``MjSpec`` or ``MjModel`` (returned as is).
+
+    Names, paths and specs get the arm joint dynamics of ``joint_dynamics`` (default: the
+    ``compensated`` profile) when the model name identifies a package arm; None keeps the MJCF
+    joint values. An ``MjModel`` is never modified.
+    """
     if isinstance(model, mujoco.MjModel):
+        if joint_dynamics is not None and not joint_dynamics.is_default:
+            raise ValueError(
+                "joint_dynamics cannot be applied to a compiled MjModel; pass a model name, path or "
+                "MjSpec, or call ufactory_mujoco.joint_dynamics.inject_joint_dynamics on the model"
+            )
         return model
-    if isinstance(model, mujoco.MjSpec):
-        return model.compile()
     if isinstance(model, str) and is_composed_model(model) and not Path(model).is_file():
-        return compose_model(model, scene=scene)
-    return mujoco.MjModel.from_xml_path(str(resolve_model_path(model, scene=scene)))
+        return compose_model(model, scene=scene, joint_dynamics=joint_dynamics)
+    if isinstance(model, mujoco.MjSpec):
+        compiled = model.compile()
+    else:
+        compiled = mujoco.MjModel.from_xml_path(str(resolve_model_path(model, scene=scene)))
+    inject_joint_dynamics(compiled, joint_dynamics)
+    return compiled
 
 
 def initial_keyframe(model: mujoco.MjModel) -> int:
@@ -625,10 +661,13 @@ def export_model(
     linear_motor: bool = False,
     copy_meshes: bool = False,
     models_root: Path | None = None,
+    joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
 ) -> Path:
     """Write a standalone ``<name>.xml`` and ``scene.xml`` to ``out_dir``; return the scene path.
 
-    Mesh paths are absolute unless ``copy_meshes`` copies them to ``out_dir/assets``.
+    Mesh paths are absolute unless ``copy_meshes`` copies them to ``out_dir/assets``. The arm
+    joints carry the ``joint_dynamics`` values (default: the ``compensated`` profile); None
+    keeps the MJCF joint values.
     """
     components = dict(arm=arm, base_plate=base_plate, ft_sensor=ft_sensor, gripper=gripper,
                       camera=camera, camera_stand=camera_stand, linear_motor=linear_motor)
@@ -638,6 +677,7 @@ def export_model(
     scene_path = out / "scene.xml"
     for scene in (False, True):
         spec = mujoco.MjSpec.from_string(_xml(name, scene, models_root, **components))
+        inject_joint_dynamics_into_spec(spec, joint_dynamics)
         if copy_meshes:
             for mesh in spec.meshes:
                 source = Path(mesh.file)
