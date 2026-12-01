@@ -25,6 +25,7 @@ from .report import (
     _effort_limits,
 )
 from .profiles import get_robot_runtime_profile
+from ..joint_dynamics import band_excess
 
 if TYPE_CHECKING:
     from .profiles import RobotRuntimeProfile
@@ -555,16 +556,26 @@ def build_dynamics_sample(
     reference: Any | None = None,
     skip_reason: str = "",
     notes: list[str] | None = None,
+    friction_band: np.ndarray | None = None,
 ) -> DynamicsSample:
-    """Assemble ``DynamicsSample`` with L1 verdict and L2/L3 diagnostics."""
+    """Assemble ``DynamicsSample`` with L1 verdict and L2/L3 diagnostics.
+
+    ``tau_real`` is the measured torque and ``signed_err`` is ``pd_hold_tau - tau_real``. With
+    ``friction_band`` (motor-current source at standstill) the L1 errors, the verdict and L3b count
+    only the part of ``tau_real`` outside ``pd_hold_tau +- friction_band``.
+    """
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     abs_err = rel_err = signed_err = None
     l2_err: float | None = None
+    tau_judged = tau_real
     if tau_real is not None and np.isfinite(np.asarray(tau_real, dtype=np.float64)).all():
-        signed_err = sim_sample.pd_hold_tau - np.asarray(tau_real, dtype=np.float64)
+        tau_measured = np.asarray(tau_real, dtype=np.float64)
+        if friction_band is not None:
+            tau_judged = sim_sample.pd_hold_tau + band_excess(tau_measured, sim_sample.pd_hold_tau, friction_band)
+        signed_err = sim_sample.pd_hold_tau - tau_measured
         abs_err, rel_err, l2_err, _ = compare_torques(
             sim_sample.pd_hold_tau,
-            tau_real,
+            tau_judged,
             runtime_profile=runtime,
             l2_limit=runtime.dynamics.l2_err_limit,
             rel_limit=runtime.dynamics.rel_err_limit,
@@ -612,6 +623,7 @@ def build_dynamics_sample(
         n_real_samples=n_real_samples,
         skip_reason=skip_reason,
         notes=notes or [],
+        friction_band_nm=None if friction_band is None else np.asarray(friction_band, dtype=np.float64),
     )
     static_analysis = build_static_pose_analysis(
         pose.name,
@@ -619,7 +631,7 @@ def build_dynamics_sample(
         sim_sample,
         runtime_profile=runtime,
         reference=reference,
-        tau_real=tau_real,
+        tau_real=tau_judged,
     )
     _apply_static_analysis_fields(sample, static_analysis, reference_gravity_tau=reference_gravity_tau)
     if reference_gravity_tau is None and reference is not None:

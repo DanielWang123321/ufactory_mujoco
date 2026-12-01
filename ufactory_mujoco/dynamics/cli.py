@@ -51,6 +51,7 @@ from .report import (
     ValidationStatus,
     compare_report_records,
     dynamics_report_paths,
+    has_friction_band,
     joint_torque_rows,
     make_run_config,
     now_stamp,
@@ -138,22 +139,33 @@ def print_compare_table(
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
 ) -> None:
+    banded = any(has_friction_band(r) for r in results)
     print("\n--- Torque validation summary ---")
-    print("torque_l2_err_nm = sqrt(sum((mujoco_tau_nm - sdk_tau_mean_nm)^2))")
+    if banded:
+        print("sdk_tau_mean_nm = kt_out * motor current (mean)")
+        print("torque_l2 / abs count only the part of sdk_tau_mean_nm outside mujoco_tau_nm +- frictionloss")
+        print("band use = max |sdk_tau_mean_nm - mujoco_tau_nm| / frictionloss over the joints")
+    else:
+        print("torque_l2_err_nm = sqrt(sum((mujoco_tau_nm - sdk_tau_mean_nm)^2))")
+    band_head = f" {'Band use':>13}" if banded else ""
     print(
         f"{'Pose':<20} {'EE z mm':>8} {'Status':<18} {'torque_l2':>10} "
-        f"{'Worst':>6} {'abs Nm':>9} {'rel':>7} {'N':>4} {'Warn':>4}"
+        f"{'Worst':>6} {'abs Nm':>9} {'rel':>7} {'N':>4} {'Warn':>4}{band_head}"
     )
-    print("-" * 96)
+    print("-" * (110 if banded else 96))
     for r in results:
         summary = torque_summary(r, runtime_profile=runtime_profile)
+        band_cell = ""
+        if banded:
+            use = summary.get("max_band_use")
+            band_cell = f" {use:8.0%} {summary['max_band_use_joint']:>4}" if use is not None else f" {'n/a':>13}"
         print(
             f"{r.pose:<20} {r.ee_z_mm:8.1f} {summary['status']:<18} "
             f"{_display_float(summary['torque_l2_err_nm'], width=10)} "
             f"{str(summary['worst_joint'] or '-'):>6} "
             f"{_display_float(summary['worst_abs_err_nm'], width=9)} "
             f"{_display_float(summary['worst_rel_err'], width=7, precision=4)} "
-            f"{summary['n_real_samples']:4d} {summary['warning_count']:4d}"
+            f"{summary['n_real_samples']:4d} {summary['warning_count']:4d}{band_cell}"
         )
 
     failures = [
@@ -172,9 +184,9 @@ def print_compare_table(
         print(
             f"{'Joint':<5} {'mujoco_tau_nm':>15} {'sdk_tau_mean_nm':>16} "
             f"{'sdk_tau_std_nm':>15} {'abs_err_nm':>12} {'rel_err':>9} "
-            f"{'abs_limit_nm':>13} {'rel_limit':>9}"
+            f"{'abs_limit_nm':>13} {'rel_limit':>9}" + (f" {'band_nm':>9}" if banded else "")
         )
-        print("-" * 104)
+        print("-" * (114 if banded else 104))
         rows = joint_torque_rows(r, runtime_profile=runtime_profile)
         printed = False
         for row in rows:
@@ -193,6 +205,7 @@ def print_compare_table(
                 f"{_display_float(row['rel_err'], width=9, precision=4)} "
                 f"{_display_float(row['abs_limit_nm'], width=13, precision=3)} "
                 f"{_display_float(row['rel_limit'], width=9, precision=3)}"
+                + (f" {_display_float(row.get('friction_band_nm'), width=9, precision=3)}" if banded else "")
             )
         if not printed and r.notes:
             for note in r.notes[:3]:
@@ -794,8 +807,9 @@ def _sample_hardware_poses(
                 break
 
             ref_g = reference.gravity(real.q) if reference is not None else None
-            tau_compare = real.tau
+            tau_measured = real.tau
             tau_stats = (real.tau_median, real.tau_std, real.tau_min, real.tau_max)
+            friction_band = None
             current_fields: dict[str, Any] = {}
             if getattr(args, "torque_source", TORQUE_SOURCE_ESTIMATED) == TORQUE_SOURCE_CURRENT:
                 if real.current is None:
@@ -811,29 +825,28 @@ def _sample_hardware_poses(
                     )
                     continue
                 # Motor current includes Coulomb friction, which at standstill can be anywhere in
-                # +-frictionloss: compare only the part outside that band around the hold torque.
+                # +-frictionloss: the verdict counts only the part outside that band around the hold
+                # torque, while the reports keep the measured kt_out * current.
                 kt = kt_output(runtime.model.robot_name)
-                tau_current = kt * real.current
+                tau_measured = kt * real.current
                 physical = (ctx.joint_dynamics or DEFAULT_JOINT_DYNAMICS).physical_values(runtime.model.robot_name)
-                center, band = measured_torque_model(
+                _center, friction_band = measured_torque_model(
                     sim_for_compare.pd_hold_tau,
-                    np.zeros_like(tau_current),
+                    np.zeros_like(tau_measured),
                     source=TORQUE_SOURCE_CURRENT,
                     values=physical,
                 )
-                tau_compare = center + band_excess(tau_current, center, band)
                 tau_stats = (None, kt * real.current_std if real.current_std is not None else None, None, None)
                 current_fields = {
                     "current_a": real.current,
                     "current_std_a": real.current_std,
-                    "tau_current": tau_current,
-                    "friction_band_nm": band,
+                    "tau_current": tau_measured,
                 }
             sample = build_dynamics_sample(
                 pose,
                 sim_for_compare,
                 runtime_profile=runtime,
-                tau_real=tau_compare,
+                tau_real=tau_measured,
                 tau_real_median=tau_stats[0],
                 tau_real_std=tau_stats[1],
                 tau_real_min=tau_stats[2],
@@ -843,14 +856,18 @@ def _sample_hardware_poses(
                 reference_gravity_tau=ref_g,
                 reference=reference,
                 skip_reason="" if real.settled else "not settled",
+                friction_band=friction_band,
             )
             for key, value in current_fields.items():
                 setattr(sample, key, value)
             if not real.settled and sample.status == ValidationStatus.INSUFFICIENT_DATA:
                 sample.status = ValidationStatus.NOT_SETTLED
             if current_fields:
+                summary = torque_summary(sample, runtime_profile=runtime)
+                use = summary.get("max_band_use")
+                use_text = f"  band use {use:.0%} ({summary['max_band_use_joint']})" if use is not None else ""
                 print(
-                    f"  [{pose.name}] kt_out*current={format_torque_row(current_fields['tau_current'])}  "
+                    f"  [{pose.name}] kt_out*current={format_torque_row(tau_measured)}{use_text}  "
                     f"[{sample.status.value}]"
                 )
             else:

@@ -452,7 +452,55 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
     assert run_config["joint_frictionloss"] == [0.0] * 6
     samples = [r["data"] for r in records if r["type"] == "sample"]
     assert samples and all(s["tau_current"] is not None for s in samples)
-    assert samples[0]["friction_band_nm"] == GENESIS_07B6D83["xarm6"]["raw_frictionloss"]
+    band = GENESIS_07B6D83["xarm6"]["raw_frictionloss"]
+    assert samples[0]["friction_band_nm"] == band
+    for s in samples:
+        # the reports keep the measured kt_out * current; only the verdict uses the band
+        assert s["tau_real"] == pytest.approx(s["tau_current"])
+        assert s["torque_compare"]["source_sdk"] == "kt_output_x_motor_current_mean"
+        j2 = s["torque_compare"]["joints"][1]
+        residual = s["tau_current"][1] - s["pd_hold_tau"][1]
+        assert residual == pytest.approx(offset_nm, abs=0.2)
+        assert s["signed_err"][1] == pytest.approx(-residual)
+        assert j2["band_use"] == pytest.approx(abs(residual) / band[1])
+        assert j2["outside_band_nm"] == pytest.approx(max(abs(residual) - band[1], 0.0))
+        assert s["abs_err"][1] == pytest.approx(j2["outside_band_nm"])
+        assert s["max_band_use"] >= j2["band_use"]
+    import csv
+
+    rows = list(csv.DictReader((tmp_path / "check.csv").open(encoding="utf-8")))
+    assert rows and {"max_band_use", "friction_band_J6_nm", "band_use_J6", "outside_band_J6_nm"} <= set(rows[0])
+    assert float(rows[0]["sdk_tau_mean_J2_nm"]) == pytest.approx(samples[0]["tau_current"][1], abs=1e-5)
+    assert float(rows[0]["friction_band_J2_nm"]) == pytest.approx(band[1])
+
+
+def test_report_compare_refuses_mixed_torque_sources(tmp_path):
+    from ufactory_mujoco.dynamics.report import DynamicsSample, ValidationStatus, write_csv_report
+
+    def jsonl(name, run_config):
+        path = tmp_path / name
+        lines = [{"type": "run_config", "data": run_config}, {"type": "sample", "data": {"signed_err": [0.1] * 6}}]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return str(path)
+
+    estimated = jsonl("est.jsonl", {"version": "4"})
+    current = jsonl("cur.jsonl", {"version": "4", "torque_source": "current"})
+    assert dyn_cli.cli_report_compare([estimated, current]) == 2
+    assert dyn_cli.cli_report_compare([current, current]) == 0
+
+    def csv_report(name, band):
+        sample = DynamicsSample(pose="0", q=np.zeros(6), ee_z_mm=200.0, status=ValidationStatus.PASS,
+                                pd_hold_tau=np.zeros(6), tau_real=np.full(6, 0.5), abs_err=np.zeros(6),
+                                rel_err=np.zeros(6), friction_band_nm=band)
+        path = tmp_path / name
+        write_csv_report([sample], path)
+        return path
+
+    est_csv = csv_report("est.csv", None)
+    cur_csv = csv_report("cur.csv", np.ones(6))
+    assert "friction_band_J1_nm" not in est_csv.read_text(encoding="utf-8").splitlines()[0]
+    assert dyn_cli.cli_report_compare([str(est_csv), str(cur_csv)]) == 2
+    assert dyn_cli.cli_report_compare([str(cur_csv), current]) == 0
 
 
 def test_hardware_check_rejects_a_calibration_for_another_unit(monkeypatch, tmp_path):

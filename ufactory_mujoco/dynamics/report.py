@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ..joint_dynamics import TORQUE_SOURCE_CURRENT, TORQUE_SOURCE_ESTIMATED, band_excess
+
 if TYPE_CHECKING:
     from .analysis import StaticLayerResult
     from .profiles import RobotRuntimeProfile
@@ -312,6 +314,11 @@ def _finite_or_none(value: float | None) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def has_friction_band(sample: Any) -> bool:
+    """True when the sample was judged outside a +-frictionloss band (motor-current source)."""
+    return getattr(sample, "friction_band_nm", None) is not None
+
+
 def has_sdk_torque(sample: DynamicsSample) -> bool:
     """Return True when ``sample`` carries finite SDK real-robot torque data."""
     tau = sample.tau_real
@@ -372,6 +379,12 @@ def joint_torque_rows(
     sdk_max = _fit_float_tuple(sample.tau_real_max, n)
     abs_err = _fit_float_tuple(sample.abs_err, n)
     rel_err = _fit_float_tuple(sample.rel_err, n)
+    banded = has_friction_band(sample)
+    if banded:
+        band = _fit_float_tuple(sample.friction_band_nm, n)
+        outside = band_excess(sdk_mean, sim_tau, band)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            band_use = np.where(band > 0.0, np.abs(sdk_mean - sim_tau) / band, np.nan)
 
     abs_limits = _runtime_abs_limits(runtime_profile, n)
     effort_limits = _runtime_effort_limits(runtime_profile, n)
@@ -408,6 +421,14 @@ def joint_torque_rows(
                 "joint_status": joint_status,
             }
         )
+        if banded:
+            rows[-1].update(
+                {
+                    "friction_band_nm": _finite_or_none(band[j]),
+                    "band_use": _finite_or_none(band_use[j]),
+                    "outside_band_nm": _finite_or_none(outside[j]),
+                }
+            )
     return rows
 
 
@@ -434,6 +455,11 @@ def torque_summary(
         "has_sdk_torque": has_sdk_torque(sample),
     }
     summary["status_reason"] = status_reason(sample, runtime_profile=runtime_profile) if status != "PASS" else ""
+    if has_friction_band(sample):
+        used = [row for row in rows if row.get("band_use") is not None]
+        top = max(used, key=lambda row: row["band_use"], default=None)
+        summary["max_band_use"] = top["band_use"] if top else None
+        summary["max_band_use_joint"] = top["joint"] if top else ""
     return summary
 
 
@@ -454,6 +480,9 @@ def sample_json_record(
         **summary,
         "joints": rows,
     }
+    if has_friction_band(sample):
+        data["torque_compare"]["source_sdk"] = "kt_output_x_motor_current_mean"
+        data["torque_compare"]["error_basis"] = "outside_mujoco_tau_plus_minus_frictionloss"
     return data
 
 
@@ -623,6 +652,12 @@ def write_csv_report(
                     f"joint_status_J{i}",
                 ]
             )
+        banded = any(has_friction_band(item) for item in results)
+        if banded:
+            # Motor-current runs only, appended so estimated-torque CSVs keep their layout.
+            header.extend(["max_band_use", "max_band_use_joint"])
+            for i in range(1, dof + 1):
+                header.extend([f"friction_band_J{i}_nm", f"band_use_J{i}", f"outside_band_J{i}_nm"])
         writer.writerow(header)
         for result in results:
             summary = torque_summary(result, runtime_profile=runtime_profile)
@@ -670,6 +705,17 @@ def write_csv_report(
                         joint.get("joint_status", ""),
                     ]
                 )
+            if banded:
+                row.extend([_csv_float(summary.get("max_band_use")), summary.get("max_band_use_joint", "")])
+                for j in range(dof):
+                    joint = joint_rows[j] if j < len(joint_rows) else {}
+                    row.extend(
+                        [
+                            _csv_float(joint.get("friction_band_nm")),
+                            _csv_float(joint.get("band_use")),
+                            _csv_float(joint.get("outside_band_nm")),
+                        ]
+                    )
             writer.writerow(row)
 
 
@@ -679,19 +725,26 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
     if p.suffix == ".jsonl":
         records = []
         schema_version = "1"
+        torque_source = TORQUE_SOURCE_ESTIMATED
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 item = json.loads(line)
                 if item.get("type") == "run_config" and isinstance(item.get("data"), dict):
                     schema_version = str(item["data"].get("version", schema_version))
+                    torque_source = str(item["data"].get("torque_source") or torque_source)
                 elif item.get("type") == "sample":
                     data = item["data"]
                     data.setdefault("_schema_version", schema_version)
+                    data.setdefault("_torque_source", torque_source)
                     records.append(data)
         return records
 
     with p.open(newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        fieldnames = reader.fieldnames or []
+    # CSVs carry no run config: motor-current runs are recognized by their band columns.
+    csv_source = TORQUE_SOURCE_CURRENT if "friction_band_J1_nm" in fieldnames else TORQUE_SOURCE_ESTIMATED
     records = []
     for row in rows:
         schema_version = row.get("schema_version") or "1"
@@ -704,6 +757,7 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
             "schema_version": schema_version,
             "abs_err": [],
             "signed_err": [],
+            "_torque_source": csv_source,
         }
         v3_indices = []
         for key in row:
@@ -741,8 +795,14 @@ def compare_report_records(
     old_records: Sequence[dict[str, Any]],
     new_records: Sequence[dict[str, Any]],
 ) -> list[dict[str, float]]:
-    """Compare per-joint signed residual distributions between two reports."""
+    """Compare per-joint signed residual distributions between two reports of the same torque source."""
     out: list[dict[str, float]] = []
+    sources = {
+        str(record.get("_torque_source") or TORQUE_SOURCE_ESTIMATED)
+        for record in (*old_records, *new_records)
+    }
+    if len(sources) > 1:
+        raise ValueError(f"cannot compare reports with different torque sources: {sorted(sources)}")
     dofs = {
         len(record["signed_err"])
         for record in (*old_records, *new_records)
@@ -830,6 +890,7 @@ def write_torque_plot(
         sdk_vals: list[float] = []
         sdk_std_vals: list[float] = []
         abs_err_vals: list[float] = []
+        band_vals: list[float] = []
         for sample in samples:
             joint_rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
             row = joint_rows[joint_idx] if joint_idx < len(joint_rows) else {}
@@ -837,18 +898,24 @@ def write_torque_plot(
             sdk_vals.append(float(row["sdk_tau_mean_nm"]) if row.get("sdk_tau_mean_nm") is not None else np.nan)
             sdk_std_vals.append(float(row["sdk_tau_std_nm"]) if row.get("sdk_tau_std_nm") is not None else np.nan)
             abs_err_vals.append(float(row["abs_err_nm"]) if row.get("abs_err_nm") is not None else np.nan)
+            band_vals.append(float(row["friction_band_nm"]) if row.get("friction_band_nm") is not None else np.nan)
 
         sim_arr = np.asarray(sim_vals, dtype=np.float64)
         sdk = np.asarray(sdk_vals, dtype=np.float64)
         sdk_std = np.nan_to_num(np.asarray(sdk_std_vals, dtype=np.float64), nan=0.0)
         abs_err = np.asarray(abs_err_vals, dtype=np.float64)
 
+        band = np.asarray(band_vals, dtype=np.float64)
+        banded = bool(np.isfinite(band).any())
         ax.plot(x, sim_arr, marker="o", linewidth=1.4, label="MuJoCo theory")
-        ax.errorbar(x, sdk, yerr=sdk_std, marker="s", linewidth=1.2, capsize=2.0, label="SDK mean")
+        if banded:
+            ax.fill_between(x, sim_arr - band, sim_arr + band, alpha=0.15, label="theory ± frictionloss")
+        sdk_label = "kt_out × current mean" if banded else "SDK mean"
+        ax.errorbar(x, sdk, yerr=sdk_std, marker="s", linewidth=1.2, capsize=2.0, label=sdk_label)
         max_err = float(np.nanmax(abs_err)) if np.isfinite(abs_err).any() else float("nan")
         title = f"J{joint_idx + 1}"
         if math.isfinite(max_err):
-            title += f"  max |err|={max_err:.3f} Nm"
+            title += f"  max outside band={max_err:.3f} Nm" if banded else f"  max |err|={max_err:.3f} Nm"
         ax.set_title(title, fontsize=10)
         ax.set_ylabel("Torque (Nm)")
         ax.grid(True, alpha=0.25)
