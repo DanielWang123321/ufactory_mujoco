@@ -230,17 +230,27 @@ def test_assembly_preserves_arm_tool_and_offsets_tcp(robot, tool):
         np.testing.assert_allclose(new_data.site_xmat[new_tcp].reshape(3, 3), expected_mat, atol=1e-6, rtol=0)
 
 
-@pytest.mark.parametrize("robot,tool,camera", tuple(
-    (robot, tool, camera)
-    for robot, tool, camera in itertools.product(ROBOTS, (None, *FT_SENSOR_TOOLS), (None, "d435"))
+TOOL_CAMERA = tuple(
+    (tool, camera)
+    for tool, camera in itertools.product((None, *FT_SENSOR_TOOLS), (None, "d435"))
     if not (tool == "bio_gripper_g2" and camera)
-))
+)
+# xArm 5/6/7 start every stack from the same ready pose, so each tool/camera pair runs on one
+# of them in turn. UF850 starts most stacks from the all-zero home, close to the floor, so it
+# runs every tool with the camera where the tool takes one.
+STACK_CASES = tuple(
+    (robot, tool, camera) for robot, (tool, camera) in zip(itertools.cycle(("xarm5", "xarm6", "xarm7")), TOOL_CAMERA)
+) + tuple(("uf850", tool, None if tool == "bio_gripper_g2" else "d435") for tool in (None, *FT_SENSOR_TOOLS))
+
+
+@pytest.mark.parametrize("robot,tool,camera", STACK_CASES)
 def test_ft_sensor_stacks_stand_adapter_and_every_xarm_tool(robot, tool, camera):
     """Flange -> AI1500 (+58.6) -> [stand (+3) + camera] -> [Robotiq adapter (+11)] -> tool (genesis schema 6)."""
     from ufactory_mujoco.compose import compose_model
 
-    plain = compose_model(arm=robot, gripper=tool, camera=camera, scene=False)
-    stacked = compose_model(arm=robot, ft_sensor=True, gripper=tool, camera=camera, scene=False)
+    # Scenes include the floor, so the contact checks below cover the floor as well as the arm.
+    plain = compose_model(arm=robot, gripper=tool, camera=camera, scene=True)
+    stacked = compose_model(arm=robot, ft_sensor=True, gripper=tool, camera=camera, scene=True)
     assert float(stacked.body_subtreemass[0] - plain.body_subtreemass[0]) == pytest.approx(0.6, abs=1e-9)
     if camera:
         stand = _name_id(stacked, mujoco.mjtObj.mjOBJ_BODY, "camera_stand")
