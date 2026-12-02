@@ -26,6 +26,7 @@ from ufactory_mujoco.linear_motor import RailSimulation
 from ufactory_mujoco.robots import ARMS, MODELS_ROOT
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.tasks.pick_place import _load as pick_place_load
+from _helpers import fake_hardware_session
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 UNIT_FILE = FIXTURES / "dynamics_calibration_XS130510D43A04.yaml"
@@ -404,27 +405,6 @@ def test_arm_dynamics_expected_torque_sources():
                                 source="current")
 
 
-def _fake_hardware_session(currents_for_pose):
-    from ufactory_mujoco.dynamics.session import RealRobotSample
-
-    session = MagicMock()
-    session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
-    session.arm.tcp_offset = [0.0] * 6
-    session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
-    session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
-    session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
-    session.restore_controller_config.return_value = []
-
-    def sample_at_hold(q, **kwargs):
-        del kwargs
-        q = np.asarray(q, dtype=float)
-        return RealRobotSample(q=q, qvel=np.zeros(6), tau=np.zeros(6), settled=True, n_samples=5,
-                               current=currents_for_pose(q), current_std=np.full(6, 0.01))
-
-    session.sample_at_hold.side_effect = sample_at_hold
-    return session
-
-
 @pytest.mark.slow
 @pytest.mark.parametrize("offset_nm, expect_rc", [(2.0, 0), (60.0, 1)])
 def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_path, offset_nm, expect_rc):
@@ -436,7 +416,7 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
         tau[1] += offset_nm  # inside J2's 4.16 Nm band, or far outside it
         return tau / kt
 
-    session = _fake_hardware_session(currents)
+    session = fake_hardware_session(currents)
     monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr(
         dyn_cli,
@@ -515,7 +495,7 @@ def test_hardware_check_rejects_a_calibration_for_another_unit(monkeypatch, tmp_
     data.update(robot_key="xarm6_1305", serial_number="XI130505L56A01")
     data["joints"].pop("joint7")
     good = _write_yaml(tmp_path / "unit_xarm6.yaml", data)
-    session = _fake_hardware_session(lambda q: np.zeros(6))
+    session = fake_hardware_session(lambda q: np.zeros(6))
     session.arm.get_robot_sn.return_value = (0, "XI130505L56A99")
     monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A99")
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: session)

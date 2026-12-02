@@ -31,7 +31,7 @@ from ufactory_mujoco.dynamics.rt30000 import (
     RT30000Recording,
     decode_rt30000_frame,
 )
-from ufactory_mujoco.dynamics.session import RealRobotSample
+from _helpers import fake_hardware_session
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -458,37 +458,10 @@ def test_analyze_motion_current_edge_cases():
 # ---------------------------------------------------------------------------
 
 
-def _fake_hardware_session(currents_for_pose, tau_for_pose=None):
-    session = MagicMock()
-    session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
-    session.arm.tcp_offset = [0.0] * 6
-    session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
-    session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
-    session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
-    session.restore_controller_config.return_value = []
-
-    def sample_at_hold(q, **kwargs):
-        del kwargs
-        q_arr = np.asarray(q, dtype=float)
-        tau = np.zeros(6) if tau_for_pose is None else np.asarray(tau_for_pose(q_arr), dtype=float)
-        return RealRobotSample(
-            q=q_arr,
-            qvel=np.zeros(6),
-            tau=tau,
-            settled=True,
-            n_samples=5,
-            current=currents_for_pose(q_arr),
-            current_std=np.full(6, 0.01),
-        )
-
-    session.sample_at_hold.side_effect = sample_at_hold
-    return session
-
-
 def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monkeypatch, tmp_path, capsys):
     gravity = ArmDynamics("xarm6")
     kt = jd.kt_output("xarm6")
-    session = _fake_hardware_session(lambda q: gravity.gravity(q) / kt)
+    session = fake_hardware_session(lambda q: gravity.gravity(q) / kt)
 
     # Inject a huge +25 Nm motion bias: the motion report sees it, yet Overall stays PASS (informational only).
     rec = _synthetic_motion_recording("xarm6", duration_s=3.0, lead_ms=16.0, bias_nm=np.full(6, 25.0))
@@ -529,7 +502,7 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
 def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_skips(monkeypatch, tmp_path, capsys):
     gravity = ArmDynamics("xarm6")
     kt = jd.kt_output("xarm6")
-    session = _fake_hardware_session(lambda q: gravity.gravity(q) / kt, tau_for_pose=gravity.gravity)
+    session = fake_hardware_session(lambda q: gravity.gravity(q) / kt, tau_for_pose=gravity.gravity)
 
     monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: session)
