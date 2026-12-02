@@ -435,12 +435,17 @@ def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None
 
 
 def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None = None,
-                    gripper: str | None = None) -> Path:
-    """Export ``task_scene_spec(...)`` to the cache and return its path."""
+                    gripper: str | None = None, tag: str | None = None) -> Path:
+    """Export ``task_scene_spec(...)`` to the cache and return its path.
+
+    ``tag`` names the file of props that differ from the preset (``scene_<task>_<tag>.xml``), so a
+    custom layout never overwrites the preset scene another config may still load.
+    """
     root = Path(models_root) if models_root is not None else MODELS_ROOT
     gripper = gripper or robots.TASK_GRIPPERS[robot]
     name = robots.combo_name(robot, gripper)
-    return cached_xml_path(name, _task_xml(robot, task, params, root, gripper), f"scene_{task}.xml", root)
+    filename = f"scene_{task}.xml" if tag is None else f"scene_{task}_{tag}.xml"
+    return cached_xml_path(name, _task_xml(robot, task, params, root, gripper), filename, root)
 
 
 # MuJoCo's soft friction lets a held prop creep out of the fingers; the noslip pass stops it.

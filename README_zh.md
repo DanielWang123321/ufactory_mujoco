@@ -38,7 +38,7 @@ python examples/simulation/01_load_and_view.py --model xarm6_with_gripper --pose
 
 命名模型覆盖 5 款裸臂、7 款末端工具（`gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`lite6_gripper`、`lite6_vacuum_gripper`）、`robotiq_mounting` 法兰转接板、4 款深度相机（`d405`、`d435`、`gemini_305`、`zed_x_nano`）、相机支架、AI1500 六维力矩传感器、安装底板（`{xarm,uf850,lite6}_base_plate`）、AL0700 直线滑轨（`al0700` 与 `xarm{5,6,7}_with_al0700`，并支持 `--linear-motor` 动态叠装末端配件）及各类机械臂+配件组合。`ufactory-mujoco export-model --list` 列出全部名称；用 `01_load_and_view.py --model <名称>` 加载，或用 `ufactory-mujoco export-model <名称> --out-dir <目录>` 导出独立 MJCF；模型命名规则见 [examples/simulation/README_zh.md](examples/simulation/README_zh.md#模型)。
 
-xArm 5/6/7 与 UF850 可用 `--gripper` 换任务夹爪：`robotiq_2f_85`、`robotiq_2f_140`（pick-place 与 box-pack，可仿真）；`bio_gripper_g2`、`vacuum_gripper`（仅 pick-place 的 `--mode dry-run`/`sdk-sim`/`real`，空抓，不模拟抓取物理）。真机只接受经实机验证的组合：`xarm6` 上的 `robotiq_2f_85` 与 `bio_gripper_g2`，以及四款机械臂上的 `vacuum_gripper`（`--vacuum-hardware-version 1|2`）。
+xArm 5/6/7 与 UF850 可用 `--gripper` 换任务夹爪：`robotiq_2f_85`、`robotiq_2f_140`（pick-place 与 box-pack，全部模式）；`bio_gripper_g2`、`vacuum_gripper`（仅 pick-place 的 `--mode dry-run`/`sdk-sim`/`real`，空抓，不模拟抓取物理；吸盘用 `--vacuum-hardware-version 1|2`）。真机接受机械臂能装的全部任务夹爪，每次运行都要通过单机标定、控制器 TCP、预检与程序检查，以及 real 前的 sdk-sim 回放。已在真机上跑过的组合：xArm 6 的 Gripper G2 与 Robotiq 2F-85 抓放，xArm 7 的 Bio Gripper G2 抓放与 Gripper G2 装箱，xArm 5 的吸盘抓放。
 
 ## 安装
 

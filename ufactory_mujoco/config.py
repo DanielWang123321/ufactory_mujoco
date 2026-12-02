@@ -16,7 +16,7 @@ import mujoco
 import yaml
 
 from .compose import compose_spec, resolve_model_path, select_arm_scene, task_scene_path, task_scene_spec
-from .robots import CONFIGS_ROOT, TASK_GRIPPER_MODES, TASK_HARDWARE_ARMS, TASK_SCENES, ConfigError
+from .robots import CONFIGS_ROOT, TASK_GRIPPER_MODES, TASK_SCENES, ConfigError
 from .robots import ModelResourceError as ModelResourceError
 
 DEFAULT_CONFIG_PATH = CONFIGS_ROOT / "default.yaml"
@@ -82,11 +82,15 @@ class TaskConfig:
     @functools.cached_property
     def scene_path(self) -> Path:
         """Loadable MJCF path of the selected scene; composite scenes are exported on first use."""
-        return resolve_arm_scene(self.robot, self.gripper, self.scene)
+        return resolve_arm_scene(self.robot, self.gripper, self.scene, self._task_params())
 
     def scene_spec(self) -> mujoco.MjSpec:
         """In-memory ``MjSpec`` of the selected scene."""
-        return arm_scene_spec(self.robot, self.gripper, self.scene)
+        return arm_scene_spec(self.robot, self.gripper, self.scene, self._task_params())
+
+    def _task_params(self) -> PickPlaceConfig | BoxPackConfig | None:
+        """This config's own task geometry, so a ``--config`` file also moves the scene props."""
+        return getattr(self, self.scene) if self.scene in TASK_SCENES else None
 
 
 def _canonical_json_sha256(data: Any) -> str:
@@ -159,10 +163,6 @@ def task_gripper_mode_error(task: str, robot: str, gripper: str | None, mode: st
     if mode not in modes:
         return (f"{task} with {gripper} supports --mode {', '.join(modes)}"
                 + (" (no grasp physics in simulation)" if "sim" not in modes else ""))
-    arms = TASK_HARDWARE_ARMS.get((task, gripper))
-    if mode in ("sdk-sim", "real") and arms is not None and robot not in arms:
-        return (f"{task} with {gripper} on a real controller has only been validated on "
-                f"{', '.join(arms)}; use --mode dry-run on {robot}")
     return None
 
 
@@ -344,7 +344,7 @@ def load_task_config(
 
 @functools.lru_cache(maxsize=None)
 def _preset_task(task: str, robot: str, gripper: str | None = None) -> PickPlaceConfig | BoxPackConfig:
-    """Task geometry of the built-in preset (and its ``gripper`` overlay); task scenes are generated from it."""
+    """Task geometry of the built-in preset (and its ``gripper`` overlay), the default task scene props."""
     base, presets = _read_defaults_and_presets()
     entry = presets[task][robot]
     _merge_strict(base, _preset_overlay(task, robot, entry))
@@ -354,21 +354,31 @@ def _preset_task(task: str, robot: str, gripper: str | None = None) -> PickPlace
     return _require_pick_place(base[task]) if task == "pick_place" else _require_box_pack(base[task])
 
 
-def resolve_arm_scene(robot: str, gripper: str | None, scene: str) -> Path:
-    """Return a loadable MJCF path; composite and task scenes are exported to a cache."""
+def resolve_arm_scene(robot: str, gripper: str | None, scene: str,
+                      params: PickPlaceConfig | BoxPackConfig | None = None) -> Path:
+    """Return a loadable MJCF path; composite and task scenes are exported to a cache.
+
+    A task scene places its props from ``params`` (a config's task section), else from the preset.
+    """
     path, name = select_arm_scene(robot, gripper, scene)
     if path is not None:
         return path
     if scene in TASK_SCENES:
-        return task_scene_path(robot, scene, _preset_task(scene, robot, gripper), gripper=gripper)
+        preset = _preset_task(scene, robot, gripper)
+        if params is None or params == preset:
+            return task_scene_path(robot, scene, preset, gripper=gripper)
+        tag = _canonical_json_sha256(asdict(params))[:12]
+        return task_scene_path(robot, scene, params, gripper=gripper, tag=tag)
     return resolve_model_path(name, scene=True)
 
 
-def arm_scene_spec(robot: str, gripper: str | None, scene: str) -> mujoco.MjSpec:
-    """Return the selected scene as an in-memory ``MjSpec``."""
+def arm_scene_spec(robot: str, gripper: str | None, scene: str,
+                   params: PickPlaceConfig | BoxPackConfig | None = None) -> mujoco.MjSpec:
+    """Return the selected scene as an in-memory ``MjSpec``; task props as in :func:`resolve_arm_scene`."""
     path, name = select_arm_scene(robot, gripper, scene)
     if path is not None:
         return mujoco.MjSpec.from_file(str(path))
     if scene in TASK_SCENES:
-        return task_scene_spec(robot, scene, _preset_task(scene, robot, gripper), gripper=gripper)
+        props = params if params is not None else _preset_task(scene, robot, gripper)
+        return task_scene_spec(robot, scene, props, gripper=gripper)
     return compose_spec(name, scene=True)

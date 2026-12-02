@@ -146,18 +146,25 @@ class PickPlaceEndToEndTest(unittest.TestCase):
 class TaskGripperMatrixTests(unittest.TestCase):
     """Robotiq, Bio Gripper G2 and vacuum task scenes and presets (ufactory_genesis 0.3.11)."""
 
-    def test_mode_matrix_and_hardware_arms(self):
+    def test_mode_matrix_follows_hardware_support(self):
         from ufactory_mujoco.config import task_gripper_mode_error
 
-        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm6", "robotiq_2f_85", "real"))
+        # Controller modes are open on every arm that carries the gripper.
+        combos = (("pick_place", "bio_gripper_g2"), ("pick_place", "robotiq_2f_85"),
+                  ("pick_place", "robotiq_2f_140"), ("pick_place", "vacuum_gripper"),
+                  ("box_pack", "gripper_g2"), ("box_pack", "robotiq_2f_85"), ("box_pack", "robotiq_2f_140"))
+        for arm in ("xarm5", "xarm6", "xarm7", "uf850"):
+            for task, gripper in combos:
+                for mode in ("dry-run", "sdk-sim", "real"):
+                    with self.subTest(arm=arm, task=task, gripper=gripper, mode=mode):
+                        self.assertIsNone(task_gripper_mode_error(task, arm, gripper, mode))
         self.assertIsNone(task_gripper_mode_error("pick_place", "uf850", "robotiq_2f_140", "sim"))
-        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm5", "vacuum_gripper", "real"))
-        self.assertIsNone(task_gripper_mode_error("pick_place", "xarm6", "bio_gripper_g2", "sdk-sim"))
-        self.assertIn("validated", task_gripper_mode_error("pick_place", "xarm7", "robotiq_2f_85", "sdk-sim"))
-        self.assertIn("validated", task_gripper_mode_error("pick_place", "uf850", "bio_gripper_g2", "real"))
+        self.assertIsNone(task_gripper_mode_error("box_pack", "xarm7", "robotiq_2f_140", "sim"))
+        # Physical and feature limits stay: no grasp physics, and no box-pack for Bio G2 or suction.
         self.assertIn("no grasp physics", task_gripper_mode_error("pick_place", "xarm6", "vacuum_gripper", "sim"))
-        self.assertIn("supports", task_gripper_mode_error("box_pack", "xarm6", "robotiq_2f_85", "real"))
-        self.assertIsNotNone(task_gripper_mode_error("box_pack", "xarm6", "vacuum_gripper", "dry-run"))
+        self.assertIn("no grasp physics", task_gripper_mode_error("pick_place", "xarm7", "bio_gripper_g2", "sim"))
+        self.assertIn("no task scene", task_gripper_mode_error("box_pack", "xarm6", "vacuum_gripper", "dry-run"))
+        self.assertIn("no task scene", task_gripper_mode_error("box_pack", "xarm7", "bio_gripper_g2", "real"))
 
     def test_gripper_overlays_keep_the_grasp_tcp_and_default_hashes(self):
         base = load_task_config(preset=("pick_place", "xarm6"))
@@ -473,6 +480,48 @@ class BoxPackSceneTest(unittest.TestCase):
             geom = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"feed_stand_{i}")
             self.assertGreaterEqual(geom, 0)
             np.testing.assert_allclose(m.geom_pos[geom][:2], xy, atol=1e-12)
+
+    def test_custom_layout_builds_the_scene_in_its_own_file(self):
+        """A config's own box and feed layout places the scene props; the preset scene file is untouched."""
+        layout = {"feed_xy": [[0.23, -0.12], [0.32, -0.16], [0.41, -0.16]],
+                  "drop_xy": [[0.32, 0.20], [0.28, 0.20], [0.36, 0.20]],
+                  "box_center_xy": [0.32, 0.20], "box_inner_half_xy": [0.058, 0.0275],
+                  "box_wall_m": 0.005, "box_floor_m": 0.005, "box_rim_z_m": 0.083}
+        preset = _config("xarm7")
+        preset_path = preset.scene_path
+        config = _config("xarm7", overrides={"box_pack": layout})
+        self.assertNotEqual(config.scene_path, preset_path)
+        task = config.box_pack
+        hx, hy = task.box_inner_half_xy
+        w, f, rim = task.box_wall_m, task.box_floor_m, task.box_rim_z_m
+        for m in (config.scene_spec().compile(), mujoco.MjModel.from_xml_path(str(config.scene_path))):
+            box_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "pack_box")
+            np.testing.assert_allclose(m.body_pos[box_id][:2], task.box_center_xy, atol=1e-12)
+            floor = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "box_floor")
+            np.testing.assert_allclose(m.geom_size[floor], [hx + w, hy + w, f / 2], atol=1e-12)
+            wall = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "box_wall_py")
+            np.testing.assert_allclose(m.geom_size[wall], [hx, w / 2, (rim - f) / 2], atol=1e-12)
+            np.testing.assert_allclose(m.geom_pos[wall], [0, hy + w / 2, (rim + f) / 2], atol=1e-12)
+            jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "cube_0")
+            adr = int(m.jnt_qposadr[jnt])
+            np.testing.assert_allclose(m.qpos0[adr:adr + 2], task.feed_xy[0], atol=1e-12)
+        p = preset.box_pack
+        m0 = mujoco.MjModel.from_xml_path(str(preset_path))
+        floor = mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_GEOM, "box_floor")
+        np.testing.assert_allclose(
+            m0.geom_size[floor],
+            [p.box_inner_half_xy[0] + p.box_wall_m, p.box_inner_half_xy[1] + p.box_wall_m, p.box_floor_m / 2],
+            atol=1e-12)
+
+    def test_custom_pick_place_layout_moves_the_cube_and_target(self):
+        config = load_task_config(preset=("pick_place", "xarm6"),
+                                  overrides={"pick_place": {"cube_xy": [0.32, 0.05], "target_xy": [0.32, 0.25]}})
+        m = config.scene_spec().compile()
+        jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "cube")
+        adr = int(m.jnt_qposadr[jnt])
+        np.testing.assert_allclose(m.qpos0[adr:adr + 2], (0.32, 0.05), atol=1e-12)
+        marker = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "target_marker")
+        np.testing.assert_allclose(m.geom_pos[marker][:2], (0.32, 0.25), atol=1e-12)
 
 class BoxPackPreflightTest(unittest.TestCase):
     def test_dry_run_all_phases_ok_no_detour(self):

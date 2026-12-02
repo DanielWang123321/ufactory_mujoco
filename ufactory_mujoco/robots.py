@@ -82,27 +82,24 @@ FT_SENSOR_TOOLS = ("gripper_g2", "vacuum_gripper", "bio_gripper_g2", "robotiq_2f
 
 # Default gripper of the pick-place and box-pack task scenes of each arm.
 TASK_GRIPPERS = {"lite6": "lite6_gripper", **{arm: "gripper_g2" for arm in _XARM_SERIES}}
-# Grippers the task scenes accept (any arm that carries them) and the modes each supports
-# (ufactory_genesis 0.3.11). Bio Gripper G2 and the vacuum gripper have no grasp physics in
-# these scenes, so they plan (dry-run) and drive a controller but do not simulate.
+# Grippers the task scenes accept (any arm that carries them) and the modes each supports.
+# Bio Gripper G2 and the vacuum gripper have no grasp physics in these scenes, so they plan
+# (dry-run) and drive a controller but do not simulate. Controller modes are open on every arm
+# that carries the gripper: each run is gated by the unit's calibration, the controller TCP,
+# preflight and program checks, and the sdk-sim replay before real motion.
 _ALL_MODES = ("sim", "dry-run", "sdk-sim", "real")
 _PLAN_AND_CONTROLLER = ("dry-run", "sdk-sim", "real")
 TASK_GRIPPER_MODES: dict[tuple[str, str], tuple[str, ...]] = {
     ("pick_place", "gripper_g2"): _ALL_MODES,
     ("pick_place", "lite6_gripper"): _ALL_MODES,
     ("pick_place", "robotiq_2f_85"): _ALL_MODES,
-    ("pick_place", "robotiq_2f_140"): ("sim", "dry-run"),
+    ("pick_place", "robotiq_2f_140"): _ALL_MODES,
     ("pick_place", "bio_gripper_g2"): _PLAN_AND_CONTROLLER,
     ("pick_place", "vacuum_gripper"): _PLAN_AND_CONTROLLER,
     ("box_pack", "gripper_g2"): _ALL_MODES,
     ("box_pack", "lite6_gripper"): _ALL_MODES,
-    ("box_pack", "robotiq_2f_85"): ("sim", "dry-run"),
-    ("box_pack", "robotiq_2f_140"): ("sim", "dry-run"),
-}
-# sdk-sim / real runs are limited to the arms these grippers were validated on with hardware.
-TASK_HARDWARE_ARMS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("pick_place", "robotiq_2f_85"): ("xarm6",),
-    ("pick_place", "bio_gripper_g2"): ("xarm6",),
+    ("box_pack", "robotiq_2f_85"): _ALL_MODES,
+    ("box_pack", "robotiq_2f_140"): _ALL_MODES,
 }
 
 

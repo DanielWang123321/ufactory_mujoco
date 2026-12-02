@@ -1093,17 +1093,16 @@ class TaskGripperHardwareTests(unittest.TestCase):
             payload = json.loads(report_path.read_text(encoding="utf-8"))
         return rc, payload
 
-    def test_mode_gate_refuses_unvalidated_controller_runs_before_connecting(self):
+    def test_mode_gate_refuses_unsupported_runs_before_connecting(self):
         with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=AssertionError("connected")):
             for args in (
                 ["pick-place", "--robot", "xarm6", "--gripper", "vacuum_gripper", "--headless"],  # no suction sim
                 ["pick-place", "--robot", "xarm6", "--gripper", "bio_gripper_g2", "--headless"],
-                ["pick-place", "--robot", "xarm5", "--gripper", "robotiq_2f_85", "--mode", "sdk-sim",
+                # Bio G2 (71 mm minimum opening) and suction have no box-pack scene.
+                ["box-pack", "--robot", "xarm7", "--gripper", "bio_gripper_g2", "--mode", "sdk-sim",
                  "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH)],
-                ["pick-place", "--robot", "xarm6", "--gripper", "robotiq_2f_140", "--mode", "real",
+                ["box-pack", "--robot", "xarm5", "--gripper", "vacuum_gripper", "--mode", "real",
                  "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH), "--confirm-real"],
-                ["box-pack", "--robot", "xarm6", "--gripper", "robotiq_2f_85", "--mode", "sdk-sim",
-                 "--ip", "192.168.1.60", "--calibration", str(CALIB_PATH)],
                 ["pick-place", "--robot", "lite6", "--gripper", "robotiq_2f_85", "--dry-run"],
             ):
                 with self.subTest(args=args):
@@ -1266,7 +1265,7 @@ class HardwareStreamTests(unittest.TestCase):
 
     def test_programs_are_tcp_straight_lines_with_gripper_actions(self):
         for arm, gripper, start in (("xarm6", "robotiq_2f_85", self.START_Q6), ("xarm5", "vacuum_gripper", None),
-                                    ("xarm7", "gripper_g2", None)):
+                                    ("xarm7", "gripper_g2", None), ("xarm7", "bio_gripper_g2", None)):
             with self.subTest(arm=arm, gripper=gripper):
                 robot, program = self._program(arm, gripper, start)
                 by_name = {seg.name: seg for seg in program.segments}
