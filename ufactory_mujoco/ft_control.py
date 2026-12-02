@@ -165,7 +165,11 @@ class FTAdmittanceParams:
 
 @dataclass(frozen=True)
 class FTForceControlParams:
-    """``set_ft_sensor_force_parameters`` (mode 2): frame, axes, reference wrench, PID and limits."""
+    """``set_ft_sensor_force_parameters`` (mode 2): frame, axes, reference wrench, PID and limits.
+
+    ``f_ref`` is the wrench the arm applies to its surroundings: in the tool frame, Fz -2 N moves the
+    tool along -Z (toward the flange) until something pushes back.
+    """
 
     coord: int
     c_axis: tuple[int, ...]
@@ -294,8 +298,9 @@ class XArmFTSensor:
         raw = self.arm.iden_ft_sensor_load_offset()
         if isinstance(raw, (tuple, list)) and raw and int(raw[0]) == 10:
             raise SafetyGateError(
-                "iden_ft_sensor_load_offset returned SDK code 10: mount a rigid payload and leave the wrist "
-                "room to move (a bare sensor makes the centroid ill-conditioned)"
+                "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
+                "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
+                "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
             )
         return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
 
@@ -479,7 +484,10 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
     parser.add_argument("--rate-hz", type=float, default=20.0, help="sampling rate (default 20 Hz)")
     parser.add_argument("--zero", action="store_true", help="zero the sensor before an admittance/force test")
     parser.add_argument("--disable-on-exit", action="store_true", help="disable the sensor after a test")
-    parser.add_argument("--fz", type=float, default=-2.0, help="force-test reference Fz in N (default -2)")
+    parser.add_argument("--fz", type=float, default=-2.0,
+                        help="force-test reference Fz in N along tool Z, the force the arm applies (default -2: "
+                             "the tool backs off toward the flange in free air; a positive value presses "
+                             "against a surface ahead of the tool)")
     parser.add_argument("--apply", action="store_true", help="identify-load: write the result to the controller")
     parser.add_argument("--update-tcp-load", action="store_true",
                         help="identify-load --apply: also let the SDK set the TCP load (not recommended for AI1500)")
