@@ -16,7 +16,7 @@ from ufactory_mujoco import SimRobot
 from ufactory_mujoco.viewer import PassiveViewer, _prepare_viewer, configure_backend
 
 # ==========================================================================
-# From test_mujoco_compat.py
+# MuJoCo compatibility
 # ==========================================================================
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,10 +43,8 @@ class MujocoCompatTests(unittest.TestCase):
         self.assertTrue(callable(mujoco.viewer._simulate.set_glfw_dlhandle))
 
 # ==========================================================================
-# From test_viewer.py
+# Viewer
 # ==========================================================================
-
-ROOT = Path(__file__).resolve().parent.parent
 
 class ViewerTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux wheel selection")

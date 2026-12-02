@@ -34,7 +34,7 @@ from ufactory_mujoco.grippers import GripperSpec, gripper_object_contact_forces_
 from ufactory_mujoco.sim_robot import SimRobot
 
 # ==========================================================================
-# From test_bio_model.py
+# Bio Gripper G2 model
 # ==========================================================================
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,10 +227,8 @@ class BioModelTest(unittest.TestCase):
                 np.testing.assert_allclose(m.vis.headlight.specular, [0.35, 0.35, 0.38], atol=1e-6)
 
 # ==========================================================================
-# From test_bio_g2_controller.py
+# Bio Gripper G2 controller
 # ==========================================================================
-
-ROOT = Path(__file__).resolve().parent.parent
 
 URDF_FIXTURE = ROOT / "tests/fixtures/bio_gripper_g2_movable_visual.urdf"
 

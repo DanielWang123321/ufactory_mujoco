@@ -17,8 +17,8 @@ from scipy.optimize import least_squares
 
 from ufactory_mujoco.compose import is_composed_model
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from _helpers import body_inertia_tensor, read_binary_stl
 
-STL_TRIANGLE = np.dtype([("normal", "<f4", (3,)), ("points", "<f4", (3, 3)), ("attribute", "<u2")])
 
 PLATES: dict[str, dict] = {
     "xarm": {"thickness_mm": 8.0, "extent_mm": (136.0, 185.0), "collision_count": 17, "solid_xy_mm": (0.0, 75.0)},
@@ -52,14 +52,6 @@ EXPECTED_PLATE_INERTIALS: dict[str, tuple[float, tuple[float, float, float], tup
         (0.0009285150389, 0.0004114629089, 0.001338964964, -3.469964159e-12, -1.052637941e-12, 3.218466868e-12),
     ),
 }
-
-
-def _read_binary_stl(path: Path) -> np.ndarray:
-    raw = path.read_bytes()
-    assert len(raw) >= 84, f"Binary STL too short: {path}"
-    count = int.from_bytes(raw[80:84], "little")
-    assert len(raw) == 84 + 50 * count and 0 < count <= 200_000, f"Invalid STL header/count in {path}"
-    return np.frombuffer(raw, dtype=STL_TRIANGLE, offset=84, count=count)["points"].astype(np.float64)
 
 
 def _expected_openings_xy_mm(plate: str) -> list[tuple[float, float]]:
@@ -102,7 +94,7 @@ def test_stl_dimensions_surfaces_and_openings(plate):
     """Verify binary visual/collision STLs, envelope dimensions, z=0 top face, and open holes."""
     cfg = PLATES[plate]
     asset_root = MODELS_ROOT / f"{plate}_base_plate" / "assets" / f"{plate}_base_plate"
-    vis_triangles_mm = _read_binary_stl(asset_root / "visual" / "visual.stl") * 1000.0
+    vis_triangles_mm = read_binary_stl(asset_root / "visual" / "visual.stl", max_triangles=200_000) * 1000.0
     col_paths = sorted((asset_root / "collision").glob("collision_*.stl"))
     assert len(col_paths) == cfg["collision_count"]
 
@@ -123,7 +115,9 @@ def test_stl_dimensions_surfaces_and_openings(plate):
         assert not _point_on_top_surface(vis_triangles_mm, xy), (plate, xy)
     assert _point_on_top_surface(vis_triangles_mm, cfg["solid_xy_mm"])
 
-    col_pts_mm = np.concatenate([_read_binary_stl(p).reshape(-1, 3) * 1000.0 for p in col_paths], axis=0)
+    col_pts_mm = np.concatenate(
+        [read_binary_stl(p, max_triangles=200_000).reshape(-1, 3) * 1000.0 for p in col_paths], axis=0
+    )
     assert float(col_pts_mm[:, 2].max()) == pytest.approx(0.0, abs=1e-5)
     assert float(col_pts_mm[:, 2].min()) == pytest.approx(-cfg["thickness_mm"], abs=1e-5)
     np.testing.assert_allclose(np.ptp(col_pts_mm, axis=0), expected_extents, atol=0.05, rtol=0)
@@ -342,19 +336,6 @@ def test_arm_on_base_plate_preserves_robot_and_steps_stably(arm):
     assert data.ncon == 0
 
 
-def _body_inertia_tensor(model: mujoco.MjModel, body_id: int) -> np.ndarray:
-    w, x, y, z = (float(v) for v in model.body_iquat[body_id])
-    rot = np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
-            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
-            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-    return rot @ np.diag(model.body_inertia[body_id]) @ rot.T
-
-
 @pytest.mark.parametrize("plate", tuple(PLATES))
 def test_base_plate_inertials(plate):
     """Verify explicit mass, CoM, and positive-definite inertia tensor on each base plate."""
@@ -368,7 +349,7 @@ def test_base_plate_inertials(plate):
     assert float(model.body_mass[bid]) == pytest.approx(exp_mass, abs=1e-12)
     np.testing.assert_allclose(model.body_ipos[bid], exp_com, atol=1e-12, rtol=0)
 
-    tensor = _body_inertia_tensor(model, bid)
+    tensor = body_inertia_tensor(model, bid)
     np.testing.assert_allclose(tensor, expected_tensor, atol=1e-12, rtol=0)
     eig = np.linalg.eigvalsh(tensor)
     assert eig.min() > 0.0 and eig[0] + eig[1] > eig[2]

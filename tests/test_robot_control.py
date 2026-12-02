@@ -13,7 +13,7 @@ from ufactory_mujoco.robots import ARMS
 from ufactory_mujoco.viewer import configure_low_power_rendering
 
 # ==========================================================================
-# From test_cartesian_control.py
+# Cartesian control
 # ==========================================================================
 
 class CartesianControlTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class CartesianControlTests(unittest.TestCase):
             self.assertLess(np.rad2deg(np.linalg.norm(orientation_error)), 0.5)
 
 # ==========================================================================
-# From test_joint_control.py
+# Joint control
 # ==========================================================================
 
 joint_control = importlib.import_module("examples.simulation.02_joint_control")

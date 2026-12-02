@@ -12,7 +12,7 @@ from pathlib import Path
 from ufactory_mujoco.config import _canonical_json_sha256, load_task_config
 
 # ==========================================================================
-# From test_robots.py
+# Robot registry
 # ==========================================================================
 
 EXPECTED_DOF = {
@@ -85,7 +85,7 @@ class ArmRegistryTests(unittest.TestCase):
             resolve_arm_scene("xarm6", None, "reach")
 
 # ==========================================================================
-# From test_config.py
+# Task configuration
 # ==========================================================================
 
 class TaskConfigTests(unittest.TestCase):

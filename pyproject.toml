@@ -51,7 +51,7 @@ namespaces = false
 ufactory_mujoco = ["models/**/*", "configs/*.yaml"]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "tests"]
 markers = [
     "slow: takes 5 s or more, all parametrized cases together; deselect with -m \"not slow\"",
 ]

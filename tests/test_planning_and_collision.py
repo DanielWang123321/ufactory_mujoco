@@ -18,7 +18,7 @@ from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco import MODELS_ROOT
 
 # ==========================================================================
-# From test_collision.py
+# Collision checking
 # ==========================================================================
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -147,20 +147,14 @@ class CollisionCheckerTests(unittest.TestCase):
             CollisionChecker(42)
 
 # ==========================================================================
-# From test_path_planning.py
+# Path planning
 # ==========================================================================
-
-ROOT = Path(__file__).resolve().parent.parent
-
-PLANAR_XML = ROOT / "tests" / "fixtures" / "planar_arm.xml"
 
 FREE_A = np.array([1.2, -0.6])
 
 FREE_B = np.array([-1.2, 0.6])
 
 FREE_C = np.array([2.6, 0.5])
-
-COLLIDING = np.array([0.0, 0.0])
 
 def _segments_free(checker: CollisionChecker, waypoints: np.ndarray,
                    res: float = 0.02) -> bool:
@@ -266,12 +260,10 @@ class TimeParameterizationHandoffTests(unittest.TestCase):
         self.assertLessEqual(np.abs(traj.qd).max(), 2.0 + 1e-6)
 
 # ==========================================================================
-# From test_obstacle_avoidance.py
+# Obstacle avoidance
 # ==========================================================================
 
 avoidance = importlib.import_module("examples.simulation.09_obstacle_avoidance")
-
-ROOT = Path(__file__).resolve().parent.parent
 
 SCENE = MODELS_ROOT / "xarm6" / "scene_obstacles.xml"
 

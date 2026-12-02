@@ -74,6 +74,7 @@ from ufactory_mujoco.dynamics.report import (
 )
 from ufactory_mujoco.dynamics.profiles import get_robot_runtime_profile
 from ufactory_mujoco.dynamics.session import RealRobotSession, RobotMotionError
+from _helpers import body_inertia_tensor
 
 ROOT = Path(__file__).resolve().parent.parent
 ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
@@ -780,20 +781,6 @@ def test_dynamics_sim_regression_all_robots(tmp_path: Path, robot_key: str):
         assert s["l3a_mass_rel_fro"] < 1e-5
 
 
-def _body_inertia_tensor(mj_model, body_id: int) -> np.ndarray:
-    """Reconstruct the body 3x3 inertia tensor in the body frame from MuJoCo body_iquat and body_inertia."""
-    w, x, y, z = (float(v) for v in mj_model.body_iquat[body_id])
-    rot = np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
-            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
-            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-    return rot @ np.diag(mj_model.body_inertia[body_id]) @ rot.T
-
-
 def _sync_urdf_link_inertials(urdf_path: Path, mj_model, dof: int, out_path: Path) -> Path:
     """Copy a URDF into ``out_path`` with ``link1..link{dof}`` inertials synced from ``mj_model``."""
     import xml.etree.ElementTree as ET
@@ -804,7 +791,7 @@ def _sync_urdf_link_inertials(urdf_path: Path, mj_model, dof: int, out_path: Pat
     for i in range(1, dof + 1):
         lname = f"link{i}"
         bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, lname)
-        tensor = _body_inertia_tensor(mj_model, bid)
+        tensor = body_inertia_tensor(mj_model, bid)
         inert = links[lname].find("inertial")
         assert inert is not None
         origin = inert.find("origin")
@@ -963,7 +950,7 @@ def test_xarm_and_uf850_link_base_inertials(
     assert math.isclose(float(model.body_mass[bid]), expected_mass, rel_tol=0.0, abs_tol=1e-12)
     np.testing.assert_allclose(model.body_ipos[bid], expected_com, rtol=0.0, atol=1e-12)
 
-    tensor = _body_inertia_tensor(model, bid)
+    tensor = body_inertia_tensor(model, bid)
     np.testing.assert_allclose(tensor, expected_tensor, rtol=0.0, atol=1e-12)
     eig = np.linalg.eigvalsh(tensor)
     assert eig.min() > 0.0 and eig[0] + eig[1] > eig[2]

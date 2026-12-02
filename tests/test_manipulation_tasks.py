@@ -27,7 +27,7 @@ from ufactory_mujoco import MODELS_ROOT
 from ufactory_mujoco.tasks._common import TASK_START
 
 # ==========================================================================
-# From test_pick_place.py
+# Pick and place
 # ==========================================================================
 
 pick_place = importlib.import_module("ufactory_mujoco.tasks.pick_place")
@@ -58,8 +58,6 @@ class TaskStartPoseTest(unittest.TestCase):
                         self.assertEqual(arm_contacts, [], "the arm must start contact-free")
 
 ROOT = Path(__file__).resolve().parent.parent
-
-MODELS_ROOT = MODELS_ROOT
 
 SCENE = resolve_arm_scene("xarm6", "gripper_g2", "pick_place")
 
@@ -392,14 +390,10 @@ class GraspHoldTests(unittest.TestCase):
         self.assertLess(drift, 5e-4, "the held cube moved more than 0.5 mm relative to the TCP")
 
 # ==========================================================================
-# From test_box_pack.py
+# Box packing
 # ==========================================================================
 
 box_pack = importlib.import_module("ufactory_mujoco.tasks.box_pack")
-
-ROOT = Path(__file__).resolve().parent.parent
-
-MODELS_ROOT = MODELS_ROOT
 
 ARMS = ("xarm5", "xarm6", "xarm7", "uf850", "lite6")
 
@@ -667,10 +661,8 @@ class BoxPackSimTest(unittest.TestCase):
         self.assertLess(times[1], times[0] * 0.8)
 
 # ==========================================================================
-# From test_preflight.py
+# Preflight
 # ==========================================================================
-
-ROOT = Path(__file__).resolve().parent.parent
 
 OBSTACLES = MODELS_ROOT / "xarm6" / "scene_obstacles.xml"
 

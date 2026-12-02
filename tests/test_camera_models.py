@@ -14,6 +14,7 @@ import pytest
 
 from ufactory_mujoco.compose import compose_model, initial_keyframe, is_composed_model
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from _helpers import body_inertia_tensor, read_binary_stl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CAMERAS = ("d405", "d435", "gemini_305", "zed_x_nano")
@@ -28,7 +29,7 @@ BARE_ARM_D435_COMBOS = tuple(f"{a}_with_d435" for a in D435_ARMS)
 ARM_COMBOS = (*XARM6_G2_COMBOS, *OTHER_G2_D435_COMBOS, *LITE6_GRIPPER_D435_COMBOS, *BARE_ARM_D435_COMBOS)
 ALL_NEW_MODELS = (*CAMERAS, "camera_stand", *STAND_COMBOS, *ARM_COMBOS)
 
-STL_TRIANGLE = np.dtype([("normal", "<f4", (3,)), ("points", "<f4", (3, 3)), ("attribute", "<u2")])
+STL_MAX_TRIANGLES = 100_000
 
 EXPECTED_DIMENSIONS: dict[str, tuple[tuple[float, float, float], float, float]] = {
     "d405": ((0.042, 0.042, 0.023), 0.001, 0.0002),
@@ -58,35 +59,11 @@ EXPECTED_CAMERA_INERTIALS: dict[str, tuple[float, tuple[float, float, float], tu
 }
 
 
-def _body_inertia_tensor(model: mujoco.MjModel, body_id: int) -> np.ndarray:
-    w, x, y, z = (float(v) for v in model.body_iquat[body_id])
-    rot = np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
-            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
-            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-    return rot @ np.diag(model.body_inertia[body_id]) @ rot.T
-
-
-def _read_binary_stl_vertices(path: Path, scale: float = 1.0) -> tuple[np.ndarray, int]:
-    raw = path.read_bytes()
-    if len(raw) < 84:
-        raise AssertionError(f"Binary STL too short: {path}")
-    count = int.from_bytes(raw[80:84], "little")
-    if len(raw) != 84 + 50 * count or not (0 < count <= 100_000):
-        raise AssertionError(f"Invalid STL face count ({count}) or byte length ({len(raw)}) in {path}")
-    pts = np.frombuffer(raw, dtype=STL_TRIANGLE, offset=84, count=count)["points"].reshape(-1, 3)
-    return pts.astype(np.float64) * scale, count
-
-
 def _stl_extents(paths: list[Path], scale: float) -> np.ndarray:
     low = np.full(3, np.inf)
     high = np.full(3, -np.inf)
     for p in paths:
-        pts, _ = _read_binary_stl_vertices(p, scale)
+        pts = read_binary_stl(p, STL_MAX_TRIANGLES).reshape(-1, 3) * scale
         low = np.minimum(low, pts.min(axis=0))
         high = np.maximum(high, pts.max(axis=0))
     return high - low
@@ -189,7 +166,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         stand_ext = _stl_extents([stand_vis], 0.001)
         np.testing.assert_allclose(stand_ext, (0.126, 0.003, 0.075), atol=0.0001, rtol=0)
         for col_stl in stand_cols:
-            _read_binary_stl_vertices(col_stl, 1.0)
+            read_binary_stl(col_stl, STL_MAX_TRIANGLES)
 
     @pytest.mark.slow
     def test_mjcf_authoring_and_scene_floor_contracts(self) -> None:
@@ -291,7 +268,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             scale = EXPECTED_DIMENSIONS[cam][1]
             min_signed = float("inf")
             for stl in sorted((MODELS_ROOT / cam / "assets" / cam / "visual").glob("visual_*.stl")):
-                verts, _ = _read_binary_stl_vertices(stl, scale)
+                verts = read_binary_stl(stl, STL_MAX_TRIANGLES).reshape(-1, 3) * scale
                 signed = (verts @ body_rot.T + body_pos - plane_pos) @ n_stand
                 min_signed = min(min_signed, float(np.min(signed)))
             self.assertGreater(min_signed, -1e-7, f"{cam} visual vertices cross bracket mounting plane")
@@ -480,7 +457,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             self.assertGreaterEqual(bid, 0)
             self.assertAlmostEqual(float(m.body_mass[bid]), exp_mass, places=12)
             np.testing.assert_allclose(m.body_ipos[bid], exp_com, atol=1e-12, rtol=0)
-            tensor = _body_inertia_tensor(m, bid)
+            tensor = body_inertia_tensor(m, bid)
             ixx, iyy, izz, ixy, ixz, iyz = fi
             expected_tensor = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
             np.testing.assert_allclose(tensor, expected_tensor, atol=1e-12, rtol=0)
@@ -765,7 +742,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         """Verify D435 meshes, flange aviation/pogo sides, human-eye upright view, and base Y- USB-C port."""
         d435_pts = np.concatenate(
             [
-                _read_binary_stl_vertices(p, 1.0)[0]
+                read_binary_stl(p, STL_MAX_TRIANGLES).reshape(-1, 3)
                 for p in sorted((MODELS_ROOT / "d435" / "assets" / "d435" / "visual").glob("visual_body_*.stl"))
             ],
             axis=0,

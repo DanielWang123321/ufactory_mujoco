@@ -10,6 +10,7 @@ import struct
 import unittest
 import mujoco
 import numpy as np
+import pytest
 from ufactory_mujoco.g2 import gripper_g2_gap_m_to_sim_drive
 from ufactory_mujoco.grippers import gripper_object_contact_forces_n, identify_gripper, measured_g2_pad_gap_mm
 from ufactory_mujoco.sim_robot import SimRobot
@@ -36,13 +37,8 @@ from ufactory_mujoco.robots import MODELS_ROOT
 from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
 
 # ==========================================================================
-# From test_g2_assets_v2.py
+# Gripper G2 assets
 # ==========================================================================
-
-try:
-    import pytest
-except ImportError as exc:
-    raise unittest.SkipTest("pytest is required for test_g2_assets_v2") from exc
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -526,13 +522,8 @@ def test_open_close_and_contact_force_on_each_model(name):
     assert limits[0] < limits[1] < limits[2]
 
 # ==========================================================================
-# From test_g2_calibrated.py
+# Gripper G2 calibrated controller
 # ==========================================================================
-
-try:
-    import pytest
-except ImportError as exc:
-    raise unittest.SkipTest("pytest is required for test_g2_calibrated") from exc
 
 REFERENCE = json.loads((Path(__file__).parent / "fixtures" / "g2_controller_reference.json").read_text())
 

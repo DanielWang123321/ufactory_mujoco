@@ -7,7 +7,6 @@ import dataclasses
 import importlib
 import io
 from pathlib import Path
-import struct
 import sys
 from unittest.mock import patch
 
@@ -48,20 +47,13 @@ from ufactory_mujoco.robotiq import (
 )
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
 from ufactory_mujoco.safety import SafetyGateError, authorize_real_motion
+from _helpers import read_binary_stl
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
 ROOT = Path(__file__).resolve().parent.parent
 CALIB_PATH = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
 SN = "XI130505L56A01"
-
-
-def _stl_vertices(path: Path) -> np.ndarray:
-    raw = path.read_bytes()
-    tri_count = struct.unpack_from("<I", raw, 80)[0]
-    assert len(raw) == 84 + 50 * tri_count
-    tri_dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
-    return np.frombuffer(raw, dtype=tri_dtype, offset=84, count=tri_count)["v"].reshape(-1, 3).astype(np.float64)
 
 
 class _StubXArmAPI:
@@ -122,10 +114,9 @@ def test_robotiq_mounting_inertials_sites_hulls_and_appearance():
         ("robotiq_mounting_col_00.stl", 1260, 0.0, 13.9),
         ("robotiq_mounting_col_01.stl", 944, -5.6, 0.0),
     ):
-        raw = (col_dir / col_name).read_bytes()
-        tri_count = struct.unpack_from("<I", raw, 80)[0]
-        assert tri_count == exp_tris
-        verts_mm = _stl_vertices(col_dir / col_name) * 1000.0
+        tris = read_binary_stl(col_dir / col_name)
+        assert len(tris) == exp_tris
+        verts_mm = tris.reshape(-1, 3) * 1000.0
         assert float(verts_mm[:, 2].min()) == pytest.approx(z_lo_mm, abs=0.05)
         assert float(verts_mm[:, 2].max()) == pytest.approx(z_hi_mm, abs=0.05)
 
@@ -233,7 +224,7 @@ def test_robotiq_grippers_standalone_specs_and_geometry(variant, base_z, tcp_z, 
     m = mujoco.MjModel.from_xml_path(str(resolve_model_path(variant, scene=False)))
     d = mujoco.MjData(m)
     pad_verts = {
-        side: _stl_vertices(col_dir / f"{variant}_{side}_finger_pad.stl")
+        side: read_binary_stl(col_dir / f"{variant}_{side}_finger_pad.stl").reshape(-1, 3)
         for side in ("left", "right")
     }
     linkage = spec_info.linkage

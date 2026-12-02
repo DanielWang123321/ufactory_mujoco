@@ -16,7 +16,6 @@ Tests verify:
 from __future__ import annotations
 
 import re
-import struct
 import unittest
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -25,6 +24,7 @@ import mujoco
 import numpy as np
 import pytest
 from ufactory_mujoco import MODELS_ROOT
+from _helpers import read_binary_stl
 
 MODELS_DIR = MODELS_ROOT
 
@@ -231,15 +231,11 @@ class ConvertedAssetsTest(unittest.TestCase):
         col_files = sorted(col_dir.glob("lite6_link6_col_*.stl"))
         self.assertEqual([p.name for p in col_files], [f"lite6_link6_col_{i:02d}.stl" for i in range(3)])
 
-        tri_dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
         expected_specs = ((324, -20.0, 0.0), (184, -24.5, -20.0), (92, -14.0, -4.0))
         hulls: list[tuple[np.ndarray, np.ndarray]] = []
         for path, (exp_tris, exp_z_min_mm, exp_z_max_mm) in zip(col_files, expected_specs, strict=True):
-            raw = path.read_bytes()
-            count = struct.unpack_from("<I", raw, 80)[0]
-            self.assertEqual(count, exp_tris, path.name)
-            self.assertEqual(len(raw), 84 + 50 * count)
-            tris = np.frombuffer(raw, dtype=tri_dtype, offset=84, count=count)["v"].astype(np.float64)
+            tris = read_binary_stl(path)
+            self.assertEqual(len(tris), exp_tris, path.name)
             z_mm = tris.reshape(-1, 3)[:, 2] * 1000.0
             self.assertAlmostEqual(float(z_mm.min()), exp_z_min_mm, delta=0.01)
             self.assertAlmostEqual(float(z_mm.max()), exp_z_max_mm, delta=0.01)
@@ -344,15 +340,9 @@ class ConvertedAssetsTest(unittest.TestCase):
         cyl_fwd_mask = cyl_mask & (base_vis_mm[:, 0] > -20.0)
         self.assertLess(float(2.0 * r_base[cyl_fwd_mask].max()), 96.5)
 
-        tri_dtype = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
         col_chunks: list[np.ndarray] = []
         for col_path in sorted(expected_cols):
-            raw = col_path.read_bytes()
-            tri_cnt = struct.unpack_from("<I", raw, 80)[0]
-            col_chunks.append(
-                np.frombuffer(raw, dtype=tri_dtype, offset=84, count=tri_cnt)["v"].reshape(-1, 3).astype(np.float64)
-                * 1000.0
-            )
+            col_chunks.append(read_binary_stl(col_path).reshape(-1, 3) * 1000.0)
         col_pts_mm = np.concatenate(col_chunks, axis=0)
         self.assertTrue(-0.05 <= float(col_pts_mm[:, 2].min()) <= 0.05)
         self.assertTrue(150.25 <= float(col_pts_mm[:, 2].max()) <= 150.45)
