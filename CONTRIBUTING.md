@@ -59,9 +59,46 @@ Commits that are not pushed do not need this acceptance.
 
 **Third-party assets.** A new asset keeps its upstream license. Record its source in `NOTICE` and add the license text to `licenses/`.
 
+## Project Structure
+
+```text
+calibrations/              Per-unit kinematic calibration YAML (serial-bound, SHA-256 fingerprinted)
+ufactory_mujoco/
+  models/                  Atomic MJCF parts with their meshes, and the xarm6 obstacle scene
+  configs/                 Task and validation configs: default.yaml (with per-task/arm presets),
+                           dynamics_validation_pose.yaml, joint_dynamics.yaml (arm joint dynamics profiles)
+  sim_robot.py             SimRobot: physics stepping, joint/TCP/gripper/FT-sensor control, viewer
+  xarm_robot.py            XArmRobot: real xArm, read-only unless motion is approved
+  robot_interface.py       Common interface of SimRobot and XArmRobot
+  robots.py                Model registry data: arms, composite recipes, mounting data
+  compose.py               MjSpec.attach assembly, task scenes, model loading and export
+  config.py                Strict YAML task configs, presets, and content hashing
+  calibration.py           Per-unit calibration, model patching, TCP/flange transforms
+  joint_dynamics.py        Arm joint dynamics profiles, per-unit dynamics calibration, runtime injection
+  safety.py                Hardware safety gate and sdk-sim replay
+  kinematics_validation.py Read-only FK/IK comparison with the controller
+  ft_sensor.py             AI1500 6-axis F/T sensor 200 Hz reader and local wrench helper
+  linear_motor.py          AL0700 700 mm linear motor controller, drag-chain deformation, and RailSimulation/RailViewer
+  g2.py                    Gripper G2 linkage model, force table, and vectorized position/force servo
+  bio_g2.py                Bio Gripper G2 calibrated model and rate-limited position/force servo
+  robotiq.py               Robotiq 2F-85 / 2F-140 linkage model, datasheet curve, and position/force servo
+  grippers.py              Gripper specs, gap mapping, finger contact checks and forces
+  preflight.py             Grasp geometry and pick-place/box-pack preflight with RRT-Connect detours
+  kinematics.py            FK, Jacobians, manipulability, and DLS IK
+  trajectory.py            JointTrajectory, quintic/LSPB, spline, Cartesian line
+  planning.py              Collision/clearance queries, RRT-Connect, and path shortcutting
+  dynamics/                Mass matrix, gravity/Coriolis, inverse/forward dynamics, payload, and Schema v4 torque validation CLI (`dynamics-*`)
+  tasks/                   pick-place, box-pack and dynamics commands (sharing _common.py)
+  cli.py, __main__.py      `ufactory-mujoco` / `python -m ufactory_mujoco` entry point
+  viewer.py                Passive viewer with Linux GLFW/X11 handling
+examples/simulation/       Examples 01–12
+scripts/                   Distribution and installed-wheel verification (`accept_installed.py`)
+tests/                     Test suite (pytest)
+```
+
 ## Documentation
 
-- `README.md` and `README_zh.md` describe the same content, as does each `README.md` / `README_zh.md` pair under `examples/`. Update both languages.
+- `README.md` and `README_zh.md` describe the same content, as do `docs/*.md` / `docs/*_zh.md` and each `README.md` / `README_zh.md` pair under `examples/`. Update both languages.
 - Add user-visible changes to `CHANGELOG.md`.
 - Measured numbers (accuracy, timing, sizes) state the Python and MuJoCo versions they were measured with. When behaviour changes, measure again instead of copying old numbers.
 

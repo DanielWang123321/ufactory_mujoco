@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见主 README）。`--dry-run` 只做预检，`--report <文件>` 输出 JSON 报告。
+- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见[任务夹爪](../../docs/cli_zh.md#任务夹爪)）。`--dry-run` 只做预检，`--report <文件>` 输出 JSON 报告。
 - 对齐 `ufactory_genesis` 的静态力矩验证有单独的命令：仿真用 `dynamics-sim-check`，真机用 `dynamics-hardware-check`，比较两份报告用 `dynamics-report-compare`。
 
 ## 模型
