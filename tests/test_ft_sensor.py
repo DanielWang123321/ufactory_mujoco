@@ -25,7 +25,7 @@ from ufactory_mujoco import (
     read_hardware_ft_sensor,
     read_hardware_ft_sensor_config,
 )
-from ufactory_mujoco.compose import initial_keyframe, is_composed_model
+from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.ft_sensor import EXT_NOISE_STD, RAW_NOISE_STD
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
 from ufactory_mujoco.robots import FT_SENSOR_TOOLS
@@ -131,16 +131,13 @@ def test_source_hashes_and_visual_objs_when_dev_present():
 @pytest.mark.slow
 @pytest.mark.parametrize("name", ALL_FT_MODELS)
 def test_mjcf_authoring_and_scene_step_contracts(name):
-    """Verify XML conventions, 1 ms timestep, zero warnings, and clean simulation."""
-    xml_path = resolve_model_path(name, scene=False)
-    root = ET.parse(xml_path).getroot()
-    compiler = root.find("compiler")
-    assert compiler is not None
-    if not is_composed_model(name):
-        assert compiler.get("meshdir") == "assets"
+    """Verify shell inertia on the sensor visuals, 1 ms timestep, zero warnings, and clean simulation.
+
+    Mesh paths and geom groups of every model are checked in test_all_models.py.
+    """
+    root = ET.parse(resolve_model_path(name, scene=False)).getroot()
     for mesh_el in root.findall("./asset/mesh"):
         file_attr = mesh_el.get("file", "")
-        assert not file_attr.startswith("..")
         if file_attr.endswith(".obj") and "ft_sensor/visual/" in file_attr:
             assert mesh_el.get("inertia") == "shell"
 

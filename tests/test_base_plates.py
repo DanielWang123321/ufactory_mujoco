@@ -8,14 +8,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 import pytest
 from scipy.optimize import least_squares
 
-from ufactory_mujoco.compose import is_composed_model
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
 from _helpers import body_inertia_tensor, read_binary_stl
 
@@ -128,16 +126,10 @@ def test_stl_dimensions_surfaces_and_openings(plate):
     [f"{p}_base_plate" for p in PLATES] + [f"{a}_with_base_plate" for a in ARM_ASSEMBLY],
 )
 def test_mjcf_authoring_groups_and_floor_alignment(name):
-    """Verify meshdir='assets' (static), geom/site groups, and scene floor plane at z = -thickness."""
-    xml_path = resolve_model_path(name, scene=False)
-    root = ET.parse(xml_path).getroot()
-    compiler = root.find("compiler")
-    assert compiler is not None
-    if not is_composed_model(name):
-        assert compiler.get("meshdir") == "assets"
-    for mesh_el in root.findall("./asset/mesh"):
-        assert not mesh_el.get("file", "").startswith("..")
+    """Verify the plate's named geoms and mount site, and the scene floor plane at z = -thickness.
 
+    Mesh paths and geom groups of every model are checked in test_all_models.py.
+    """
     model = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
     data = mujoco.MjData(model)
     if model.nkey > 0:

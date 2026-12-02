@@ -3,6 +3,7 @@
 import re
 import unittest
 import warnings
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
@@ -127,6 +128,9 @@ READY_LAST_LINK = {
         "ft_sensor_and_vacuum_gripper",
     )
 }
+# xArm 5 and xArm 7 reuse the xArm 6 meshes: xarm5 sets meshdir="../xarm6/assets" and
+# xarm7 names files under ../../xarm6, so they are exempt from the mesh path rules.
+SHARED_XARM6_MESHES = frozenset({"xarm5", "xarm7"})
 
 
 class AllModelsLoadingTest(unittest.TestCase):
@@ -171,13 +175,16 @@ class AllModelsLoadingTest(unittest.TestCase):
     def test_every_model_compiles_steps_and_starts_from_its_keyframes(self):
         """Every model, scene and task scene compiles and runs forward without warnings, then steps 100 times.
 
-        Each scene compiles once. On it, every keyframe steps cleanly, home and init follow the
-        start rules, and the ready poses listed above hold.
+        Each scene compiles once. On it, the authoring rules hold, every keyframe steps cleanly,
+        home and init follow the start rules, and the ready poses listed above hold.
         """
-        self.assertLessEqual({*LITE6_READY_MODELS, *G2_READY_MODELS, *READY_LAST_LINK}, set(ALL_MODELS))
+        self.assertLessEqual(
+            {*LITE6_READY_MODELS, *G2_READY_MODELS, *READY_LAST_LINK, *SHARED_XARM6_MESHES}, set(ALL_MODELS)
+        )
         for name in ALL_MODELS:
+            primary_xml = resolve_model_path(name, scene=False)
             scene_xml = resolve_model_path(name, scene=True)
-            xmls = [resolve_model_path(name, scene=False), scene_xml]
+            xmls = [primary_xml, scene_xml]
             if (MODELS_ROOT / name / "scene_obstacles.xml").is_file():
                 xmls.append(MODELS_ROOT / name / "scene_obstacles.xml")
             arm = name.removesuffix("_with_gripper")
@@ -191,9 +198,33 @@ class AllModelsLoadingTest(unittest.TestCase):
                         m = mujoco.MjModel.from_xml_path(str(xml_file))
                     self._check_forward_and_step(m, caught, xml_file)
                 if xml_file == scene_xml and m is not None:
+                    self._check_authoring(name, primary_xml, m)
                     self._check_keyframes(name, m)
                     self._check_home_and_init(name, m)
                     self._check_ready_pose(name, m)
+
+    def _check_authoring(self, name, primary_xml, m):
+        """Meshes load from the model's own assets folder; visual geoms (group 2) never collide and
+        every other geom but the floor is a collision geom (group 3)."""
+        with self.subTest(model=name, check="authoring"):
+            if name not in SHARED_XARM6_MESHES:
+                root = ET.parse(primary_xml).getroot()
+                if not is_composed_model(name):
+                    compiler = root.find("compiler")
+                    self.assertIsNotNone(compiler)
+                    self.assertEqual(compiler.get("meshdir"), "assets", f"{name}.xml must declare meshdir='assets'")
+                for mesh_el in root.findall("./asset/mesh"):
+                    file_attr = mesh_el.get("file", "")
+                    self.assertFalse(file_attr.startswith(".."), f"{name}: cross-folder mesh path {file_attr}")
+            for g in range(m.ngeom):
+                geom = m.geom(g).name or str(g)
+                if geom == "floor":
+                    continue
+                group = int(m.geom_group[g])
+                self.assertIn(group, (2, 3), f"{name}: geom {geom} in group {group}")
+                if group == 2:
+                    self.assertEqual((int(m.geom_contype[g]), int(m.geom_conaffinity[g])), (0, 0),
+                                     f"{name}: visual geom {geom} collides")
 
     def _check_forward_and_step(self, m, caught, xml_file):
         d = mujoco.MjData(m)

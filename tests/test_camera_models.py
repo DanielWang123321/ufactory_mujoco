@@ -12,7 +12,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from ufactory_mujoco.compose import compose_model, initial_keyframe, is_composed_model
+from ufactory_mujoco.compose import compose_model, initial_keyframe
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
 from _helpers import body_inertia_tensor, read_binary_stl
 
@@ -170,18 +170,14 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     @pytest.mark.slow
     def test_mjcf_authoring_and_scene_floor_contracts(self) -> None:
-        """Verify meshdir='assets' (static), visual/collision/site groups, materials, and floor clearance."""
-        for name in ALL_NEW_MODELS:
-            xml_path = resolve_model_path(name, scene=False)
-            root = ET.parse(xml_path).getroot()
-            compiler = root.find("compiler")
-            self.assertIsNotNone(compiler)
-            if not is_composed_model(name):
-                self.assertEqual(compiler.get("meshdir"), "assets", f"{name}.xml must declare meshdir='assets'")
+        """Verify glass shell inertia, massless geoms, site groups, materials, and floor clearance.
 
+        Mesh paths and geom groups of every model are checked in test_all_models.py.
+        """
+        for name in ALL_NEW_MODELS:
+            root = ET.parse(resolve_model_path(name, scene=False)).getroot()
             for mesh_el in root.findall("./asset/mesh"):
                 file_attr = mesh_el.get("file", "")
-                self.assertFalse(file_attr.startswith(".."), f"Cross-dir path forbidden: {file_attr}")
                 if "visual_glass_" in file_attr:
                     self.assertEqual(mesh_el.get("inertia"), "shell")
 
@@ -201,12 +197,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, f"{cam}_anodized_aluminum"), 0)
             self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, f"{cam}_optical_glass"), 0)
             for gid in range(m.ngeom):
-                grp = int(m.geom_group[gid])
-                self.assertIn(grp, (2, 3))
                 self.assertEqual(float(m.geom_mass[gid]) if hasattr(m, "geom_mass") else 0.0, 0.0)
-                if grp == 2:
-                    self.assertEqual(int(m.geom_contype[gid]), 0)
-                    self.assertEqual(int(m.geom_conaffinity[gid]), 0)
             for sid in range(m.nsite):
                 self.assertEqual(int(m.site_group[sid]), 4)
 
