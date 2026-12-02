@@ -152,13 +152,13 @@ def test_mjcf_authoring_and_scene_step_contracts(name):
     assert m_base == pytest.approx(0.45)
     assert m_out == pytest.approx(0.15)
     assert m_base + m_out == pytest.approx(0.6)
-    np.testing.assert_allclose(model.body_ipos[sensor_out], [0.0, 0.0, -0.02273], atol=1e-12)
+    np.testing.assert_allclose(model.body_ipos[sensor_out], [0.0, 0.0, -0.01166], atol=1e-12)
     com_combined_z = (
         m_base * model.body_ipos[sensor_base, 2] + m_out * (0.0586 + model.body_ipos[sensor_out, 2])
     ) / 0.6
     assert com_combined_z == pytest.approx(0.022, abs=1e-12)
     site_id = _name_id(model, mujoco.mjtObj.mjOBJ_SITE, "ft_sensor_site")
-    np.testing.assert_allclose(model.site_pos[site_id], [0.0, 0.0, -0.0266], atol=1e-12)
+    np.testing.assert_allclose(model.site_pos[site_id], [0.0, 0.0, -0.01585], atol=1e-12)
     assert int(model.site_group[site_id]) == 4
 
     data = _key_data(model)
@@ -321,11 +321,11 @@ def test_output_load_gravity_offset_and_rotated_frame():
     loaded = AI1500Reader(rot_model, rot_data).update()
     np.testing.assert_allclose(loaded.ext, local, atol=1e-8, rtol=0)
 
-    # Force applied at +58.6 mm output face (+26.6 mm ahead of sensing site) induces r x F torque
+    # Force applied at +58.6 mm output face (+15.85 mm ahead of the +42.75 mm sensing site) induces r x F torque
     clear_model, clear_data = _standalone()
     apply_ft_sensor_wrench(clear_model, clear_data, [10.0, 0.0, 0.0], [0.0, 0.0, 0.0], at_output_face=True)
     face_reading = AI1500Reader(clear_model, clear_data).update()
-    np.testing.assert_allclose(face_reading.ext, [10.0, 0.0, 0.0, 0.0, 0.266, 0.0], atol=1e-8, rtol=0)
+    np.testing.assert_allclose(face_reading.ext, [10.0, 0.0, 0.0, 0.0, 0.1585, 0.0], atol=1e-8, rtol=0)
 
 
 def test_200hz_sample_hold_and_reset():
