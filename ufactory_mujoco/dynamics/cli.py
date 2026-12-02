@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import sys
@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .arm import ArmDynamics
 from .analysis import (
     STATIC_LAYERS,
     StaticPoseAnalysis,
@@ -60,12 +61,18 @@ from .report import (
     write_csv_report,
     write_jsonl_report,
 )
+from .motion import (
+    MotionCurrentAnalysis,
+    analyze_motion_current,
+    unavailable_motion_analysis,
+)
 from .profiles import (
     RobotRuntimeProfile,
     get_robot_runtime_profile,
     robot_runtime_cli_choices,
     validate_dynamics_move_speed,
 )
+from .rt30000 import RT30000Client, RT30000Recording
 from ..calibration import (
     KinematicsCalibration,
     export_kinematics_calibration,
@@ -124,14 +131,15 @@ def print_safe_pose_table(safe_poses: Sequence[SafePose], rejected: Sequence[tup
         print(f"{name:<20} {z_str}  REJECTED")
 
 
-def _display_float(value: object, width: int = 10, precision: int = 3) -> str:
+def _display_float(value: object, width: int = 10, precision: int = 3, *, signed: bool = False) -> str:
     try:
         v = float(value)  # type: ignore[arg-type]
     except Exception:
         return f"{'n/a':>{width}}"
     if not np.isfinite(v):
         return f"{'n/a':>{width}}"
-    return f"{v:{width}.{precision}f}"
+    sign = "+" if signed else ""
+    return f"{v:{sign}{width}.{precision}f}"
 
 
 def print_compare_table(
@@ -252,6 +260,60 @@ def print_static_layer_summary(
     if strict_layers:
         print(f"  strict layers: {','.join(sorted(strict_layers))} -> {'FAIL' if strict_fail else 'PASS'}")
     return counts, strict_fail
+
+
+def print_motion_current_summary(analysis: MotionCurrentAnalysis) -> None:
+    print("\n--- Motor-current motion check (port 30000, 250 Hz; informational) ---")
+    if analysis.status == "unavailable":
+        reason = "; ".join(analysis.notes) if analysis.notes else "stream unavailable"
+        print(f"  skipped (unavailable): {reason}")
+        return
+    if analysis.status != "ok":
+        reason = "; ".join(analysis.notes) if analysis.notes else "insufficient motion samples"
+        print(f"  {analysis.status}: {reason} (frames_total={analysis.frames_total})")
+        return
+
+    rate_str = f"{analysis.sample_rate_hz:.1f} Hz" if analysis.sample_rate_hz is not None else "n/a"
+    if analysis.qdd_filtered and analysis.qdd_lowpass_hz is not None:
+        qdd_str = f"Butterworth {analysis.qdd_lowpass_hz:g} Hz"
+    else:
+        qdd_str = "raw"
+    print(
+        f"  frames: {analysis.frames_moving} moving / {analysis.frames_total} total "
+        f"(|qd| > {analysis.move_vel_tol_rad_s:g} rad/s, fs={rate_str}, qdd={qdd_str})"
+    )
+    print(
+        f"  lag alignment ({analysis.lag_alignment_mode}): "
+        f"{analysis.best_lag_ms:+.1f} ms ({analysis.best_lag_frames:+.1f} frames)"
+    )
+    print(
+        f"  {'Joint':<5} {'N_mov (N+/N-)':>16} {'Rigid':>7} {'+Damp':>7} {'Full':>7} "
+        f"{'Full(0)':>8} {'Coulomb':>8} {'f_mod':>7} {'Ratio':>7} {'Bias':>8}"
+    )
+    print("  " + "-" * 91)
+    for jm in analysis.joints:
+        cnt = f"{jm.moving_frames} ({jm.pos_frames}/{jm.neg_frames})"
+        print(
+            f"  {jm.joint:<5} {cnt:>16} "
+            f"{_display_float(jm.rms_rigid_nm, width=7)} "
+            f"{_display_float(jm.rms_rigid_damping_nm, width=7)} "
+            f"{_display_float(jm.rms_full_nm, width=7)} "
+            f"{_display_float(jm.rms_full_lag0_nm, width=8)} "
+            f"{_display_float(jm.coulomb_amp_nm, width=8)} "
+            f"{_display_float(jm.frictionloss_model_nm, width=7, precision=2)} "
+            f"{_display_float(jm.coulomb_to_frictionloss_ratio, width=7)} "
+            f"{_display_float(jm.model_bias_nm, width=8, signed=True)}"
+        )
+    print("  units: RMS / Coulomb / f_mod / Bias in Nm; Full(0) is unshifted lag=0 RMS; Ratio = Coulomb / f_mod")
+    for note in analysis.notes:
+        print(f"  note: {note}")
+    print("  Note: informational only (does not affect Overall PASS/FAIL).")
+
+
+def _start_rt30000_stream(ip: str) -> RT30000Client:
+    client = RT30000Client(ip)
+    client.start()
+    return client
 
 
 def _fetch_robot_sn_from_ip(ip: str) -> str:
@@ -887,46 +949,69 @@ def _finalize_hardware_session(
     hardware_abort: bool,
     joint_lower: np.ndarray | None,
     joint_upper: np.ndarray | None,
-) -> None:
-    if session is None:
-        return
-    if (
-        not args.hold_current_only
-        and motion_started
-        and completed_without_interrupt
-        and not hardware_abort
-        and not args.no_return_home
-    ):
+    rt_stream: Any | None = None,
+) -> tuple[RT30000Recording | None, str | None]:
+    rt_recording: RT30000Recording | None = None
+    rt_error: str | None = None
+
+    def _stop_rt() -> None:
+        nonlocal rt_recording, rt_error
+        if rt_stream is None:
+            return
         try:
-            q_end_now, _, _ = session.get_joint_states()
-            home_reasons = (
-                _hardware_path_reasons_by_waypoint(
-                    session=session,
-                    ctx=ctx,
-                    start_q=q_end_now,
-                    target_q=runtime.arm.home_qpos,
-                    joint_lower=joint_lower,
-                    joint_upper=joint_upper,
-                    z_min_mm=args.z_min_mm,
-                    move_strategy=args.move_strategy,
-                )
-                if joint_lower is not None and joint_upper is not None
-                else []
-            )
-            if home_reasons:
-                print("\n[WARN] Skipping return_home due to unsafe path: " + "; ".join(home_reasons[:2]))
-            else:
-                print("\n--- Returning to home ---")
-                session.return_home(speed_rad_s=args.speed, move_strategy=args.move_strategy)
+            err = getattr(rt_stream, "error", None)
+            rt_recording = rt_stream.stop()
+            if err is None:
+                err = getattr(rt_stream, "error", None)
+            if err is not None:
+                rt_error = str(err)
         except Exception as exc:
-            print(f"[WARN] return_home failed: {exc}")
-    elif motion_started and not completed_without_interrupt:
-        session.stop()
-    restore_fn = getattr(session, "restore_controller_config", None)
-    if callable(restore_fn):
-        for err in restore_fn():
-            print(f"[WARN] {err}")
-    session.disconnect()
+            rt_error = str(exc)
+
+    if session is None:
+        _stop_rt()
+        return rt_recording, rt_error
+    try:
+        if (
+            not args.hold_current_only
+            and motion_started
+            and completed_without_interrupt
+            and not hardware_abort
+            and not args.no_return_home
+        ):
+            try:
+                q_end_now, _, _ = session.get_joint_states()
+                home_reasons = (
+                    _hardware_path_reasons_by_waypoint(
+                        session=session,
+                        ctx=ctx,
+                        start_q=q_end_now,
+                        target_q=runtime.arm.home_qpos,
+                        joint_lower=joint_lower,
+                        joint_upper=joint_upper,
+                        z_min_mm=args.z_min_mm,
+                        move_strategy=args.move_strategy,
+                    )
+                    if joint_lower is not None and joint_upper is not None
+                    else []
+                )
+                if home_reasons:
+                    print("\n[WARN] Skipping return_home due to unsafe path: " + "; ".join(home_reasons[:2]))
+                else:
+                    print("\n--- Returning to home ---")
+                    session.return_home(speed_rad_s=args.speed, move_strategy=args.move_strategy)
+            except Exception as exc:
+                print(f"[WARN] return_home failed: {exc}")
+        elif motion_started and not completed_without_interrupt:
+            session.stop()
+    finally:
+        _stop_rt()
+        restore_fn = getattr(session, "restore_controller_config", None)
+        if callable(restore_fn):
+            for err in restore_fn():
+                print(f"[WARN] {err}")
+        session.disconnect()
+    return rt_recording, rt_error
 
 
 def _parse_hardware_check_args(
@@ -976,7 +1061,14 @@ def _parse_hardware_check_args(
         choices=TORQUE_SOURCES,
         default=TORQUE_SOURCE_ESTIMATED,
         help="Hardware torque to compare: estimated (controller estimated torque, firmware friction "
-        "removed; default) or current (motor current x kt_out, judged outside a +-frictionloss band)",
+        "removed; default) or current (motor current x kt_out, judged outside a +-frictionloss band "
+        "at standstill, plus an informational port-30000 250 Hz motion check)",
+    )
+    parser.add_argument(
+        "--save-rt30000",
+        type=str,
+        default=None,
+        help="Optional .npz output path for the raw port-30000 stream (--torque-source current hardware runs only)",
     )
     args = parser.parse_args(argv)
 
@@ -987,6 +1079,10 @@ def _parse_hardware_check_args(
             "--hold-current-only is strictly read-only and cannot be combined with "
             "--clear-tcp-offset or --clear-tcp-load"
         )
+    if args.save_rt30000 and (
+        args.torque_source != TORQUE_SOURCE_CURRENT or args.dry_run or args.hold_current_only
+    ):
+        parser.error("--save-rt30000 requires hardware mode with --torque-source current")
     if not np.isfinite(args.sample_duration) or args.sample_duration <= 0.0:
         parser.error("--sample-duration must be finite and positive")
     if not np.isfinite(args.sample_poll) or args.sample_poll <= 0.0:
@@ -1027,6 +1123,7 @@ def _emit_hardware_check_reports(
     model_issues: list[Any],
     strict_layers: frozenset[str],
     interrupted: bool,
+    motion_analysis: MotionCurrentAnalysis | None = None,
 ) -> int:
     if interrupted:
         if results:
@@ -1049,6 +1146,8 @@ def _emit_hardware_check_reports(
 
     print_compare_table(results, runtime_profile=runtime)
     _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
+    if motion_analysis is not None:
+        print_motion_current_summary(motion_analysis)
 
     stamp = now_stamp()
     csv_path, jsonl_path, plot_path = dynamics_report_paths(
@@ -1060,7 +1159,14 @@ def _emit_hardware_check_reports(
     )
     _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
     write_csv_report(results, csv_path, runtime_profile=runtime)
-    write_jsonl_report(results, jsonl_path, run_config=run_config, model_issues=model_issues, runtime_profile=runtime)
+    write_jsonl_report(
+        results,
+        jsonl_path,
+        run_config=run_config,
+        model_issues=model_issues,
+        runtime_profile=runtime,
+        motion_current=motion_analysis,
+    )
     plot_written = write_torque_plot(results, plot_path, runtime_profile=runtime)
     print(f"\nCSV report  : {csv_path}")
     print(f"JSONL report: {jsonl_path}")
@@ -1202,6 +1308,11 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     ctx, model_issues, safe_poses, reference, sim_data = prepared
 
     session: RealRobotSession | None = None
+    rt_stream: RT30000Client | None = None
+    rt_connect_error: str | None = None
+    rt_recording: RT30000Recording | None = None
+    rt_runtime_error: str | None = None
+    motion_analysis: MotionCurrentAnalysis | None = None
     motion_started = False
     hardware_abort = False
     completed_without_interrupt = False
@@ -1274,6 +1385,13 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
                 ctx.joint_dynamics.calibration.validate_serial(sn)
 
+            if args.torque_source == TORQUE_SOURCE_CURRENT:
+                try:
+                    rt_stream = _start_rt30000_stream(args.ip)
+                except Exception as exc:
+                    rt_connect_error = str(exc)
+                    print(f"[WARN] Port 30000 stream unavailable ({exc}); motion-segment check will be skipped")
+
             joint_lower, joint_upper = parse_joint_limits(ctx.model, runtime.arm.joint_names)
             print("\n--- Hardware sampling ---")
             motion_started, hardware_abort = _sample_hardware_poses(
@@ -1296,7 +1414,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         if session is not None:
             session.stop()
     finally:
-        _finalize_hardware_session(
+        rt_recording, rt_runtime_error = _finalize_hardware_session(
             session=session,
             args=args,
             ctx=ctx,
@@ -1306,7 +1424,35 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             hardware_abort=hardware_abort,
             joint_lower=joint_lower,
             joint_upper=joint_upper,
+            rt_stream=rt_stream,
         )
+
+    if (
+        not interrupted
+        and not args.dry_run
+        and not args.hold_current_only
+        and args.torque_source == TORQUE_SOURCE_CURRENT
+    ):
+        if rt_recording is not None and (len(rt_recording) > 0 or rt_runtime_error is None):
+            if args.save_rt30000:
+                saved_npz = rt_recording.save_npz(args.save_rt30000)
+                print(f"RT30000 npz : {saved_npz}")
+            motion_analysis = analyze_motion_current(
+                rt_recording,
+                runtime.model.robot_name,
+                dynamics=ArmDynamics(ctx.model, joint_dynamics=None),
+                joint_dynamics=ctx.joint_dynamics,
+            )
+            if rt_runtime_error:
+                motion_analysis = replace(
+                    motion_analysis,
+                    notes=(*motion_analysis.notes, f"port-30000 stream ended early: {rt_runtime_error}"),
+                )
+        elif rt_connect_error or rt_runtime_error:
+            motion_analysis = unavailable_motion_analysis(
+                runtime.model.robot_name,
+                rt_connect_error or rt_runtime_error or "port-30000 stream unavailable",
+            )
 
     return _emit_hardware_check_reports(
         results=results,
@@ -1317,6 +1463,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         model_issues=model_issues,
         strict_layers=strict_layers,
         interrupted=interrupted,
+        motion_analysis=motion_analysis,
     )
 
 

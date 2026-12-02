@@ -576,6 +576,7 @@ def write_jsonl_report(
     run_config: DynamicsRunConfig,
     model_issues: Sequence[ModelDynamicsIssue] | None = None,
     runtime_profile: RobotRuntimeProfile | None = None,
+    motion_current: Any | None = None,
 ) -> None:
     """Write Schema v4 JSONL report."""
     p = Path(path)
@@ -587,6 +588,10 @@ def write_jsonl_report(
         for result in results:
             data = sample_json_record(result, runtime_profile=runtime_profile)
             f.write(json.dumps({"type": "sample", "data": data}, sort_keys=True) + "\n")
+        if motion_current is not None:
+            f.write(
+                json.dumps({"type": "motion_current_check", "data": _jsonable(motion_current)}, sort_keys=True) + "\n"
+            )
 
 
 def _csv_float(value: Any, digits: int = 6) -> str:

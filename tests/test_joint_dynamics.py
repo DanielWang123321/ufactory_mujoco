@@ -438,6 +438,11 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
 
     session = _fake_hardware_session(currents)
     monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(
+        dyn_cli,
+        "_start_rt30000_stream",
+        lambda ip: (_ for _ in ()).throw(OSError("no port-30000 stream in test")),
+    )
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: session)
     jsonl = tmp_path / "check.jsonl"
     rc = dyn_cli.cli_hardware_check([

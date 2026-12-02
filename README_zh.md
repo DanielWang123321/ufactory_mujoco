@@ -93,7 +93,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 - `export-calibration` 按控制器自身的正运动学识别单机关节原点（只读，约 140 次 FK 查询，机械臂不动），并在 100 个留出姿态上校验（1 mm / 0.5°）。`--source register8` 改为复制 502 端口寄存器块，该数据在 xArm 5、UF850 与 Lite 6 上有误。
 - `ft-sensor` 读取并控制真机 AI1500：`status`、`enable`、`disable`、`zero`，以及会让机械臂运动、须加 `--confirm-real` 的 `identify-load`、`admittance-test`、`force-test`。导纳和力控的控制回路在控制器里运行，本命令只负责配置，结束时总会把传感器切回 mode 0。`force-test --fz` 是机械臂沿工具 Z 向外施加的力：默认 −2 N 时，工具在空中会向法兰方向后退；取正值时，工具会压向前方的表面。
 - 真机运行会校验控制器机型（`device_type`），并比对控制器 TCP 偏移与所选工具（10 mm / 2°；`real` 不符即拒绝，`sdk-sim` 只告警）。
-- `--dynamics-profile {compensated,raw}` 与 `--dynamics-calibration <YAML>` 选择机械臂关节动力学，适用于 `pick-place` / `box-pack` 仿真、`export-model` 与 `dynamics-*` 检查（见模型说明）。`dynamics-hardware-check --torque-source current` 改用电机电流 × `kt_output` 代替控制器估计力矩比对，静止时只计 ±frictionloss 区间之外的部分；报告保留实测力矩，并逐关节给出区间、区间占比和区间外力矩；`dynamics-report-compare` 拒绝比较力矩来源不同的报告。
+- `--dynamics-profile {compensated,raw}` 与 `--dynamics-calibration <YAML>` 选择机械臂关节动力学，适用于 `pick-place` / `box-pack` 仿真、`export-model` 与 `dynamics-*` 检查（见模型说明）。`dynamics-hardware-check --torque-source current` 改用电机电流 × `kt_output` 代替控制器估计力矩比对，静止时只计 ±frictionloss 区间之外的部分；报告保留实测力矩，并逐关节给出区间、区间占比和区间外力矩；`dynamics-report-compare` 拒绝比较力矩来源不同的报告。真机运行 `--torque-source current` 期间还会只读录制 30000 端口 250 Hz 流（可用 `--save-rt30000` 保存原始 `.npz`），并在控制台与 JSONL 中输出只作信息展示的运动段检查（逐关节刚体 / +阻尼 / 完整模型 RMS、库仑幅值与 `frictionloss` 之比及正负向模型偏差）。
 
 - `python -m ufactory_mujoco <命令>` 与之等价；示例 `05`、`08`、`10` 运行的是同一份代码。
 - `pick-place`、`box-pack` 与 `dynamics` 会打开视窗，加 `--headless` 则不开视窗运行。
