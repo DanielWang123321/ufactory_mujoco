@@ -9,6 +9,7 @@ loads, exported files and cached paths all come from that XML.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import math
@@ -201,10 +202,13 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         plate, pos, yaw = robots.BASE_PLATE_MOUNT[arm]
         spec = _part(plate, root)
         arm_part = _part(arm, root)
-        link_base = arm_part.body("link_base")
-        link_base.pos = _round(pos)
+        # link_base stays at the world origin, the controller's base frame; the plate sits under
+        # it at the inverse of the fitted link_base-on-plate pose.
+        c, s = math.cos(yaw), math.sin(yaw)
+        plate_body = spec.body("base_plate")
+        plate_body.pos = _round((-(c * pos[0] + s * pos[1]), s * pos[0] - c * pos[1], -pos[2]))
         if yaw:
-            link_base.quat = _round((math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)))
+            plate_body.quat = _round((math.cos(yaw / 2.0), 0.0, 0.0, -math.sin(yaw / 2.0)))
         keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in arm_part.keys]
         _attach(spec, arm_part, frame=spec.worldbody.add_frame())
         for key_name, qpos, ctrl in keys:
@@ -425,27 +429,32 @@ def compose_model(
 
 
 def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None,
-                    gripper: str | None = None) -> mujoco.MjSpec:
+                    gripper: str | None = None, base_plate: bool = False) -> mujoco.MjSpec:
     """Pick-place or box-pack scene of ``robot`` with props placed from task ``params``.
 
-    ``gripper`` defaults to the arm's task gripper (``robots.TASK_GRIPPERS``).
+    ``gripper`` defaults to the arm's task gripper (``robots.TASK_GRIPPERS``). ``base_plate`` mounts
+    the arm on its base plate: the arm base stays at the origin, and the floor and the props sit
+    one plate thickness lower.
     """
     root = Path(models_root) if models_root is not None else MODELS_ROOT
-    return mujoco.MjSpec.from_string(_task_xml(robot, task, params, root, gripper or robots.TASK_GRIPPERS[robot]))
+    return mujoco.MjSpec.from_string(
+        _task_xml(robot, task, params, root, gripper or robots.TASK_GRIPPERS[robot], base_plate))
 
 
 def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None = None,
-                    gripper: str | None = None, tag: str | None = None) -> Path:
+                    gripper: str | None = None, tag: str | None = None, base_plate: bool = False) -> Path:
     """Export ``task_scene_spec(...)`` to the cache and return its path.
 
     ``tag`` names the file of props that differ from the preset (``scene_<task>_<tag>.xml``), so a
-    custom layout never overwrites the preset scene another config may still load.
+    custom layout never overwrites the preset scene another config may still load. A scene on
+    the base plate ends in ``_base_plate.xml``.
     """
     root = Path(models_root) if models_root is not None else MODELS_ROOT
     gripper = gripper or robots.TASK_GRIPPERS[robot]
     name = robots.combo_name(robot, gripper)
-    filename = f"scene_{task}.xml" if tag is None else f"scene_{task}_{tag}.xml"
-    return cached_xml_path(name, _task_xml(robot, task, params, root, gripper), filename, root)
+    stem = f"scene_{task}" if tag is None else f"scene_{task}_{tag}"
+    filename = f"{stem}_base_plate.xml" if base_plate else f"{stem}.xml"
+    return cached_xml_path(name, _task_xml(robot, task, params, root, gripper, base_plate), filename, root)
 
 
 # MuJoCo's soft friction lets a held prop creep out of the fingers; the noslip pass stops it.
@@ -453,14 +462,22 @@ _TASK_NOSLIP_ITERATIONS = 3
 
 
 @functools.lru_cache(maxsize=32)
-def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str) -> str:
+def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
     name = robots.combo_name(robot, gripper)
-    spec, _ = _build_robot(RECIPES[name], name, root)
+    recipe = RECIPES[name]
+    if base_plate:
+        recipe = dataclasses.replace(recipe, base_plate=True)
+    spec, adjust = _build_robot(recipe, name, root)
     spec.modelname = f"{name} {task} scene"
     env = _env(robot, root)
     env.stat.center = list(robots.TASK_STATISTIC_CENTER[(robot, task)])
     env.stat.extent = robots.TASK_STATISTIC_EXTENT
-    _add_task_props(env.worldbody, robots.TASK_STANDS.get(robot, {}).get(task), task, params)
+    # The task heights count from the table: on the base plate, the floor and the props move
+    # down by the plate thickness.
+    table_z = adjust.get("floor_z", 0.0)
+    if base_plate:
+        env.geom("floor").pos = [0, 0, table_z]
+    _add_task_props(env.worldbody, robots.TASK_STANDS.get(robot, {}).get(task), task, params, table_z)
     _add_env(spec, env)
     spec.option.noslip_iterations = _TASK_NOSLIP_ITERATIONS
     return _to_xml(spec)
@@ -472,9 +489,10 @@ _GRAY = (0.4, 0.4, 0.4, 1)
 _BOX = mujoco.mjtGeom.mjGEOM_BOX
 
 
-def _add_task_props(world, stand, task: str, p: Any) -> None:
+def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> None:
+    """Add the task props of ``p`` on the table at height ``table_z``."""
     lift = 2 * stand[2] if stand else 0.0
-    cube_z = _round([p.cube_half_m + lift])[0]
+    cube_z = _round([p.cube_half_m + lift + table_z])[0]
 
     def cube(name: str, xy, rgba) -> None:
         body = world.add_body(name=name, pos=[*xy, cube_z])
@@ -483,7 +501,8 @@ def _add_task_props(world, stand, task: str, p: Any) -> None:
                       rgba=list(rgba), friction=list(_PROP_FRICTION))
 
     def stand_at(name: str, xy) -> None:
-        world.add_geom(name=name, type=_BOX, size=list(stand), pos=[*xy, stand[2]], rgba=list(_GRAY))
+        world.add_geom(name=name, type=_BOX, size=list(stand), pos=[*xy, _round([stand[2] + table_z])[0]],
+                       rgba=list(_GRAY))
 
     if task == "pick_place":
         if stand:
@@ -501,7 +520,7 @@ def _add_task_props(world, stand, task: str, p: Any) -> None:
     hx, hy = p.box_inner_half_xy
     wall, floor, rim = p.box_wall_m, p.box_floor_m, p.box_rim_z_m
     wall_hz, wall_z = (rim - floor) / 2, floor + (rim - floor) / 2
-    box = world.add_body(name="pack_box", pos=[*p.box_center_xy, 0])
+    box = world.add_body(name="pack_box", pos=[*p.box_center_xy, table_z])
     walls = (
         ("box_floor", (hx + wall, hy + wall, floor / 2), (0, 0, floor / 2), (0.55, 0.4, 0.25, 1)),
         ("box_wall_px", (wall / 2, hy + wall, wall_hz), (hx + wall / 2, 0, wall_z), (0.6, 0.45, 0.3, 1)),

@@ -26,6 +26,7 @@ from ufactory_mujoco.preflight import (
     box_task_heights,
     cube_box_margin,
     preflight_box_pack,
+    scene_table_z,
 )
 from . import _common
 from ._common import manipulation_main, task_report, write_report
@@ -71,7 +72,8 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
     _common.print_phases(report)
     if dry_run or not report.ok:
         write_report(report_path, task_report(report, config, dry_run, cycles,
-                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
+                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                                  table_z=scene_table_z(robot.model)))
         return report if dry_run else []
 
     task = config.box_pack
@@ -164,7 +166,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
 
         rest_pos = robot.data.body(cube_id).xpos.copy()
         rest_quat = robot.data.body(cube_id).xquat.copy()
-        margin_m = cube_box_margin(task, rest_pos, rest_quat)
+        margin_m = cube_box_margin(task, rest_pos, rest_quat, scene_table_z(robot.model))
         in_box = bool(rested) and bool(margin_m >= -IN_BOX_TOL_M)
         tcp_final, _ = robot.get_tcp_pose()
         home_drift_mm = float(np.linalg.norm(tcp_final - home) * 1000.0)
@@ -190,14 +192,17 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
               f"in_box={in_box} (margin={result['bounds_margin_mm']:.1f} mm)  "
               f"home_drift={home_drift_mm:.1f} mm")
     write_report(report_path, task_report(report, config, False, cycles, results,
-                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
+                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                              table_z=scene_table_z(robot.model)))
     return results
 
 
 def _load(robot: str | None, gripper: str | None, executor: str | None, config: str | None,
-          speed: float | None):
-    extra = {"box_pack": {"speed_scale": speed}} if speed is not None else None
-    return _common.load_overlay("box_pack", robot, gripper, executor, config, extra)
+          speed: float | None, *, base_plate: bool = False):
+    extra: dict = {"box_pack": {"speed_scale": speed}} if speed is not None else {}
+    if base_plate:
+        extra["base_plate"] = True
+    return _common.load_overlay("box_pack", robot, gripper, executor, config, extra or None)
 
 
 def main(argv=None) -> None:

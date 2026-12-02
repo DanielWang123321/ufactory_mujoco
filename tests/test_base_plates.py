@@ -411,3 +411,35 @@ def test_arm_on_base_plate_inertials_and_dynamics_invariance(arm):
         mujoco.mj_fullM(model, data, plate_m)
         np.testing.assert_allclose(plate_m, ref_m, atol=1e-12, rtol=0)
         np.testing.assert_allclose(data.qfrc_bias, ref_data.qfrc_bias, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
+def test_arm_on_base_plate_keeps_the_arm_base_at_the_origin(arm):
+    """link_base stays at the origin (the controller base frame): the plate takes the inverse of the
+    fitted mount, so FK matches the bare arm exactly and the relative fit is unchanged."""
+    _, position, yaw = ARM_ASSEMBLY[arm]
+    reference = mujoco.MjModel.from_xml_path(str(resolve_model_path(arm)))
+    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(f"{arm}_with_base_plate")))
+    ref_data, data = mujoco.MjData(reference), mujoco.MjData(model)
+    link_base = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "link_base")
+    plate = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_plate")
+    for q in (np.zeros(model.nq), np.linspace(-0.6, 0.6, model.nq)):
+        ref_data.qpos[:] = q
+        data.qpos[:] = q
+        mujoco.mj_forward(reference, ref_data)
+        mujoco.mj_forward(model, data)
+        np.testing.assert_allclose(data.xpos[link_base], 0.0, atol=1e-15)
+        np.testing.assert_allclose(data.xquat[link_base], [1.0, 0.0, 0.0, 0.0], atol=1e-15)
+        for body in range(1, reference.nbody):
+            name = mujoco.mj_id2name(reference, mujoco.mjtObj.mjOBJ_BODY, body)
+            np.testing.assert_allclose(data.body(name).xpos, ref_data.xpos[body], atol=1e-12, rtol=0)
+            np.testing.assert_allclose(data.body(name).xmat, ref_data.xmat[body], atol=1e-12, rtol=0)
+
+    # link_base in the plate frame is the fitted (position, yaw), as in the mounting-hole test.
+    plate_rot = data.xmat[plate].reshape(3, 3)
+    np.testing.assert_allclose(plate_rot.T @ (data.xpos[link_base] - data.xpos[plate]), position, atol=1e-9)
+    rel = plate_rot.T @ data.xmat[link_base].reshape(3, 3)
+    assert math.atan2(rel[1, 0], rel[0, 0]) == pytest.approx(yaw, abs=1e-9)
+    floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    assert float(data.geom_xpos[floor, 2]) == pytest.approx(-PLATES[ARM_ASSEMBLY[arm][0]]["thickness_mm"] / 1000.0,
+                                                            abs=1e-12)

@@ -25,6 +25,7 @@ from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
     preflight_pick_place,
+    scene_table_z,
     tcp_task_heights,
 )
 from . import _common
@@ -50,7 +51,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     _common.print_phases(report)
     if dry_run or not report.ok:
         write_report(report_path, task_report(report, config, dry_run, cycles,
-                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
+                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                                  table_z=scene_table_z(robot.model)))
         return report if dry_run else []
 
     task = config.pick_place
@@ -138,7 +140,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             "抬起", np.array([cube_xy[0], cube_xy[1], h["lift_z"]]),
             mover.duration(h["lift_z"] - h["grasp_z"]), q_seed, report)
         cube_lift_z = float(robot.data.body(cube_id).xpos[2])
-        cube_lifted = cube_lift_z > task.cube_half_m + 0.05
+        cube_lifted = cube_lift_z - scene_table_z(robot.model) > task.cube_half_m + 0.05
         q_seed = mover.segment("运送", above_target, mover.duration(
             float(np.linalg.norm(above_target - home))), q_seed, report)
         if viewer_closed():
@@ -176,12 +178,15 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
         print(f"  cube_lifted={result['cube_lifted']} (z={cube_lift_z:.3f})  "
               f"place_error={place_error_mm:.1f} mm  home_drift={home_drift_mm:.1f} mm")
     write_report(report_path, task_report(report, config, False, cycles, results,
-                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None)))
+                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                              table_z=scene_table_z(robot.model)))
     return results
 
 
-def _load(robot: str | None, gripper: str | None, executor: str | None, config: str | None):
-    return _common.load_overlay("pick_place", robot, gripper, executor, config)
+def _load(robot: str | None, gripper: str | None, executor: str | None, config: str | None, *,
+          base_plate: bool = False):
+    extra = {"base_plate": True} if base_plate else None
+    return _common.load_overlay("pick_place", robot, gripper, executor, config, extra)
 
 
 def main(argv=None) -> None:

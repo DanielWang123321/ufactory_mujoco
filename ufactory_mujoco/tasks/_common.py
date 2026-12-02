@@ -28,6 +28,7 @@ from ..preflight import (
     make_checker,
     preflight_box_pack,
     preflight_pick_place,
+    scene_table_z,
 )
 from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
 from ..robots import ARMS, MODELS_ROOT
@@ -66,12 +67,28 @@ def write_report(path, payload):
     target.write_text(text + "\n", encoding="utf-8")
 
 
-def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, joint_dynamics=None):
-    """Build the task report from preflight results, config, per-cycle results and joint dynamics."""
+def _mm(z_m: float) -> float:
+    return round(z_m * 1000.0, 3)
+
+
+def table_line(base_plate: bool, table_z: float) -> str:
+    """One line on the mount: base plate on or off and the table height in the base frame."""
+    return (f"Base plate: {'on' if base_plate else 'off'}; table at z = {table_z * 1000.0:.1f} mm "
+            "in the arm base frame")
+
+
+def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, joint_dynamics=None,
+                table_z=0.0):
+    """Build the task report from preflight results, config, per-cycle results and joint dynamics.
+
+    A run on the base plate also records ``base_plate`` and the table height ``table_z_mm``.
+    """
     payload = preflight.as_dict("dry-run" if dry_run else "sim")
     payload.update(robot=config.robot, gripper=config.gripper, executor=config.executor,
                    config_sha256=config.sha256, joint_dynamics=joint_dynamics,
                    preflight_ok=preflight.ok, requested_cycles=requested_cycles)
+    if config.base_plate:
+        payload.update(base_plate=True, table_z_mm=_mm(table_z))
     completed = preflight.ok if dry_run else len(cycles or []) == requested_cycles
     success = preflight.ok and completed
     if not dry_run:
@@ -242,6 +259,8 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         read_only=True,
         vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1),
     ) as robot:
+        table_z = scene_table_z(robot.model)
+        print(table_line(config.base_plate, table_z))
         if command == "pick-place":
             report = preflight_pick_place(robot, config)
             make_task_checker = make_checker
@@ -265,6 +284,8 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             calibration_sha256=robot.calibration.sha256,
             config_sha256=config.sha256,
             program_sha256=program.sha256,
+            base_plate=config.base_plate,
+            table_z_mm=_mm(table_z),
             preflight_ok=report.ok,
             requested_cycles=args.cycles,
             tcp_offset_check=tcp_check,
@@ -361,6 +382,10 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--executor", choices=EXECUTORS,
                         help="servo_cartesian (default) tracks TCP waypoints; servo_j moves the joints through IK")
     parser.add_argument("--config", help="overlay YAML instead of the robot default")
+    parser.add_argument("--base-plate", action="store_true",
+                        help="the arm stands on its UFACTORY base plate (xArm 8 mm, UF850 10 mm, Lite 6 5 mm): "
+                             "the floor and the props sit one plate thickness lower and the task heights "
+                             "count from the table (config: base_plate: true). Only with the plate fitted")
     parser.add_argument("--mode", choices=MODES, default=None,
                         help="execution mode: sim (default), dry-run, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
@@ -400,7 +425,7 @@ def manipulation_main(command, argv=None):
         load_args = [args.robot, args.gripper, args.executor, args.config]
         if command == "box-pack":
             load_args.append(args.speed)
-        config = task._load(*load_args)
+        config = task._load(*load_args, base_plate=args.base_plate)
         expected_scene = "pick_place" if command == "pick-place" else "box_pack"
         if config.scene != expected_scene:
             raise ConfigError(

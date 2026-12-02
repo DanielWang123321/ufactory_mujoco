@@ -3,6 +3,11 @@ robot: xarm6
 gripper: null
 scene: scene
 executor: servo_cartesian
+# true: the arm stands on its UFACTORY base plate (xArm 8 mm, UF850 10 mm, Lite 6 5 mm). The task
+# scene keeps the arm base at the origin and lowers the floor and the props by the plate
+# thickness; task heights count from the table. Enable it only with the plate fitted: without
+# it the model table is below the real one.
+base_plate: false
 pick_place:
   cube_xy: [0.30, 0.0]
   target_xy: [0.30, 0.30]

@@ -1341,6 +1341,38 @@ class HardwareStreamTests(unittest.TestCase):
         self.assertTrue(all(row["max_line_dev_mm"] <= 0.5 for row in execution["tcp_line_deviation"]))
         self.assertFalse(payload["object_detected"])
 
+    def test_base_plate_lowers_the_program_and_is_reported(self):
+        """--base-plate: the compiled grasp ends one plate thickness lower in the base frame, the clearance
+        to the (lowered) floor stays, and the sdk-sim/real report and start line record the table."""
+        from ufactory_mujoco.tasks._common import table_line
+
+        programs = {}
+        for plate in (False, True):
+            config = load_pick_place("xarm6", "robotiq_2f_85", None, None, base_plate=plate)
+            robot = XArmRobot(robot="xarm6", gripper=config.gripper, scene=config.scene,
+                              model_path=config.scene_spec(), calibration=self.CALIBS["xarm6"][1],
+                              read_only=True, arm_api=self._robotiq_fake())
+            report = preflight_pick_place(robot, config)
+            self.assertTrue(report.ok)
+            programs[plate] = hardware.compile_hardware_program(robot, report, config.pick_place,
+                                                                make_checker(config.scene_spec()))
+        grasp = {plate: next(s for s in program.segments if s.name == "approach_grasp")
+                 for plate, program in programs.items()}
+        self.assertAlmostEqual(grasp[True].line_end_m[2], grasp[False].line_end_m[2] - 0.008, places=6)
+        self.assertAlmostEqual(programs[True].min_floor_clearance_m, programs[False].min_floor_clearance_m,
+                               delta=5e-4)
+
+        rc, payload = self._cli(self._robotiq_fake(), [*self.REAL_ROBOTIQ, "--base-plate"])
+        self.assertEqual(rc, 0, payload)
+        self.assertIs(payload["base_plate"], True)
+        self.assertEqual(payload["table_z_mm"], -8.0)
+        rc, payload = self._cli(self._robotiq_fake(), self.REAL_ROBOTIQ)
+        self.assertEqual(rc, 0, payload)
+        self.assertIs(payload["base_plate"], False)
+        self.assertEqual(payload["table_z_mm"], 0.0)
+        self.assertEqual(table_line(True, -0.008), "Base plate: on; table at z = -8.0 mm in the arm base frame")
+        self.assertEqual(table_line(False, 0.0), "Base plate: off; table at z = 0.0 mm in the arm base frame")
+
     def test_robotiq_object_detection_and_drop_are_reported(self):
         spec = get_robotiq_spec("robotiq_2f_85")
         for drop_after, held in ((None, True), (2, False)):

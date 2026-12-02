@@ -89,14 +89,26 @@ def _deploy_pose(robot: SimRobot, x: float, y: float, lift_z: float, q: np.ndarr
     return q_home
 
 
+def scene_table_z(model: mujoco.MjModel) -> float:
+    """Height of the scene's table (its ``floor`` plane) in the arm base frame.
+
+    0 for an arm standing on the table, minus the plate thickness for an arm on its base plate.
+    Task heights count from it.
+    """
+    floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    return float(model.geom_pos[floor, 2]) if floor >= 0 else 0.0
+
+
 def tcp_task_heights(robot: SimRobot, task) -> tuple[dict[str, float], np.ndarray]:
-    """Flange-frame task heights shifted by the measured flange-to-TCP offset."""
+    """Task TCP heights in the base frame: the table-relative flange heights, shifted by the
+    table height and the measured flange-to-TCP offset."""
     cube_x, cube_y = task.cube_xy
     off, q = _flange_tcp_offset(robot, cube_x, cube_y, task.lift_z_m)
+    table = scene_table_z(robot.model)
     heights = {
-        "grasp_z": task.flange_grasp_z_m + off,
-        "pre_grasp_z": task.flange_grasp_z_m + task.approach_m + off,
-        "lift_z": task.lift_z_m + off,
+        "grasp_z": task.flange_grasp_z_m + table + off,
+        "pre_grasp_z": task.flange_grasp_z_m + table + task.approach_m + off,
+        "lift_z": task.lift_z_m + table + off,
     }
     return heights, _deploy_pose(robot, cube_x, cube_y, heights["lift_z"], q)
 
@@ -109,32 +121,35 @@ def _cube_rest_z(robot: SimRobot, cube_name: str = "cube_0") -> float:
 
 
 def box_task_heights(robot: SimRobot, task) -> tuple[dict[str, float], np.ndarray]:
-    """Flange-frame task heights shifted by the measured flange-to-TCP offset."""
+    """Task TCP heights in the base frame: the table-relative flange heights and rim, shifted by
+    the table height and the measured flange-to-TCP offset."""
     cx, cy = task.box_center_xy
     off, q = _flange_tcp_offset(robot, cx, cy, task.lift_z_m)
-    grasp_z = task.flange_grasp_z_m + off
+    table = scene_table_z(robot.model)
+    grasp_z = task.flange_grasp_z_m + table + off
     heights = {
         "grasp_z": grasp_z,
         "pre_grasp_z": grasp_z + task.approach_m,
-        "lift_z": task.lift_z_m + off,
-        "release_z": (task.box_rim_z_m + task.release_above_rim_m + task.cube_half_m
+        "lift_z": task.lift_z_m + table + off,
+        "release_z": (task.box_rim_z_m + table + task.release_above_rim_m + task.cube_half_m
                       + (grasp_z - _cube_rest_z(robot))),
     }
     return heights, _deploy_pose(robot, cx, cy, heights["lift_z"], q)
 
 
-def cube_box_margin(task, pos: np.ndarray, quat: np.ndarray) -> float:
-    """Signed clearance (m) of the cube's collision bounds inside the box."""
+def cube_box_margin(task, pos: np.ndarray, quat: np.ndarray, table_z: float = 0.0) -> float:
+    """Signed clearance (m) of the cube's collision bounds inside the box standing at ``table_z``."""
     rot = np.empty(9)
     mujoco.mju_quat2Mat(rot, np.asarray(quat, dtype=float))
     ext = np.abs(rot.reshape(3, 3)) @ np.full(3, task.cube_half_m)
     cx, cy = task.box_center_xy
     hx, hy = task.box_inner_half_xy
+    z = pos[2] - table_z
     return min(
         hx - (abs(pos[0] - cx) + ext[0]),
         hy - (abs(pos[1] - cy) + ext[1]),
-        (pos[2] - ext[2]) - task.box_floor_m,
-        task.box_rim_z_m - (pos[2] + ext[2]),
+        (z - ext[2]) - task.box_floor_m,
+        task.box_rim_z_m - (z + ext[2]),
     )
 
 

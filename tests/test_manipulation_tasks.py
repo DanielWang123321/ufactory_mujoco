@@ -825,5 +825,132 @@ class PreflightTests(unittest.TestCase):
             _, q_exec_bp = box_task_heights(robot, bp_cfg.box_pack)
             np.testing.assert_allclose(q_exec_bp[:7], q_bp_ref[:7], atol=1e-12)
 
+
+# ==========================================================================
+# Task scenes on the base plate
+# ==========================================================================
+
+_PLATE_THICKNESS_M = {"xarm5": 0.008, "xarm6": 0.008, "xarm7": 0.008, "uf850": 0.010, "lite6": 0.005}
+
+
+class BasePlateTaskTests(unittest.TestCase):
+    """base_plate: the arm base stays at the origin; the floor, the props and every task height
+    move down by the plate thickness."""
+
+    @staticmethod
+    def _pair(task, arm):
+        return (load_task_config(preset=(task, arm)),
+                load_task_config(preset=(task, arm), overrides={"base_plate": True}))
+
+    def test_config_switch_hash_and_scene_file(self):
+        default, plate = self._pair("pick_place", "xarm6")
+        explicit_off = load_task_config(preset=("pick_place", "xarm6"), overrides={"base_plate": False})
+        self.assertFalse(default.base_plate)
+        self.assertTrue(plate.base_plate)
+        self.assertEqual(explicit_off.sha256, default.sha256)  # no plate: the hash is unchanged
+        self.assertNotEqual(plate.sha256, default.sha256)
+        self.assertEqual(default.scene_path.name, "scene_pick_place.xml")
+        self.assertEqual(plate.scene_path.name, "scene_pick_place_base_plate.xml")
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay = Path(tmp) / "plate.yaml"
+            overlay.write_text("base_plate: true\npick_place:\n  lift_z_m: 0.31\n", encoding="utf-8")
+            custom = load_task_config(overlay, preset=("pick_place", "xarm6"))
+            self.assertTrue(custom.base_plate)
+            self.assertRegex(custom.scene_path.name, r"^scene_pick_place_[0-9a-f]{12}_base_plate\.xml$")
+            overlay.write_text("base_plate: 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "base_plate must be true or false"):
+                load_task_config(overlay, preset=("pick_place", "xarm6"))
+        with self.assertRaisesRegex(ConfigError, "base_plate applies to the task scenes"):
+            load_task_config(overrides={"base_plate": True})  # the default scene is the bare arm
+        self.assertTrue(pick_place._load("xarm6", None, None, None, base_plate=True).base_plate)
+        self.assertTrue(box_pack._load("xarm6", None, None, None, 2.0, base_plate=True).base_plate)
+
+    def test_scene_moves_the_table_and_props_down_by_the_plate(self):
+        from ufactory_mujoco.preflight import scene_table_z
+
+        for task in ("pick_place", "box_pack"):
+            for arm in ARMS:
+                with self.subTest(task=task, arm=arm):
+                    default, plate = self._pair(task, arm)
+                    m0, m1 = default.scene_spec().compile(), plate.scene_spec().compile()
+                    d0, d1 = mujoco.MjData(m0), mujoco.MjData(m1)
+                    mujoco.mj_forward(m0, d0)
+                    mujoco.mj_forward(m1, d1)
+                    t = _PLATE_THICKNESS_M[arm]
+                    self.assertEqual(scene_table_z(m0), 0.0)
+                    self.assertAlmostEqual(scene_table_z(m1), -t, places=12)
+                    self.assertLess(mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_BODY, "base_plate"), 0)
+                    self.assertGreaterEqual(mujoco.mj_name2id(m1, mujoco.mjtObj.mjOBJ_BODY, "base_plate"), 0)
+                    np.testing.assert_allclose(d1.body("link_base").xpos, 0.0, atol=1e-15)
+                    for name in ("cube", "cube_0", "cube_1", "cube_2", "pack_box"):
+                        if mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_BODY, name) >= 0:
+                            np.testing.assert_allclose(d1.body(name).xpos, d0.body(name).xpos - [0, 0, t],
+                                                       atol=1e-9, err_msg=name)
+                    stands0 = [i for i in range(m0.ngeom) if (m0.geom(i).name or "").endswith("_stand")
+                               or (m0.geom(i).name or "").startswith("feed_stand")]
+                    for i in stands0:
+                        np.testing.assert_allclose(d1.geom(m0.geom(i).name).xpos, d0.geom_xpos[i] - [0, 0, t],
+                                                   atol=1e-9)
+                    # same arm at the same place: every arm link keeps its pose
+                    for body in range(m0.nbody):
+                        name = m0.body(body).name
+                        if name.startswith("link"):
+                            np.testing.assert_allclose(d1.body(name).xpos, d0.xpos[body], atol=1e-15, err_msg=name)
+
+    def test_heights_count_from_the_table(self):
+        for task, heights in (("pick_place", tcp_task_heights), ("box_pack", box_task_heights)):
+            for arm in ARMS:
+                with self.subTest(task=task, arm=arm):
+                    default, plate = self._pair(task, arm)
+                    with SimRobot(default.scene_spec(), viewer=False, start=TASK_START) as robot:
+                        h0, _ = heights(robot, getattr(default, task))
+                    with SimRobot(plate.scene_spec(), viewer=False, start=TASK_START) as robot:
+                        h1, _ = heights(robot, getattr(plate, task))
+                    self.assertEqual(set(h0), set(h1))
+                    for key in h0:
+                        self.assertAlmostEqual(h1[key], h0[key] - _PLATE_THICKNESS_M[arm], places=9, msg=key)
+
+    def test_cube_box_margin_counts_from_the_box_floor(self):
+        from ufactory_mujoco.preflight import cube_box_margin
+
+        task = load_task_config(preset=("box_pack", "xarm6")).box_pack
+        rest = np.array([*task.box_center_xy, task.box_floor_m + task.cube_half_m])
+        quat = np.array([1.0, 0.0, 0.0, 0.0])
+        on_table = cube_box_margin(task, rest, quat)
+        self.assertAlmostEqual(cube_box_margin(task, rest - [0, 0, 0.008], quat, -0.008), on_table, places=12)
+        self.assertAlmostEqual(cube_box_margin(task, rest - [0, 0, 0.008], quat), on_table - 0.008, places=12)
+
+    def test_sim_tasks_succeed_on_the_plate(self):
+        import json
+
+        for arm in ARMS:
+            for task, run in (("pick_place", pick_place.run_pick_place), ("box_pack", box_pack.run_box_pack)):
+                with self.subTest(arm=arm, task=task), tempfile.TemporaryDirectory() as tmp:
+                    _, config = self._pair(task, arm)
+                    report_path = Path(tmp) / "report.json"
+                    with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
+                        results = run(robot, config, cycles=1, report_path=str(report_path))
+                    self.assertEqual(len(results), 1)
+                    r = results[0]
+                    self.assertTrue(r["cube_lifted"])
+                    self.assertLess(r["home_drift_mm"], 10.0)
+                    if task == "pick_place":
+                        self.assertLess(r["place_error_mm"], 50.0)
+                    else:
+                        self.assertTrue(r["in_box"])
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                    self.assertTrue(report["ok"])
+                    self.assertIs(report["base_plate"], True)
+                    self.assertAlmostEqual(report["table_z_mm"], -1000.0 * _PLATE_THICKNESS_M[arm], places=6)
+
+    def test_reports_without_the_plate_carry_no_plate_fields(self):
+        config = load_task_config(preset=("pick_place", "xarm6"))
+        with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+            report = pick_place.run_pick_place(robot, config, dry_run=True)
+        from ufactory_mujoco.tasks._common import task_report
+        payload = task_report(report, config, True, 1)
+        self.assertNotIn("base_plate", payload)
+        self.assertNotIn("table_z_mm", payload)
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ _HASH_FIELDS = ("schema_version", "robot", "gripper", "scene", "executor",
 
 @dataclass(frozen=True)
 class PickPlaceConfig:
-    """Cube task geometry. Heights are in the flange frame before the TCP offset."""
+    """Cube task geometry. Heights are flange heights above the table, before the TCP offset."""
 
     cube_xy: tuple[float, float]
     target_xy: tuple[float, float]
@@ -43,7 +43,8 @@ class PickPlaceConfig:
 
 @dataclass(frozen=True)
 class BoxPackConfig:
-    """Box-pack task geometry. Heights are in the flange frame before the TCP offset."""
+    """Box-pack task geometry. Heights are flange heights above the table, before the TCP offset;
+    ``box_rim_z_m`` is the rim height above the table."""
 
     feed_xy: tuple[tuple[float, float], ...]
     drop_xy: tuple[tuple[float, float], ...]
@@ -78,15 +79,16 @@ class TaskConfig:
     box_pack: BoxPackConfig
     sha256: str
     sources: tuple[str, ...]
+    base_plate: bool = False
 
     @functools.cached_property
     def scene_path(self) -> Path:
         """Loadable MJCF path of the selected scene; composite scenes are exported on first use."""
-        return resolve_arm_scene(self.robot, self.gripper, self.scene, self._task_params())
+        return resolve_arm_scene(self.robot, self.gripper, self.scene, self._task_params(), self.base_plate)
 
     def scene_spec(self) -> mujoco.MjSpec:
         """In-memory ``MjSpec`` of the selected scene."""
-        return arm_scene_spec(self.robot, self.gripper, self.scene, self._task_params())
+        return arm_scene_spec(self.robot, self.gripper, self.scene, self._task_params(), self.base_plate)
 
     def _task_params(self) -> PickPlaceConfig | BoxPackConfig | None:
         """This config's own task geometry, so a ``--config`` file also moves the scene props."""
@@ -100,8 +102,14 @@ def _canonical_json_sha256(data: Any) -> str:
 
 
 def config_sha256(payload: Mapping[str, Any]) -> str:
-    """SHA-256 of canonical JSON. Callers pass only the hashed fields."""
-    return _canonical_json_sha256({key: payload[key] for key in _HASH_FIELDS})
+    """SHA-256 of canonical JSON. Callers pass only the hashed fields.
+
+    ``base_plate`` counts only when true, so a config without the plate keeps its hash.
+    """
+    hashed = {key: payload[key] for key in _HASH_FIELDS}
+    if payload.get("base_plate"):
+        hashed["base_plate"] = True
+    return _canonical_json_sha256(hashed)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -314,8 +322,11 @@ def load_task_config(
     gripper = base["gripper"]
     scene = base["scene"]
     executor = base["executor"]
+    base_plate = base["base_plate"]
     if type(schema_version) is not int or schema_version != 1:
         raise ConfigError("schema_version must be 1")
+    if type(base_plate) is not bool:
+        raise ConfigError("base_plate must be true or false")
     if not isinstance(robot, str) or not robot:
         raise ConfigError("robot must be a non-empty string")
     if gripper is not None and (not isinstance(gripper, str) or not gripper):
@@ -327,6 +338,7 @@ def load_task_config(
     pick_place = _require_pick_place(base["pick_place"])
     box_pack = _require_box_pack(base["box_pack"])
     select_arm_scene(robot, gripper, scene)
+    _require_plate_scene(scene, base_plate)
     payload = {
         "schema_version": schema_version,
         "robot": robot,
@@ -335,10 +347,11 @@ def load_task_config(
         "executor": executor,
         "pick_place": asdict(pick_place),
         "box_pack": asdict(box_pack),
+        "base_plate": base_plate,
     }
     return TaskConfig(
         schema_version, robot, gripper, scene, executor, pick_place, box_pack,
-        config_sha256(payload), tuple(sources),
+        config_sha256(payload), tuple(sources), base_plate,
     )
 
 
@@ -354,31 +367,39 @@ def _preset_task(task: str, robot: str, gripper: str | None = None) -> PickPlace
     return _require_pick_place(base[task]) if task == "pick_place" else _require_box_pack(base[task])
 
 
+def _require_plate_scene(scene: str, base_plate: bool) -> None:
+    if base_plate and scene not in TASK_SCENES:
+        raise ConfigError(f"base_plate applies to the task scenes {TASK_SCENES}, not scene {scene!r}")
+
+
 def resolve_arm_scene(robot: str, gripper: str | None, scene: str,
-                      params: PickPlaceConfig | BoxPackConfig | None = None) -> Path:
+                      params: PickPlaceConfig | BoxPackConfig | None = None, base_plate: bool = False) -> Path:
     """Return a loadable MJCF path; composite and task scenes are exported to a cache.
 
     A task scene places its props from ``params`` (a config's task section), else from the preset.
+    ``base_plate`` mounts the arm of a task scene on its base plate (``compose.task_scene_spec``).
     """
+    _require_plate_scene(scene, base_plate)
     path, name = select_arm_scene(robot, gripper, scene)
     if path is not None:
         return path
     if scene in TASK_SCENES:
         preset = _preset_task(scene, robot, gripper)
         if params is None or params == preset:
-            return task_scene_path(robot, scene, preset, gripper=gripper)
+            return task_scene_path(robot, scene, preset, gripper=gripper, base_plate=base_plate)
         tag = _canonical_json_sha256(asdict(params))[:12]
-        return task_scene_path(robot, scene, params, gripper=gripper, tag=tag)
+        return task_scene_path(robot, scene, params, gripper=gripper, tag=tag, base_plate=base_plate)
     return resolve_model_path(name, scene=True)
 
 
 def arm_scene_spec(robot: str, gripper: str | None, scene: str,
-                   params: PickPlaceConfig | BoxPackConfig | None = None) -> mujoco.MjSpec:
+                   params: PickPlaceConfig | BoxPackConfig | None = None, base_plate: bool = False) -> mujoco.MjSpec:
     """Return the selected scene as an in-memory ``MjSpec``; task props as in :func:`resolve_arm_scene`."""
+    _require_plate_scene(scene, base_plate)
     path, name = select_arm_scene(robot, gripper, scene)
     if path is not None:
         return mujoco.MjSpec.from_file(str(path))
     if scene in TASK_SCENES:
         props = params if params is not None else _preset_task(scene, robot, gripper)
-        return task_scene_spec(robot, scene, props, gripper=gripper)
+        return task_scene_spec(robot, scene, props, gripper=gripper, base_plate=base_plate)
     return compose_spec(name, scene=True)
