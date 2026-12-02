@@ -13,6 +13,7 @@ import mujoco
 import numpy as np
 
 from .calibration import apply_calibration_to_model
+from .kinematics import fk_pose, solve_ik_trajectory, tcp_line_targets
 from .planning import CollisionChecker, PlanningError, plan_collision_free
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ _BOX_PACK_PREFIXES = ("cube",)
 _BASE_BODIES = ("link_base",)
 _FINGER_PAIR = ("uflite_finger1", "uflite_finger2")
 _CHECK_RES = 0.02
+# Waypoints of one SimRobot.move_tcp straight line (its default ``steps``).
+_LINE_STEPS = 50
 
 
 def _close_until_contact(robot, object_body: str, gap_m: float, *, hold_s: float = 0.2) -> float:
@@ -204,6 +207,61 @@ def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
     return path, None
 
 
+def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, line: np.ndarray | None, *,
+                      seed: int = 0) -> tuple[np.ndarray, str | None, bool]:
+    """Check a segment the executor runs as a TCP straight line; return ``(waypoints, reason, detour)``.
+
+    ``line`` holds the arm joints along that line (``tcp_line_path``), ``None`` when IK fails on it.
+    A clear line keeps the two end points. A blocked or unreachable line becomes a joint-space move
+    (``detour``): the joint straight line when it is free, else a planned path.
+    """
+    q0 = np.asarray(q0, dtype=float).reshape(-1)
+    q1 = np.asarray(q1, dtype=float).reshape(-1)
+    ends = np.vstack((q0, q1))
+    if not _within_limits(q0, checker) or not _within_limits(q1, checker):
+        return ends, "joint_limit", False
+    if checker.in_collision(q0) or checker.in_collision(q1):
+        return ends, "collision", False
+    if line is not None and all(_within_limits(q, checker) for q in line) and not any(
+            _segment_blocked(checker, qa, qb) for qa, qb in zip(line[:-1], line[1:], strict=True)):
+        return ends, None, False
+    if not _segment_blocked(checker, q0, q1):
+        return ends, None, True
+    try:
+        path = plan_collision_free(q0, q1, checker=checker, seed=seed)
+    except PlanningError:
+        return ends, "collision", False
+    return path, None, True
+
+
+def tcp_line_path(robot, base_qpos: np.ndarray, q0: np.ndarray, q1: np.ndarray, *,
+                  steps: int = _LINE_STEPS) -> np.ndarray | None:
+    """Arm joints along the TCP straight line ``SimRobot.move_tcp`` runs from ``q0``'s pose to ``q1``'s
+    position with the grip-down orientation (its waypoints and IK), ``q0`` first; ``None`` when IK fails.
+
+    ``base_qpos`` fills the non-arm joints. Uses ``robot.eval_data`` and restores it.
+    """
+    n = robot.n_arm
+    model, data = robot.model, robot.eval_data
+    site = robot._tcp_site_name()
+    saved = data.qpos.copy()
+    try:
+        full0 = np.asarray(base_qpos, dtype=float).copy()
+        full0[:n] = q0
+        pos0, quat0 = fk_pose(model, data, site, full0)
+        full1 = full0.copy()
+        full1[:n] = q1
+        pos1, _ = fk_pose(model, data, site, full1)
+        waypoints, quats = tcp_line_targets(pos0, quat0, pos1, GRIP_DOWN_QUAT, steps)
+        q_traj, ok = solve_ik_trajectory(model, data, site, waypoints, quats, full0)
+    finally:
+        data.qpos[:] = saved
+        mujoco.mj_forward(model, data)
+    if not ok:
+        return None
+    return np.vstack((np.asarray(q0, dtype=float)[None, :n], q_traj[:, :n]))
+
+
 def _finger_pairs(names: set[str]) -> list[tuple[str, str]]:
     if all(name in names for name in _FINGER_PAIR):
         return [_FINGER_PAIR]
@@ -252,11 +310,17 @@ def _phase(name: str, reasons: list[str | None]) -> PhaseResult:
 
 
 def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
-             checker: CollisionChecker, segments: dict[str, SegmentPlan]) -> list[str | None]:
+             checker: CollisionChecker, segments: dict[str, SegmentPlan], line=None) -> list[str | None]:
+    """Plan ``pairs``. ``line(q0, q1)`` gives the joints along a TCP straight line; deploy moves
+    (``approach_deploy*``) are joint moves and keep the joint straight-line check."""
     reasons = []
     for name, q0, q1 in pairs:
-        waypoints, reason = plan_segment(q0, q1, checker)
-        segments[name] = SegmentPlan(phase, waypoints, waypoints.shape[0] > 2, reason)
+        if line is None or name.startswith("approach_deploy"):
+            waypoints, reason = plan_segment(q0, q1, checker)
+            detour = waypoints.shape[0] > 2
+        else:
+            waypoints, reason, detour = plan_line_segment(q0, q1, checker, line(q0, q1))
+        segments[name] = SegmentPlan(phase, waypoints, detour, reason)
         reasons.append(reason)
     return reasons
 
@@ -271,6 +335,9 @@ def preflight_pick_place(robot, config) -> PreflightReport:
     heights, q_home_full = tcp_task_heights(robot, task)
     q_home = np.asarray(q_home_full[:robot.n_arm], dtype=float)
     q_now = np.asarray(robot.get_joint_positions(), dtype=float)
+
+    def line(q0, q1):
+        return tcp_line_path(robot, q_home_full, q0, q1)
 
     def pose(xy, z, seed_full):
         solved = _ik_full(robot, np.array([xy[0], xy[1], z], dtype=float), seed_full)
@@ -297,7 +364,7 @@ def preflight_pick_place(robot, config) -> PreflightReport:
             ("approach_deploy", q_now, q_home),
             ("approach_pre", q_home, pre[:robot.n_arm]),
             ("approach_grasp", pre[:robot.n_arm], grasp[:robot.n_arm]),
-        ], checker, segments))
+        ], checker, segments, line))
     phases.append(_phase("接近", approach_reasons))
 
     spec = robot._gripper_spec
@@ -314,7 +381,7 @@ def preflight_pick_place(robot, config) -> PreflightReport:
         if q0 is None or q1 is None:
             phases.append(PhaseResult(name, "fail", "ik"))
             return
-        reasons = _connect(name, [(name, q0, q1)], checker, segments)
+        reasons = _connect(name, [(name, q0, q1)], checker, segments, line)
         phases.append(_phase(name, reasons))
 
     motion("抬起", None if grasp is None else grasp[:robot.n_arm],
@@ -331,7 +398,7 @@ def preflight_pick_place(robot, config) -> PreflightReport:
         return_reasons.extend(_connect("回位", [
             ("return_up", place[:robot.n_arm], above[:robot.n_arm]),
             ("return_home", above[:robot.n_arm], q_home),
-        ], checker, segments))
+        ], checker, segments, line))
     phases.append(_phase("回位", return_reasons))
 
     ordered = []
@@ -370,6 +437,9 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
             return None
         return _ik_full(robot, np.array([xy[0], xy[1], z], dtype=float), seed_full)
 
+    def line(q0, q1):
+        return tcp_line_path(robot, q_home_full, q0, q1)
+
     segments: dict[str, SegmentPlan] = {}
     phases: list[PhaseResult] = []
     spec = robot._gripper_spec
@@ -397,7 +467,7 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
                 (f"approach_deploy{tag}", q_prev, home[:n_arm]),
                 (f"approach_pre{tag}", home[:n_arm], pre[:n_arm]),
                 (f"approach_grasp{tag}", pre[:n_arm], grasp[:n_arm]),
-            ], checker, segments))
+            ], checker, segments, line))
         phases.append(_phase(f"接近{tag}", approach_reasons))
 
         if spec is None or spec.kind != "jaw":
@@ -411,7 +481,7 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
             if q0 is None or q1 is None:
                 phases.append(PhaseResult(f"{name}{tag}", "fail", "ik"))
                 return
-            reasons = _connect(name, [(f"{name}{tag}", q0, q1)], checker, segments)
+            reasons = _connect(name, [(f"{name}{tag}", q0, q1)], checker, segments, line)
             phases.append(_phase(f"{name}{tag}", reasons))
 
         motion("抬起", None if grasp is None else grasp[:n_arm],
@@ -425,7 +495,7 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
         else:
             release_reasons.extend(_connect("释放", [
                 (f"释放{tag}", above[:n_arm], release[:n_arm]),
-            ], checker, segments))
+            ], checker, segments, line))
         if not _drop_in_box(task, drop):
             release_reasons.append("out_of_box")
         phases.append(_phase(f"释放{tag}", release_reasons))
@@ -437,7 +507,7 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
             return_reasons.extend(_connect("回位", [
                 (f"return_up{tag}", release[:n_arm], above[:n_arm]),
                 (f"return_home{tag}", above[:n_arm], home[:n_arm]),
-            ], checker, segments))
+            ], checker, segments, line))
         phases.append(_phase(f"回位{tag}", return_reasons))
 
         if home is not None:

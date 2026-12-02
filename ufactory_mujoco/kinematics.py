@@ -283,6 +283,29 @@ def _position_priority_ik(model: mujoco.MjModel, data: mujoco.MjData, site_id: i
     return q, converged
 
 
+def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat: np.ndarray | None,
+                     steps: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """``SimRobot.move_tcp`` targets: ``steps`` points on the straight line from ``pos0`` to ``pos``
+    (the start excluded) and the shortest-path rotation from ``quat0`` to ``quat`` at each point."""
+    pos0 = np.asarray(pos0, dtype=float)
+    s = np.linspace(0.0, 1.0, steps + 1)[1:]
+    waypoints = pos0 + s[:, None] * (np.asarray(pos, dtype=float) - pos0)
+    if quat is None:
+        return waypoints, None
+    quat_goal = np.asarray(quat, dtype=float)
+    q0_conj = np.array([quat0[0], -quat0[1], -quat0[2], -quat0[3]])
+    # The integrator right-multiplies a tool-frame rotation increment.
+    q_delta_local = np.empty(4)
+    mujoco.mju_mulQuat(q_delta_local, q0_conj, quat_goal)  # conj(start) * goal
+    rotvec_local = np.empty(3)
+    mujoco.mju_quat2Vel(rotvec_local, q_delta_local, 1.0)
+    quat_traj = np.empty((steps, 4))
+    for i in range(steps):
+        quat_traj[i] = quat0
+        mujoco.mju_quatIntegrate(quat_traj[i], rotvec_local, s[i])
+    return waypoints, quat_traj
+
+
 def solve_ik_trajectory(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
                         waypoints_pos: np.ndarray, quat: np.ndarray | None,
                         q_start: np.ndarray, *,

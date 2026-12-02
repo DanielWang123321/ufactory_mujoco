@@ -49,7 +49,7 @@ from .robotiq import (
     robotiq_gap_m_to_sim_drive,
     robotiq_sim_drive_to_gap_m,
 )
-from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocity
+from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocity, tcp_line_targets
 from .compose import initial_keyframe, load_model
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_for_model_name, model_name
 from .linear_motor import has_linear_motor
@@ -505,21 +505,7 @@ class SimRobot(RobotInterface):
         if pos.shape != (3,) or not np.all(np.isfinite(pos)):
             raise ValueError(f"pos must be a finite 3-element vector, got {pos.shape}")
         pos0, quat0 = self.get_tcp_pose()
-        s = np.linspace(0.0, 1.0, steps + 1)[1:]
-        waypoints = pos0 + s[:, None] * (pos - pos0)
-        quat_traj = None
-        if quat is not None:
-            quat_goal = np.asarray(quat, dtype=float)
-            q0_conj = np.array([quat0[0], -quat0[1], -quat0[2], -quat0[3]])
-            # The integrator right-multiplies a tool-frame rotation increment.
-            q_delta_local = np.empty(4)
-            mujoco.mju_mulQuat(q_delta_local, q0_conj, quat_goal)  # conj(start) * goal
-            rotvec_local = np.empty(3)
-            mujoco.mju_quat2Vel(rotvec_local, q_delta_local, 1.0)
-            quat_traj = np.empty((steps, 4))
-            for i in range(steps):
-                quat_traj[i] = quat0
-                mujoco.mju_quatIntegrate(quat_traj[i], rotvec_local, s[i])
+        waypoints, quat_traj = tcp_line_targets(pos0, quat0, pos, quat, steps)
         # solve IK per waypoint on the isolated eval_data (viewer thread never
         # touches it), then track the joint path with quintic segments.
         # Use full qpos as q_start so IK preserves gripper state.

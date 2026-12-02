@@ -6,6 +6,7 @@ import importlib
 import mujoco
 import numpy as np
 from ufactory_mujoco.config import ConfigError, load_task_config, resolve_arm_scene
+from ufactory_mujoco.kinematics import fk_pose
 from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
 import tempfile
 from ufactory_mujoco.planning import CollisionChecker
@@ -13,9 +14,11 @@ from ufactory_mujoco.preflight import (
     PHASES,
     _CHECK_RES,
     make_checker,
+    plan_line_segment,
     plan_segment,
     preflight_box_pack,
     preflight_pick_place,
+    tcp_line_path,
 )
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.preflight import box_task_heights
@@ -716,6 +719,66 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(path.shape[0], 2)
         np.testing.assert_allclose(path[0], q0)
         np.testing.assert_allclose(path[1], q1)
+
+    def test_line_segment_clear_blocked_and_unreachable(self):
+        """Executed TCP lines are checked along the line; a blocked or unreachable line moves in joint space."""
+        checker = CollisionChecker(OBSTACLES, safety_margin=0.0, query_margin=0.02)
+        model = checker.model
+        start = _key(model, "start")
+        goal = _key(model, "goal")
+        q1 = start.copy()
+        q1[5] += 0.05
+        free_line = np.linspace(start, q1, 6)
+        path, reason, detour = plan_line_segment(start, q1, checker, free_line)
+        self.assertIsNone(reason)
+        self.assertFalse(detour)
+        self.assertEqual(path.shape[0], 2)
+        # The joint straight line from start to q1 is free, but IK failed on the TCP line.
+        path, reason, detour = plan_line_segment(start, q1, checker, None)
+        self.assertIsNone(reason)
+        self.assertTrue(detour)
+        np.testing.assert_allclose(path, np.vstack((start, q1)))
+        # A line through the obstacle: the segment detours around it in joint space.
+        blocked_line = np.linspace(start, goal, 21)
+        self.assertTrue(any(checker.in_collision(q) for q in blocked_line))
+        path, reason, detour = plan_line_segment(start, goal, checker, blocked_line)
+        self.assertIsNone(reason)
+        self.assertTrue(detour)
+        self.assertGreater(path.shape[0], 2)
+        for q in path:
+            self.assertFalse(checker.in_collision(q))
+        _, reason, detour = plan_line_segment(start, checker.q_hi + 0.2, checker, None)
+        self.assertEqual(reason, "joint_limit")
+        self.assertFalse(detour)
+
+    def test_tcp_line_path_follows_move_tcp_line(self):
+        """Preflight checks the joints SimRobot.move_tcp drives: on the TCP line, eval_data unchanged."""
+        config = load_task_config(preset=("pick_place", "xarm6"))
+        with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
+            heights, q_home_full = tcp_task_heights(robot, config.pick_place)
+            n = robot.n_arm
+            cube = np.asarray(config.pick_place.cube_xy, dtype=float)
+            q0 = np.asarray(q_home_full[:n], dtype=float)
+            q_grasp, ok = robot.solve_tcp(np.array([cube[0], cube[1], heights["grasp_z"]]), GRIP_DOWN_QUAT,
+                                          q_init=q_home_full)
+            self.assertTrue(ok)
+            before = robot.eval_data.qpos.copy()
+            path = tcp_line_path(robot, q_home_full, q0, q_grasp[:n])
+            np.testing.assert_array_equal(robot.eval_data.qpos, before)
+            self.assertEqual(path.shape, (51, n))
+            np.testing.assert_allclose(path[0], q0)
+            site = robot._tcp_site_name()
+            full = q_home_full.copy()
+            points = []
+            for q in path:
+                full[:n] = q
+                points.append(fk_pose(robot.model, robot.eval_data, site, full)[0])
+            points = np.asarray(points)
+            # solve_ik_trajectory converges to 0.2 mm (pos_tol), like move_tcp.
+            np.testing.assert_allclose(points[:, :2], np.tile(cube, (len(points), 1)), atol=3e-4)
+            self.assertAlmostEqual(float(points[-1, 2]), heights["grasp_z"], delta=3e-4)
+            self.assertTrue(np.all(np.diff(points[:, 2]) < 0))
+            robot.eval_data.qpos[:] = before
 
     def test_xarm6_dry_run_phases(self):
         import importlib
