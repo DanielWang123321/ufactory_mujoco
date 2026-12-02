@@ -341,6 +341,7 @@ def test_robotiq_controller_unit(variant):
     np.testing.assert_array_equal(before, batch.position_mm)
 
 
+@pytest.mark.slow
 def test_robotiq_mounted_arm_assemblies_and_guards():
     """Verify xArm5/6/7 and UF850 Robotiq assemblies, init keyframe rules, lite6/ft_sensor guards, and XArmRobot."""
     flange_links = {"xarm5": "link5", "xarm6": "link6", "xarm7": "link7", "uf850": "link6"}
@@ -447,6 +448,7 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
             robot.close()
 
 
+@pytest.mark.slow
 def test_robotiq_camera_stand_and_four_cameras():
     """Verify xarm6 + camera_stand + all 4 depth cameras + Robotiq 2F-85 / 2F-140 stacking and clearances."""
     for variant, tcp_z in (("robotiq_2f_85", 0.162253), ("robotiq_2f_140", 0.234466)):

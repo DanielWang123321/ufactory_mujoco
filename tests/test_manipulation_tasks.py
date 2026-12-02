@@ -5,6 +5,7 @@ import unittest
 import importlib
 import mujoco
 import numpy as np
+import pytest
 from ufactory_mujoco.config import ConfigError, load_task_config, resolve_arm_scene
 from ufactory_mujoco.kinematics import fk_pose
 from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
@@ -169,6 +170,7 @@ class TaskGripperMatrixTests(unittest.TestCase):
         self.assertIn("no task scene", task_gripper_mode_error("box_pack", "xarm6", "vacuum_gripper", "dry-run"))
         self.assertIn("no task scene", task_gripper_mode_error("box_pack", "xarm7", "bio_gripper_g2", "real"))
 
+    @pytest.mark.slow
     def test_gripper_overlays_keep_the_grasp_tcp_and_default_hashes(self):
         base = load_task_config(preset=("pick_place", "xarm6"))
         self.assertEqual(load_task_config(preset=("pick_place", "xarm6"),
@@ -188,6 +190,7 @@ class TaskGripperMatrixTests(unittest.TestCase):
         self.assertEqual(bio.pick_place.cube_xy, (0.38, -0.12))
         self.assertEqual(bio.sources[-1], "preset:pick_place/xarm6/bio_gripper_g2")
 
+    @pytest.mark.slow
     def test_dry_run_plans_every_new_gripper(self):
         for gripper in ("robotiq_2f_85", "robotiq_2f_140", "bio_gripper_g2", "vacuum_gripper"):
             with self.subTest(gripper=gripper):
@@ -265,6 +268,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
                         self.assertTrue(ok, f"IK failed at {xy} z={z}")
                         self.assertEqual(len(q), robot.model.nq)
 
+    @pytest.mark.slow
     def test_headless_both_executors(self):
         """Each arm descends from the task start to the grasp in one straight motion, lifts
         within 1 s of the jaw starting to close, and places the cube."""
@@ -606,6 +610,7 @@ class BoxPackSimTest(unittest.TestCase):
                                task.box_rim_z_m + task.release_above_rim_m, delta=0.01)
         self.assertLess(r["rest_xyz"][2], r["released_z"] - 0.03)
 
+    @pytest.mark.slow
     def test_five_arms_headless(self):
         from ufactory_mujoco import SimRobot
 
@@ -620,6 +625,7 @@ class BoxPackSimTest(unittest.TestCase):
                 self.assertTrue(r["in_box"])
                 self.assertLess(r["home_drift_mm"], 10.0)
 
+    @pytest.mark.slow
     def test_servo_j_executor(self):
         from ufactory_mujoco import SimRobot
 
@@ -634,6 +640,7 @@ class BoxPackSimTest(unittest.TestCase):
                 self.assertTrue(r["in_box"])
                 self.assertLess(r["home_drift_mm"], 10.0)
 
+    @pytest.mark.slow
     def test_multi_cycle_all_in_box(self):
         from ufactory_mujoco import SimRobot
 
@@ -646,6 +653,7 @@ class BoxPackSimTest(unittest.TestCase):
             self.assertTrue(r["in_box"])
             self.assertLess(r["home_drift_mm"], 10.0)
 
+    @pytest.mark.slow
     def test_speed_scale_shortens_motion(self):
         from ufactory_mujoco import SimRobot
 
@@ -865,6 +873,7 @@ class BasePlateTaskTests(unittest.TestCase):
         self.assertTrue(pick_place._load("xarm6", None, None, None, base_plate=True).base_plate)
         self.assertTrue(box_pack._load("xarm6", None, None, None, 2.0, base_plate=True).base_plate)
 
+    @pytest.mark.slow
     def test_scene_moves_the_table_and_props_down_by_the_plate(self):
         from ufactory_mujoco.preflight import scene_table_z
 
@@ -897,6 +906,7 @@ class BasePlateTaskTests(unittest.TestCase):
                         if name.startswith("link"):
                             np.testing.assert_allclose(d1.body(name).xpos, d0.xpos[body], atol=1e-15, err_msg=name)
 
+    @pytest.mark.slow
     def test_heights_count_from_the_table(self):
         for task, heights in (("pick_place", tcp_task_heights), ("box_pack", box_task_heights)):
             for arm in ARMS:
@@ -920,6 +930,7 @@ class BasePlateTaskTests(unittest.TestCase):
         self.assertAlmostEqual(cube_box_margin(task, rest - [0, 0, 0.008], quat, -0.008), on_table, places=12)
         self.assertAlmostEqual(cube_box_margin(task, rest - [0, 0, 0.008], quat), on_table - 0.008, places=12)
 
+    @pytest.mark.slow
     def test_sim_tasks_succeed_on_the_plate(self):
         import json
 

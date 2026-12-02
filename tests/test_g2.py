@@ -493,6 +493,7 @@ def test_flange_outer_circle_boss_and_locating_pin_geometry():
     assert metal_deg | cover_deg == set(range(360))
     assert cover_deg <= set(range(64, 116)) and not (metal_deg & set(range(66, 114)))
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", ["gripper_g2", "xarm5_with_gripper", "xarm6_with_gripper",
                                    "xarm7_with_gripper", "uf850_with_gripper"])
 def test_open_close_and_contact_force_on_each_model(name):

@@ -128,6 +128,7 @@ def test_source_hashes_and_visual_objs_when_dev_present():
     assert part_count == 15
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name", ALL_FT_MODELS)
 def test_mjcf_authoring_and_scene_step_contracts(name):
     """Verify XML conventions, 1 ms timestep, zero warnings, and clean simulation."""
@@ -173,6 +174,7 @@ def test_mjcf_authoring_and_scene_step_contracts(name):
     assert not any(w.number for w in data.warning)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("robot,tool", tuple(itertools.product(ROBOTS, TOOLS)))
 def test_assembly_preserves_arm_tool_and_offsets_tcp(robot, tool):
     """Mounted sensor preserves upstream kinematics/actuators and shifts TCP +58.6 mm along flange +Z."""
@@ -243,6 +245,7 @@ STACK_CASES = tuple(
 ) + tuple(("uf850", tool, None if tool == "bio_gripper_g2" else "d435") for tool in (None, *FT_SENSOR_TOOLS))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("robot,tool,camera", STACK_CASES)
 def test_ft_sensor_stacks_stand_adapter_and_every_xarm_tool(robot, tool, camera):
     """Flange -> AI1500 (+58.6) -> [stand (+3) + camera] -> [Robotiq adapter (+11)] -> tool (genesis schema 6)."""

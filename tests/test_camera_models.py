@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+import pytest
 
 from ufactory_mujoco.compose import compose_model, initial_keyframe, is_composed_model
 from ufactory_mujoco import MODELS_ROOT, resolve_model_path
@@ -190,6 +191,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         for col_stl in stand_cols:
             _read_binary_stl_vertices(col_stl, 1.0)
 
+    @pytest.mark.slow
     def test_mjcf_authoring_and_scene_floor_contracts(self) -> None:
         """Verify meshdir='assets' (static), visual/collision/site groups, materials, and floor clearance."""
         for name in ALL_NEW_MODELS:
@@ -514,6 +516,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(combo_masses["d435"] - combo_masses["d405"]))), 1e-4)
         self.assertGreater(float(np.max(np.abs(combo_masses["zed_x_nano"] - combo_masses["d405"]))), 1e-4)
 
+    @pytest.mark.slow
     def test_multi_arm_d435_bare_and_gripper_assemblies(self) -> None:
         """Verify weld, mass/M(q)/gravity delta, +3 mm TCP shift, and clearances across D435 arm combos."""
         for arm in ("xarm5", "xarm7", "uf850"):
@@ -651,6 +654,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                                  joint_dynamics=None)
         np.testing.assert_allclose(ft_cam_m.vis.headlight.specular, [0.55, 0.57, 0.6], atol=1e-6)
 
+    @pytest.mark.slow
     def test_lite6_camera_stand_and_tool_assemblies(self) -> None:
         """Verify Lite6 camera_stand + 4 cameras (bare, lite6_gripper, lite6_vacuum_gripper) and guards."""
         stand_mass = EXPECTED_STAND_INERTIAL[0]
@@ -822,6 +826,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                     p_usb = d.xpos[b_cam] + r_cam @ np.array([-0.045, 0.0, -0.015])
                     self.assertLess(float(p_usb[1]), -0.040, f"{combo}:{pose_name} USB-C not on base Y-")
 
+    @pytest.mark.slow
     def test_example_cli_smoke(self) -> None:
         """Verify 01_load_and_view and 04_gripper_control exit codes on camera and combo models."""
         ex01 = REPO_ROOT / "examples" / "simulation" / "01_load_and_view.py"

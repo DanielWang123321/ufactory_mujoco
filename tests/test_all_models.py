@@ -5,6 +5,7 @@ import unittest
 import warnings
 
 import numpy as np
+import pytest
 
 import mujoco
 
@@ -129,6 +130,7 @@ READY_LAST_LINK = {
 
 
 class AllModelsLoadingTest(unittest.TestCase):
+    @pytest.mark.slow
     def test_all_models_exist(self):
         """The model list is the single snapshot of available models; every name resolves."""
         self.assertEqual(sorted(available_models()), sorted(ALL_MODELS))
@@ -165,6 +167,7 @@ class AllModelsLoadingTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             resolve_model_path("non_existent_robot_123")
 
+    @pytest.mark.slow
     def test_every_model_compiles_steps_and_starts_from_its_keyframes(self):
         """Every model, scene and task scene compiles and runs forward without warnings, then steps 100 times.
 
@@ -291,6 +294,7 @@ class AllModelsLoadingTest(unittest.TestCase):
                     d.body(READY_LAST_LINK[name]).xmat.reshape(3, 3), np.diag([1, -1, -1]), atol=2e-5,
                 )
 
+    @pytest.mark.slow
     def test_standalone_remaining_grippers_flange_up_and_mounted_combos_unchanged(self):
         """Standalone vacuum and Lite6 grippers flip flange up (+Z) without altering mounted combos."""
         standalone = (

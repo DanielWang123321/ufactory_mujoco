@@ -350,6 +350,7 @@ def _step_and_hold(robot: str, selection: jd.JointDynamicsSelection | None) -> t
     return data.qpos[:dof] - target, data.qvel[:dof].copy()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("profile", jd.PROFILES)
 @pytest.mark.parametrize("robot", sorted(ARMS))
 def test_position_servos_settle_with_injected_values(robot, profile):
@@ -424,6 +425,7 @@ def _fake_hardware_session(currents_for_pose):
     return session
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("offset_nm, expect_rc", [(2.0, 0), (60.0, 1)])
 def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_path, offset_nm, expect_rc):
     gravity = ArmDynamics("xarm6")

@@ -21,11 +21,13 @@ Dependencies are declared only in `pyproject.toml`.
 
 ```bash
 ruff check .
-python -m pytest tests
+python -m pytest tests -m "not slow"   # day to day
+python -m pytest tests                  # full suite, as CI and the release acceptance run it
 ```
 
 - Tests that need an optional package are skipped when it is missing.
-- The full suite loads every model: one run peaks at about 7 GB of memory and takes about eight minutes on a 28-thread desktop (Python 3.14, MuJoCo 4.0.1). Run one `pytest` process at a time.
+- Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
+- On a 28-thread desktop (Python 3.14, MuJoCo 4.0.1), `-m "not slow"` takes about eight minutes and the full suite, which loads every model, about 18 minutes; both peak at about 8–9 GB of memory. Run one `pytest` process at a time.
 - While iterating, run the files that cover your change, for example `python -m pytest tests/test_robot_control.py`.
 - Examples must keep running with `--headless`. The commands CI runs are in the `Example smoke tests` step of [.github/workflows/ci.yml](.github/workflows/ci.yml).
 

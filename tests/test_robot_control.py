@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 import mujoco
 import numpy as np
+import pytest
 from ufactory_mujoco import SimRobot
 import importlib
 from types import SimpleNamespace
@@ -146,6 +147,7 @@ class JointControlTests(unittest.TestCase):
                     robot.move_joints(q, duration)
                     self.assertLess(np.max(np.abs(robot.get_joint_positions() - q)), 0.01)
 
+    @pytest.mark.slow
     def test_demo_presets_keep_every_arm_and_combination_above_the_floor(self):
         """ready -> demo of example 02 must not push a link or a mounted tool into the floor."""
         from ufactory_mujoco import available_models

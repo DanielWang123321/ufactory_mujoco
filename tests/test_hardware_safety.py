@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import mujoco
 import numpy as np
+import pytest
 import yaml
 
 from ufactory_mujoco import (
@@ -714,6 +715,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertLess(gripper_calls[1][1][0], 300.0)
             self.assertAlmostEqual(gripper_calls[-1][1][0], 850.0, places=1)
 
+    @pytest.mark.slow
     def test_hardware_dynamics_validation_checks_measured_q_now_and_gripper_guard(self):
         from ufactory_mujoco.tasks.dynamics import run_hardware_dynamics_validation
 
@@ -760,6 +762,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertTrue(rep_ok["success"], rep_ok["failures"])
             self.assertEqual(rep_ok["preflight"]["start_q_rad"], [0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
 
+    @pytest.mark.slow
     def test_ft_sensor_read_only_and_safety_gates(self):
         from ufactory_mujoco.tasks.dynamics import run_hardware_dynamics_validation
 
@@ -1108,6 +1111,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
                 with self.subTest(args=args):
                     self.assertEqual(self._run_cli(args), 2)
 
+    @pytest.mark.slow
     def test_real_vacuum_pick_place_switches_suction_once_per_edge(self):
         fake = FakeXArmAPI()
         fake.tcp_offset = [0.0, 0.0, 126.0, 0.0, 0.0, 0.0]
@@ -1150,6 +1154,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
             XArmRobot(robot="xarm6", gripper="vacuum_gripper", read_only=True, arm_api=FakeXArmAPI(),
                       vacuum_hardware_version=3)
 
+    @pytest.mark.slow
     def test_real_robotiq_pick_place_rereads_comm_timeout_and_never_resets(self):
         fake = FakeXArmAPI()
         fake.tcp_offset = [0.0, 0.0, 173.8, 0.0, 0.0, 0.0]
@@ -1190,6 +1195,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
         self.assertEqual(names.count("robotiq_set_activate"), 1)
         self.assertNotIn("robotiq_reset", names)
 
+    @pytest.mark.slow
     def test_real_bio_g2_pick_place_dedups_and_caches_position(self):
         fake = FakeXArmAPI()
         fake.tcp_offset = [157.64, 0.0, 59.5, 0.0, 0.0, 0.0]
@@ -1263,6 +1269,7 @@ class HardwareStreamTests(unittest.TestCase):
             payload = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
         return rc, payload
 
+    @pytest.mark.slow
     def test_programs_are_tcp_straight_lines_with_gripper_actions(self):
         for arm, gripper, start in (("xarm6", "robotiq_2f_85", self.START_Q6), ("xarm5", "vacuum_gripper", None),
                                     ("xarm7", "gripper_g2", None), ("xarm7", "bio_gripper_g2", None)):
@@ -1341,6 +1348,7 @@ class HardwareStreamTests(unittest.TestCase):
         self.assertTrue(all(row["max_line_dev_mm"] <= 0.5 for row in execution["tcp_line_deviation"]))
         self.assertFalse(payload["object_detected"])
 
+    @pytest.mark.slow
     def test_base_plate_lowers_the_program_and_is_reported(self):
         """--base-plate: the compiled grasp ends one plate thickness lower in the base frame, the clearance
         to the (lowered) floor stays, and the sdk-sim/real report and start line record the table."""
@@ -1373,6 +1381,7 @@ class HardwareStreamTests(unittest.TestCase):
         self.assertEqual(table_line(True, -0.008), "Base plate: on; table at z = -8.0 mm in the arm base frame")
         self.assertEqual(table_line(False, 0.0), "Base plate: off; table at z = 0.0 mm in the arm base frame")
 
+    @pytest.mark.slow
     def test_robotiq_object_detection_and_drop_are_reported(self):
         spec = get_robotiq_spec("robotiq_2f_85")
         for drop_after, held in ((None, True), (2, False)):
@@ -1405,6 +1414,7 @@ class HardwareStreamTests(unittest.TestCase):
         self.assertEqual(fake.motion_calls, [])
         self.assertNotIn("set_simulation_robot", [c[0] for c in fake.calls])
 
+    @pytest.mark.slow
     def test_stream_monitor_stops_the_arm(self):
         dt = 0.02
 

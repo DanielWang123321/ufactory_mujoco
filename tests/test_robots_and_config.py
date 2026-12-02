@@ -3,6 +3,7 @@
 import unittest
 from unittest.mock import patch
 import mujoco
+import pytest
 from ufactory_mujoco import robots as robots_mod
 from ufactory_mujoco.config import ConfigError
 from ufactory_mujoco import ARMS, resolve_arm_scene
@@ -60,6 +61,7 @@ class ArmRegistryTests(unittest.TestCase):
         for gripper in robots_mod.TASK_GRIPPERS.values():
             self.assertNotIn("ft_sensor", gripper)
 
+    @pytest.mark.slow
     def test_all_declared_combos_resolve(self):
         for arm_key, spec in ARMS.items():
             for gripper in spec.grippers:

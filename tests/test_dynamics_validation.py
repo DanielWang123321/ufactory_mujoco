@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 import mujoco
 import numpy as np
+import pytest
 
 from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.dynamics import ArmDynamics
@@ -50,6 +51,7 @@ def main_exit(arguments):
 
 
 class FiveArmValidationTest(unittest.TestCase):
+    @pytest.mark.slow
     def test_all_bare_arms_pass_with_registry_identity(self):
         report = five_arm_report()
         self.assertTrue(report["success"], report)

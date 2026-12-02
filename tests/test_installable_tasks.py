@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import mujoco
+import pytest
 
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco.cli import main
@@ -131,6 +132,7 @@ class CommandTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertFalse(json.loads(report.read_text())["success"])
 
+    @pytest.mark.slow
     def test_relative_nested_report_and_write_failure(self):
         old_cwd = Path.cwd()
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -160,6 +162,7 @@ class CommandTests(unittest.TestCase):
 
 
 class TaskPackagingTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_five_arm_dry_runs_never_step_physics(self):
         with patch.object(mujoco, "mj_step", side_effect=AssertionError("dry-run stepped physics")), \
                 redirect_stdout(io.StringIO()):

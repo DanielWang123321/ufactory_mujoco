@@ -733,6 +733,7 @@ def test_xarm_robot_caps_joint_speed_when_configured():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
 def test_dynamics_sim_regression_all_robots(tmp_path: Path, robot_key: str):
     runtime = get_robot_runtime_profile(robot_key)

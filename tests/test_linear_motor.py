@@ -155,6 +155,7 @@ def test_named_rail_models_load_and_step_warning_free(model_name: str) -> None:
         mujoco.set_mju_user_warning(None)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("arm", "gripper", "ft_sensor", "camera"),
     [
@@ -263,6 +264,7 @@ def test_mount_fk_original_inertia_mass_matrix_and_gravity(arm: str) -> None:
             np.testing.assert_allclose(d.qfrc_bias[dofs], reference.qfrc_bias, atol=1e-9)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("model_name", ["al0700", *(f"{arm}_with_al0700" for arm in RAIL_ARMS)])
 def test_repeated_physical_motion_and_independent_targets(model_name: str) -> None:
     sim = RailSimulation(model_name)
@@ -291,6 +293,7 @@ def test_mid_motion_reverse_and_stationary_hold() -> None:
     assert abs(sim.rail.get_position_mm() - 100.0) < 0.1
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("arm", RAIL_ARMS)
 def test_default_speed_joint_step_at_both_limits(arm: str) -> None:
     sim = RailSimulation(f"{arm}_with_al0700")
@@ -318,6 +321,7 @@ def test_quintic_command_limits() -> None:
     assert commands[-1] == pytest.approx(700.0)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("position", "speed"),
     [
@@ -449,6 +453,7 @@ def test_viewer_upload_is_outside_lock_and_close_joins(monkeypatch) -> None:
     assert DragChain(sim.model).mesh_id == sim.chain.mesh_id
 
 
+@pytest.mark.slow
 def test_sim_robot_rejects_linear_motor_and_examples_gate_cleanly() -> None:
     for model_name in ("al0700", "xarm6_with_al0700"):
         with pytest.raises(ValueError, match="AL0700"):
@@ -489,6 +494,7 @@ def test_sim_robot_rejects_linear_motor_and_examples_gate_cleanly() -> None:
         assert res.returncode == 2, f"{script} expected exit 2, got {res.returncode}: {res.stderr}"
 
 
+@pytest.mark.slow
 def test_example_12_cli_and_export_model_roundtrip() -> None:
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     script = str(ROOT / "examples" / "simulation" / "12_linear_motor.py")

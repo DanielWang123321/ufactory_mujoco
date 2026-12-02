@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+import pytest
 from ufactory_mujoco import MODELS_ROOT
 
 MODELS_DIR = MODELS_ROOT
@@ -131,6 +132,7 @@ class ConvertedAssetsTest(unittest.TestCase):
                 f"{target} has {len(stls)} STLs, expected >= {exp['min_stls']}",
             )
 
+    @pytest.mark.slow
     def test_mujoco_loads_all_visual_objs(self) -> None:
         """Verify each OBJ mesh can be parsed and loaded into MuJoCo without error."""
         all_objs = sorted({p.resolve() for p in MODELS_DIR.glob("*/assets/*/visual/*.obj")})
