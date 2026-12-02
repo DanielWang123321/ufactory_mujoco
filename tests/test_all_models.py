@@ -100,6 +100,34 @@ ALL_MODELS = [
 ]
 
 
+# Ready poses checked on each model's scene.
+LITE6_STUDIO_READY_Q = np.deg2rad([0, 9.9, 31.8, 0, 21.9, 0])
+LITE6_READY_MODELS = (
+    "lite6",
+    "lite6_with_gripper",
+    "lite6_with_vacuum_gripper",
+    "lite6_with_d435",
+    "lite6_with_gripper_and_d435",
+)
+G2_READY_MODELS = ("xarm5_with_gripper", "xarm6_with_gripper", "xarm7_with_gripper", "uf850_with_gripper")
+READY_LAST_LINK = {
+    f"{arm}_with_{suffix}": last_link
+    for arm, last_link in {"xarm5": "link5", "xarm6": "link6", "xarm7": "link7", "uf850": "link6"}.items()
+    for suffix in (
+        "gripper",
+        "bio_gripper",
+        "robotiq_2f_85",
+        "robotiq_2f_140",
+        "vacuum_gripper",
+        "d435",
+        "gripper_and_d435",
+        "ft_sensor",
+        "ft_sensor_and_gripper",
+        "ft_sensor_and_vacuum_gripper",
+    )
+}
+
+
 class AllModelsLoadingTest(unittest.TestCase):
     def test_all_models_exist(self):
         """The model list is the single snapshot of available models; every name resolves."""
@@ -124,41 +152,6 @@ class AllModelsLoadingTest(unittest.TestCase):
                 self.assertTrue(path.is_file(), f"{arm} {task} scene not found")
         self.assertTrue((MODELS_ROOT / "xarm6" / "scene_obstacles.xml").is_file())
 
-    def test_all_models_load_and_step(self):
-        """Every model, scene and task scene compiles and runs forward without warnings, then steps 100 times."""
-        for name in ALL_MODELS:
-            xmls = [resolve_model_path(name, scene=False), resolve_model_path(name, scene=True)]
-            if (MODELS_ROOT / name / "scene_obstacles.xml").is_file():
-                xmls.append(MODELS_ROOT / name / "scene_obstacles.xml")
-            arm = name.removesuffix("_with_gripper")
-            if TASK_GRIPPERS.get(arm) and name == f"{arm}_with_gripper":
-                xmls += [resolve_arm_scene(arm, TASK_GRIPPERS[arm], task) for task in ("pick_place", "box_pack")]
-            for xml_file in xmls:
-                with self.subTest(model=name, xml=xml_file.name):
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always")
-                        m = mujoco.MjModel.from_xml_path(str(xml_file))
-                    d = mujoco.MjData(m)
-                    if m.nkey:
-                        mujoco.mj_resetDataKeyframe(m, d, 0)
-                    mujoco.mj_forward(m, d)
-                    issues = [str(w.message) for w in caught] + [
-                        f"{mujoco.mjtWarning(i).name}x{d.warning[i].number}"
-                        for i in range(len(d.warning)) if d.warning[i].number
-                    ]
-                    self.assertEqual(issues, [], f"warnings for {xml_file}")
-                    mujoco.mj_resetData(m, d)
-                    mujoco.mj_forward(m, d)
-
-                    # Simulate 100 steps
-                    for _ in range(100):
-                        mujoco.mj_step(m, d)
-
-                    self.assertFalse(np.isnan(d.qpos).any(), f"NaN in qpos for {xml_file}")
-                    self.assertFalse(np.isinf(d.qpos).any(), f"Inf in qpos for {xml_file}")
-                    self.assertFalse(np.isnan(d.qvel).any(), f"NaN in qvel for {xml_file}")
-                    self.assertFalse(np.isinf(d.qvel).any(), f"Inf in qvel for {xml_file}")
-
     def test_resolve_model_path_support(self):
         """Verify resolve_model_path and in-memory compose_model work across all models."""
         for name in ALL_MODELS:
@@ -172,125 +165,131 @@ class AllModelsLoadingTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             resolve_model_path("non_existent_robot_123")
 
-    def test_keyframes_reset_and_step(self):
-        """Test keyframe initialization for models that define home or ready poses."""
+    def test_every_model_compiles_steps_and_starts_from_its_keyframes(self):
+        """Every model, scene and task scene compiles and runs forward without warnings, then steps 100 times.
+
+        Each scene compiles once. On it, every keyframe steps cleanly, home and init follow the
+        start rules, and the ready poses listed above hold.
+        """
+        self.assertLessEqual({*LITE6_READY_MODELS, *G2_READY_MODELS, *READY_LAST_LINK}, set(ALL_MODELS))
         for name in ALL_MODELS:
-            scene_xml = resolve_model_path(name)
-            m = mujoco.MjModel.from_xml_path(str(scene_xml))
-            d = mujoco.MjData(m)
+            scene_xml = resolve_model_path(name, scene=True)
+            xmls = [resolve_model_path(name, scene=False), scene_xml]
+            if (MODELS_ROOT / name / "scene_obstacles.xml").is_file():
+                xmls.append(MODELS_ROOT / name / "scene_obstacles.xml")
+            arm = name.removesuffix("_with_gripper")
+            if TASK_GRIPPERS.get(arm) and name == f"{arm}_with_gripper":
+                xmls += [resolve_arm_scene(arm, TASK_GRIPPERS[arm], task) for task in ("pick_place", "box_pack")]
+            for xml_file in xmls:
+                m = None
+                with self.subTest(model=name, xml=xml_file.name):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        m = mujoco.MjModel.from_xml_path(str(xml_file))
+                    self._check_forward_and_step(m, caught, xml_file)
+                if xml_file == scene_xml and m is not None:
+                    self._check_keyframes(name, m)
+                    self._check_home_and_init(name, m)
+                    self._check_ready_pose(name, m)
 
-            for key_id in range(m.nkey):
-                key_name = m.key(key_id).name
-                with self.subTest(model=name, keyframe=key_name):
-                    mujoco.mj_resetDataKeyframe(m, d, key_id)
-                    mujoco.mj_forward(m, d)
-                    for _ in range(20):
-                        mujoco.mj_step(m, d)
-                    self.assertFalse(np.isnan(d.qpos).any(), f"NaN in qpos at keyframe {key_name}")
+    def _check_forward_and_step(self, m, caught, xml_file):
+        d = mujoco.MjData(m)
+        if m.nkey:
+            mujoco.mj_resetDataKeyframe(m, d, 0)
+        mujoco.mj_forward(m, d)
+        issues = [str(w.message) for w in caught] + [
+            f"{mujoco.mjtWarning(i).name}x{d.warning[i].number}"
+            for i in range(len(d.warning)) if d.warning[i].number
+        ]
+        self.assertEqual(issues, [], f"warnings for {xml_file}")
+        mujoco.mj_resetData(m, d)
+        mujoco.mj_forward(m, d)
 
-    def test_lite6_studio_factory_ready_pose(self):
-        """Lite 6 ready matches Studio joint angles and the 200 mm flange pose."""
-        expected_q = np.deg2rad([0, 9.9, 31.8, 0, 21.9, 0])
-        for name in (
-            "lite6",
-            "lite6_with_gripper",
-            "lite6_with_vacuum_gripper",
-            "lite6_with_d435",
-            "lite6_with_gripper_and_d435",
-        ):
-            with self.subTest(model=name):
-                m = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-                d = mujoco.MjData(m)
-                ready_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "ready")
-                self.assertGreaterEqual(ready_id, 0)
-                mujoco.mj_resetDataKeyframe(m, d, ready_id)
+        # Simulate 100 steps
+        for _ in range(100):
+            mujoco.mj_step(m, d)
+
+        self.assertFalse(np.isnan(d.qpos).any(), f"NaN in qpos for {xml_file}")
+        self.assertFalse(np.isinf(d.qpos).any(), f"Inf in qpos for {xml_file}")
+        self.assertFalse(np.isnan(d.qvel).any(), f"NaN in qvel for {xml_file}")
+        self.assertFalse(np.isinf(d.qvel).any(), f"Inf in qvel for {xml_file}")
+
+    def _check_keyframes(self, name, m):
+        """Every keyframe resets and steps 20 times without NaN."""
+        d = mujoco.MjData(m)
+        for key_id in range(m.nkey):
+            key_name = m.key(key_id).name
+            with self.subTest(model=name, keyframe=key_name):
+                mujoco.mj_resetDataKeyframe(m, d, key_id)
                 mujoco.mj_forward(m, d)
-                np.testing.assert_allclose(d.qpos[:6], expected_q, atol=1e-10)
-                np.testing.assert_allclose(d.ctrl[:6], expected_q, atol=1e-10)
+                for _ in range(20):
+                    mujoco.mj_step(m, d)
+                self.assertFalse(np.isnan(d.qpos).any(), f"NaN in qpos at keyframe {key_name}")
+
+    def _check_home_and_init(self, name, m):
+        """Every arm model's home is all-zero joints; floor-reaching combos add init (= ready)."""
+        arm = [int(m.jnt_qposadr[j]) for j in range(m.njnt)
+               if re.fullmatch(r"joint\d+", m.joint(j).name or "")]
+        if not arm:
+            return
+        with self.subTest(model=name, check="home and init"):
+            home = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "home")
+            self.assertEqual(home, 0, "home must be keyframe 0")
+            np.testing.assert_array_equal(m.key(home).qpos[arm], np.zeros(len(arm)))
+            arm_acts = [
+                a
+                for a in range(m.nu)
+                if int(m.actuator_trntype[a]) == int(mujoco.mjtTrn.mjTRN_JOINT)
+                and re.fullmatch(r"joint\d+", m.joint(int(m.actuator_trnid[a, 0])).name or "")
+            ]
+            np.testing.assert_array_equal(m.key(home).ctrl[arm_acts], np.zeros(len(arm_acts)))
+            rail_jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "al0700_slide")
+            if rail_jnt >= 0:
+                rail_act = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, "al0700_position")
+                self.assertEqual(float(m.key(home).qpos[int(m.jnt_qposadr[rail_jnt])]), 0.0)
+                self.assertEqual(float(m.key(home).ctrl[rail_act]), 0.0)
+            recipe = RECIPES.get(name)
+            init = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "init")
+            self.assertEqual(init >= 0, needs_combo_init(recipe))
+            if init < 0:
+                self.assertEqual(initial_keyframe(m), 0)
+                return
+            self.assertEqual(initial_keyframe(m), init)
+            ready = m.key("ready")
+            np.testing.assert_array_equal(m.key(init).qpos, ready.qpos)
+            np.testing.assert_array_equal(m.key(init).ctrl, ready.ctrl)
+            d = mujoco.MjData(m)
+            mujoco.mj_resetDataKeyframe(m, d, init)
+            mujoco.mj_forward(m, d)
+            self.assertEqual(d.ncon, 0, f"{name} must start contact-free")
+
+    def _check_ready_pose(self, name, m):
+        """Lite 6 ready matches Studio angles and the 200 mm flange pose; xArm 5/6/7 and UF850
+        combination ready poses point downward, with the G2 TCP at (300, 0, 300) mm."""
+        if name not in {*LITE6_READY_MODELS, *G2_READY_MODELS, *READY_LAST_LINK}:
+            return
+        with self.subTest(model=name, check="ready pose"):
+            d = mujoco.MjData(m)
+            ready_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "ready")
+            self.assertGreaterEqual(ready_id, 0)
+            mujoco.mj_resetDataKeyframe(m, d, ready_id)
+            mujoco.mj_forward(m, d)
+            if name in LITE6_READY_MODELS:
+                np.testing.assert_allclose(d.qpos[:6], LITE6_STUDIO_READY_Q, atol=1e-10)
+                np.testing.assert_allclose(d.ctrl[:6], LITE6_STUDIO_READY_Q, atol=1e-10)
                 # Tool TCP offsets differ; the shared flange pose is the Studio reference.
                 np.testing.assert_allclose(d.body("link6").xpos, [0.2, 0, 0.2], atol=0.001)
                 np.testing.assert_allclose(
                     d.body("link6").xmat.reshape(3, 3), np.diag([1, -1, -1]), atol=1e-5,
                 )
-
-    def test_home_is_all_zero_and_xarm_tool_combos_start_from_init(self):
-        """Every arm model's home is all-zero joints; floor-reaching combos add init (= ready)."""
-        for name in ALL_MODELS:
-            m = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-            arm = [int(m.jnt_qposadr[j]) for j in range(m.njnt)
-                   if re.fullmatch(r"joint\d+", m.joint(j).name or "")]
-            if not arm:
-                continue
-            with self.subTest(model=name):
-                home = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "home")
-                self.assertEqual(home, 0, "home must be keyframe 0")
-                np.testing.assert_array_equal(m.key(home).qpos[arm], np.zeros(len(arm)))
-                arm_acts = [
-                    a
-                    for a in range(m.nu)
-                    if int(m.actuator_trntype[a]) == int(mujoco.mjtTrn.mjTRN_JOINT)
-                    and re.fullmatch(r"joint\d+", m.joint(int(m.actuator_trnid[a, 0])).name or "")
-                ]
-                np.testing.assert_array_equal(m.key(home).ctrl[arm_acts], np.zeros(len(arm_acts)))
-                rail_jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "al0700_slide")
-                if rail_jnt >= 0:
-                    rail_act = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, "al0700_position")
-                    self.assertEqual(float(m.key(home).qpos[int(m.jnt_qposadr[rail_jnt])]), 0.0)
-                    self.assertEqual(float(m.key(home).ctrl[rail_act]), 0.0)
-                recipe = RECIPES.get(name)
-                init = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "init")
-                self.assertEqual(init >= 0, needs_combo_init(recipe))
-                if init < 0:
-                    self.assertEqual(initial_keyframe(m), 0)
-                    continue
-                self.assertEqual(initial_keyframe(m), init)
-                ready = m.key("ready")
-                np.testing.assert_array_equal(m.key(init).qpos, ready.qpos)
-                np.testing.assert_array_equal(m.key(init).ctrl, ready.ctrl)
-                d = mujoco.MjData(m)
-                mujoco.mj_resetDataKeyframe(m, d, init)
-                mujoco.mj_forward(m, d)
-                self.assertEqual(d.ncon, 0, f"{name} must start contact-free")
-
-    def test_combo_ready_poses_point_down_at_300mm(self):
-        """xArm 5/6/7 and UF850 combination ready poses point downward with G2 TCP at (300, 0, 300) mm."""
-        for name in ("xarm5_with_gripper", "xarm6_with_gripper", "xarm7_with_gripper", "uf850_with_gripper"):
-            with self.subTest(model=name):
-                m = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-                d = mujoco.MjData(m)
-                ready_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "ready")
-                self.assertGreaterEqual(ready_id, 0)
-                mujoco.mj_resetDataKeyframe(m, d, ready_id)
-                mujoco.mj_forward(m, d)
+            if name in G2_READY_MODELS:
                 site = d.site("attachment_site")
                 np.testing.assert_allclose(site.xpos, [0.3, 0.0, 0.3], atol=1e-5)
                 np.testing.assert_allclose(site.xmat.reshape(3, 3), np.diag([1, -1, -1]), atol=2e-5)
-
-        last_links = {"xarm5": "link5", "xarm6": "link6", "xarm7": "link7", "uf850": "link6"}
-        for arm, last_link in last_links.items():
-            for suffix in (
-                "gripper",
-                "bio_gripper",
-                "robotiq_2f_85",
-                "robotiq_2f_140",
-                "vacuum_gripper",
-                "d435",
-                "gripper_and_d435",
-                "ft_sensor",
-                "ft_sensor_and_gripper",
-                "ft_sensor_and_vacuum_gripper",
-            ):
-                name = f"{arm}_with_{suffix}"
-                with self.subTest(model=name):
-                    m = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-                    d = mujoco.MjData(m)
-                    ready_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "ready")
-                    self.assertGreaterEqual(ready_id, 0)
-                    mujoco.mj_resetDataKeyframe(m, d, ready_id)
-                    mujoco.mj_forward(m, d)
-                    np.testing.assert_allclose(
-                        d.body(last_link).xmat.reshape(3, 3), np.diag([1, -1, -1]), atol=2e-5,
-                    )
+            if name in READY_LAST_LINK:
+                np.testing.assert_allclose(
+                    d.body(READY_LAST_LINK[name]).xmat.reshape(3, 3), np.diag([1, -1, -1]), atol=2e-5,
+                )
 
     def test_standalone_remaining_grippers_flange_up_and_mounted_combos_unchanged(self):
         """Standalone vacuum and Lite6 grippers flip flange up (+Z) without altering mounted combos."""
