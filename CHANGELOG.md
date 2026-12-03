@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.1] - 2026-12-03
 
-Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their `config_sha256`.
+Aligned with `ufactory_genesis` 0.3.11: added controller-FK per-unit calibration, AI1500 F/T control CLI (`ufactory-mujoco ft-sensor`) with the real-calibrated `+42.75 mm` sensing origin and F/T stacking, `--gripper` task overlays with straight-line `servo_j` hardware execution, `--base-plate` task scenes keeping the arm base at the origin, runtime joint dynamics profiles (`compensated` / `raw`) with motor-current torque and port-30000 motion-segment checks, MuJoCo 4.1 base-plate compatibility (`priority="1"`), and a shortened README with three feature GIFs and split `docs/` guides. Default task configurations keep their `config_sha256` hashes, while physics task reports and dynamics results differ numerically from 0.2.0 due to runtime joint dynamics injection.
 
 ### Added
 
