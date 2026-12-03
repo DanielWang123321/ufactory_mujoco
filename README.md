@@ -13,7 +13,7 @@ MuJoCo simulation of UFACTORY robot arms (Lite 6, xArm 5/6/7, UF850) and their a
     <td align="center"><img src="docs/media/linear_motor.gif" alt="AL0700 linear motor" width="100%"></td>
   </tr>
   <tr>
-    <td align="center"><code>pick-place</code> with Robotiq 2F-85</td>
+    <td align="center"><code>pick-place</code> across grippers (G2 / Robotiq 2F-85 / 2F-140)</td>
     <td align="center"><code>box-pack</code> with preflight</td>
     <td align="center">AL0700 linear motor and drag chain</td>
   </tr>

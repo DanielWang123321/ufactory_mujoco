@@ -13,7 +13,7 @@
     <td align="center"><img src="docs/media/linear_motor.gif" alt="AL0700 直线滑轨" width="100%"></td>
   </tr>
   <tr>
-    <td align="center">Robotiq 2F-85 <code>pick-place</code> 抓放</td>
+    <td align="center">多夹爪 <code>pick-place</code> 抓放（G2 / Robotiq 2F-85 / 2F-140）</td>
     <td align="center">带预检的 <code>box-pack</code> 装箱</td>
     <td align="center">AL0700 直线滑轨与拖链随动</td>
   </tr>
