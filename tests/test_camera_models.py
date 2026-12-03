@@ -159,9 +159,9 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         stand_assets = model_dir("camera_stand") / "assets" / "camera_stand"
         stand_vis = stand_assets / "visual" / "stand_mm.stl"
         stand_cols = sorted((stand_assets / "collision").glob("piece_*.stl"))
-        self.assertEqual(len(stand_cols), 175)
+        self.assertEqual(len(stand_cols), 45)
         total_stls += 1 + len(stand_cols)
-        self.assertEqual(total_stls, 189)
+        self.assertEqual(total_stls, 59)
 
         stand_ext = _stl_extents([stand_vis], 0.001)
         np.testing.assert_allclose(stand_ext, (0.126, 0.003, 0.075), atol=0.0001, rtol=0)
@@ -202,10 +202,22 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                 self.assertEqual(int(m.site_group[sid]), 4)
 
     def test_collision_probes_and_bracket_center_bore(self) -> None:
-        """Prove camera collision boxes hit external probes while bracket center bore stays open."""
+        """Prove camera collision boxes hit external probes while bracket functional openings stay open."""
         stand_xml = model_dir("camera_stand") / "camera_stand.xml"
-        bore_contacts, metal_contacts = _probe_contacts(stand_xml, [[0.0, 0.0015, 0.0], [0.022, 0.0015, 0.0]])
+        bore_contacts, dowel_contacts, pogo_contacts, zed_contacts, metal_contacts = _probe_contacts(
+            stand_xml,
+            [
+                [0.0, 0.0015, 0.0],
+                [0.0, 0.0015, 0.025],
+                [0.0, 0.0015, -0.023],
+                [0.0675, 0.0015, 0.0],
+                [0.022, 0.0015, 0.0],
+            ],
+        )
         self.assertEqual(bore_contacts, 0, "34.5 mm center bore must not be blocked by convex hull")
+        self.assertEqual(dowel_contacts, 0, "6.10 mm locating-pin hole must not be blocked by convex hull")
+        self.assertEqual(pogo_contacts, 0, "Pogo-pin cutout must not be blocked by convex hull")
+        self.assertEqual(zed_contacts, 0, "ZED X Nano rear opening must not be blocked by convex hull")
         self.assertGreater(metal_contacts, 0, "Bracket plate must register collision contacts")
 
         for cam in CAMERAS:

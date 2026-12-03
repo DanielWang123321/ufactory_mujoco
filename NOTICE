@@ -38,7 +38,7 @@ licenses/ (and in the .dist-info/licenses/ directory of installed distributions)
      licenses/realsense_ros.LICENSE).
    - Orbbec Gemini 305, Stereolabs ZED X Nano, and UFACTORY camera_stand meshes
      are tessellated and split from publicly published vendor mechanical STEP
-     files; collision shapes (box approximations and 175-piece convex-prism
+     files; collision shapes (box approximations and 45-piece convex-prism
      decomposition) and mass="0" MJCF definitions are authored in this project
      for visual and mounting-clearance simulation only.
 

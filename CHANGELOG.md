@@ -10,6 +10,7 @@
 
 - **Categorized `ufactory_mujoco/models/` layout**: organized all 23 atomic parts under `ufactory_mujoco/models/` into 5 category subdirectories matching `ufactory_genesis` (`robots/` for `lite6`/`uf850`/`xarm5`/`xarm6`/`xarm7`, `end_effectors/` for all 7 grippers/vacuum tools, `cameras/` for `d405`/`d435`/`gemini_305`/`zed_x_nano`, `mounts/` for `camera_stand`/`robotiq_mounting`/`*_base_plate`, and `accessories/` for `al0700`/`ft_sensor`). All 47 static XML files and 568 meshes remain byte-identical. Public APIs (`resolve_model_path`, `load_model`, `compose_spec`, `compose_model`, `SimRobot`, `ArmDynamics`, `resolve_arm_scene`, CLI) keep the same model names; callers that manually joined `MODELS_ROOT / "<part>"` should migrate to `model_dir("<part>")`.
 - **Fixed `export_model(..., copy_meshes=True)`** to locate the `"assets"` path segment instead of assuming a 2-level relative path, preserving `assets/<part>/...` in portable exports (including cross-folder shared meshes such as `xarm5`).
+- **`camera_stand` 45-hull collision sync**: compacted `camera_stand` collision meshes from 175 to 45 merged convex prisms matching `ufactory_genesis` (preserving the Ø34.5 mm center bore, Ø6.10 mm locating-pin hole, pogo-pin cutout, ZED X Nano rear opening, and `+0.014 mm` Gripper G2 base clearance while reducing STL count by 130 and accelerating combined simulations); verified and kept Lite6 gripper L-shaped 2-box fingertip collision matching `ufactory_genesis`.
 
 ## [0.2.1] - 2026-12-03
 
