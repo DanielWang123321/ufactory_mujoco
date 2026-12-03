@@ -36,6 +36,7 @@ Alignment with `ufactory_genesis` 0.3.11. Default task configurations keep their
 - Preflight falls back to a lower IK seed when a long tool (Robotiq 2F-140) cannot reach the default seed pose.
 - IK on a calibrated xArm 5: a 5-DOF chain that misses a 6D target falls back to position-priority IK and accepts up to 5 mrad of rotation residual (genesis `b501765`); converging solves are unchanged.
 - sdk-sim reports write `null` for non-finite evidence values, such as `min_distance_m` when nothing comes within the query margin, instead of failing to write.
+- Mounting base-plate collision geoms replace the per-geom `solmix` attribute (removed in MuJoCo 4.1) with `priority="1"`, keeping `solref="0.004 1"` so models compile cleanly on MuJoCo 4.0 and 4.1.
 
 ## [0.2.0] - 2026-11-27
 
