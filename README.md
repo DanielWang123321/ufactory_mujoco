@@ -8,12 +8,12 @@ MuJoCo simulation of UFACTORY robot arms (Lite 6, xArm 5/6/7, UF850) and their a
 
 <table>
   <tr>
-    <td align="center"><img src="docs/media/models.gif" alt="Arm and accessory models" width="100%"></td>
+    <td align="center"><img src="docs/media/pick_place.gif" alt="pick-place task" width="100%"></td>
     <td align="center"><img src="docs/media/box_pack.gif" alt="box-pack task" width="100%"></td>
     <td align="center"><img src="docs/media/linear_motor.gif" alt="AL0700 linear motor" width="100%"></td>
   </tr>
   <tr>
-    <td align="center">Arms with grippers, cameras, F/T sensor and base plates</td>
+    <td align="center"><code>pick-place</code> with Robotiq 2F-85</td>
     <td align="center"><code>box-pack</code> with preflight</td>
     <td align="center">AL0700 linear motor and drag chain</td>
   </tr>
@@ -51,17 +51,7 @@ Run `ufactory-mujoco export-model --list` for every model name; see [Models and 
 
 ## Installation
 
-```bash
-# Option A: venv (Python 3.12 / 3.13 / 3.14)
-python3.13 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install -e .
-
-# Option B: conda (Python 3.12 / 3.13 / 3.14)
-conda create -n ufactory python=3.14 -y && conda activate ufactory
-python -m pip install -e .
-```
-
-See [Installation](docs/installation.md) for the dependency table, `requirements-lock.txt`, upgrading from MuJoCo 3, self-contained wheels, and platform notes.
+Requires Python **3.12–3.14** and MuJoCo **4.x**; clone with `--depth 1` and install with `python -m pip install -e .`. See [Installation](docs/installation.md) for the dependency table, `requirements-lock.txt`, upgrading from MuJoCo 3, self-contained wheels, and platform notes.
 
 ## Command Line
 

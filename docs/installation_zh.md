@@ -11,18 +11,10 @@
 | `xarm-python-sdk`（可选） | 与控制器匹配的版本 | — | 仅 `--mode sdk-sim` / `real` / `real-read-only`、`dynamics-hardware-check` / `dynamics-sim-collision-check` 与标定导出需要 |
 | `matplotlib`（可选） | `>=3.8` | — | 可选；用于在 `dynamics-hardware-check` 生成 `_torque.png` 力矩对比图（未安装时自动跳过） |
 
-网格体积较大，请使用 `--depth 1` 克隆。可通过 `venv` 或 `conda` 创建隔离环境：
+网格体积较大，请使用 `--depth 1` 克隆，并在 Python **3.12–3.14** 环境中安装：
 
 ```bash
 git clone --depth 1 https://github.com/DanielWang123321/ufactory_mujoco.git && cd ufactory_mujoco
-
-# 方式 A：venv（Python 3.12 / 3.13 / 3.14）
-python3.13 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-python -m pip install -e .
-
-# 方式 B：conda（Python 3.12 / 3.13 / 3.14）
-conda create -n ufactory python=3.14 -y && conda activate ufactory
 python -m pip install -e .
 ```
 

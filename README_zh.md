@@ -8,12 +8,12 @@
 
 <table>
   <tr>
-    <td align="center"><img src="docs/media/models.gif" alt="机械臂与配件模型" width="100%"></td>
+    <td align="center"><img src="docs/media/pick_place.gif" alt="pick-place 抓放任务" width="100%"></td>
     <td align="center"><img src="docs/media/box_pack.gif" alt="box-pack 装箱任务" width="100%"></td>
     <td align="center"><img src="docs/media/linear_motor.gif" alt="AL0700 直线滑轨" width="100%"></td>
   </tr>
   <tr>
-    <td align="center">机械臂配夹爪、相机、力矩传感器与底板</td>
+    <td align="center">Robotiq 2F-85 <code>pick-place</code> 抓放</td>
     <td align="center">带预检的 <code>box-pack</code> 装箱</td>
     <td align="center">AL0700 直线滑轨与拖链随动</td>
   </tr>
@@ -51,17 +51,7 @@ ufactory-mujoco box-pack --robot xarm7 --cycles 3
 
 ## 安装
 
-```bash
-# 方式 A：venv（Python 3.12 / 3.13 / 3.14）
-python3.13 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install -e .
-
-# 方式 B：conda（Python 3.12 / 3.13 / 3.14）
-conda create -n ufactory python=3.14 -y && conda activate ufactory
-python -m pip install -e .
-```
-
-版本范围、`requirements-lock.txt`、MuJoCo 3 升级到 4、自包含 wheel 与平台说明见[安装说明](docs/installation_zh.md)。
+需要 Python **3.12–3.14** 与 MuJoCo **4.x**，使用 `--depth 1` 克隆后执行 `python -m pip install -e .` 安装。版本范围、`requirements-lock.txt`、MuJoCo 3 升级到 4、自包含 wheel 与平台说明见[安装说明](docs/installation_zh.md)。
 
 ## 命令行
 

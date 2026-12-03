@@ -11,18 +11,10 @@
 | `xarm-python-sdk` (optional) | matching controller SDK | — | Needed only for `--mode sdk-sim` / `real` / `real-read-only`, `dynamics-hardware-check` / `dynamics-sim-collision-check`, and calibration export |
 | `matplotlib` (optional) | `>=3.8` | — | Optional; generates `_torque.png` comparison plots in `dynamics-hardware-check` (skipped when absent) |
 
-The visual meshes are large, so clone with `--depth 1`. Create an isolated environment with `venv` or `conda`:
+The visual meshes are large, so clone with `--depth 1` and install in a Python **3.12–3.14** environment:
 
 ```bash
 git clone --depth 1 https://github.com/DanielWang123321/ufactory_mujoco.git && cd ufactory_mujoco
-
-# Option A: venv (Python 3.12 / 3.13 / 3.14)
-python3.13 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-python -m pip install -e .
-
-# Option B: conda (Python 3.12 / 3.13 / 3.14)
-conda create -n ufactory python=3.14 -y && conda activate ufactory
 python -m pip install -e .
 ```
 
