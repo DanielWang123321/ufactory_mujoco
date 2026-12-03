@@ -964,7 +964,8 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         evidence = self._run(fake, shadow)
         self.assertTrue(evidence.passed, evidence.failures)
         self.assertEqual(evidence.schema_version, 2)
-        self.assertLess(evidence.max_ee_rotation_error_rad, 1e-9)
+        # 2 * acos(1 - 1 ULP) ~= 2.98e-8 rad on float64 when identical quats dot to 1 - 1.11e-16
+        self.assertLess(evidence.max_ee_rotation_error_rad, 1e-7)
         self.assertFalse(evidence.self_motion_allowed)
         self.assertEqual(evidence.as_dict()["joint_limit_margin_rad"], 0.02)
 
@@ -1212,13 +1213,26 @@ class HardwareStreamTests(unittest.TestCase):
 
     # xArm 6 (.60) joints before the 2026-12-01 Robotiq run: TCP above the pick point
     START_Q6 = [-0.006983, -0.553272, -0.448553, 0.00349, 1.001816, -0.003488]
-    CALIBS = {
-        "xarm5": ("XF130505D43A02", ROOT / "calibrations" / "xarm5_kinematics_D43A02.yaml"),
-        "xarm6": (SN, CALIB_PATH),
-        "xarm7": ("XS130510D43A04", ROOT / "calibrations" / "xarm7_kinematics_D43A04.yaml"),
-    }
     REAL_ROBOTIQ = ["pick-place", "--robot", "xarm6", "--gripper", "robotiq_2f_85", "--mode", "real",
                     "--confirm-real"]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._calib_tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        cls.addClassCleanup(cls._calib_tmp.cleanup)
+        tmp = Path(cls._calib_tmp.name)
+        cls.CALIBS = {
+            "xarm5": (
+                "XF130505TEST01",
+                _nominal_calibration_yaml("xarm5", "xarm5_1305", "XF130505TEST01", tmp / "xarm5.yaml"),
+            ),
+            "xarm6": (SN, CALIB_PATH),
+            "xarm7": (
+                "XS130510TEST01",
+                _nominal_calibration_yaml("xarm7", "xarm7_1305", "XS130510TEST01", tmp / "xarm7.yaml"),
+            ),
+        }
 
     def _read_only(self, fake, arm, gripper, overlay=None):
         config = load_pick_place(arm, gripper, None, overlay)
