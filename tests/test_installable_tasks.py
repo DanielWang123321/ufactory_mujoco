@@ -210,7 +210,7 @@ class TaskPackagingTests(unittest.TestCase):
         project = parsed["project"]
         self.assertEqual(set(project["optional-dependencies"]), {"test"})
         self.assertEqual(ufactory_mujoco.__version__, project["version"])
-        self.assertEqual(parsed["tool"]["pytest"]["ini_options"]["pythonpath"], ["."])
+        self.assertEqual(parsed["tool"]["pytest"]["ini_options"]["pythonpath"], [".", "tests"])
 
     def test_examples_avoid_private_robot_attributes_and_run_outside_repo_cwd(self):
         for path in sorted((ROOT / "examples" / "simulation").glob("*.py")):
