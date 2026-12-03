@@ -83,7 +83,7 @@ def resource_reference(*, licenses=False):
     # Every mesh a model references is loaded above, so a missing file fails the compile.
     assert all(f"{arm}/scene.xml" in result["models"] for arm in ARMS), "Missing arm models"
     assert result["meshes"], "No meshes found"
-    assert set(result["configs"]) == {"default.yaml", "dynamics_validation_pose.yaml"}
+    assert set(result["configs"]) == {"default.yaml", "dynamics_validation_pose.yaml", "joint_dynamics.yaml"}
     assert len(result["config_hashes"]) == 1 + sum(len(arms) for arms in list_task_presets().values())
     if licenses:
         result["licenses"] = source_licenses()
