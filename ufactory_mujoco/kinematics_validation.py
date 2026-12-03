@@ -21,7 +21,7 @@ from .calibration import (
     tcp_mm_rpy_to_flange_m_quat,
 )
 from .kinematics import fk_pose, solve_ik
-from .robots import ARMS, MODELS_ROOT
+from .robots import ARMS, model_dir
 from .safety import (
     SafetyGateError,
     read_arm_joint_positions,
@@ -94,7 +94,7 @@ def validate_fk_ik_with_controller(
     )
     dof = ARMS[robot_key].dof
     site_name = ARMS[robot_key].tcp_site
-    xml_path = MODELS_ROOT / robot_key / f"{robot_key}.xml"
+    xml_path = model_dir(robot_key) / f"{robot_key}.xml"
     model = mujoco.MjModel.from_xml_path(str(xml_path))
     data = mujoco.MjData(model)
     eval_data = mujoco.MjData(model)

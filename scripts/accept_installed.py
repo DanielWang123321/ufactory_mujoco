@@ -51,7 +51,7 @@ def resource_reference(*, licenses=False):
         "config_hashes": {},
         "licenses": {},
     }
-    for path in sorted(MODELS_ROOT.glob("*/*.xml")):
+    for path in sorted(MODELS_ROOT.glob("*/*/*.xml")):
         model = mujoco.MjModel.from_xml_path(str(path))
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -72,7 +72,7 @@ def resource_reference(*, licenses=False):
             "mass_matrix": mass.tolist(),
         }
     result["meshes"] = {p.relative_to(MODELS_ROOT).as_posix(): digest(p)
-                        for p in sorted(MODELS_ROOT.glob("*/assets/**/*")) if p.is_file()}
+                        for p in sorted(MODELS_ROOT.glob("*/*/assets/**/*")) if p.is_file()}
     for path in sorted(CONFIGS_ROOT.rglob("*.yaml")):
         key = path.relative_to(CONFIGS_ROOT).as_posix()
         result["configs"][key] = digest(path)
@@ -81,7 +81,7 @@ def resource_reference(*, licenses=False):
         for arm in arms:
             result["config_hashes"][f"{task}/{arm}"] = load_task_config(preset=(task, arm)).sha256
     # Every mesh a model references is loaded above, so a missing file fails the compile.
-    assert all(f"{arm}/scene.xml" in result["models"] for arm in ARMS), "Missing arm models"
+    assert all(f"robots/{arm}/scene.xml" in result["models"] for arm in ARMS), "Missing arm models"
     assert result["meshes"], "No meshes found"
     assert set(result["configs"]) == {"default.yaml", "dynamics_validation_pose.yaml", "joint_dynamics.yaml"}
     assert len(result["config_hashes"]) == 1 + sum(len(arms) for arms in list_task_presets().values())

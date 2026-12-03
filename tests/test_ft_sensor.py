@@ -27,7 +27,7 @@ from ufactory_mujoco import (
 )
 from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.ft_sensor import EXT_NOISE_STD, RAW_NOISE_STD
-from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from ufactory_mujoco import model_dir, resolve_model_path
 from ufactory_mujoco.robots import FT_SENSOR_TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -110,7 +110,7 @@ def test_source_hashes_and_visual_objs_when_dev_present():
         src_norms = accessor(prim["attributes"]["NORMAL"]).astype(float)
         src_faces = accessor(prim["indices"]).reshape(-1, 3)
 
-        obj_path = MODELS_ROOT / "ft_sensor" / "assets" / "ft_sensor" / "visual" / f"{node['name']}.obj"
+        obj_path = model_dir("ft_sensor") / "assets" / "ft_sensor" / "visual" / f"{node['name']}.obj"
         assert obj_path.is_file()
         verts, norms, faces = [], [], 0
         with obj_path.open(encoding="utf-8") as stream:
@@ -301,7 +301,7 @@ def test_each_applied_axis_and_direction(axis, sign):
 
 
 def test_output_load_gravity_offset_and_rotated_frame():
-    spec = mujoco.MjSpec.from_file(str(MODELS_ROOT / "ft_sensor" / "ft_sensor.xml"))
+    spec = mujoco.MjSpec.from_file(str(model_dir("ft_sensor") / "ft_sensor.xml"))
     payload_body = spec.body("ft_sensor_output").add_body(name="payload", pos=[0.1, 0.0, 0.0])
     payload_body.add_geom(
         name="payload",
@@ -318,7 +318,7 @@ def test_output_load_gravity_offset_and_rotated_frame():
     np.testing.assert_allclose(reading.ext, np.zeros(6), atol=1e-8, rtol=0)
 
     # Rotate 90 deg about +X so sensor +Z points along -Y world and +Y points along +Z world (gravity along -Y_local)
-    spec_rot = mujoco.MjSpec.from_file(str(MODELS_ROOT / "ft_sensor" / "ft_sensor.xml"))
+    spec_rot = mujoco.MjSpec.from_file(str(model_dir("ft_sensor") / "ft_sensor.xml"))
     spec_rot.body("ft_sensor_base").quat = [np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0]
     rot_model = spec_rot.compile()
     rot_data = _key_data(rot_model)
@@ -404,7 +404,7 @@ def test_invalid_timestep_rejected_by_reader_and_sim_robot():
 
 
 def test_downstream_contact_reaches_sensor():
-    spec = mujoco.MjSpec.from_file(str(MODELS_ROOT / "ft_sensor" / "ft_sensor.xml"))
+    spec = mujoco.MjSpec.from_file(str(model_dir("ft_sensor") / "ft_sensor.xml"))
     spec.body("ft_sensor_output").add_geom(
         name="plate",
         type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -501,7 +501,7 @@ def test_example_11_headless_and_non_sensor_rejection():
 def test_clear_ft_sensor_wrench_zeros_applied_load():
     from ufactory_mujoco import apply_ft_sensor_wrench, clear_ft_sensor_wrench
 
-    with SimRobot(MODELS_ROOT / "ft_sensor" / "scene.xml", viewer=False) as robot:
+    with SimRobot(model_dir("ft_sensor") / "scene.xml", viewer=False) as robot:
         base = robot.get_ft_sensor_reading().raw.copy()
         apply_ft_sensor_wrench(robot.model, robot.data, [2.0, -3.0, -5.0], [0.1, -0.1, 0.05])
         loaded = robot.get_ft_sensor_reading().raw.copy()

@@ -31,7 +31,17 @@ from .joint_dynamics import (
     inject_joint_dynamics,
     inject_joint_dynamics_into_spec,
 )
-from .robots import ARMS, MODELS_ROOT, RECIPES, TOOLS, ConfigError, ModelResourceError, Recipe
+from .robots import (
+    ARMS,
+    MODEL_CATEGORIES,
+    MODELS_ROOT,
+    RECIPES,
+    TOOLS,
+    ConfigError,
+    ModelResourceError,
+    Recipe,
+    model_dir,
+)
 
 COMPOSED_MODELS: tuple[str, ...] = tuple(RECIPES)
 _EMPTY_PREFIX = "Attaching a spec with an empty prefix"
@@ -84,12 +94,12 @@ def _load(path: Path, include: dict[str, bytes] | None = None) -> mujoco.MjSpec:
 
 
 def _part(name: str, root: Path) -> mujoco.MjSpec:
-    return _load(root / name / f"{name}.xml")
+    return _load(model_dir(name, root) / f"{name}.xml")
 
 
 def _env(name: str, root: Path) -> mujoco.MjSpec:
     """The part's ``scene.xml`` without the part: visual, statistic, lights, floor, cameras."""
-    return _load(root / name / "scene.xml", include={f"{name}.xml": _STUB})
+    return _load(model_dir(name, root) / "scene.xml", include={f"{name}.xml": _STUB})
 
 
 def _attach(parent: mujoco.MjSpec, child: mujoco.MjSpec, *, site_rgba=None, **where) -> None:
@@ -375,7 +385,7 @@ def _composite_xml(name: str, recipe: Recipe, scene: bool, root: Path) -> str:
 
 @functools.lru_cache(maxsize=64)
 def _static_xml(name: str, scene: bool, root: Path) -> str:
-    return _to_xml(_load(root / name / ("scene.xml" if scene else f"{name}.xml")))
+    return _to_xml(_load(model_dir(name, root) / ("scene.xml" if scene else f"{name}.xml")))
 
 
 def _xml(name: str | None, scene: bool, models_root: Path | None, **components) -> str:
@@ -386,8 +396,10 @@ def _xml(name: str | None, scene: bool, models_root: Path | None, **components) 
             static = components["arm"]
         elif components.get("linear_motor") and not any(v for k, v in components.items() if k != "linear_motor"):
             static = "al0700"
-    if static is not None and (root / static / f"{static}.xml").is_file() and (root / static / "scene.xml").is_file():
-        return _static_xml(static, scene, root)
+    if static is not None:
+        static_dir = model_dir(static, root)
+        if (static_dir / f"{static}.xml").is_file() and (static_dir / "scene.xml").is_file():
+            return _static_xml(static, scene, root)
     model_name, recipe = _recipe_for(name, **components)
     return _composite_xml(model_name, recipe, scene, root)
 
@@ -540,7 +552,15 @@ def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> No
 def available_models(models_root: Path | None = None) -> list[str]:
     """Return sorted names of all static and composite models."""
     root = Path(models_root) if models_root is not None else MODELS_ROOT
-    static = {d.name for d in root.iterdir() if d.is_dir() and (d / "scene.xml").is_file()} if root.is_dir() else set()
+    static: set[str] = set()
+    if root.is_dir():
+        for category in MODEL_CATEGORIES:
+            cat_dir = root / category
+            if cat_dir.is_dir():
+                static.update(
+                    d.name for d in cat_dir.iterdir()
+                    if d.is_dir() and (d / "scene.xml").is_file()
+                )
     return sorted(static | set(COMPOSED_MODELS)) if static else []
 
 
@@ -572,7 +592,8 @@ def resolve_model_path(model_arg: str | Path, *, scene: bool = True) -> Path:
     if path.is_file():
         return path
     name = str(model_arg)
-    candidates = [MODELS_ROOT / name / "scene.xml", MODELS_ROOT / name / f"{name}.xml"]
+    part_dir = model_dir(name)
+    candidates = [part_dir / "scene.xml", part_dir / f"{name}.xml"]
     if not scene:
         candidates.reverse()
     for candidate in candidates:
@@ -638,14 +659,14 @@ def select_arm_scene(robot: str, gripper: str | None, scene: str) -> tuple[Path 
     if scene == "obstacles":
         if robot != "xarm6" or gripper is not None:
             raise ConfigError(f"scene {scene!r} is only available for the bare xarm6")
-        return _require_file(MODELS_ROOT / "xarm6" / "scene_obstacles.xml"), None
+        return _require_file(model_dir("xarm6") / "scene_obstacles.xml"), None
     if scene in robots.TASK_SCENES:
         if gripper is None or (scene, gripper) not in robots.TASK_GRIPPER_MODES:
             raise ConfigError(f"scene {scene!r} has no task scene for {robot} + {gripper}")
         _require_parts(robot, gripper)
         return None, robots.combo_name(robot, gripper)
     if gripper is None:
-        return _require_file(MODELS_ROOT / robot / "scene.xml"), None
+        return _require_file(model_dir(robot) / "scene.xml"), None
     name = robots.combo_name(robot, gripper)
     if name not in RECIPES:
         raise ConfigError(f"{robot} + {gripper} MJCF is not built yet")
@@ -668,8 +689,9 @@ def _require_parts(robot: str, gripper: str | None) -> None:
             if p:
                 parts.append(p)
     for part in parts:
-        _require_file(MODELS_ROOT / part / "scene.xml")
-        _require_file(MODELS_ROOT / part / f"{part}.xml")
+        part_dir = model_dir(part)
+        _require_file(part_dir / "scene.xml")
+        _require_file(part_dir / f"{part}.xml")
 
 
 def export_model(
@@ -705,8 +727,9 @@ def export_model(
         if copy_meshes:
             for mesh in spec.meshes:
                 source = Path(mesh.file)
-                # <root>/<part>/assets/<part>/<sub>/<file> -> assets/<part>/<sub>/<file>
-                relative = Path(*source.relative_to(root).parts[2:])
+                # <root>/<category>/<part>/assets/<part>/<sub>/<file> -> assets/<part>/<sub>/<file>
+                parts = source.relative_to(root).parts
+                relative = Path(*parts[parts.index("assets") + 1 :])
                 target = out / "assets" / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if not target.exists():

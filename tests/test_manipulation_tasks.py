@@ -23,7 +23,7 @@ from ufactory_mujoco.preflight import (
 )
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.preflight import box_task_heights
-from ufactory_mujoco import MODELS_ROOT
+from ufactory_mujoco import model_dir
 from ufactory_mujoco.tasks._common import TASK_START
 
 # ==========================================================================
@@ -664,7 +664,7 @@ class BoxPackSimTest(unittest.TestCase):
 # Preflight
 # ==========================================================================
 
-OBSTACLES = MODELS_ROOT / "xarm6" / "scene_obstacles.xml"
+OBSTACLES = model_dir("xarm6") / "scene_obstacles.xml"
 
 def _key(model, name):
     key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, name)

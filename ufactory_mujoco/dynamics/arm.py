@@ -2,7 +2,7 @@
 
 Pure-computation module, independent of the viewer and the real robot:
 
-    dyn = ArmDynamics("models/xarm6/xarm6.xml", payload=(3.0, [0, 0, 0.021]))
+    dyn = ArmDynamics("models/robots/xarm6/xarm6.xml", payload=(3.0, [0, 0, 0.021]))
     M = dyn.mass_matrix(q)                # dense mass matrix M(q)
     g = dyn.gravity(q)                    # gravity term g(q)
     c = dyn.coriolis(q, qd)               # velocity-product term C(q,qd)qd

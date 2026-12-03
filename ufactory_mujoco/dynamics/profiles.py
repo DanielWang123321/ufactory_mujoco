@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from .report import SafePose
-from ..robots import ARMS, CONFIGS_ROOT, MODELS_ROOT, ROBOT_KEY_ALIASES
+from ..robots import ARMS, CONFIGS_ROOT, ROBOT_KEY_ALIASES, model_dir
 
 DYNAMICS_VALIDATION_POSES_YAML = CONFIGS_ROOT / "dynamics_validation_pose.yaml"
 SEGMENTS_PER_LEG = 5
@@ -350,8 +350,9 @@ def _extract_mjcf_arm_params(robot_name: str, model_path: Path, dof: int, ee_sit
 @lru_cache(maxsize=8)
 def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
     spec = ARMS[robot_name]
-    model_path = MODELS_ROOT / robot_name / f"{robot_name}.xml"
-    scene_path = MODELS_ROOT / robot_name / "scene.xml"
+    arm_dir = model_dir(robot_name)
+    model_path = arm_dir / f"{robot_name}.xml"
+    scene_path = arm_dir / "scene.xml"
     model_spec = RobotModelSpec(
         key=_PROFILE_KEYS[robot_name],
         robot_name=robot_name,

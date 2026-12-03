@@ -22,7 +22,7 @@ from ufactory_mujoco.dynamics import ArmDynamics, MAX_DYNAMICS_MOVE_SPEED_RAD_S
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
 from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.config import arm_scene_spec, resolve_arm_scene
-from ufactory_mujoco.robots import ARMS, MODELS_ROOT
+from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_real_motion,
@@ -53,8 +53,8 @@ THRESHOLDS = {
     "feedforward_utilization": 1.0,     # <=
 }
 SETTLE_SECONDS = 0.3
-XARM6 = MODELS_ROOT / "xarm6" / "xarm6.xml"
-SCENE = MODELS_ROOT / "xarm6" / "scene.xml"
+XARM6 = model_dir("xarm6") / "xarm6.xml"
+SCENE = model_dir("xarm6") / "scene.xml"
 READY = np.array([0.0, -0.8, -1.2, 1.0, 0.3, 0.0])
 TARGET = np.array([0.5, -1.2, -1.0, 0.8, 0.6, 0.4])
 PAYLOAD = (3.0, [0.0, 0.0, 0.021])
@@ -422,8 +422,8 @@ def empty_robot_report(robot) -> dict:
         "robot": robot, "success": False, "completed": False,
         "dof": arm.dof if arm is not None else None,
         "tcp_site": arm.tcp_site if arm is not None else None,
-        "model_path": str(MODELS_ROOT / robot / f"{robot}.xml"),
-        "scene_path": str(MODELS_ROOT / robot / "scene.xml"),
+        "model_path": str(model_dir(robot) / f"{robot}.xml"),
+        "scene_path": str(model_dir(robot) / "scene.xml"),
         "dynamics": None, "feedforward": None, "collision": None,
         "payload": None, "preflight": None, "motion": empty_motion_report(),
         "failures": [],
@@ -585,7 +585,7 @@ def run_hardware_dynamics_validation(
         def scene_spec():
             return arm_scene_spec(robot, gripper, "scene")
 
-        model_path = MODELS_ROOT / robot / f"{robot}.xml"
+        model_path = model_dir(robot) / f"{robot}.xml"
         with XArmRobot(
             resolved_ip,
             robot=robot,

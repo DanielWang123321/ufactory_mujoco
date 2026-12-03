@@ -23,7 +23,7 @@ from ufactory_mujoco.dynamics.backends import (
     read_joint_frictionloss,
 )
 from ufactory_mujoco.linear_motor import RailSimulation
-from ufactory_mujoco.robots import ARMS, MODELS_ROOT
+from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.tasks.pick_place import _load as pick_place_load
 from _helpers import fake_hardware_session
@@ -244,7 +244,7 @@ def test_load_paths_inject_the_compensated_default():
     nominal = jd.profile_values("xarm6")
     expected = (list(nominal.armature), list(nominal.damping), [0.0] * 6)
     assert _arm_values(load_model("xarm6"), "xarm6") == expected
-    assert _arm_values(load_model(MODELS_ROOT / "xarm6" / "xarm6.xml"), "xarm6") == expected
+    assert _arm_values(load_model(model_dir("xarm6") / "xarm6.xml"), "xarm6") == expected
     assert _arm_values(load_model(compose_spec("xarm6_with_gripper")), "xarm6") == expected
     assert _arm_values(compose_model("xarm6_with_gripper"), "xarm6") == expected
     assert _arm_values(compose_model(arm="xarm6", gripper="gripper_g2", camera="d435"), "xarm6") == expected
@@ -256,7 +256,7 @@ def test_load_paths_inject_the_compensated_default():
 def test_none_keeps_mjcf_values_and_mjmodel_is_never_modified():
     legacy = load_model("xarm6", joint_dynamics=None)
     assert _arm_values(legacy, "xarm6") == ([0.1] * 6, [10.0, 10.0, 5.0, 5.0, 5.0, 2.0], [1.0] * 6)
-    raw_model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm6" / "scene.xml"))
+    raw_model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "scene.xml"))
     assert load_model(raw_model) is raw_model
     assert _arm_values(raw_model, "xarm6")[0] == [0.1] * 6
     with pytest.raises(ValueError, match="compiled MjModel"):
@@ -314,7 +314,7 @@ def test_sim_robot_dynamics_payload_and_rail_paths():
         record = robot.joint_dynamics_record
         assert record["robot"] == "xarm7" and record["profile"] == "compensated"
         assert record["values"]["armature"] == GENESIS_07B6D83["xarm7"]["armature"]
-    with SimRobot(mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm6" / "scene.xml"))) as robot:
+    with SimRobot(mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "scene.xml"))) as robot:
         assert robot.joint_dynamics_record is None
     dyn = ArmDynamics("xarm6", payload=(1.0, [0.0, 0.0, 0.05]))
     assert dyn.robot == "xarm6"

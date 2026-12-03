@@ -26,9 +26,9 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot, fk_pose, pose_jacobian, quat_error
-from ufactory_mujoco.robots import MODELS_ROOT
+from ufactory_mujoco.robots import model_dir
 
-SCENE = MODELS_ROOT / "xarm6" / "scene.xml"
+SCENE = model_dir("xarm6") / "scene.xml"
 SITE = "attachment_site"
 READY = np.array([0.0, -0.8, -1.2, 1.0, 0.3, 0.0])
 GENERIC = np.array([0.5, -0.8, -1.2, 1.0, 0.3, 0.3])

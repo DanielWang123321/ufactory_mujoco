@@ -8,14 +8,14 @@ import numpy as np
 from ufactory_mujoco.sim_robot import SimRobot
 
 from ufactory_mujoco import resolve_model_path
-from ufactory_mujoco import MODELS_ROOT
+from ufactory_mujoco import model_dir
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
 
 class GripperControlTest(unittest.TestCase):
     def test_bare_arm_has_no_gripper_kind(self):
-        robot = SimRobot(MODELS_ROOT / "xarm6" / "scene.xml")
+        robot = SimRobot(model_dir("xarm6") / "scene.xml")
         self.assertEqual(robot.gripper_kind, "none")
         with self.assertRaises(NotImplementedError):
             robot.set_gripper_gap(0.02)
@@ -66,7 +66,7 @@ class GripperControlTest(unittest.TestCase):
 
     def test_robot_without_gripper(self):
         """Standard xarm6 has no gripper; gripper methods raise NotImplementedError."""
-        scene = MODELS_ROOT / "xarm6" / "scene.xml"
+        scene = model_dir("xarm6") / "scene.xml"
         robot = SimRobot(scene)
         self.assertFalse(robot.has_gripper)
         self.assertEqual(len(robot.get_joint_positions()), 6)

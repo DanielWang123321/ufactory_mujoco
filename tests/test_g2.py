@@ -33,7 +33,7 @@ from ufactory_mujoco.g2 import (
     sdk_speed_rpm,
     speed_mm_s,
 )
-from ufactory_mujoco.robots import MODELS_ROOT
+from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
 
 # ==========================================================================
@@ -49,7 +49,7 @@ G2_ARMATURE, G2_DAMPING, G2_FRICTIONLOSS = 0.01, 0.05, 0.0
 G2_MIMIC_SOLREF = (0.004, 1.0)
 G2_MIMIC_SOLIMP = (0.9999, 0.9999, 0.001, 0.5, 2.0)
 
-G2 = MODELS_ROOT / "gripper_g2"
+G2 = model_dir("gripper_g2")
 
 ASSETS = G2 / "assets/gripper_g2"
 
@@ -906,7 +906,7 @@ def test_mjcf_g2_models_match_calibrated_parameters(model_name):
     assert float(m.actuator_biasprm[act_id, 2]) == pytest.approx(-G2_KV, abs=1e-12)
 
 def test_mujoco_closed_loop_speed_control():
-    scene = MODELS_ROOT / "gripper_g2" / "scene.xml"
+    scene = G2 / "scene.xml"
 
     def steps_to_reach_gap(speed_pct: float, target_gap_m: float = 0.015) -> int:
         with SimRobot(scene) as robot:

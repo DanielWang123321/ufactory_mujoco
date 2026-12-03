@@ -8,7 +8,7 @@ from unittest.mock import patch
 import mujoco
 import numpy as np
 
-from ufactory_mujoco import MODELS_ROOT, SimRobot
+from ufactory_mujoco import SimRobot, model_dir
 from ufactory_mujoco.config import arm_scene_spec
 from ufactory_mujoco.kinematics import solve_ik
 from ufactory_mujoco.kinematics import (
@@ -161,7 +161,7 @@ class KinematicsTests(unittest.TestCase):
 
     def test_xarm5_with_gripper_manipulability_excludes_finger_dofs(self):
         q5 = np.array([0.2, -0.7, -1.0, 0.8, -0.2])
-        with SimRobot(MODELS_ROOT / "xarm5" / "scene.xml", viewer=False) as bare:
+        with SimRobot(model_dir("xarm5") / "scene.xml", viewer=False) as bare:
             w_bare = bare.tcp_manipulability(q5)
         with SimRobot("xarm5_with_gripper", viewer=False) as grip:
             self.assertEqual(grip.n_arm, 5)
@@ -249,7 +249,7 @@ class UnderactuatedIkTests(unittest.TestCase):
     """A calibrated xArm5 cannot point exactly down; IK keeps the position exact and accepts the tilt."""
 
     def test_tilted_xarm5_converges_with_position_priority(self):
-        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm5" / "xarm5.xml"))
+        model = mujoco.MjModel.from_xml_path(str(model_dir("xarm5") / "xarm5.xml"))
         data = mujoco.MjData(model)
         target, down = np.array([0.3, 0.0, 0.25]), np.array([0.0, 1.0, 0.0, 0.0])
         q_nominal, ok = solve_ik(model, data, "attachment_site", target, down, q_init=model.qpos0.copy())

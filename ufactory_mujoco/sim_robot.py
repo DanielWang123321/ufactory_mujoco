@@ -53,12 +53,12 @@ from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocit
 from .compose import initial_keyframe, load_model
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_for_model_name, model_name
 from .linear_motor import has_linear_motor
-from .robots import MODELS_ROOT
+from .robots import model_dir
 from .robot_interface import RobotInterface
 from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
 
-_MODEL_PATH = MODELS_ROOT / "xarm6" / "scene.xml"
+_MODEL_PATH = model_dir("xarm6") / "scene.xml"
 
 
 def _quintic(t: np.ndarray, q0: np.ndarray, q1: np.ndarray, T: float) -> np.ndarray:

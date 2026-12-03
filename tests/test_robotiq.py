@@ -15,12 +15,12 @@ import numpy as np
 import pytest
 
 from ufactory_mujoco import (
-    MODELS_ROOT,
     RobotiqController,
     SimRobot,
     XArmRobot,
     compose_model,
     compose_spec,
+    model_dir,
     resolve_arm_scene,
     resolve_model_path,
 )
@@ -107,8 +107,8 @@ class _StubXArmAPI:
 
 def test_robotiq_mounting_inertials_sites_hulls_and_appearance():
     """Verify measured 0.118 kg inertial, 12 CAD sites, 2 STL hulls, and frosted aluminum appearance."""
-    model_dir = MODELS_ROOT / "robotiq_mounting"
-    col_dir = model_dir / "assets" / "robotiq_mounting" / "collision"
+    mounting_dir = model_dir("robotiq_mounting")
+    col_dir = mounting_dir / "assets" / "robotiq_mounting" / "collision"
 
     for col_name, exp_tris, z_lo_mm, z_hi_mm in (
         ("robotiq_mounting_col_00.stl", 1260, 0.0, 13.9),
@@ -183,7 +183,7 @@ def test_robotiq_grippers_standalone_specs_and_geometry(variant, base_z, tcp_z, 
     """Verify standalone pose, masses, linkage/pad match, stiff equalities, and SDK registers."""
     spec_info = get_robotiq_spec(variant)
     assert len(joint_names) == 6
-    col_dir = MODELS_ROOT / variant / "assets" / variant / "collision"
+    col_dir = model_dir(variant) / "assets" / variant / "collision"
     assert len(list(col_dir.glob("*.stl"))) == 11
 
     for scene in (False, True):

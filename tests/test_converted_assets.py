@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 import pytest
-from ufactory_mujoco import MODELS_ROOT
+from ufactory_mujoco import MODELS_ROOT, model_dir
 from _helpers import read_binary_stl
 
 MODELS_DIR = MODELS_ROOT
@@ -63,8 +63,8 @@ def _is_double_sided(path: Path) -> bool:
     return all(abs(p + q) <= 1e-6 for na, nb in zip(normals[:hn], normals[hn:]) for p, q in zip(na, nb))
 # Measured on the source GLB normals (identical to ufactory_robot_viewer).
 FLAT_AREA_ALLOW = {
-    "bio_gripper_g2/assets/bio_gripper_g2/visual/bio_gripper_g2_left_finger.obj": 0.015,
-    "bio_gripper_g2/assets/bio_gripper_g2/visual/bio_gripper_g2_right_finger.obj": 0.015,
+    "end_effectors/bio_gripper_g2/assets/bio_gripper_g2/visual/bio_gripper_g2_left_finger.obj": 0.015,
+    "end_effectors/bio_gripper_g2/assets/bio_gripper_g2/visual/bio_gripper_g2_right_finger.obj": 0.015,
 }
 
 
@@ -116,8 +116,9 @@ class ConvertedAssetsTest(unittest.TestCase):
     def test_all_target_directories_exist(self) -> None:
         """Verify each target has visual and collision asset folders."""
         for target, exp in EXPECTED_TARGETS.items():
-            vis_dir = MODELS_DIR / target / "assets" / target / "visual"
-            col_dir = MODELS_DIR / target / "assets" / target / "collision"
+            part_dir = model_dir(target, MODELS_DIR)
+            vis_dir = part_dir / "assets" / target / "visual"
+            col_dir = part_dir / "assets" / target / "collision"
             self.assertTrue(vis_dir.is_dir(), f"Missing visual dir for {target}: {vis_dir}")
             self.assertTrue(col_dir.is_dir(), f"Missing collision dir for {target}: {col_dir}")
 
@@ -135,7 +136,7 @@ class ConvertedAssetsTest(unittest.TestCase):
     @pytest.mark.slow
     def test_mujoco_loads_all_visual_objs(self) -> None:
         """Verify each OBJ mesh can be parsed and loaded into MuJoCo without error."""
-        all_objs = sorted({p.resolve() for p in MODELS_DIR.glob("*/assets/*/visual/*.obj")})
+        all_objs = sorted({p.resolve() for p in MODELS_DIR.glob("*/*/assets/*/visual/*.obj")})
         self.assertGreater(len(all_objs), 80, "Expected at least 80 converted OBJs")
 
         for obj_path in all_objs:
@@ -158,7 +159,7 @@ class ConvertedAssetsTest(unittest.TestCase):
 
     def test_mujoco_loads_all_collision_stls(self) -> None:
         """Verify each STL collision mesh can be loaded into MuJoCo without error."""
-        all_stls = sorted({p.resolve() for p in MODELS_DIR.glob("*/assets/*/collision/*.stl")})
+        all_stls = sorted({p.resolve() for p in MODELS_DIR.glob("*/*/assets/*/collision/*.stl")})
         self.assertGreater(len(all_stls), 200, "Expected at least 200 unique collision STLs")
 
         for stl_path in all_stls:
@@ -180,7 +181,7 @@ class ConvertedAssetsTest(unittest.TestCase):
 
     def test_visual_obj_footprint_within_budget(self) -> None:
         """Verify unique visual OBJs stay in the full-precision size band."""
-        all_objs = sorted({p.resolve() for p in MODELS_DIR.glob("*/assets/*/visual/*.obj")})
+        all_objs = sorted({p.resolve() for p in MODELS_DIR.glob("*/*/assets/*/visual/*.obj")})
         total_mib = sum(p.stat().st_size for p in all_objs) / (1024 * 1024)
         self.assertGreaterEqual(
             total_mib, VISUAL_OBJ_MIN_MIB,
@@ -196,7 +197,7 @@ class ConvertedAssetsTest(unittest.TestCase):
         mesh_re = re.compile(r"<mesh\b[^>]*>")
         comp_re = re.compile(r"<compiler\b[^>]*>")
         tags = []
-        for xml in sorted(MODELS_DIR.glob("*/*.xml")):
+        for xml in sorted(MODELS_DIR.glob("*/*/*.xml")):
             text = xml.read_text(encoding="utf-8")
             comp = comp_re.search(text)
             meshdir_match = re.search(r'meshdir="([^"]+)"', comp.group(0)) if comp else None
@@ -210,7 +211,7 @@ class ConvertedAssetsTest(unittest.TestCase):
         self.assertEqual(len(shell_paths), DOUBLE_SIDED_COUNT)
         self.assertTrue(
             {
-                (MODELS_DIR / "gripper_g2/assets/gripper_g2/visual" / f"{n}.obj").resolve()
+                (model_dir("gripper_g2", MODELS_DIR) / "assets/gripper_g2/visual" / f"{n}.obj").resolve()
                 for n in (
                     "base_anodized_black", "base_black", "base_silver", "base_white",
                     "left_finger_black", "left_inner_knuckle", "left_outer_knuckle",
@@ -227,7 +228,7 @@ class ConvertedAssetsTest(unittest.TestCase):
 
     def test_lite6_link6_three_hull_geometry_and_wrist_clearance(self) -> None:
         """Verify Lite6 link6 uses 3 tight convex hulls and detects near-limit link4/link6 contact."""
-        col_dir = MODELS_DIR / "lite6" / "assets" / "lite6" / "collision"
+        col_dir = model_dir("lite6", MODELS_DIR) / "assets" / "lite6" / "collision"
         col_files = sorted(col_dir.glob("lite6_link6_col_*.stl"))
         self.assertEqual([p.name for p in col_files], [f"lite6_link6_col_{i:02d}.stl" for i in range(3)])
 
@@ -243,7 +244,7 @@ class ConvertedAssetsTest(unittest.TestCase):
             normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
             hulls.append((tris, normals))
 
-        vis_dir = MODELS_DIR / "lite6" / "assets" / "lite6" / "visual"
+        vis_dir = model_dir("lite6", MODELS_DIR) / "assets" / "lite6" / "visual"
         vis_pts = np.asarray(
             [
                 [float(tok) for tok in line.split()[1:4]]
@@ -259,7 +260,7 @@ class ConvertedAssetsTest(unittest.TestCase):
             min_outside = np.minimum(min_outside, outside)
         self.assertLess(float(min_outside.max()) * 1000.0, 0.25)
 
-        model = mujoco.MjModel.from_xml_path(str(MODELS_DIR / "lite6" / "lite6.xml"))
+        model = mujoco.MjModel.from_xml_path(str(model_dir("lite6", MODELS_DIR) / "lite6.xml"))
         data = mujoco.MjData(model)
         l4_geoms = [
             i
@@ -293,17 +294,18 @@ class ConvertedAssetsTest(unittest.TestCase):
 
     def test_xarm_bases_use_production_version_a_and_shared_meshes(self) -> None:
         """Verify xArm 5/6/7 share xarm6 base/flange meshes with production version A dimensions."""
-        x6_vis = MODELS_DIR / "xarm6" / "assets" / "xarm6" / "visual"
+        x6_vis = model_dir("xarm6", MODELS_DIR) / "assets" / "xarm6" / "visual"
         expected_base_vis = (x6_vis / "link_base.obj").resolve()
         expected_flange_vis = {
             (x6_vis / f"link6_{part}.obj").resolve() for part in ("white", "silver", "black")
         }
+        x6_col_dir = model_dir("xarm6", MODELS_DIR) / "assets" / "xarm6" / "collision"
         expected_cols = {
-            (MODELS_DIR / "xarm6" / "assets" / "xarm6" / "collision" / f"xarm6_link_base_col_{i:02d}.stl").resolve()
+            (x6_col_dir / f"xarm6_link_base_col_{i:02d}.stl").resolve()
             for i in range(2)
         }
         for arm, flange_prefix in (("xarm5", "link6"), ("xarm6", "link6"), ("xarm7", "link7")):
-            xml_path = MODELS_DIR / arm / f"{arm}.xml"
+            xml_path = model_dir(arm, MODELS_DIR) / f"{arm}.xml"
             root = ET.parse(xml_path).getroot()
             comp = root.find("compiler")
             meshdir = xml_path.parent / (comp.get("meshdir", "assets") if comp is not None else "assets")
@@ -318,8 +320,8 @@ class ConvertedAssetsTest(unittest.TestCase):
                 expected_flange_vis,
             )
 
-        self.assertFalse((MODELS_DIR / "xarm5" / "assets").exists())
-        self.assertFalse((MODELS_DIR / "xarm7" / "assets" / "xarm7" / "visual" / "link_base.obj").exists())
+        self.assertFalse((model_dir("xarm5", MODELS_DIR) / "assets").exists())
+        self.assertFalse((model_dir("xarm7", MODELS_DIR) / "assets" / "xarm7" / "visual" / "link_base.obj").exists())
 
         def read_obj_verts_mm(path: Path) -> np.ndarray:
             with path.open(encoding="utf-8") as fh:
@@ -347,7 +349,7 @@ class ConvertedAssetsTest(unittest.TestCase):
         self.assertTrue(-0.05 <= float(col_pts_mm[:, 2].min()) <= 0.05)
         self.assertTrue(150.25 <= float(col_pts_mm[:, 2].max()) <= 150.45)
 
-        x6_root = ET.parse(MODELS_DIR / "xarm6" / "xarm6.xml").getroot()
+        x6_root = ET.parse(model_dir("xarm6", MODELS_DIR) / "xarm6.xml").getroot()
         link1_el = x6_root.find(".//body[@name='link1']")
         assert link1_el is not None
         link1_z_mm = float(link1_el.get("pos", "0 0 0").split()[2]) * 1000.0

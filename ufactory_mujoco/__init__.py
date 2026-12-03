@@ -66,7 +66,7 @@ from .linear_motor import (
 from .planning import CollisionChecker, PlanningError, plan_collision_free, shortcut_path
 from .robot_interface import RobotInterface
 from .robotiq import RobotiqController
-from .robots import ARMS, MODELS_ROOT, SCENES, ArmSpec
+from .robots import ARMS, MODEL_CATEGORIES, MODELS_ROOT, SCENES, ArmSpec, model_dir
 from .safety import MotionApproval, SafetyGateError
 from .sim_robot import SimRobot
 from .trajectory import (
@@ -78,7 +78,7 @@ from .trajectory import (
 )
 from .xarm_robot import XArmRobot
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "__version__",
@@ -91,6 +91,8 @@ __all__ = [
     "SCENES",
     "resolve_arm_scene",
     "MODELS_ROOT",
+    "MODEL_CATEGORIES",
+    "model_dir",
     "resolve_model_path",
     "load_model",
     "available_models",

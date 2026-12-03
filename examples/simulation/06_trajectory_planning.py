@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import numpy as np
 
 from ufactory_mujoco import (
-    MODELS_ROOT,
+    model_dir,
     SimRobot,
     plan_joint_waypoints,
 )
@@ -128,7 +128,7 @@ def main() -> None:
         # 4. Trajectory-Dynamics Integration (Feedforward Torques)
         # -----------------------------------------------------------------
         print("\n[5] Trajectory Feedforward Dynamics Integration...")
-        dyn = ArmDynamics(MODELS_ROOT / "xarm6" / "xarm6.xml")
+        dyn = ArmDynamics(model_dir("xarm6") / "xarm6.xml")
         tau_ff = dyn.feedforward_traj(spline_traj.q, dt=spline_traj.dt)
         print(f"    Computed feedforward torques for {len(tau_ff)} trajectory frames.")
         print(f"    Torque envelope across motion: min={np.round(np.min(tau_ff, axis=0), 2)} Nm, "

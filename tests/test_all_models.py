@@ -11,7 +11,14 @@ import pytest
 import mujoco
 
 from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, initial_keyframe, is_composed_model
-from ufactory_mujoco import MODELS_ROOT, available_models, resolve_arm_scene, resolve_model_path
+from ufactory_mujoco import (
+    MODEL_CATEGORIES,
+    MODELS_ROOT,
+    available_models,
+    model_dir,
+    resolve_arm_scene,
+    resolve_model_path,
+)
 from ufactory_mujoco.robots import RECIPES, TASK_GRIPPERS, needs_combo_init
 
 ALL_MODELS = [
@@ -134,20 +141,30 @@ SHARED_XARM6_MESHES = frozenset({"xarm5", "xarm7"})
 
 
 class AllModelsLoadingTest(unittest.TestCase):
+    def test_models_directory_categories_match_registry(self):
+        """MODELS_ROOT uses the 5 categorized subdirectories matching MODEL_CATEGORIES."""
+        top_entries = sorted(p.name for p in MODELS_ROOT.iterdir())
+        self.assertEqual(top_entries, sorted(MODEL_CATEGORIES))
+        for category, expected_names in MODEL_CATEGORIES.items():
+            cat_dir = MODELS_ROOT / category
+            self.assertTrue(cat_dir.is_dir(), f"Missing category directory: {category}")
+            self.assertTrue(all(p.is_dir() for p in cat_dir.iterdir()), f"Non-directory inside {category}/")
+            self.assertEqual(sorted(p.name for p in cat_dir.iterdir()), sorted(expected_names))
+
     @pytest.mark.slow
     def test_all_models_exist(self):
         """The model list is the single snapshot of available models; every name resolves."""
         self.assertEqual(sorted(available_models()), sorted(ALL_MODELS))
-        self.assertEqual(set(COMPOSED_MODELS), {n for n in ALL_MODELS if not (MODELS_ROOT / n).is_dir()})
+        self.assertEqual(set(COMPOSED_MODELS), {n for n in ALL_MODELS if not model_dir(n).is_dir()})
         for name in ALL_MODELS:
             if is_composed_model(name):
                 scene_xml = resolve_model_path(name, scene=True)
                 primary_xml = resolve_model_path(name, scene=False)
             else:
-                model_dir = MODELS_ROOT / name
-                self.assertTrue(model_dir.is_dir(), f"Model directory {name} does not exist")
-                scene_xml = model_dir / "scene.xml"
-                primary_xml = model_dir / f"{name}.xml"
+                part_dir = model_dir(name)
+                self.assertTrue(part_dir.is_dir(), f"Model directory {name} does not exist")
+                scene_xml = part_dir / "scene.xml"
+                primary_xml = part_dir / f"{name}.xml"
             self.assertTrue(scene_xml.is_file(), f"{name}/scene.xml not found")
             self.assertTrue(primary_xml.is_file(), f"{name}/{name}.xml not found")
         # task scenes across all 5 arm+gripper pairs (pick_place, box_pack) and xarm6 obstacles
@@ -156,7 +173,7 @@ class AllModelsLoadingTest(unittest.TestCase):
                 path = resolve_arm_scene(arm, gripper, task)
                 self.assertEqual(path.name, f"scene_{task}.xml")
                 self.assertTrue(path.is_file(), f"{arm} {task} scene not found")
-        self.assertTrue((MODELS_ROOT / "xarm6" / "scene_obstacles.xml").is_file())
+        self.assertTrue((model_dir("xarm6") / "scene_obstacles.xml").is_file())
 
     def test_resolve_model_path_support(self):
         """Verify resolve_model_path and in-memory compose_model work across all models."""
@@ -185,8 +202,8 @@ class AllModelsLoadingTest(unittest.TestCase):
             primary_xml = resolve_model_path(name, scene=False)
             scene_xml = resolve_model_path(name, scene=True)
             xmls = [primary_xml, scene_xml]
-            if (MODELS_ROOT / name / "scene_obstacles.xml").is_file():
-                xmls.append(MODELS_ROOT / name / "scene_obstacles.xml")
+            if (model_dir(name) / "scene_obstacles.xml").is_file():
+                xmls.append(model_dir(name) / "scene_obstacles.xml")
             arm = name.removesuffix("_with_gripper")
             if TASK_GRIPPERS.get(arm) and name == f"{arm}_with_gripper":
                 xmls += [resolve_arm_scene(arm, TASK_GRIPPERS[arm], task) for task in ("pick_place", "box_pack")]

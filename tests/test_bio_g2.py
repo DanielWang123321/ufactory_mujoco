@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
-from ufactory_mujoco import MODELS_ROOT, compose_model, resolve_model_path
+from ufactory_mujoco import compose_model, model_dir, resolve_model_path
 import copy
 from ufactory_mujoco.bio_g2 import (
     BioGripperG2Controller,
@@ -150,7 +150,7 @@ class BioModelTest(unittest.TestCase):
     def test_standalone_gripper_closes_and_opens(self):
         for filename in ("bio_gripper_g2.xml", "scene.xml"):
             with self.subTest(file=filename):
-                path = MODELS_ROOT / "bio_gripper_g2" / filename
+                path = model_dir("bio_gripper_g2") / filename
                 model = mujoco.MjModel.from_xml_path(str(path))
                 data = mujoco.MjData(model)
                 for target in (0.0395, 0.0, 0.01975, 0.0395, 0.0):
@@ -164,7 +164,7 @@ class BioModelTest(unittest.TestCase):
         """Standalone bio_gripper_g2 flips flange up (+Z) and TCP down without changing mounted combos."""
         for filename in ("bio_gripper_g2.xml", "scene.xml"):
             with self.subTest(file=filename):
-                m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "bio_gripper_g2" / filename))
+                m = mujoco.MjModel.from_xml_path(str(model_dir("bio_gripper_g2") / filename))
                 d = mujoco.MjData(m)
                 mujoco.mj_forward(m, d)
                 base_pos = d.body("bio_gripper_g2_base_link").xpos
@@ -232,7 +232,7 @@ class BioModelTest(unittest.TestCase):
 
 URDF_FIXTURE = ROOT / "tests/fixtures/bio_gripper_g2_movable_visual.urdf"
 
-ASSETS_DIR = MODELS_ROOT / "bio_gripper_g2/assets/bio_gripper_g2"
+ASSETS_DIR = model_dir("bio_gripper_g2") / "assets" / "bio_gripper_g2"
 
 class FakeAdapter:
     def __init__(self):
@@ -280,7 +280,7 @@ class BioG2ControllerTest(unittest.TestCase):
         self.assertAlmostEqual(bio_g2_speed_percent_from_mm_s(MAX_SPEED_MM_S), 100.0, places=10)
 
     def test_mass_inertia_and_mimic_across_mjcf_and_urdf(self):
-        mjcf_masses = _bio_link_masses(MODELS_ROOT / "bio_gripper_g2" / "bio_gripper_g2.xml")
+        mjcf_masses = _bio_link_masses(model_dir("bio_gripper_g2") / "bio_gripper_g2.xml")
         urdf_masses = _bio_link_masses(URDF_FIXTURE)
         self.assertAlmostEqual(sum(mjcf_masses.values()), 0.79, places=12)
         self.assertAlmostEqual(sum(urdf_masses.values()), 0.79, places=12)
@@ -413,7 +413,7 @@ class BioG2ControllerTest(unittest.TestCase):
 
     def test_mujoco_closed_loop_contact_force_and_speed_calibration(self):
         """Closed-loop MuJoCo grasping of an 85 mm rigid plate tracks 4..20 N force and rate limits."""
-        spec_xml = mujoco.MjSpec.from_file(str(MODELS_ROOT / "bio_gripper_g2/bio_gripper_g2.xml"))
+        spec_xml = mujoco.MjSpec.from_file(str(model_dir("bio_gripper_g2") / "bio_gripper_g2.xml"))
         plate = spec_xml.worldbody.add_body(name="test_plate", pos=[0.128, 0.0, 0.120])
         plate.add_geom(
             type=mujoco.mjtGeom.mjGEOM_BOX,

@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from ufactory_mujoco import (
-    MODELS_ROOT,
+    model_dir,
     DragChain,
     RailConfig,
     RailSimulation,
@@ -32,7 +32,7 @@ from ufactory_mujoco.linear_motor import AL0700_MOUNT_ROTATION, AL0700_ROTATION,
 from ufactory_mujoco.robots import RAIL_ARMS, RECIPES, needs_combo_init
 
 ROOT = Path(__file__).resolve().parents[1]
-AL0700_DIR = MODELS_ROOT / "al0700"
+AL0700_DIR = model_dir("al0700")
 SOURCE_DIR = ROOT / "dev" / "linear_motor" / "sources"
 
 
@@ -229,7 +229,7 @@ def test_mount_fk_original_inertia_mass_matrix_and_gravity(arm: str) -> None:
     """Mounted xArm 5/6/7 preserve link inertials, arm M(q) sub-block, gravity bias, and TCP FK."""
     sim = RailSimulation(f"{arm}_with_al0700", joint_dynamics=None)  # compare MJCF with MJCF
     m, d = sim.model, sim.data
-    original = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / arm / f"{arm}.xml"))
+    original = mujoco.MjModel.from_xml_path(str(model_dir(arm) / f"{arm}.xml"))
     reference = mujoco.MjData(original)
     base_id = m.body("link_base").id
     dofs = [int(m.jnt_dofadr[m.joint(f"joint{i + 1}").id]) for i in range(original.nv)]

@@ -25,7 +25,7 @@ from ufactory_mujoco.controller_fk import (
     sweep_angles,
 )
 from ufactory_mujoco.kinematics import fk_pose
-from ufactory_mujoco.robots import MODELS_ROOT
+from ufactory_mujoco.robots import model_dir
 
 ROBOTS = ("xarm5", "xarm6", "xarm7", "uf850", "lite6")
 
@@ -51,7 +51,7 @@ def _controller(chain, *, seed=1, offset_m=200e-6, tilt_rad=math.radians(0.02), 
 @pytest.mark.parametrize("robot", ROBOTS)
 def test_nominal_chain_matches_the_mjcf_forward_kinematics(robot):
     chain = load_nominal_chain(robot)
-    model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / robot / f"{robot}.xml"))
+    model = mujoco.MjModel.from_xml_path(str(model_dir(robot) / f"{robot}.xml"))
     data = mujoco.MjData(model)
     q = np.random.default_rng(3).uniform(-1.0, 1.0, size=len(chain.joint_names))
     q = np.clip(q, chain.lower, chain.upper)
@@ -193,7 +193,7 @@ def test_export_writes_a_loadable_calibration_that_reproduces_the_controller(tmp
     path = tmp_path / "xarm6_kinematics_TEST01.yaml"
     assert path.read_text(encoding="utf-8").startswith("# Identified from controller forward kinematics")
     calibration = load_kinematics_calibration(path, robot="xarm6", serial_number="XI130505TEST01")
-    model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm6" / "xarm6.xml"))
+    model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
     data = mujoco.MjData(model)
     apply_calibration_to_model(model, calibration, data)
     q = np.asarray([0.2, -0.4, 0.3, 1.0, -0.6, 0.0])

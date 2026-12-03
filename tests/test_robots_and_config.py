@@ -6,7 +6,7 @@ import mujoco
 import pytest
 from ufactory_mujoco import robots as robots_mod
 from ufactory_mujoco.config import ConfigError
-from ufactory_mujoco import ARMS, resolve_arm_scene
+from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene
 import tempfile
 from pathlib import Path
 from ufactory_mujoco.config import _canonical_json_sha256, load_task_config
@@ -79,6 +79,23 @@ class ArmRegistryTests(unittest.TestCase):
                 resolve_arm_scene("xarm5", "bio_gripper_g2", "scene")
             self.assertIn("not built yet", str(caught.exception))
             self.assertNotIn("does not support", str(caught.exception))
+
+    def test_model_categories_and_model_dir(self):
+        self.assertEqual(len(robots_mod.PART_CATEGORY), 23)
+        self.assertEqual(set(MODEL_CATEGORIES), {"robots", "end_effectors", "cameras", "mounts", "accessories"})
+        for category, names in MODEL_CATEGORIES.items():
+            for name in names:
+                self.assertEqual(robots_mod.PART_CATEGORY[name], category)
+                self.assertEqual(model_dir(name), MODELS_ROOT / category / name)
+                self.assertTrue(model_dir(name).is_dir(), name)
+        custom_root = Path("/tmp/custom_models_root")
+        self.assertEqual(model_dir("ft_sensor", custom_root), custom_root / "accessories" / "ft_sensor")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(model_dir("custom_part", root), root / "custom_part")
+            discovered = root / "mounts" / "custom_part"
+            discovered.mkdir(parents=True)
+            self.assertEqual(model_dir("custom_part", root), discovered)
 
     def test_unknown_scene_rejected(self):
         with self.assertRaises(ConfigError):
@@ -236,8 +253,18 @@ class ComposeAndExportTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertTrue((out_portable / "assets").is_dir())
+            self.assertFalse((out_portable / "assets" / "assets").exists())
+            self.assertTrue((out_portable / "assets" / "xarm6").is_dir())
+            self.assertTrue((out_portable / "assets" / "xarm_base_plate").is_dir())
             m2 = mujoco.MjModel.from_xml_path(str(out_portable / "scene.xml"))
             self.assertGreaterEqual(mujoco.mj_name2id(m2, mujoco.mjtObj.mjOBJ_BODY, "base_plate"), 0)
+
+            out_xarm5 = Path(tmp) / "xarm5_portable"
+            scene_xarm5 = export_model("xarm5", out_xarm5, copy_meshes=True)
+            self.assertFalse((out_xarm5 / "assets" / "assets").exists())
+            self.assertTrue((out_xarm5 / "assets" / "xarm6").is_dir())
+            m_xarm5 = mujoco.MjModel.from_xml_path(str(scene_xarm5))
+            self.assertEqual(m_xarm5.nu, 5)
 
             buf = io.StringIO()
             with redirect_stdout(buf):

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from ufactory_mujoco.compose import compose_model, initial_keyframe
-from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from ufactory_mujoco import model_dir, resolve_model_path
 from _helpers import body_inertia_tensor, read_binary_stl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -150,13 +150,13 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         """Verify binary STL face counts and scaled bounding boxes against vendor specs."""
         total_stls = 0
         for cam, (nominal, scale, tol) in EXPECTED_DIMENSIONS.items():
-            vis_paths = sorted((MODELS_ROOT / cam / "assets" / cam / "visual").glob("visual_*.stl"))
+            vis_paths = sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.stl"))
             self.assertGreaterEqual(len(vis_paths), 2, f"Expected >=2 split visual STLs for {cam}")
             total_stls += len(vis_paths)
             ext = _stl_extents(vis_paths, scale)
             np.testing.assert_allclose(ext, nominal, atol=tol, rtol=0, err_msg=f"{cam} envelope mismatch")
 
-        stand_assets = MODELS_ROOT / "camera_stand" / "assets" / "camera_stand"
+        stand_assets = model_dir("camera_stand") / "assets" / "camera_stand"
         stand_vis = stand_assets / "visual" / "stand_mm.stl"
         stand_cols = sorted((stand_assets / "collision").glob("piece_*.stl"))
         self.assertEqual(len(stand_cols), 175)
@@ -193,7 +193,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                 self.assertAlmostEqual(float(data.geom_xpos[floor_id, 2]), -0.05, places=6)
 
         for cam in CAMERAS:
-            m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / cam / f"{cam}.xml"))
+            m = mujoco.MjModel.from_xml_path(str(model_dir(cam) / f"{cam}.xml"))
             self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, f"{cam}_anodized_aluminum"), 0)
             self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, f"{cam}_optical_glass"), 0)
             for gid in range(m.ngeom):
@@ -203,13 +203,13 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     def test_collision_probes_and_bracket_center_bore(self) -> None:
         """Prove camera collision boxes hit external probes while bracket center bore stays open."""
-        stand_xml = MODELS_ROOT / "camera_stand" / "camera_stand.xml"
+        stand_xml = model_dir("camera_stand") / "camera_stand.xml"
         bore_contacts, metal_contacts = _probe_contacts(stand_xml, [[0.0, 0.0015, 0.0], [0.022, 0.0015, 0.0]])
         self.assertEqual(bore_contacts, 0, "34.5 mm center bore must not be blocked by convex hull")
         self.assertGreater(metal_contacts, 0, "Bracket plate must register collision contacts")
 
         for cam in CAMERAS:
-            cam_xml = MODELS_ROOT / cam / f"{cam}.xml"
+            cam_xml = model_dir(cam) / f"{cam}.xml"
             root = ET.parse(cam_xml).getroot()
             geom = root.find(f".//geom[@name='{cam}_collision_00']")
             assert geom is not None
@@ -258,7 +258,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             plane_pos = d.site_xpos[s_mount]
             scale = EXPECTED_DIMENSIONS[cam][1]
             min_signed = float("inf")
-            for stl in sorted((MODELS_ROOT / cam / "assets" / cam / "visual").glob("visual_*.stl")):
+            for stl in sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.stl")):
                 verts = read_binary_stl(stl, STL_MAX_TRIANGLES).reshape(-1, 3) * scale
                 signed = (verts @ body_rot.T + body_pos - plane_pos) @ n_stand
                 min_signed = min(min_signed, float(np.min(signed)))
@@ -266,7 +266,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     def test_plan_a_flange_section_partition_and_pin_bound(self) -> None:
         """Plan A Rule 1: strict zero flange overlap everywhere including (0, -25) mm locating pin (r <= 3.00 mm)."""
-        base_objs = sorted((MODELS_ROOT / "gripper_g2" / "assets" / "gripper_g2" / "visual").glob("base_*.obj"))
+        base_objs = sorted((model_dir("gripper_g2") / "assets" / "gripper_g2" / "visual").glob("base_*.obj"))
         self.assertEqual(len(base_objs), 4)
         tris_mm = np.concatenate([_parse_obj_triangles(p) for p in base_objs], axis=0) * 1000.0
         # In xarm6_with_gripper_and_*, xarm_gripper_base_link is shifted +3.0 mm along link6 +Z.
@@ -443,7 +443,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             *((cam, f"{cam}_body", EXPECTED_CAMERA_INERTIALS[cam]) for cam in CAMERAS),
         ]
         for model_name, body_name, (exp_mass, exp_com, fi) in checks:
-            m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / model_name / f"{model_name}.xml"))
+            m = mujoco.MjModel.from_xml_path(str(model_dir(model_name) / f"{model_name}.xml"))
             bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, body_name)
             self.assertGreaterEqual(bid, 0)
             self.assertAlmostEqual(float(m.body_mass[bid]), exp_mass, places=12)
@@ -502,7 +502,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             arm_lower_bodies = {"link_base", *(f"link{i}" for i in range(1, dof))}
             min_lower_clearance = 0.015 if arm == "uf850" else 0.020
 
-            base_m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / arm / f"{arm}.xml"))
+            base_m = mujoco.MjModel.from_xml_path(str(model_dir(arm) / f"{arm}.xml"))
             base_d = mujoco.MjData(base_m)
             mujoco.mj_forward(base_m, base_d)
             base_mass = np.empty((base_m.nv, base_m.nv))
@@ -577,7 +577,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     def test_camera_and_stand_aluminum_material_and_specular(self) -> None:
         """Camera stand and silver camera housings match anodized aluminum with soft scene specular."""
-        g2_m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "gripper_g2" / "gripper_g2.xml"))
+        g2_m = mujoco.MjModel.from_xml_path(str(model_dir("gripper_g2") / "gripper_g2.xml"))
         g2_alu = mujoco.mj_name2id(g2_m, mujoco.mjtObj.mjOBJ_MATERIAL, "g2_anodized_aluminum")
         self.assertGreaterEqual(g2_alu, 0)
 
@@ -588,7 +588,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             ("gemini_305", "gemini_305_anodized_aluminum"),
         ):
             with self.subTest(model=model_name):
-                m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / model_name / f"{model_name}.xml"))
+                m = mujoco.MjModel.from_xml_path(str(model_dir(model_name) / f"{model_name}.xml"))
                 mid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, mat_name)
                 self.assertGreaterEqual(mid, 0)
                 np.testing.assert_allclose(m.mat_rgba[mid], g2_m.mat_rgba[g2_alu], atol=1e-6)
@@ -598,11 +598,11 @@ class CameraAndBracketModelsTest(unittest.TestCase):
                 self.assertAlmostEqual(float(m.mat_metallic[mid]), float(g2_m.mat_metallic[g2_alu]), places=6)
                 self.assertAlmostEqual(float(m.mat_roughness[mid]), float(g2_m.mat_roughness[g2_alu]), places=6)
 
-        zed_m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "zed_x_nano" / "zed_x_nano.xml"))
+        zed_m = mujoco.MjModel.from_xml_path(str(model_dir("zed_x_nano") / "zed_x_nano.xml"))
         zed_alu = mujoco.mj_name2id(zed_m, mujoco.mjtObj.mjOBJ_MATERIAL, "zed_x_nano_anodized_aluminum")
         np.testing.assert_allclose(zed_m.mat_rgba[zed_alu], [0.15, 0.16, 0.17, 1.0], atol=1e-6)
         for cam in CAMERAS:
-            cam_m = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / cam / f"{cam}.xml"))
+            cam_m = mujoco.MjModel.from_xml_path(str(model_dir(cam) / f"{cam}.xml"))
             glass_id = mujoco.mj_name2id(cam_m, mujoco.mjtObj.mjOBJ_MATERIAL, f"{cam}_optical_glass")
             np.testing.assert_allclose(cam_m.mat_rgba[glass_id], [0.025, 0.03, 0.035, 1.0], atol=1e-6)
 
@@ -734,7 +734,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         d435_pts = np.concatenate(
             [
                 read_binary_stl(p, STL_MAX_TRIANGLES).reshape(-1, 3)
-                for p in sorted((MODELS_ROOT / "d435" / "assets" / "d435" / "visual").glob("visual_body_*.stl"))
+                for p in sorted((model_dir("d435") / "assets" / "d435" / "visual").glob("visual_body_*.stl"))
             ],
             axis=0,
         )
@@ -743,7 +743,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         self.assertGreater(float(usb_band[:, 0].max()), 0.0449, "D435 native +X end wall must be intact")
 
         for arm in ("xarm5", "xarm6", "xarm7"):
-            arm_xml = MODELS_ROOT / arm / f"{arm}.xml"
+            arm_xml = model_dir(arm) / f"{arm}.xml"
             root = ET.parse(arm_xml).getroot()
             comp = root.find("compiler")
             meshdir = arm_xml.parent / (comp.get("meshdir", "assets") if comp is not None else "assets")
@@ -755,7 +755,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             pogo_verts = _read_obj_vertices(by_mat["black"])
             self.assertLess(float(avi_verts[:, 1].mean()), -0.040, f"{arm} aviation connector must lie on flange -Y")
             self.assertGreater(float(pogo_verts[:, 1].mean()), 0.020, f"{arm} pogo-pin block must lie on flange +Y")
-        uf_verts = _read_obj_vertices(MODELS_ROOT / "uf850" / "assets" / "uf850" / "visual" / "link6.obj")
+        uf_verts = _read_obj_vertices(model_dir("uf850") / "assets" / "uf850" / "visual" / "link6.obj")
         uf_protrusions = uf_verts[np.hypot(uf_verts[:, 0], uf_verts[:, 1]) > 0.0422]
         self.assertLess(float(uf_protrusions[:, 1].mean()), -0.035, "uf850 aviation connector must lie on flange -Y")
 

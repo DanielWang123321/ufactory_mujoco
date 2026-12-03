@@ -40,7 +40,7 @@ from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
 from ufactory_mujoco.preflight import make_checker, preflight_pick_place
 from ufactory_mujoco.robotiq import get_robotiq_spec
-from ufactory_mujoco.robots import MODELS_ROOT
+from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
@@ -89,7 +89,7 @@ class FakeXArmAPI:
         self.calls: list[tuple[str, tuple]] = []
 
         # Calibrated reference model for accurate FK responses
-        self._model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm6" / "xarm6.xml"))
+        self._model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
         self._data = mujoco.MjData(self._model)
         if CALIB_PATH.is_file():
             calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
@@ -330,7 +330,7 @@ class CalibrationAndTransformTests(unittest.TestCase):
         self.assertEqual(calib.serial_number, SN)
         self.assertEqual(len(calib.sha256), 64)
 
-        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm6" / "xarm6.xml"))
+        model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
         data = mujoco.MjData(model)
         q_test = np.array([0.2, -0.6, -0.9, 0.4, 0.5, -0.1])
         pos_before, _ = fk_pose(model, data, "attachment_site", q_test)
@@ -525,7 +525,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
     def test_sdk_simulation_replays_stream_restores_mode_and_checks_zero_physical_drift(self):
         fake = FakeXArmAPI()
         physical_before = fake.physical_q[:6].copy()
-        checker = CollisionChecker(MODELS_ROOT / "xarm6" / "scene.xml", ignore_pairs=[("link_base", "world")])
+        checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
         shadow = np.linspace(
             np.zeros(6),
             np.array([0.0, -0.8, -1.2, 1.0, 0.3, 0.0]),
@@ -555,7 +555,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             return 9
 
         fake.set_servo_angle_j = fail_servo_j
-        checker = CollisionChecker(MODELS_ROOT / "xarm6" / "scene.xml", ignore_pairs=[("link_base", "world")])
+        checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
         shadow = np.zeros((4, 6))
         with self.assertRaisesRegex(SafetyGateError, "set_servo_angle_j failed"):
             run_sdk_simulation(
@@ -841,7 +841,7 @@ def _nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Path) -
     from ufactory_mujoco.calibration import quat_wxyz_to_rpy
     from ufactory_mujoco.robots import ARMS
 
-    model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / robot / f"{robot}.xml"))
+    model = mujoco.MjModel.from_xml_path(str(model_dir(robot) / f"{robot}.xml"))
     joints = {}
     for idx in range(1, ARMS[robot].dof + 1):
         body = int(model.jnt_bodyid[model.joint(f"joint{idx}").id])
@@ -953,7 +953,7 @@ class ToolTcpOffsetTests(unittest.TestCase):
 
 class SdkSimEvidenceV2Tests(unittest.TestCase):
     def _run(self, fake, shadow, robot="xarm6", calibration=CALIB_PATH, **kwargs):
-        checker = CollisionChecker(MODELS_ROOT / robot / "scene.xml", ignore_pairs=[("link_base", "world")])
+        checker = CollisionChecker(model_dir(robot) / "scene.xml", ignore_pairs=[("link_base", "world")])
         return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
                                   checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
 
@@ -997,7 +997,7 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         fake = FakeXArmAPI()
         shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
                              np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 3)
-        checker = CollisionChecker(MODELS_ROOT / "xarm6" / "scene.xml", ignore_pairs=[("link_base", "world")],
+        checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")],
                                    query_margin=1e-9)
         evidence = run_sdk_simulation(fake, robot="xarm6", calibration=CALIB_PATH, shadow_joint_stream_rad=shadow,
                                       checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0)
@@ -1036,7 +1036,7 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         from ufactory_mujoco.kinematics import solve_ik
 
         sn7 = "XS130502TEST01"
-        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "xarm7" / "xarm7.xml"))
+        model = mujoco.MjModel.from_xml_path(str(model_dir("xarm7") / "xarm7.xml"))
         data = mujoco.MjData(model)
 
         def elbow_shift(q):

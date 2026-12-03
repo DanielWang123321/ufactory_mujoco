@@ -2,7 +2,7 @@
 
 # 模型与限制
 
-本套件覆盖全部 5 款机械臂、7 款末端工具（含通过 11 mm `robotiq_mounting` 法兰转接板适配的 Robotiq 2F-85 与 2F-140）、4 款深度相机、相机支架、AI1500 六维力矩传感器（`ft_sensor`，附确定性 `200 Hz` `AI1500Reader`）、安装底板（`*_base_plate`）与 AL0700 700 mm 直线滑轨（`al0700`，兼容 xArm 5/6/7，支持动态叠加末端配件与运行时拖链视觉形变 `linear_motor.py`）。仓库只保存原子部件的 MJCF（`ufactory_mujoco/models/`）；所有机械臂+配件组合与任务场景都在运行时由 MuJoCo 原生 `MjSpec.attach` 装配（`compose.py`），也支持自定义多配件叠加，并可用 `ufactory-mujoco export-model` 导出静态 MJCF。视觉网格与多凸包碰撞体分离；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用标定动力学与限速位置/力伺服（`g2.py`、`bio_g2.py`、`robotiq.py`）。
+本套件覆盖全部 5 款机械臂、7 款末端工具（含通过 11 mm `robotiq_mounting` 法兰转接板适配的 Robotiq 2F-85 与 2F-140）、4 款深度相机、相机支架、AI1500 六维力矩传感器（`ft_sensor`，附确定性 `200 Hz` `AI1500Reader`）、安装底板（`*_base_plate`）与 AL0700 700 mm 直线滑轨（`al0700`，兼容 xArm 5/6/7，支持动态叠加末端配件与运行时拖链视觉形变 `linear_motor.py`）。仓库只在 `ufactory_mujoco/models/` 下按 `robots/`、`end_effectors/`、`cameras/`、`mounts/` 与 `accessories/` 五类目录保存原子部件 MJCF（对照 `ufactory_genesis` 分类；建议通过 `model_dir("<名称>")` 解析路径）；所有机械臂+配件组合与任务场景都在运行时由 MuJoCo 原生 `MjSpec.attach` 装配（`compose.py`），也支持自定义多配件叠加，并可用 `ufactory-mujoco export-model` 导出静态 MJCF。视觉网格与多凸包碰撞体分离；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用标定动力学与限速位置/力伺服（`g2.py`、`bio_g2.py`、`robotiq.py`）。
 
 ## 模型
 

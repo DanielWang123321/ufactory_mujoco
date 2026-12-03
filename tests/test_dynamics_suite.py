@@ -373,7 +373,7 @@ def test_report_jsonl_and_csv_roundtrip(tmp_path: Path):
     runtime = get_robot_runtime_profile("xarm6")
     pose = SafePose("0", np.zeros(6), 108.0)
     sample = build_dynamics_sample(pose, _sim_sample(), runtime_profile=runtime, tau_real=np.ones(6), n_real_samples=3)
-    run_config = DynamicsRunConfig(robot_key="xarm6_1305", model_path="models/xarm6/xarm6.xml", mode="unit")
+    run_config = DynamicsRunConfig(robot_key="xarm6_1305", model_path="models/robots/xarm6/xarm6.xml", mode="unit")
 
     jsonl = tmp_path / "report.jsonl"
     csv_file = tmp_path / "report.csv"

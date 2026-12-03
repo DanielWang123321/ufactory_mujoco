@@ -44,7 +44,7 @@ from .calibration import (
     read_tcp_offset_settled,
     rpy_to_matrix,
 )
-from .robots import ARMS, MODELS_ROOT
+from .robots import ARMS, model_dir
 from .safety import robot_name_for_controller
 
 CALIBRATION_FIELDS = ("x", "y", "z", "roll", "pitch", "yaw")
@@ -217,7 +217,7 @@ def load_nominal_chain(robot: str, model: mujoco.MjModel | None = None) -> Nomin
     """Nominal ``joint1..N`` chain of the bare-arm MJCF (each joint at its body origin)."""
     key = canonical_robot_key(robot)
     if model is None:
-        model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / key / f"{key}.xml"))
+        model = mujoco.MjModel.from_xml_path(str(model_dir(key) / f"{key}.xml"))
     names = tuple(f"joint{i}" for i in range(1, ARMS[key].dof + 1))
     origins, axes, lower, upper = [], [], [], []
     previous_body: int | None = None

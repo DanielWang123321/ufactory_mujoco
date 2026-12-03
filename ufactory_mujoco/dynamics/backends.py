@@ -25,7 +25,7 @@ from .report import (
 from ..calibration import KinematicsCalibration, apply_calibration_to_model
 from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, apply_joint_dynamics
 from ..planning import CollisionChecker
-from ..robots import MODELS_ROOT
+from ..robots import model_dir
 
 DEFAULT_GRAVITY_VECTOR = (0.0, 0.0, -9.81)
 
@@ -183,7 +183,7 @@ def load_reference_backend(
         return None
 
     name = canonical_robot_name(robot_key)
-    resolved_model = Path(model_path) if model_path is not None else MODELS_ROOT / name / f"{name}.xml"
+    resolved_model = Path(model_path) if model_path is not None else model_dir(name) / f"{name}.xml"
 
     if choice == "auto":
         if urdf_path is not None:

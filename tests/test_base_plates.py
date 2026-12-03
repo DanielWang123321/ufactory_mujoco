@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from scipy.optimize import least_squares
 
-from ufactory_mujoco import MODELS_ROOT, resolve_model_path
+from ufactory_mujoco import model_dir, resolve_model_path
 from _helpers import body_inertia_tensor, read_binary_stl
 
 
@@ -91,7 +91,7 @@ def _point_on_top_surface(triangles_mm: np.ndarray, point: tuple[float, float]) 
 def test_stl_dimensions_surfaces_and_openings(plate):
     """Verify binary visual/collision STLs, envelope dimensions, z=0 top face, and open holes."""
     cfg = PLATES[plate]
-    asset_root = MODELS_ROOT / f"{plate}_base_plate" / "assets" / f"{plate}_base_plate"
+    asset_root = model_dir(f"{plate}_base_plate") / "assets" / f"{plate}_base_plate"
     vis_triangles_mm = read_binary_stl(asset_root / "visual" / "visual.stl", max_triangles=200_000) * 1000.0
     col_paths = sorted((asset_root / "collision").glob("collision_*.stl"))
     assert len(col_paths) == cfg["collision_count"]
@@ -161,14 +161,15 @@ def test_standalone_plate_relocatable_across_cwd(plate):
     with tempfile.TemporaryDirectory(prefix="plate_reloc_") as tmp:
         tmp_path = Path(tmp)
         copied = tmp_path / "copied" / model_name
-        shutil.copytree(MODELS_ROOT / model_name, copied)
+        plate_dir = model_dir(model_name)
+        shutil.copytree(plate_dir, copied)
         other_cwd = tmp_path / "other_cwd"
         other_cwd.mkdir()
         code = (
             "import mujoco, sys; m = mujoco.MjModel.from_xml_path(sys.argv[1]); "
             "assert m.nmesh > 0 and m.ngeom >= 2"
         )
-        for xml in (MODELS_ROOT / model_name / f"{model_name}.xml", copied / f"{model_name}.xml"):
+        for xml in (plate_dir / f"{model_name}.xml", copied / f"{model_name}.xml"):
             subprocess.run([sys.executable, "-c", code, str(xml)], cwd=other_cwd, check=True)
 
 
@@ -192,7 +193,7 @@ def test_sphere_lands_on_solid_and_filled_holes(plate, where):
     x, y = locations[where]
     radius = 0.004 if where in ("solid", "central_hole") else 0.001
 
-    spec = mujoco.MjSpec.from_file(str(MODELS_ROOT / f"{plate}_base_plate" / f"{plate}_base_plate.xml"))
+    spec = mujoco.MjSpec.from_file(str(model_dir(f"{plate}_base_plate") / f"{plate}_base_plate.xml"))
     if radius == 0.001:
         spec.option.timestep = 0.0005
     ball = spec.worldbody.add_body(name="ball", pos=[x, y, 0.01 if radius == 0.001 else 0.08])
@@ -222,7 +223,7 @@ def test_sphere_lands_on_solid_and_filled_holes(plate, where):
 def _upstream_base_vertices_mm(arm: str) -> np.ndarray:
     obj = "link_base_white.obj" if arm == "lite6" else "link_base.obj"
     mesh_arm = "xarm6" if arm in ("xarm5", "xarm7") else arm
-    path = MODELS_ROOT / mesh_arm / "assets" / mesh_arm / "visual" / obj
+    path = model_dir(mesh_arm) / "assets" / mesh_arm / "visual" / obj
     return np.array(
         [
             [float(v) * 1000.0 for v in line.split()[1:4]]
@@ -335,7 +336,7 @@ def test_base_plate_inertials(plate):
     ixx, iyy, izz, ixy, ixz, iyz = fi
     expected_tensor = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
 
-    model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / f"{plate}_base_plate" / f"{plate}_base_plate.xml"))
+    model = mujoco.MjModel.from_xml_path(str(model_dir(f"{plate}_base_plate") / f"{plate}_base_plate.xml"))
     bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_plate")
     assert bid >= 0
     assert float(model.body_mass[bid]) == pytest.approx(exp_mass, abs=1e-12)
@@ -350,8 +351,8 @@ def test_base_plate_inertials(plate):
 @pytest.mark.parametrize("plate", tuple(PLATES))
 def test_base_plate_material_matches_flange_aluminum(plate):
     """Plates use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis da33fc9)."""
-    plate_model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / f"{plate}_base_plate" / "scene.xml"))
-    stand_model = mujoco.MjModel.from_xml_path(str(MODELS_ROOT / "camera_stand" / "camera_stand.xml"))
+    plate_model = mujoco.MjModel.from_xml_path(str(model_dir(f"{plate}_base_plate") / "scene.xml"))
+    stand_model = mujoco.MjModel.from_xml_path(str(model_dir("camera_stand") / "camera_stand.xml"))
     mat = plate_model.material(f"{plate}_plate_material").id
     ref = stand_model.material("stand_anodized_aluminum").id
     for attr in ("mat_rgba", "mat_specular", "mat_shininess", "mat_reflectance", "mat_metallic", "mat_roughness"):

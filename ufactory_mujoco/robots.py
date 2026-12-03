@@ -14,6 +14,46 @@ _PACKAGE = Path(__file__).resolve().parent
 CONFIGS_ROOT = _PACKAGE / "configs"
 MODELS_ROOT = Path(os.environ.get("UFACTORY_MUJOCO_MODELS", _PACKAGE / "models")).expanduser()
 
+MODEL_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "robots": ("lite6", "uf850", "xarm5", "xarm6", "xarm7"),
+    "end_effectors": (
+        "bio_gripper_g2",
+        "gripper_g2",
+        "lite6_gripper",
+        "lite6_vacuum_gripper",
+        "robotiq_2f_140",
+        "robotiq_2f_85",
+        "vacuum_gripper",
+    ),
+    "cameras": ("d405", "d435", "gemini_305", "zed_x_nano"),
+    "mounts": (
+        "camera_stand",
+        "lite6_base_plate",
+        "robotiq_mounting",
+        "uf850_base_plate",
+        "xarm_base_plate",
+    ),
+    "accessories": ("al0700", "ft_sensor"),
+}
+PART_CATEGORY: dict[str, str] = {
+    name: category
+    for category, names in MODEL_CATEGORIES.items()
+    for name in names
+}
+
+
+def model_dir(name: str, root: Path | None = None) -> Path:
+    """Return the directory of atomic model ``name`` under ``root`` (default ``MODELS_ROOT``)."""
+    base = MODELS_ROOT if root is None else Path(root)
+    category = PART_CATEGORY.get(name)
+    if category is not None:
+        return base / category / name
+    for cat in MODEL_CATEGORIES:
+        candidate = base / cat / name
+        if candidate.is_dir():
+            return candidate
+    return base / name
+
 SCENES = ("scene", "obstacles", "pick_place", "box_pack")
 TASK_SCENES = ("pick_place", "box_pack")
 

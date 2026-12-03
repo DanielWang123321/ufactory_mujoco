@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.2] - Unreleased
+
+### Added
+
+- **Categorized model path registry** (`ufactory_mujoco.robots.MODEL_CATEGORIES`, `PART_CATEGORY`, and `model_dir`, also exported from `ufactory_mujoco`): resolves any atomic part directory under `MODELS_ROOT/<category>/<part>` (`robots/`, `end_effectors/`, `cameras/`, `mounts/`, `accessories/`) with custom `root` support.
+
+### Changed
+
+- **Categorized `ufactory_mujoco/models/` layout**: organized all 23 atomic parts under `ufactory_mujoco/models/` into 5 category subdirectories matching `ufactory_genesis` (`robots/` for `lite6`/`uf850`/`xarm5`/`xarm6`/`xarm7`, `end_effectors/` for all 7 grippers/vacuum tools, `cameras/` for `d405`/`d435`/`gemini_305`/`zed_x_nano`, `mounts/` for `camera_stand`/`robotiq_mounting`/`*_base_plate`, and `accessories/` for `al0700`/`ft_sensor`). All 47 static XML files and 568 meshes remain byte-identical. Public APIs (`resolve_model_path`, `load_model`, `compose_spec`, `compose_model`, `SimRobot`, `ArmDynamics`, `resolve_arm_scene`, CLI) keep the same model names; callers that manually joined `MODELS_ROOT / "<part>"` should migrate to `model_dir("<part>")`.
+- **Fixed `export_model(..., copy_meshes=True)`** to locate the `"assets"` path segment instead of assuming a 2-level relative path, preserving `assets/<part>/...` in portable exports (including cross-folder shared meshes such as `xarm5`).
+
 ## [0.2.1] - 2026-12-03
 
 Aligned with `ufactory_genesis` 0.3.11: added controller-FK per-unit calibration, AI1500 F/T control CLI (`ufactory-mujoco ft-sensor`) with the real-calibrated `+42.75 mm` sensing origin and F/T stacking, `--gripper` task overlays with straight-line `servo_j` hardware execution, `--base-plate` task scenes keeping the arm base at the origin, runtime joint dynamics profiles (`compensated` / `raw`) with motor-current torque and port-30000 motion-segment checks, MuJoCo 4.1 base-plate compatibility (`priority="1"`), and a shortened README with three feature GIFs and split `docs/` guides. Default task configurations keep their `config_sha256` hashes, while physics task reports and dynamics results differ numerically from 0.2.0 due to runtime joint dynamics injection.
