@@ -42,10 +42,10 @@ Add `--headless` when no display is available; on macOS start viewer scripts wit
 
 ## Supported Models
 
-| Arm | End effectors & sensors | `pick-place` / `box-pack` / `dynamics` |
-| :--- | :--- | :--- |
-| `lite6` | `lite6_gripper`, `lite6_vacuum_gripper`, `d435`, `lite6_base_plate` | tasks with `lite6_gripper`, `dynamics` yes |
-| `xarm5`, `xarm6`, `xarm7`, `uf850` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, depth cameras, base plates (`al0700` on xArm 5/6/7) | tasks default to `gripper_g2` ([task grippers](docs/cli.md#task-grippers)), `dynamics` yes |
+| Arm | End effectors & sensors | Mounting | `pick-place` / `box-pack` / `dynamics` |
+| :--- | :--- | :--- | :--- |
+| `lite6` | `lite6_gripper`, `lite6_vacuum_gripper`, `d435` | `lite6_base_plate` | tasks with `lite6_gripper`, `dynamics` yes |
+| `xarm5`, `xarm6`, `xarm7`, `uf850` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, depth cameras | `xarm_base_plate`, `uf850_base_plate`, `al0700` (xArm 5/6/7) | tasks default to `gripper_g2` ([task grippers](docs/cli.md#task-grippers)), `dynamics` yes |
 
 Run `ufactory-mujoco export-model --list` for every model name; see [Models and Limitations](docs/models.md) and [examples/simulation/README.md](examples/simulation/README.md#models).
 

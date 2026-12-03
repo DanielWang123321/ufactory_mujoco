@@ -42,10 +42,10 @@ ufactory-mujoco box-pack --robot xarm7 --cycles 3
 
 ## 支持的模型
 
-| 机械臂 | 末端工具与传感器 | `pick-place` / `box-pack` / `dynamics` |
-| :--- | :--- | :--- |
-| `lite6` | `lite6_gripper`、`lite6_vacuum_gripper`、`d435`、`lite6_base_plate` | 任务配 `lite6_gripper`，`dynamics` 支持 |
-| `xarm5`、`xarm6`、`xarm7`、`uf850` | `gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`ft_sensor`、深度相机、安装底板（xArm 5/6/7 支持 `al0700`） | 任务默认 `gripper_g2`（其他见[任务夹爪](docs/cli_zh.md#任务夹爪)），`dynamics` 支持 |
+| 机械臂 | 末端工具与传感器 | 安装底座 | `pick-place` / `box-pack` / `dynamics` |
+| :--- | :--- | :--- | :--- |
+| `lite6` | `lite6_gripper`、`lite6_vacuum_gripper`、`d435` | `lite6_base_plate` | 任务配 `lite6_gripper`，`dynamics` 支持 |
+| `xarm5`、`xarm6`、`xarm7`、`uf850` | `gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`ft_sensor`、深度相机 | `xarm_base_plate`、`uf850_base_plate`、`al0700`（xArm 5/6/7） | 任务默认 `gripper_g2`（其他见[任务夹爪](docs/cli_zh.md#任务夹爪)），`dynamics` 支持 |
 
 `ufactory-mujoco export-model --list` 列出全部模型名称；详见[模型与限制](docs/models_zh.md)与 [examples/simulation/README_zh.md](examples/simulation/README_zh.md#模型)。
 
