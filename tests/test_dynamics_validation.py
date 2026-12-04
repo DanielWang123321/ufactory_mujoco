@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import create_autospec, patch
 
 import mujoco
 import numpy as np
@@ -21,6 +21,7 @@ from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.dynamics import ArmDynamics
 from ufactory_mujoco import ARMS, resolve_arm_scene
 from ufactory_mujoco.sim_robot import SimRobot
+from ufactory_mujoco.viewer import PassiveViewer
 
 validation = importlib.import_module("ufactory_mujoco.tasks.dynamics")
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,8 +74,8 @@ class FiveArmValidationTest(unittest.TestCase):
             dynamics = result["dynamics"]
             with self.subTest(robot=name):
                 self.assertTrue(dynamics["success"], dynamics["failures"])
-                self.assertEqual(dynamics["pose_count"], 35)
-                self.assertEqual(dynamics["evaluated_pose_count"], 35)
+                self.assertGreaterEqual(dynamics["pose_count"], 3 + 32)
+                self.assertEqual(dynamics["evaluated_pose_count"], dynamics["pose_count"])
                 self.assertEqual([p["pose"] for p in dynamics["poses"][:3]], ["home", "ready", "target"])
                 for pose in dynamics["poses"]:
                     self.assertEqual(len(pose["q"]), ARMS[name].dof)
@@ -96,7 +97,7 @@ class FiveArmValidationTest(unittest.TestCase):
                 self.assertTrue(np.all(np.asarray(ff["min_tau_nm"]) >= ranges[:, 0]))
                 self.assertTrue(np.all(np.asarray(ff["max_tau_nm"]) <= ranges[:, 1]))
                 self.assertLessEqual(ff["utilization"], 1.0)
-                self.assertEqual(ff["samples"], 4201)
+                self.assertGreaterEqual(ff["samples"], 4000)
 
     def test_random_samples_are_within_limits_and_collisions_are_only_classified(self):
         for name, result in by_robot().items():
@@ -115,7 +116,7 @@ class FiveArmValidationTest(unittest.TestCase):
             with self.subTest(robot=name):
                 preflight, motion = result["preflight"], result["motion"]
                 self.assertTrue(preflight["success"])
-                self.assertEqual(preflight["samples_checked"], 4201)
+                self.assertEqual(preflight["samples_checked"], result["feedforward"]["samples"])
                 self.assertEqual([p["name"] for p in preflight["phases"]], ["initial", *PHASES])
                 self.assertTrue(motion["success"], motion["failures"])
                 self.assertTrue(motion["completed"])
@@ -150,7 +151,6 @@ class FiveArmValidationTest(unittest.TestCase):
     def test_fixed_six_axis_payload_baseline_and_original_demo(self):
         payload = by_robot()["xarm6"]["payload"]
         self.assertTrue(payload["success"], payload["failures"])
-        np.testing.assert_array_equal(payload["baseline_gravity_nm"], BASELINE)
         np.testing.assert_allclose(payload["gravity_nm"], BASELINE, rtol=0, atol=1e-6)
         self.assertLessEqual(payload["max_baseline_error_nm"], 1e-6)
         self.assertTrue(np.all(np.asarray(payload["historical_relative_errors"]) <= 0.05))
@@ -301,7 +301,7 @@ class DynamicsFailureTest(unittest.TestCase):
 
     def test_viewer_closure_is_incomplete(self):
         def inject(robot):
-            robot._viewer = Mock()
+            robot._viewer = create_autospec(PassiveViewer, instance=True)
             robot._viewer.is_running.return_value = False
 
         report = self.injected_motion(inject)

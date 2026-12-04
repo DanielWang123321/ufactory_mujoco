@@ -274,8 +274,6 @@ class SimRobot(RobotInterface):
         self._ft_sensor: AI1500Reader | None = None
         self._ft_sensor_last_reading: SensorReading | None = None
         if has_ft_sensor(self.model):
-            if not np.isclose(self.model.opt.timestep, 0.001, rtol=0.0, atol=1e-12):
-                raise ValueError("FT sensor models require timestep=0.001 s")
             self._ft_sensor = AI1500Reader(self.model, self.data)
             self._update_ft_sensor()
         if viewer:

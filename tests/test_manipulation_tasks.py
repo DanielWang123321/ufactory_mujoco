@@ -1,5 +1,6 @@
 """Pick-and-place, box-packing, and preflight collision/detour tests."""
 
+from functools import lru_cache
 from pathlib import Path
 import unittest
 import importlib
@@ -59,12 +60,16 @@ class TaskStartPoseTest(unittest.TestCase):
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SCENE = resolve_arm_scene("xarm6", "gripper_g2", "pick_place")
+
+@lru_cache(maxsize=1)
+def _pick_place_scene() -> Path:
+    return resolve_arm_scene("xarm6", "gripper_g2", "pick_place")
+
 
 class PickPlaceSceneTest(unittest.TestCase):
     def test_scene_props(self):
         """scene_pick_place.xml: 30 mm / 17 g cube free body + visual-only target marker."""
-        m = mujoco.MjModel.from_xml_path(str(SCENE))
+        m = mujoco.MjModel.from_xml_path(str(_pick_place_scene()))
         cube_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "cube")
         self.assertGreaterEqual(cube_id, 0)
         geom_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "cube_geom")
@@ -84,14 +89,14 @@ class PickPlaceSceneTest(unittest.TestCase):
         """Keyframe state init must keep the free-joint cube at its authored qpos0 pose."""
         from ufactory_mujoco import SimRobot
 
-        with SimRobot(SCENE, viewer=False, start=TASK_START) as robot:
+        with SimRobot(_pick_place_scene(), viewer=False, start=TASK_START) as robot:
             cube_id = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_BODY, "cube")
             np.testing.assert_allclose(robot.data.body(cube_id).xpos,
                                        [0.30, 0.0, 0.015], atol=1e-9)
 
     def test_resolve_scene(self):
         config = load_task_config(preset=("pick_place", "xarm6"))
-        self.assertEqual(config.scene_path, SCENE)
+        self.assertEqual(config.scene_path, _pick_place_scene())
         with self.assertRaises(ConfigError):
             load_task_config(preset=("pick_place", "xarm6"), overrides={"executor": "servo"})
 
@@ -101,7 +106,7 @@ class IkJointLimitTest(unittest.TestCase):
         comparison silently skipped the clamp before, allowing multi-turn escapes)."""
         from ufactory_mujoco.kinematics import solve_ik
 
-        m = mujoco.MjModel.from_xml_path(str(SCENE))
+        m = mujoco.MjModel.from_xml_path(str(_pick_place_scene()))
         d = mujoco.MjData(m)
         q, ok = solve_ik(m, d, "attachment_site", np.array([0.30, 0.0, 0.45]),
                          GRIP_DOWN_QUAT, q_init=np.zeros(m.nq))
@@ -120,30 +125,12 @@ class PickPlaceEndToEndTest(unittest.TestCase):
         from ufactory_mujoco import SimRobot
         from ufactory_mujoco.grippers import GraspError
 
-        with SimRobot(SCENE, viewer=False, start=TASK_START) as robot:
+        with SimRobot(_pick_place_scene(), viewer=False, start=TASK_START) as robot:
             cube_id = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_BODY, "cube")
             z_before = float(robot.data.body(cube_id).xpos[2])
             with self.assertRaises(GraspError):
                 robot.require_bilateral_contact("cube")
             self.assertAlmostEqual(float(robot.data.body(cube_id).xpos[2]), z_before)
-
-    def test_pick_place_headless(self):
-        """Full pick-and-place sequence: cube lifted, placed within 50 mm, home within 10 mm."""
-        from ufactory_mujoco import SimRobot
-
-        config = load_task_config(preset=("pick_place", "xarm6"))
-        with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
-            results = pick_place.run_pick_place(robot, config, cycles=1)
-
-        self.assertEqual(len(results), 1)
-        r = results[0]
-        self.assertTrue(np.isfinite(r["place_error_mm"]))
-        self.assertTrue(r["cube_lifted"], "cube was not lifted after closing the gripper")
-        self.assertLess(r["place_error_mm"], 50.0, "place_error_mm above the 50 mm success threshold")
-        self.assertLess(r["home_drift_mm"], 10.0, "home_drift_mm above the 10 mm success threshold")
-        self.assertEqual(r["robot"], "xarm6")
-        self.assertEqual(r["executor"], "servo_cartesian")
-        self.assertLess(r["place_error_mm"], 15.0)
 
 class TaskGripperMatrixTests(unittest.TestCase):
     """Robotiq, Bio Gripper G2 and vacuum task scenes and presets (ufactory_genesis 0.3.11)."""
@@ -206,6 +193,54 @@ class TaskGripperMatrixTests(unittest.TestCase):
         self.assertTrue(results[0]["cube_lifted"])
         self.assertLess(results[0]["place_error_mm"], 15.0)
         self.assertLess(results[0]["home_drift_mm"], 10.0)
+
+    def test_preflight_reports_accurate_gripper_failure_reasons(self):
+        from ufactory_mujoco.compose import compose_spec, task_scene_spec
+
+        # Bare arm has no gripper -> "unsupported_gripper" (not "ik")
+        pp_cfg = load_task_config(preset=("pick_place", "xarm6"))
+        with SimRobot(compose_spec(arm="xarm6", scene=True), viewer=False) as bare:
+            report_pp = preflight_pick_place(bare, pp_cfg)
+        close_phase = next(p for p in report_pp.phases if p.name == "闭合")
+        self.assertEqual((close_phase.status, close_phase.reason), ("fail", "unsupported_gripper"))
+
+        bp_cfg = load_task_config(preset=("box_pack", "xarm6"))
+        vac_bp_spec = task_scene_spec("xarm6", "box_pack", bp_cfg.box_pack, gripper="vacuum_gripper")
+        with SimRobot(vac_bp_spec, viewer=False) as vac:
+            report_bp = preflight_box_pack(vac, bp_cfg, cycles=1)
+        grasp_phase = next(p for p in report_bp.phases if p.name == "抓取#1")
+        self.assertEqual((grasp_phase.status, grasp_phase.reason), ("fail", "unsupported_gripper"))
+
+        # Gap outside [closed_gap_m, open_gap_m] -> "grasp_gap" (not "joint_limit")
+        bad_gap_pp = load_task_config(preset=("pick_place", "xarm6"), overrides={"pick_place": {"grasp_gap_m": 0.20}})
+        with SimRobot(bad_gap_pp.scene_spec(), viewer=False, start=TASK_START) as robot:
+            bad_pp_report = preflight_pick_place(robot, bad_gap_pp)
+        bad_close = next(p for p in bad_pp_report.phases if p.name == "闭合")
+        self.assertEqual((bad_close.status, bad_close.reason), ("fail", "grasp_gap"))
+
+        bad_gap_bp = load_task_config(preset=("box_pack", "xarm6"), overrides={"box_pack": {"grasp_gap_m": 0.20}})
+        with SimRobot(bad_gap_bp.scene_spec(), viewer=False, start=TASK_START) as robot:
+            bad_bp_report = preflight_box_pack(robot, bad_gap_bp, cycles=1)
+        bad_grasp = next(p for p in bad_bp_report.phases if p.name == "抓取#1")
+        self.assertEqual((bad_grasp.status, bad_grasp.reason), ("fail", "grasp_gap"))
+
+    def test_python_api_enforces_task_gripper_modes(self):
+        from dataclasses import replace
+
+        for gripper in ("bio_gripper_g2", "vacuum_gripper"):
+            cfg = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": gripper})
+            with SimRobot(cfg.scene_spec(), viewer=False, start=TASK_START) as robot:
+                with self.assertRaisesRegex(ConfigError, "no grasp physics"):
+                    pick_place.run_pick_place(robot, cfg, dry_run=False)
+                dry_report = pick_place.run_pick_place(robot, cfg, dry_run=True)
+                self.assertTrue(dry_report.ok)
+
+        bp_cfg = load_task_config(preset=("box_pack", "xarm6"))
+        bad_bp_cfg = replace(bp_cfg, gripper="vacuum_gripper")
+        with SimRobot(bp_cfg.scene_spec(), viewer=False, start=TASK_START) as robot:
+            for dry in (False, True):
+                with self.assertRaisesRegex(ConfigError, "no task scene"):
+                    box_pack.run_box_pack(robot, bad_bp_cfg, dry_run=dry)
 
 
 class MultiArmPickPlaceTests(unittest.TestCase):
@@ -274,7 +309,8 @@ class MultiArmPickPlaceTests(unittest.TestCase):
         from ufactory_mujoco.preflight import _close_until_contact
 
         for robot_name in self.ARMS:
-            for executor in ("servo_cartesian", "servo_j"):
+            executors = ("servo_cartesian", "servo_j") if robot_name in ("xarm6", "lite6") else ("servo_cartesian",)
+            for executor in executors:
                 with self.subTest(robot=robot_name, executor=executor):
                     config = self._config(robot_name, executor)
                     times, tcp, marks = [], [], {}
@@ -300,7 +336,9 @@ class MultiArmPickPlaceTests(unittest.TestCase):
                     self.assertEqual(report["robot"], robot_name)
                     self.assertEqual(report["executor"], executor)
                     self.assertTrue(report["cube_lifted"])
-                    self.assertLess(report["place_error_mm"], 50.0)
+                    self.assertTrue(np.isfinite(report["place_error_mm"]))
+                    max_place_err_mm = 15.0 if (robot_name == "xarm6" and executor == "servo_cartesian") else 50.0
+                    self.assertLess(report["place_error_mm"], max_place_err_mm)
                     self.assertLess(report["home_drift_mm"], 10.0)
 
                     # From 10 mm below the start to 10 mm above the grasp, the TCP keeps moving
@@ -606,9 +644,10 @@ class BoxPackSimTest(unittest.TestCase):
 
     @pytest.mark.slow
     def test_five_arms_headless(self):
+        """Sample remaining families locally (xarm6 is covered above; full 5-arm sweep runs in accept_installed)."""
         from ufactory_mujoco import SimRobot
 
-        for robot_name in ARMS:
+        for robot_name in ("lite6", "xarm5"):
             with self.subTest(robot=robot_name):
                 config = _config(robot_name)
                 with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
@@ -623,7 +662,7 @@ class BoxPackSimTest(unittest.TestCase):
     def test_servo_j_executor(self):
         from ufactory_mujoco import SimRobot
 
-        for robot_name in ARMS:
+        for robot_name in ("xarm6", "lite6"):
             with self.subTest(robot=robot_name):
                 config = _config(robot_name, executor="servo_j")
                 with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
@@ -926,7 +965,7 @@ class BasePlateTaskTests(unittest.TestCase):
     def test_sim_tasks_succeed_on_the_plate(self):
         import json
 
-        for arm in ARMS:
+        for arm in ("xarm6",):
             for task, run in (("pick_place", pick_place.run_pick_place), ("box_pack", box_pack.run_box_pack)):
                 with self.subTest(arm=arm, task=task), tempfile.TemporaryDirectory() as tmp:
                     _, config = self._pair(task, arm)

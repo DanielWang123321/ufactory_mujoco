@@ -68,6 +68,7 @@ from .safety import (
     tool_load_in_flange,
     verify_controller_robot,
     verify_hardware_identity_and_calibration,
+    verify_ready_state,
 )
 from .trajectory import JointTrajectory
 
@@ -337,6 +338,10 @@ class XArmRobot(RobotInterface):
         """Unlock motion on this session after verifying the MotionApproval token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
+        if approval.scope != "task":
+            raise SafetyGateError(
+                f"approval scope {approval.scope!r} cannot unlock XArmRobot (expected 'task')"
+            )
         if self._calibration is None:
             raise SafetyGateError("cannot unlock motion on an uncalibrated XArmRobot session")
         if approval.robot != self.robot_key:
@@ -388,6 +393,7 @@ class XArmRobot(RobotInterface):
             if code != 0:
                 self._arm.set_state(REPORT_STATE_STOPPING)
                 raise SafetyGateError(f"{label} failed with SDK code {code}; controller stopped")
+        verify_ready_state(self._arm, label=f"set_mode({mode})/set_state(0)")
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             reported_mode = getattr(self._arm, "mode", None)

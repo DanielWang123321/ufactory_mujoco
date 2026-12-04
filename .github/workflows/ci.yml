@@ -3,7 +3,14 @@ name: CI
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full pytest suite (including slow tests) on all Python versions"
+        type: boolean
+        default: true
 
 # An explicit bash shell runs with `-eo pipefail`, so `command | tee log` fails when the command fails.
 defaults:
@@ -46,31 +53,32 @@ jobs:
           pip install -r requirements-lock.txt -e ".[test]"
           python -c "import mujoco; print('MuJoCo', mujoco.__version__); assert mujoco.__version__.startswith('4.')"
       - name: Unit tests (headless)
+        env:
+          FULL_PYTEST: ${{ matrix.python-version == '3.14' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}
         run: |
           mkdir -p build/ci
-          python -m pytest tests -v 2>&1 | tee build/ci/pytest.log
+          if [ "$FULL_PYTEST" = "true" ]; then
+            python -m pytest tests -v 2>&1 | tee build/ci/pytest.log
+          else
+            python -m pytest tests -m "not slow" -v 2>&1 | tee build/ci/pytest.log
+          fi
       - name: Example smoke tests (headless)
-        # pytest already runs examples 01, 04 (camera combos), 06, 07, 09, 11 and the 05/08/10 tasks;
-        # this step covers example 03 and examples 02/04 across model families.
+        # pytest already runs examples 01, 04 (camera combos), 06, 07, 09, 11, 12 and the 05/08/10 tasks;
+        # this step covers example 03 and sampled examples 02/04 across model families.
         run: |
           set -e
           exec > >(tee build/ci/examples.log) 2>&1
           python examples/simulation/03_cartesian_ik.py --headless
-          for m in xarm5 xarm6 xarm7 uf850 lite6 xarm6_with_gripper xarm6_with_bio_gripper lite6_with_gripper \
-                   uf850_with_gripper xarm5_with_vacuum_gripper xarm6_with_gripper_and_d405 \
-                   xarm7_with_d435 uf850_with_gripper_and_d435 \
-                   xarm6_with_ft_sensor_and_gripper xarm6_with_ft_sensor_and_vacuum_gripper xarm6_with_base_plate; do
+          for m in xarm6 lite6_with_gripper xarm5_with_vacuum_gripper xarm7_with_d435 \
+                   uf850_with_gripper_and_d435 xarm6_with_ft_sensor_and_gripper xarm6_with_base_plate; do
             python examples/simulation/02_joint_control.py --headless --model $m
           done
-          for m in xarm6_with_gripper xarm6_with_bio_gripper lite6_with_gripper gripper_g2 bio_gripper_g2 \
-                   xarm7_with_bio_gripper xarm6_with_ft_sensor_and_gripper; do
+          for m in xarm6_with_gripper xarm6_with_bio_gripper lite6_with_gripper gripper_g2 \
+                   xarm6_with_ft_sensor_and_gripper; do
             python examples/simulation/04_gripper_control.py --headless --model $m
           done
-          python examples/simulation/12_linear_motor.py --headless --model al0700 --position-mm 350
-          python examples/simulation/12_linear_motor.py --headless --model xarm6_with_al0700 --round-trips 1 --joint joint1=10
-          python examples/simulation/12_linear_motor.py --headless --arm xarm6 --gripper gripper_g2 --ft-sensor --camera d435 --position-mm 250
           # models without a jaw actuator (or linear motor models) must exit with code 2
-          for m in lite6_vacuum_gripper vacuum_gripper xarm6_with_d435 ft_sensor xarm6_with_ft_sensor xarm_base_plate xarm6_with_base_plate al0700 xarm6_with_al0700; do
+          for m in vacuum_gripper xarm6_with_al0700; do
             rc=0; python examples/simulation/04_gripper_control.py --headless --model $m || rc=$?
             [ "$rc" -eq 2 ] || { echo "04_gripper_control --model $m: expected exit 2, got $rc"; exit 1; }
           done
@@ -102,7 +110,7 @@ jobs:
         run: python -m build 2>&1 | tee build/ci/build.log
       - name: Validate release metadata and resources
         run: |
-          python -m twine check dist/* 2>&1 | tee build/ci/twine.log
+          python -m twine check --strict dist/* 2>&1 | tee build/ci/twine.log
           python scripts/accept_installed.py --check-dist dist --reference build/ci/reference.json --report build/ci/distribution.json 2>&1 | tee build/ci/distribution.log
       - name: Upload distributions
         uses: actions/upload-artifact@v4

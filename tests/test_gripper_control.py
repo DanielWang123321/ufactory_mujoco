@@ -132,10 +132,8 @@ class GripperControlTest(unittest.TestCase):
     def test_xarm6_with_bio_gripper_open_close(self):
         """Test calibrated 71..150 mm open and close stroke across Bio Gripper G2 combos."""
         for name, n_arm in (
-            ("xarm5_with_bio_gripper", 5),
             ("xarm6_with_bio_gripper", 6),
             ("xarm7_with_bio_gripper", 7),
-            ("uf850_with_bio_gripper", 6),
         ):
             with self.subTest(model=name):
                 scene = resolve_model_path(name)

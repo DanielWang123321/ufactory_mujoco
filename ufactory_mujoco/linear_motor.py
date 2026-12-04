@@ -64,6 +64,8 @@ class RailConfig:
     settle_timeout_s: float = 3.0
     timestep_s: float = 0.001
     limit_timeconstant_s: float = 0.002
+    force_saturation_limit_s: float = 0.05
+    tracking_error_limit_mm: float = 30.0
 
     def __post_init__(self) -> None:
         fields = (
@@ -79,6 +81,8 @@ class RailConfig:
             ("settle_timeout_s", self.settle_timeout_s),
             ("timestep_s", self.timestep_s),
             ("limit_timeconstant_s", self.limit_timeconstant_s),
+            ("force_saturation_limit_s", self.force_saturation_limit_s),
+            ("tracking_error_limit_mm", self.tracking_error_limit_mm),
         )
         for name, raw in fields:
             val = _finite(raw, name)
@@ -448,14 +452,24 @@ def move_to_rail_position(
     speed_mm_s: float | None = None,
     viewer: RailViewer | None = None,
 ) -> dict[str, float | bool]:
-    """Run one bounded AL0700 move, validating settling, travel limits, force, and contacts."""
+    """Run one bounded AL0700 move, validating settling, travel limits, force, saturation, tracking, and contacts."""
     rail = simulation.rail
+    aid = rail.actuator_id
+    if bool(simulation.model.actuator_forcelimited[aid]):
+        lo_f, hi_f = simulation.model.actuator_forcerange[aid]
+        actuator_limit = min(abs(float(lo_f)), abs(float(hi_f)))
+        effective_force_limit = min(rail.config.max_force_n, actuator_limit)
+    else:
+        effective_force_limit = rail.config.max_force_n
     with viewer.lock() if viewer else nullcontext():
         rail.set_target_mm(target_mm, speed_mm_s)
     deadline = float(simulation.data.time) + rail.duration_s + rail.config.settle_timeout_s
     start_time = float(simulation.data.time)
     peak_force = 0.0
     peak_velocity = 0.0
+    saturated_run = 0
+    max_saturated_steps = 0
+    peak_tracking_error = 0.0
     pos0 = rail.get_position_mm()
     min_position, max_position = pos0, pos0
     worst_contact = 0.0
@@ -467,9 +481,17 @@ def move_to_rail_position(
             raise InterruptedError("Viewer closed before move completed")
         with viewer.lock() if viewer else nullcontext():
             simulation.step()
-            peak_force = max(peak_force, abs(float(simulation.data.actuator_force[rail.actuator_id])))
+            force = abs(float(simulation.data.actuator_force[aid]))
+            peak_force = max(peak_force, force)
+            if force >= effective_force_limit - 1e-6:
+                saturated_run += 1
+                max_saturated_steps = max(max_saturated_steps, saturated_run)
+            else:
+                saturated_run = 0
             peak_velocity = max(peak_velocity, abs(rail.get_velocity_mm_s()))
             position = rail.get_position_mm()
+            track_err = abs(position - float(simulation.data.ctrl[aid]) * 1000.0)
+            peak_tracking_error = max(peak_tracking_error, track_err)
             min_position = min(min_position, position)
             max_position = max(max_position, position)
             for contact in simulation.data.contact[: simulation.data.ncon]:
@@ -489,6 +511,7 @@ def move_to_rail_position(
         simulation.refresh_visuals()
 
     final_pos = rail.get_position_mm()
+    max_force_saturation_s = max_saturated_steps * float(simulation.model.opt.timestep)
     report: dict[str, float | bool] = {
         "target_mm": float(rail.target_mm),
         "position_mm": final_pos,
@@ -497,6 +520,8 @@ def move_to_rail_position(
         "duration_s": float(simulation.data.time) - start_time,
         "trajectory_s": rail.duration_s,
         "peak_force_n": peak_force,
+        "max_force_saturation_s": max_force_saturation_s,
+        "peak_tracking_error_mm": peak_tracking_error,
         "min_position_mm": min_position,
         "max_position_mm": max_position,
         "peak_velocity_mm_s": peak_velocity,
@@ -511,4 +536,8 @@ def move_to_rail_position(
         raise RuntimeError(f"Unexpected penetration: {report}")
     if peak_force > rail.config.max_force_n + 1e-6:
         raise RuntimeError(f"Rail exceeded force limit: {report}")
+    if max_force_saturation_s > rail.config.force_saturation_limit_s + 1e-9:
+        raise RuntimeError(f"Rail remained force-saturated: {report}")
+    if peak_tracking_error > rail.config.tracking_error_limit_mm:
+        raise RuntimeError(f"Rail exceeded tracking error limit: {report}")
     return report

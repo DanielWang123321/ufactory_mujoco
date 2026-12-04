@@ -2,8 +2,8 @@
 
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import mujoco
-import pytest
 from ufactory_mujoco import robots as robots_mod
 from ufactory_mujoco.config import ConfigError
 from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene
@@ -61,16 +61,27 @@ class ArmRegistryTests(unittest.TestCase):
         for gripper in robots_mod.TASK_GRIPPERS.values():
             self.assertNotIn("ft_sensor", gripper)
 
-    @pytest.mark.slow
     def test_all_declared_combos_resolve(self):
+        def _has_site(xml_path: Path, site_name: str, seen: set[Path] | None = None) -> bool:
+            visited = set() if seen is None else seen
+            resolved = xml_path.resolve()
+            if resolved in visited:
+                return False
+            visited.add(resolved)
+            root = ET.parse(resolved).getroot()
+            if root.find(f".//site[@name='{site_name}']") is not None:
+                return True
+            return any(
+                _has_site(resolved.parent / inc.get("file", ""), site_name, visited)
+                for inc in root.findall(".//include[@file]")
+            )
+
         for arm_key, spec in ARMS.items():
             for gripper in spec.grippers:
                 with self.subTest(robot=arm_key, gripper=gripper):
                     path = resolve_arm_scene(arm_key, gripper, "scene")
                     self.assertTrue(path.is_file(), f"Missing combo scene: {path}")
-                    model = mujoco.MjModel.from_xml_path(str(path))
-                    site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
-                    self.assertGreaterEqual(site, 0)
+                    self.assertTrue(_has_site(path, "attachment_site"), f"Missing attachment_site in {path}")
 
     def test_compatible_gripper_without_mjcf(self):
         with patch.dict(robots_mod.RECIPES):
@@ -81,8 +92,8 @@ class ArmRegistryTests(unittest.TestCase):
             self.assertNotIn("does not support", str(caught.exception))
 
     def test_model_categories_and_model_dir(self):
-        self.assertEqual(len(robots_mod.PART_CATEGORY), 23)
         self.assertEqual(set(MODEL_CATEGORIES), {"robots", "end_effectors", "cameras", "mounts", "accessories"})
+        self.assertEqual(set(robots_mod.PART_CATEGORY), {n for names in MODEL_CATEGORIES.values() for n in names})
         for category, names in MODEL_CATEGORIES.items():
             for name in names:
                 self.assertEqual(robots_mod.PART_CATEGORY[name], category)

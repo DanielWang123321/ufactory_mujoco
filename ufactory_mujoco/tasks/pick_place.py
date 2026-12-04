@@ -21,6 +21,7 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot
+from ufactory_mujoco.config import ConfigError, task_gripper_mode_error
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
@@ -47,6 +48,11 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     """
     if type(cycles) is not int or cycles <= 0:
         raise ValueError("cycles must be a positive integer")
+    mode_error = task_gripper_mode_error(
+        "pick_place", config.robot, config.gripper, "dry-run" if dry_run else "sim"
+    )
+    if mode_error is not None:
+        raise ConfigError(mode_error)
     report = preflight_pick_place(robot, config)
     _common.print_phases(report)
     if dry_run or not report.ok:
@@ -59,8 +65,6 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     cube_id = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_BODY, "cube")
     if cube_id < 0:
         raise ValueError("Scene has no 'cube' body; load a pick-place scene")
-    if robot.gripper_kind != "jaw":
-        raise ValueError("Pick-and-place requires a jaw gripper")
     mover = _common.Mover(robot, config.executor, task.cart_v_m_s, task.cart_a_m_s2,
                           np.deg2rad(90.0), 3.5)
 

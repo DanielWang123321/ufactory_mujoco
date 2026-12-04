@@ -121,14 +121,12 @@ def test_stl_dimensions_surfaces_and_openings(plate):
     np.testing.assert_allclose(np.ptp(col_pts_mm, axis=0), expected_extents, atol=0.05, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "name",
-    [f"{p}_base_plate" for p in PLATES] + [f"{a}_with_base_plate" for a in ARM_ASSEMBLY],
-)
+@pytest.mark.parametrize("name", [f"{p}_base_plate" for p in PLATES])
 def test_mjcf_authoring_groups_and_floor_alignment(name):
-    """Verify the plate's named geoms and mount site, and the scene floor plane at z = -thickness.
+    """Verify the standalone plate's named geoms/site and floor plane at z = -thickness.
 
-    Mesh paths and geom groups of every model are checked in test_all_models.py.
+    Arm-on-plate scenes are checked in ``test_arm_on_base_plate_preserves_robot_dynamics_origin_and_authoring``;
+    mesh paths and geom groups of every model are checked in test_all_models.py.
     """
     model = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
     data = mujoco.MjData(model)
@@ -136,11 +134,12 @@ def test_mjcf_authoring_groups_and_floor_alignment(name):
         mujoco.mj_resetDataKeyframe(model, data, 0)
     mujoco.mj_forward(model, data)
 
-    plate = name.removesuffix("_base_plate") if name.endswith("_base_plate") and "_with_" not in name else (
-        ARM_ASSEMBLY[name.removesuffix("_with_base_plate")][0]
-    )
-    thickness_m = PLATES[plate]["thickness_mm"] / 1000.0
+    plate = name.removesuffix("_base_plate")
+    _assert_plate_authoring_and_floor(model, data, plate)
 
+
+def _assert_plate_authoring_and_floor(model: mujoco.MjModel, data: mujoco.MjData, plate: str) -> None:
+    thickness_m = PLATES[plate]["thickness_mm"] / 1000.0
     floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
     assert floor_id >= 0
     assert float(data.geom_xpos[floor_id, 2]) == pytest.approx(-thickness_m, abs=1e-6)
@@ -154,23 +153,26 @@ def test_mjcf_authoring_groups_and_floor_alignment(name):
     assert col_geom >= 0 and int(model.geom_group[col_geom]) == 3
 
 
-@pytest.mark.parametrize("plate", tuple(PLATES))
-def test_standalone_plate_relocatable_across_cwd(plate):
-    """Verify standalone base plate package loads after copying to a separate directory."""
-    model_name = f"{plate}_base_plate"
+def test_standalone_plates_relocatable_across_cwd():
+    """Verify all 3 standalone base plate packages load from another CWD after copying."""
     with tempfile.TemporaryDirectory(prefix="plate_reloc_") as tmp:
         tmp_path = Path(tmp)
-        copied = tmp_path / "copied" / model_name
-        plate_dir = model_dir(model_name)
-        shutil.copytree(plate_dir, copied)
         other_cwd = tmp_path / "other_cwd"
         other_cwd.mkdir()
+        xml_paths: list[str] = []
+        for plate in PLATES:
+            model_name = f"{plate}_base_plate"
+            plate_dir = model_dir(model_name)
+            copied = tmp_path / "copied" / model_name
+            shutil.copytree(plate_dir, copied)
+            xml_paths.extend([str(plate_dir / f"{model_name}.xml"), str(copied / f"{model_name}.xml")])
         code = (
-            "import mujoco, sys; m = mujoco.MjModel.from_xml_path(sys.argv[1]); "
-            "assert m.nmesh > 0 and m.ngeom >= 2"
+            "import mujoco, sys\n"
+            "for p in sys.argv[1:]:\n"
+            "    m = mujoco.MjModel.from_xml_path(p)\n"
+            "    assert m.nmesh > 0 and m.ngeom >= 2, p\n"
         )
-        for xml in (plate_dir / f"{model_name}.xml", copied / f"{model_name}.xml"):
-            subprocess.run([sys.executable, "-c", code, str(xml)], cwd=other_cwd, check=True)
+        subprocess.run([sys.executable, "-c", code, *xml_paths], cwd=other_cwd, check=True)
 
 
 @pytest.mark.parametrize(
@@ -283,10 +285,14 @@ def test_fitted_robot_mounting_holes_and_z0_plane(arm):
 
 
 @pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
-def test_arm_on_base_plate_preserves_robot_and_steps_stably(arm):
-    """Verify arm+base_plate keeps upstream joints/keyframes, mounting contact distance, and 500-step stability."""
-    reference = mujoco.MjModel.from_xml_path(str(resolve_model_path(arm)))
-    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(f"{arm}_with_base_plate")))
+def test_arm_on_base_plate_preserves_robot_dynamics_origin_and_authoring(arm):
+    """Verify arm+base_plate compiles once per arm cleanly: joints/keyframes, mount fit, dynamics invariance,
+    origin preservation, authoring groups, floor alignment, and 500-step stability."""
+    plate, position, yaw = ARM_ASSEMBLY[arm]
+    plate_mass = EXPECTED_PLATE_INERTIALS[plate][0]
+    reference = mujoco.MjModel.from_xml_path(str(resolve_model_path(arm, scene=True)))
+    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(f"{arm}_with_base_plate", scene=True)))
+
     assert (model.nq, model.nv, model.njnt, model.nu, model.nkey) == (
         reference.nq,
         reference.nv,
@@ -299,12 +305,15 @@ def test_arm_on_base_plate_preserves_robot_and_steps_stably(arm):
     np.testing.assert_allclose(model.jnt_range, reference.jnt_range)
     np.testing.assert_allclose(model.key_qpos, reference.key_qpos)
     np.testing.assert_allclose(model.key_ctrl, reference.key_ctrl)
+    assert float(np.sum(model.body_mass)) == pytest.approx(float(np.sum(reference.body_mass)) + plate_mass, abs=1e-9)
 
-    data = mujoco.MjData(model)
+    ref_data, data = mujoco.MjData(reference), mujoco.MjData(model)
     mujoco.mj_forward(model, data)
+    _assert_plate_authoring_and_floor(model, data, plate)
     assert data.ncon == 0
     link_base_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "link_base")
-    assert link_base_id >= 0
+    plate_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_plate")
+    assert link_base_id >= 0 and plate_id >= 0
     assert float(data.xmat[link_base_id].reshape(3, 3)[:, 0][0]) > 0.999
 
     plate_geoms = [
@@ -322,6 +331,32 @@ def test_arm_on_base_plate_preserves_robot_and_steps_stably(arm):
     nearest = min(mujoco.mj_geomDistance(model, data, a, b, 0.1, None) for a in plate_geoms for b in base_geoms)
     assert -0.0001 < nearest < 0.0001
 
+    # Fixed-base dynamics invariance and link_base-at-origin FK equivalence across configurations.
+    for q in (np.zeros(model.nq), np.linspace(-0.6, 0.6, model.nq)):
+        ref_data.qpos[:] = q
+        data.qpos[:] = q
+        mujoco.mj_forward(reference, ref_data)
+        mujoco.mj_forward(model, data)
+        ref_m = np.empty((reference.nv, reference.nv))
+        plate_m = np.empty((model.nv, model.nv))
+        mujoco.mj_fullM(reference, ref_data, ref_m)
+        mujoco.mj_fullM(model, data, plate_m)
+        np.testing.assert_allclose(plate_m, ref_m, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(data.qfrc_bias, ref_data.qfrc_bias, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(data.xpos[link_base_id], 0.0, atol=1e-15)
+        np.testing.assert_allclose(data.xquat[link_base_id], [1.0, 0.0, 0.0, 0.0], atol=1e-15)
+        for body in range(1, reference.nbody):
+            bname = mujoco.mj_id2name(reference, mujoco.mjtObj.mjOBJ_BODY, body)
+            np.testing.assert_allclose(data.body(bname).xpos, ref_data.xpos[body], atol=1e-12, rtol=0)
+            np.testing.assert_allclose(data.body(bname).xmat, ref_data.xmat[body], atol=1e-12, rtol=0)
+
+    plate_rot = data.xmat[plate_id].reshape(3, 3)
+    np.testing.assert_allclose(plate_rot.T @ (data.xpos[link_base_id] - data.xpos[plate_id]), position, atol=1e-9)
+    rel = plate_rot.T @ data.xmat[link_base_id].reshape(3, 3)
+    assert math.atan2(rel[1, 0], rel[0, 0]) == pytest.approx(yaw, abs=1e-9)
+
+    mujoco.mj_resetData(model, data)
+    mujoco.mj_forward(model, data)
     for _ in range(500):
         mujoco.mj_step(model, data)
     assert np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all()
@@ -346,74 +381,3 @@ def test_base_plate_inertials(plate):
     np.testing.assert_allclose(tensor, expected_tensor, atol=1e-12, rtol=0)
     eig = np.linalg.eigvalsh(tensor)
     assert eig.min() > 0.0 and eig[0] + eig[1] > eig[2]
-
-
-@pytest.mark.parametrize("plate", tuple(PLATES))
-def test_base_plate_material_matches_flange_aluminum(plate):
-    """Plates use the frosted anodized aluminum of the camera stand and Robotiq adapter (genesis da33fc9)."""
-    plate_model = mujoco.MjModel.from_xml_path(str(model_dir(f"{plate}_base_plate") / "scene.xml"))
-    stand_model = mujoco.MjModel.from_xml_path(str(model_dir("camera_stand") / "camera_stand.xml"))
-    mat = plate_model.material(f"{plate}_plate_material").id
-    ref = stand_model.material("stand_anodized_aluminum").id
-    for attr in ("mat_rgba", "mat_specular", "mat_shininess", "mat_reflectance", "mat_metallic", "mat_roughness"):
-        np.testing.assert_allclose(getattr(plate_model, attr)[mat], getattr(stand_model, attr)[ref], atol=1e-6,
-                                   err_msg=attr)
-    np.testing.assert_allclose(plate_model.vis.headlight.specular, [0.35, 0.35, 0.38], atol=1e-6)
-
-
-@pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
-def test_arm_on_base_plate_inertials_and_dynamics_invariance(arm):
-    """Verify arm+base_plate total mass adds the plate mass while fixed-base arm dynamics stay invariant."""
-    plate = ARM_ASSEMBLY[arm][0]
-    plate_mass = EXPECTED_PLATE_INERTIALS[plate][0]
-    reference = mujoco.MjModel.from_xml_path(str(resolve_model_path(arm, scene=False)))
-    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(f"{arm}_with_base_plate", scene=False)))
-
-    assert float(np.sum(model.body_mass)) == pytest.approx(float(np.sum(reference.body_mass)) + plate_mass, abs=1e-9)
-
-    ref_data = mujoco.MjData(reference)
-    data = mujoco.MjData(model)
-    for q in (np.zeros(model.nq), np.linspace(-0.3, 0.3, model.nq)):
-        ref_data.qpos[:] = q
-        data.qpos[:] = q
-        mujoco.mj_forward(reference, ref_data)
-        mujoco.mj_forward(model, data)
-
-        ref_m = np.empty((reference.nv, reference.nv))
-        plate_m = np.empty((model.nv, model.nv))
-        mujoco.mj_fullM(reference, ref_data, ref_m)
-        mujoco.mj_fullM(model, data, plate_m)
-        np.testing.assert_allclose(plate_m, ref_m, atol=1e-12, rtol=0)
-        np.testing.assert_allclose(data.qfrc_bias, ref_data.qfrc_bias, atol=1e-12, rtol=0)
-
-
-@pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
-def test_arm_on_base_plate_keeps_the_arm_base_at_the_origin(arm):
-    """link_base stays at the origin (the controller base frame): the plate takes the inverse of the
-    fitted mount, so FK matches the bare arm exactly and the relative fit is unchanged."""
-    _, position, yaw = ARM_ASSEMBLY[arm]
-    reference = mujoco.MjModel.from_xml_path(str(resolve_model_path(arm)))
-    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(f"{arm}_with_base_plate")))
-    ref_data, data = mujoco.MjData(reference), mujoco.MjData(model)
-    link_base = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "link_base")
-    plate = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_plate")
-    for q in (np.zeros(model.nq), np.linspace(-0.6, 0.6, model.nq)):
-        ref_data.qpos[:] = q
-        data.qpos[:] = q
-        mujoco.mj_forward(reference, ref_data)
-        mujoco.mj_forward(model, data)
-        np.testing.assert_allclose(data.xpos[link_base], 0.0, atol=1e-15)
-        np.testing.assert_allclose(data.xquat[link_base], [1.0, 0.0, 0.0, 0.0], atol=1e-15)
-        for body in range(1, reference.nbody):
-            name = mujoco.mj_id2name(reference, mujoco.mjtObj.mjOBJ_BODY, body)
-            np.testing.assert_allclose(data.body(name).xpos, ref_data.xpos[body], atol=1e-12, rtol=0)
-            np.testing.assert_allclose(data.body(name).xmat, ref_data.xmat[body], atol=1e-12, rtol=0)
-
-    # link_base in the plate frame is the fitted (position, yaw), as in the mounting-hole test.
-    plate_rot = data.xmat[plate].reshape(3, 3)
-    np.testing.assert_allclose(plate_rot.T @ (data.xpos[link_base] - data.xpos[plate]), position, atol=1e-9)
-    rel = plate_rot.T @ data.xmat[link_base].reshape(3, 3)
-    assert math.atan2(rel[1, 0], rel[0, 0]) == pytest.approx(yaw, abs=1e-9)
-    floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
-    assert float(data.geom_xpos[floor, 2]) == pytest.approx(-PLATES[ARM_ASSEMBLY[arm][0]]["thickness_mm"] / 1000.0,
-                                                            abs=1e-12)

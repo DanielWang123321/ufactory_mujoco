@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from unittest.mock import MagicMock
 
 import mujoco
 import numpy as np
@@ -26,7 +25,7 @@ from ufactory_mujoco.linear_motor import RailSimulation
 from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.tasks.pick_place import _load as pick_place_load
-from _helpers import fake_hardware_session
+from _helpers import fake_hardware_session, make_mock_real_session
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 UNIT_FILE = FIXTURES / "dynamics_calibration_XS130510D43A04.yaml"
@@ -510,7 +509,7 @@ def test_hardware_check_rejects_a_calibration_for_another_unit(monkeypatch, tmp_
 
 def test_hold_current_only_prints_the_current_based_torque(capsys):
     reference = ArmDynamics("xarm6", joint_dynamics=None)
-    session = MagicMock()
+    session = make_mock_real_session()
     session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     q = np.array([0.0, -0.5, -0.5, 0.0, 1.0, 0.0])
     session.get_joint_states.return_value = (q, np.zeros(6), reference.gravity(q))
@@ -520,7 +519,9 @@ def test_hold_current_only_prints_the_current_based_torque(capsys):
         mp.setattr(dyn_cli, "is_hardware_ft_sensor_enabled", lambda arm: False)
         rc = dyn_cli._run_hold_current_only(session, reference, torque_source="current", robot="xarm6")
     out = capsys.readouterr().out
-    assert rc == 0 and "kt_out * current" in out and "L2(beyond band)    : 0.0000 Nm" in out
+    beyond = re.search(r"L2\(beyond band\)\s*:\s*([-+]?\d+(?:\.\d+)?)\s*Nm", out)
+    assert rc == 0 and "kt_out * current" in out
+    assert beyond is not None and float(beyond.group(1)) == pytest.approx(0.0, abs=1e-4)
     session.read_joint_currents.return_value = None
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(dyn_cli, "is_hardware_ft_sensor_enabled", lambda arm: False)

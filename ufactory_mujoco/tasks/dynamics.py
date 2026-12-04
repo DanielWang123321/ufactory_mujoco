@@ -10,6 +10,8 @@ The xArm6 additionally retains the historical 3 kg payload checks.
 
 import argparse
 from dataclasses import dataclass
+import hashlib
+import json
 import platform
 import sys
 from pathlib import Path
@@ -581,6 +583,8 @@ def run_hardware_dynamics_validation(
             raise SafetyGateError(f"dynamics mode={mode!r} requires --ip or XARM_IP")
         if not calibration:
             raise SafetyGateError(f"dynamics mode={mode!r} requires --calibration YAML")
+        if mode == "real" and not confirm_real:
+            raise SafetyGateError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
         def scene_spec():
             return arm_scene_spec(robot, gripper, "scene")
@@ -699,21 +703,32 @@ def run_hardware_dynamics_validation(
                 _seg(target, ready)[1:],
             ]
             shadow_q = np.vstack(shadow_chunks)
+            cfg_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "robot": robot,
+                        "gripper": gripper,
+                        "calibration_sha256": calib.sha256,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
             prog_hash = stream_sha256(shadow_q)
 
+            evidence = run_sdk_simulation(
+                hw_robot._arm,
+                robot=robot,
+                calibration=calib,
+                shadow_joint_stream_rad=shadow_q,
+                checker=checker,
+                preflight_ok=preflight["success"],
+                cycles=1,
+                config_sha256=cfg_hash,
+                program_sha256=prog_hash,
+                step_dt_s=0.02,
+            )
+            report["sdk_sim"] = evidence.as_dict()
             if mode == "sdk-sim":
-                evidence = run_sdk_simulation(
-                    hw_robot._arm,
-                    robot=robot,
-                    calibration=calib,
-                    shadow_joint_stream_rad=shadow_q,
-                    checker=checker,
-                    preflight_ok=preflight["success"],
-                    cycles=1,
-                    program_sha256=prog_hash,
-                    step_dt_s=0.02,
-                )
-                report["sdk_sim"] = evidence.as_dict()
                 if not evidence.passed:
                     report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
                 report["completed"] = True
@@ -721,6 +736,14 @@ def run_hardware_dynamics_validation(
                 return report
 
             # mode == "real"
+            if not evidence.passed:
+                report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
+                report["failures"].append("sdk-sim replay failed; real motion refused")
+                return report
+            if bool(getattr(hw_robot._arm, "is_simulation_robot", False)):
+                raise SafetyGateError(
+                    "controller still reports simulation mode after sdk-sim; refusing real motion"
+                )
             q_live = hw_robot.get_joint_positions()
             live_drift = float(np.max(np.abs(q_live - start_q)))
             if live_drift > 0.02:
@@ -735,19 +758,20 @@ def run_hardware_dynamics_validation(
                 preflight_ok=preflight["success"],
                 confirm_real=confirm_real,
                 cycles=1,
+                config_sha256=cfg_hash,
                 program_sha256=prog_hash,
+                sdk_evidence=evidence,
+                require_sdk_evidence=True,
             )
             hw_robot.unlock_motion(approval)
-            for seg in segments:
-                q_cur = hw_robot.get_joint_positions()
-                disp = float(np.max(np.abs(seg.goal - q_cur)))
-                safe_dur = max(float(seg.duration), disp * 1.5 / MAX_DYNAMICS_MOVE_SPEED_RAD_S)
-                hw_robot.move_joints(seg.goal, duration=safe_dur, wait=True)
+            stream_stats = hw_robot.stream_joint_positions(shadow_q, dt=0.02)
             q_end = hw_robot.get_joint_positions()
             arrival_err = float(np.max(np.abs(q_end - ready)))
             report["real_motion"] = {
+                "program_sha256": prog_hash,
                 "arrival_error_rad": arrival_err,
                 "passed": arrival_err < 0.02,
+                "stream": stream_stats.as_dict(),
             }
             if arrival_err >= 0.02:
                 report["failures"].append(f"real arrival error {arrival_err:.5f} rad >= 0.02 rad")

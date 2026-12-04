@@ -268,9 +268,15 @@ avoidance = importlib.import_module("examples.simulation.09_obstacle_avoidance")
 SCENE = model_dir("xarm6") / "scene_obstacles.xml"
 
 class ObstacleSceneTests(unittest.TestCase):
-    def setUp(self):
-        self.model = mujoco.MjModel.from_xml_path(str(SCENE))
-        self.checker = CollisionChecker(SCENE, safety_margin=0.0)
+    @classmethod
+    def setUpClass(cls):
+        cls.model = mujoco.MjModel.from_xml_path(str(SCENE))
+        cls.checker = CollisionChecker(SCENE, safety_margin=0.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.model = None
+        cls.checker = None
 
     def test_obstacles_are_physical(self):
         for name in ("pillar_geom", "board_geom"):
@@ -294,11 +300,17 @@ class ObstacleSceneTests(unittest.TestCase):
         self.assertLess(min_dist, 0.0)
 
 class AvoidancePlanningTests(unittest.TestCase):
-    def setUp(self):
-        self.model = mujoco.MjModel.from_xml_path(str(SCENE))
-        self.checker = CollisionChecker(SCENE, safety_margin=0.002)
-        self.q0 = avoidance.key_qpos(self.model, "start")
-        self.q1 = avoidance.key_qpos(self.model, "goal")
+    @classmethod
+    def setUpClass(cls):
+        cls.model = mujoco.MjModel.from_xml_path(str(SCENE))
+        cls.checker = CollisionChecker(SCENE, safety_margin=0.002)
+        cls.q0 = avoidance.key_qpos(cls.model, "start")
+        cls.q1 = avoidance.key_qpos(cls.model, "goal")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.model = None
+        cls.checker = None
 
     def test_detour_waypoints_are_collision_free(self):
         path = plan_collision_free(self.q0, self.q1, checker=self.checker,
@@ -321,11 +333,25 @@ class AvoidancePlanningTests(unittest.TestCase):
         self.assertFalse(any(self.checker.in_collision(q) for q in traj.q))
 
 class AvoidanceExecutionTests(unittest.TestCase):
-    def test_end_to_end_execution_without_penetration(self):
-        checker = CollisionChecker(SCENE, safety_margin=0.002)
-        with SimRobot(SCENE, viewer=False) as robot:
-            metrics = avoidance.run_avoidance(robot, checker, seed=0)
+    def test_end_to_end_execution_and_headless_main_without_penetration(self):
+        captured: list[dict] = []
+        orig_run = avoidance.run_avoidance
 
+        def record_run(robot, checker, *args, **kwargs):
+            metrics = orig_run(robot, checker, *args, **kwargs)
+            captured.append(metrics)
+            return metrics
+
+        with (
+            patch.object(sys, "argv", ["09_obstacle_avoidance.py", "--headless"]),
+            patch.object(avoidance, "run_avoidance", side_effect=record_run),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                avoidance.main()
+
+        self.assertEqual(ctx.exception.code, 0, "example reported FAIL")
+        self.assertEqual(len(captured), 1)
+        metrics = captured[0]
         self.assertTrue(metrics["straight_blocked"])
         self.assertGreater(metrics["min_clearance_m"], 0.0)
         self.assertLessEqual(metrics["max_penetration_m"], 1e-6)
@@ -337,13 +363,6 @@ class AvoidanceExecutionTests(unittest.TestCase):
         with SimRobot(SCENE, viewer=False) as robot:
             metrics = avoidance.run_avoidance(robot, checker, seed=1)
         self.assertTrue(metrics["success"], metrics)
-
-class AvoidanceExampleSmokeTests(unittest.TestCase):
-    def test_headless_main_passes(self):
-        with patch.object(sys, "argv", ["09_obstacle_avoidance.py", "--headless"]):
-            with self.assertRaises(SystemExit) as ctx:
-                avoidance.main()
-        self.assertEqual(ctx.exception.code, 0, "example reported FAIL")
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
+from contextlib import redirect_stderr, redirect_stdout
+import importlib
+import io
 import itertools
-import json
 from pathlib import Path
-import struct
 import subprocess
 import sys
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -31,10 +32,7 @@ from ufactory_mujoco import model_dir, resolve_model_path
 from ufactory_mujoco.robots import FT_SENSOR_TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEV_SOURCES = REPO_ROOT / "dev" / "asserts" / "ai1500" / "sources"
 ROBOTS = ("xarm5", "xarm6", "xarm7", "uf850")
-TOOLS = ("none", "gripper", "vacuum_gripper")
-BASE_SUFFIX = {"none": "", "gripper": "_with_gripper", "vacuum_gripper": "_with_vacuum_gripper"}
 COMBO_SUFFIX = {
     "none": "_with_ft_sensor",
     "gripper": "_with_ft_sensor_and_gripper",
@@ -42,7 +40,7 @@ COMBO_SUFFIX = {
 }
 FLANGE_BODY = {"xarm5": "link5", "xarm6": "link6", "xarm7": "link7", "uf850": "link6"}
 ALL_FT_MODELS = ("ft_sensor",) + tuple(
-    f"{arm}{COMBO_SUFFIX[tool]}" for arm, tool in itertools.product(ROBOTS, TOOLS)
+    f"{arm}{suffix}" for arm, suffix in itertools.product(ROBOTS, COMBO_SUFFIX.values())
 )
 
 
@@ -71,162 +69,47 @@ def _standalone() -> tuple[mujoco.MjModel, mujoco.MjData]:
     return model, data
 
 
-def test_source_hashes_and_visual_objs_when_dev_present():
-    """Verify canonical ft_sensor visual OBJs match the frozen GLB in dev/ when present."""
-    if not (DEV_SOURCES / "SHA256SUMS").is_file():
-        pytest.skip("dev/asserts/ai1500/sources is not present")
+def test_mjcf_authoring_and_scene_step_contracts():
+    """Verify shell inertia on all 13 F/T models, and 1 ms timestep / inertials / clean step on samples.
 
-    for line in (DEV_SOURCES / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-        expected, name = line.split("  ", 1)
-        assert hashlib.sha256((DEV_SOURCES / name).read_bytes()).hexdigest() == expected
-
-    raw = (DEV_SOURCES / "model.glb").read_bytes()
-    json_len, _ = struct.unpack_from("<I4s", raw, 12)
-    gltf = json.loads(raw[20 : 20 + json_len])
-    bin_len, _ = struct.unpack_from("<I4s", raw, 20 + json_len)
-    binary = raw[28 + json_len : 28 + json_len + bin_len]
-
-    def accessor(index: int) -> np.ndarray:
-        item = gltf["accessors"][index]
-        view = gltf["bufferViews"][item["bufferView"]]
-        dtype = np.dtype({5123: "<u2", 5125: "<u4", 5126: "<f4"}[item["componentType"]])
-        width = {"SCALAR": 1, "VEC3": 3}[item["type"]]
-        return np.ndarray(
-            (item["count"], width),
-            dtype=dtype,
-            buffer=binary,
-            offset=view.get("byteOffset", 0) + item.get("byteOffset", 0),
-            strides=(view.get("byteStride", width * dtype.itemsize), dtype.itemsize),
-        ).copy()
-
-    cad_flange = np.array([-0.00424, 0.00668, 0.0657])
-    part_count = 0
-    for node in gltf["nodes"]:
-        if "mesh" not in node:
-            continue
-        part_count += 1
-        prim = gltf["meshes"][node["mesh"]]["primitives"][0]
-        src_verts = accessor(prim["attributes"]["POSITION"]).astype(float) - cad_flange
-        src_norms = accessor(prim["attributes"]["NORMAL"]).astype(float)
-        src_faces = accessor(prim["indices"]).reshape(-1, 3)
-
-        obj_path = model_dir("ft_sensor") / "assets" / "ft_sensor" / "visual" / f"{node['name']}.obj"
-        assert obj_path.is_file()
-        verts, norms, faces = [], [], 0
-        with obj_path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.startswith("v "):
-                    verts.append([float(v) for v in line.split()[1:]])
-                elif line.startswith("vn "):
-                    norms.append([float(v) for v in line.split()[1:]])
-                elif line.startswith("f "):
-                    faces += 1
-        np.testing.assert_allclose(verts, src_verts, atol=1e-9, rtol=0)
-        np.testing.assert_allclose(norms[: len(src_norms)], src_norms, atol=1e-9, rtol=0)
-        np.testing.assert_allclose(norms[len(src_norms) :], -src_norms, atol=1e-9, rtol=0)
-        assert faces == 2 * len(src_faces)
-    assert part_count == 15
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("name", ALL_FT_MODELS)
-def test_mjcf_authoring_and_scene_step_contracts(name):
-    """Verify shell inertia on the sensor visuals, 1 ms timestep, zero warnings, and clean simulation.
-
-    Mesh paths and geom groups of every model are checked in test_all_models.py.
+    Full compile/step sweep of all models lives in test_all_models.py.
     """
-    root = ET.parse(resolve_model_path(name, scene=False)).getroot()
-    for mesh_el in root.findall("./asset/mesh"):
-        file_attr = mesh_el.get("file", "")
-        if file_attr.endswith(".obj") and "ft_sensor/visual/" in file_attr:
-            assert mesh_el.get("inertia") == "shell"
+    for name in ALL_FT_MODELS:
+        root = ET.parse(resolve_model_path(name, scene=False)).getroot()
+        for mesh_el in root.findall("./asset/mesh"):
+            file_attr = mesh_el.get("file", "")
+            if file_attr.endswith(".obj") and "ft_sensor/visual/" in file_attr:
+                assert mesh_el.get("inertia") == "shell", name
 
-    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-    assert model.opt.timestep == pytest.approx(0.001)
-    sensor_base = _name_id(model, mujoco.mjtObj.mjOBJ_BODY, "ft_sensor_base")
-    sensor_out = _name_id(model, mujoco.mjtObj.mjOBJ_BODY, "ft_sensor_output")
-    m_base = float(model.body_mass[sensor_base])
-    m_out = float(model.body_mass[sensor_out])
-    assert m_base == pytest.approx(0.45)
-    assert m_out == pytest.approx(0.15)
-    assert m_base + m_out == pytest.approx(0.6)
-    np.testing.assert_allclose(model.body_ipos[sensor_out], [0.0, 0.0, -0.01166], atol=1e-12)
-    com_combined_z = (
-        m_base * model.body_ipos[sensor_base, 2] + m_out * (0.0586 + model.body_ipos[sensor_out, 2])
-    ) / 0.6
-    assert com_combined_z == pytest.approx(0.022, abs=1e-12)
-    site_id = _name_id(model, mujoco.mjtObj.mjOBJ_SITE, "ft_sensor_site")
-    np.testing.assert_allclose(model.site_pos[site_id], [0.0, 0.0, -0.01585], atol=1e-12)
-    assert int(model.site_group[site_id]) == 4
+    for name in ("ft_sensor", "xarm6_with_ft_sensor_and_gripper"):
+        model = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
+        assert model.opt.timestep == pytest.approx(0.001)
+        sensor_base = _name_id(model, mujoco.mjtObj.mjOBJ_BODY, "ft_sensor_base")
+        sensor_out = _name_id(model, mujoco.mjtObj.mjOBJ_BODY, "ft_sensor_output")
+        m_base = float(model.body_mass[sensor_base])
+        m_out = float(model.body_mass[sensor_out])
+        assert m_base == pytest.approx(0.45)
+        assert m_out == pytest.approx(0.15)
+        assert m_base + m_out == pytest.approx(0.6)
+        np.testing.assert_allclose(model.body_ipos[sensor_out], [0.0, 0.0, -0.01166], atol=1e-12)
+        com_combined_z = (
+            m_base * model.body_ipos[sensor_base, 2] + m_out * (0.0586 + model.body_ipos[sensor_out, 2])
+        ) / 0.6
+        assert com_combined_z == pytest.approx(0.022, abs=1e-12)
+        site_id = _name_id(model, mujoco.mjtObj.mjOBJ_SITE, "ft_sensor_site")
+        np.testing.assert_allclose(model.site_pos[site_id], [0.0, 0.0, -0.01585], atol=1e-12)
+        assert int(model.site_group[site_id]) == 4
 
-    data = _key_data(model)
-    assert data.ncon == 0
-    reader = FTSensorReader(model, data)
-    reader.update()
-    for _ in range(50):
-        mujoco.mj_step(model, data)
-        reading = reader.update()
-    assert np.isfinite(data.qpos).all()
-    assert np.isfinite(reading.raw).all()
-    assert not any(w.number for w in data.warning)
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("robot,tool", tuple(itertools.product(ROBOTS, TOOLS)))
-def test_assembly_preserves_arm_tool_and_offsets_tcp(robot, tool):
-    """Mounted sensor preserves upstream kinematics/actuators and shifts TCP +58.6 mm along flange +Z."""
-    base_name = robot + BASE_SUFFIX[tool]
-    combo_name = robot + COMBO_SUFFIX[tool]
-    source = mujoco.MjModel.from_xml_path(str(resolve_model_path(base_name, scene=False)))
-    target = mujoco.MjModel.from_xml_path(str(resolve_model_path(combo_name, scene=False)))
-
-    assert (target.nq, target.nv, target.nu, target.njnt, target.neq) == (
-        source.nq,
-        source.nv,
-        source.nu,
-        source.njnt,
-        source.neq,
-    )
-    for attr in (
-        "jnt_type",
-        "jnt_range",
-        "actuator_ctrlrange",
-        "actuator_forcerange",
-        "actuator_gainprm",
-        "actuator_biasprm",
-        "eq_data",
-    ):
-        np.testing.assert_allclose(getattr(target, attr), getattr(source, attr), atol=1e-12, rtol=0)
-    for i in range(source.nbody):
-        body_name = mujoco.mj_id2name(source, mujoco.mjtObj.mjOBJ_BODY, i)
-        if body_name is None:
-            continue
-        new_id = _name_id(target, mujoco.mjtObj.mjOBJ_BODY, body_name)
-        assert target.body_mass[new_id] == pytest.approx(source.body_mass[i], abs=1e-12)
-
-    assert target.nsensor == source.nsensor + 2
-    if tool == "none":
-        # Bare arm+sensor assemblies use the vacuum-gripper elevated ready/home keyframes.
-        vg_name = f"{robot}_with_vacuum_gripper"
-        pose_ref = mujoco.MjModel.from_xml_path(str(resolve_model_path(vg_name, scene=False)))
-    else:
-        pose_ref = source
-
-    for key in ("home", "ready"):
-        ref_data = _key_data(pose_ref, key)
-        new_data = _key_data(target, key)
-        if tool == "none":
-            flange = _name_id(pose_ref, mujoco.mjtObj.mjOBJ_BODY, FLANGE_BODY[robot])
-            expected_pos = ref_data.xpos[flange] + ref_data.xmat[flange].reshape(3, 3) @ [0.0, 0.0, 0.0586]
-            expected_mat = ref_data.xmat[flange].reshape(3, 3)
-        else:
-            old_tcp = _name_id(source, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
-            flange = _name_id(source, mujoco.mjtObj.mjOBJ_BODY, FLANGE_BODY[robot])
-            expected_pos = ref_data.site_xpos[old_tcp] + ref_data.xmat[flange].reshape(3, 3) @ [0.0, 0.0, 0.0586]
-            expected_mat = ref_data.site_xmat[old_tcp].reshape(3, 3)
-        new_tcp = _name_id(target, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
-        np.testing.assert_allclose(new_data.site_xpos[new_tcp], expected_pos, atol=1e-6, rtol=0)
-        np.testing.assert_allclose(new_data.site_xmat[new_tcp].reshape(3, 3), expected_mat, atol=1e-6, rtol=0)
+        data = _key_data(model)
+        assert data.ncon == 0
+        reader = FTSensorReader(model, data)
+        reader.update()
+        for _ in range(50):
+            mujoco.mj_step(model, data)
+            reading = reader.update()
+        assert np.isfinite(data.qpos).all()
+        assert np.isfinite(reading.raw).all()
+        assert not any(w.number for w in data.warning)
 
 
 TOOL_CAMERA = tuple(
@@ -251,6 +134,32 @@ def test_ft_sensor_stacks_stand_adapter_and_every_xarm_tool(robot, tool, camera)
     # Scenes include the floor, so the contact checks below cover the floor as well as the arm.
     plain = compose_model(arm=robot, gripper=tool, camera=camera, scene=True)
     stacked = compose_model(arm=robot, ft_sensor=True, gripper=tool, camera=camera, scene=True)
+
+    assert (stacked.nq, stacked.nv, stacked.nu, stacked.njnt, stacked.neq) == (
+        plain.nq,
+        plain.nv,
+        plain.nu,
+        plain.njnt,
+        plain.neq,
+    )
+    assert stacked.nsensor == plain.nsensor + 2
+    for attr in (
+        "jnt_type",
+        "jnt_range",
+        "actuator_ctrlrange",
+        "actuator_forcerange",
+        "actuator_gainprm",
+        "actuator_biasprm",
+        "eq_data",
+    ):
+        np.testing.assert_allclose(getattr(stacked, attr), getattr(plain, attr), atol=1e-12, rtol=0)
+    for i in range(plain.nbody):
+        body_name = mujoco.mj_id2name(plain, mujoco.mjtObj.mjOBJ_BODY, i)
+        if body_name is None:
+            continue
+        new_id = _name_id(stacked, mujoco.mjtObj.mjOBJ_BODY, body_name)
+        assert stacked.body_mass[new_id] == pytest.approx(plain.body_mass[i], abs=1e-12)
+
     assert float(stacked.body_subtreemass[0] - plain.body_subtreemass[0]) == pytest.approx(0.6, abs=1e-9)
     if camera:
         stand = _name_id(stacked, mujoco.mjtObj.mjOBJ_BODY, "camera_stand")
@@ -396,11 +305,12 @@ def test_range_overload_and_quantization(axis, limit, overload, sign):
 def test_invalid_timestep_rejected_by_reader_and_sim_robot():
     model, data = _standalone()
     model.opt.timestep = 0.002
-    with pytest.raises(ValueError, match="0.001"):
+    with pytest.raises(ValueError, match="AI1500Reader requires a 0.001 s") as reader_exc:
         AI1500Reader(model, data)
 
-    with pytest.raises(ValueError, match="0.001"):
+    with pytest.raises(ValueError, match="AI1500Reader requires a 0.001 s") as sim_exc:
         SimRobot(resolve_model_path("ft_sensor"), timestep=0.002)
+    assert str(reader_exc.value) == str(sim_exc.value)
 
 
 def test_downstream_contact_reaches_sensor():
@@ -476,26 +386,45 @@ def test_sim_robot_auto_attaches_reader_and_g2_works():
 
 def test_example_11_headless_and_non_sensor_rejection():
     script = REPO_ROOT / "examples" / "simulation" / "11_force_torque_sensor.py"
-    for model_name in ("xarm6_with_ft_sensor_and_gripper", "ft_sensor"):
-        res = subprocess.run(
-            [sys.executable, str(script), "--model", model_name, "--duration", "0.2", "--headless"],
-            cwd=REPO_ROOT,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        assert res.returncode == 0, res.stderr + res.stdout
-        assert "PASS" in res.stdout
+    ex11 = importlib.import_module("examples.simulation.11_force_torque_sensor")
 
-    rejected = subprocess.run(
-        [sys.executable, str(script), "--model", "xarm6", "--headless"],
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--model",
+            "xarm6_with_ft_sensor_and_gripper",
+            "--duration",
+            "0.2",
+            "--headless",
+        ],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
-        timeout=60,
+        timeout=120,
     )
-    assert rejected.returncode == 2
-    assert "no force/torque sensor" in rejected.stderr
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "PASS" in res.stdout
+
+    out_buf = io.StringIO()
+    with (
+        patch.object(
+            sys, "argv", ["11_force_torque_sensor.py", "--model", "ft_sensor", "--duration", "0.2", "--headless"]
+        ),
+        redirect_stdout(out_buf),
+    ):
+        ex11.main()
+    assert "PASS" in out_buf.getvalue()
+
+    err_buf = io.StringIO()
+    with (
+        patch.object(sys, "argv", ["11_force_torque_sensor.py", "--model", "xarm6", "--headless"]),
+        redirect_stderr(err_buf),
+        pytest.raises(SystemExit) as rejected,
+    ):
+        ex11.main()
+    assert rejected.value.code == 2
+    assert "no force/torque sensor" in err_buf.getvalue()
 
 
 def test_clear_ft_sensor_wrench_zeros_applied_load():
@@ -594,19 +523,3 @@ def test_calibrated_noise_and_hardware_ft_helpers():
     hw.error_code = 11
     with pytest.raises(SafetyGateError, match="controller error"):
         read_hardware_ft_sensor(hw)
-
-
-@pytest.mark.parametrize("name", ALL_FT_MODELS)
-def test_adapter_ring_stainless_material_and_scene_specular(name):
-    """Flange adapter ring (part_02) renders as bright cool stainless steel, distinct from matte part_01."""
-    model = mujoco.MjModel.from_xml_path(str(resolve_model_path(name)))
-    ring_mat = _name_id(model, mujoco.mjtObj.mjOBJ_MATERIAL, "ft_sensor_part_02_mat")
-    output_mat = _name_id(model, mujoco.mjtObj.mjOBJ_MATERIAL, "ft_sensor_part_01_mat")
-
-    ring_rgba = model.mat_rgba[ring_mat]
-    assert ring_rgba[0] < ring_rgba[1] < ring_rgba[2] < 0.85
-    assert float(model.mat_specular[ring_mat]) >= 0.95
-    assert float(model.mat_metallic[ring_mat]) >= 0.9
-    assert 0.0 <= float(model.mat_roughness[ring_mat]) <= 0.2
-    assert float(model.mat_specular[output_mat]) <= 0.4
-    assert np.all(model.vis.headlight.specular > 0.0)

@@ -16,6 +16,14 @@ from typing import Any
 import numpy as np
 
 from .profiles import DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S, validate_dynamics_move_speed
+from ..calibration import canonical_robot_key
+from ..safety import (
+    ControllerSimApproval,
+    MotionApproval,
+    SafetyGateError,
+    assert_controller_healthy,
+    verify_ready_state,
+)
 
 MODE_POSITION = 0
 REPORT_STATE_PAUSED = 3
@@ -245,6 +253,10 @@ class RealRobotSession:
             dtype=np.float64,
         )
         self._motion_mode = motion_mode
+        self._robot_key = canonical_robot_key(robot_key) if robot_key is not None else None
+        self.read_only = True
+        self._motion_approval: MotionApproval | None = None
+        self._sim_approval: ControllerSimApproval | None = None
         self._config_snapshot: ControllerConfigSnapshot | None = None
         self._modified_dynamics = False
         self._modified_tcp_offset = False
@@ -269,15 +281,71 @@ class RealRobotSession:
                     pass
                 raise
 
+    @property
+    def motion_unlocked(self) -> bool:
+        """True only when hardware motion is unlocked with a ``dynamics-hardware-check`` MotionApproval."""
+        return (not getattr(self, "read_only", True)) and (getattr(self, "_motion_approval", None) is not None)
+
+    @property
+    def simulation_unlocked(self) -> bool:
+        """True when controller internal simulation is authorized with a ``ControllerSimApproval``."""
+        return getattr(self, "_sim_approval", None) is not None
+
+    def unlock_motion(self, approval: MotionApproval) -> None:
+        """Unlock physical configuration and motion with an unforgeable ``dynamics-hardware-check`` token."""
+        if not isinstance(approval, MotionApproval):
+            raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
+        if approval.scope != "dynamics-hardware-check":
+            raise SafetyGateError(
+                f"approval scope {approval.scope!r} cannot unlock RealRobotSession "
+                "(expected 'dynamics-hardware-check')"
+            )
+        robot_key = getattr(self, "_robot_key", None)
+        if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
+            raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
+        assert_controller_healthy(self.arm)
+        self._motion_approval = approval
+        self.read_only = False
+
+    def unlock_controller_sim(self, approval: ControllerSimApproval) -> None:
+        """Authorize controller simulation mode without unlocking physical motion."""
+        if not isinstance(approval, ControllerSimApproval):
+            raise SafetyGateError("unlock_controller_sim requires a valid ControllerSimApproval token")
+        robot_key = getattr(self, "_robot_key", None)
+        if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
+            raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
+        assert_controller_healthy(self.arm)
+        self._sim_approval = approval
+
+    def _require_config_write(self, action: str, *, allow_sim: bool = False) -> None:
+        if self.motion_unlocked:
+            return
+        if allow_sim and self.simulation_unlocked:
+            return
+        flag = "--confirm-controller-sim or --confirm-real" if allow_sim else "--confirm-real"
+        raise SafetyGateError(f"{action} refused: session is read-only ({flag} approval required)")
+
+    def _require_motion_authorized(self, action: str) -> None:
+        if self.motion_unlocked:
+            return
+        if self.simulation_unlocked:
+            if not bool(getattr(self.arm, "is_simulation_robot", False)):
+                raise SafetyGateError(
+                    f"{action} refused: controller is not in simulation mode (is_simulation_robot=False)"
+                )
+            return
+        raise SafetyGateError(
+            f"{action} refused: session is read-only; "
+            "unlock_motion() or unlock_controller_sim() required"
+        )
+
     def ensure_ready(self, mode: int | None = None) -> None:
         """Enable an already healthy controller without clearing or resetting faults."""
         arm = self.arm
-        err_code, warn_code, state = _read_err_warn_and_state(arm)
-        if err_code != 0 or warn_code != 0 or state == REPORT_STATE_STOPPING:
-            raise RuntimeError(
-                f"controller is not healthy ({format_arm_status(arm)}); "
-                "inspect and recover manually in UFACTORY Studio"
-            )
+        try:
+            assert_controller_healthy(arm)
+        except SafetyGateError as exc:
+            raise SafetyGateError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
         selected_mode = mode if mode is not None else self._motion_mode
         operations = (
             ("motion_enable", lambda: arm.motion_enable(enable=True)),
@@ -288,10 +356,10 @@ class RealRobotSession:
             code = operation()
             if int(code) != 0:
                 arm.set_state(REPORT_STATE_STOPPING)
-                raise RuntimeError(f"{label} failed with code {code}; controller stopped without automatic recovery")
+                raise SafetyGateError(f"{label} failed with code {code}; controller stopped without automatic recovery")
+        verify_ready_state(arm, label=f"set_mode({selected_mode})/set_state(0)")
 
-    def configure_for_dynamics(self, *, clear_tcp_offset: bool = False) -> None:
-        """Position mode, bare flange (tcp_load=0), and torque reporting in Nm."""
+    def _apply_dynamics_config(self, *, clear_tcp_offset: bool = False) -> None:
         if getattr(self, "_config_snapshot", None) is None:
             self._config_snapshot = _capture_controller_snapshot(self.arm)
         self._motion_mode = MODE_POSITION
@@ -309,6 +377,11 @@ class RealRobotSession:
         _check_config_code("set_report_tau_or_i(0)", arm.set_report_tau_or_i(0))
         self._modified_dynamics = True
 
+    def configure_for_dynamics(self, *, clear_tcp_offset: bool = False) -> None:
+        """Position mode, bare flange (tcp_load=0), and torque reporting in Nm."""
+        self._require_config_write("configure_for_dynamics", allow_sim=False)
+        self._apply_dynamics_config(clear_tcp_offset=clear_tcp_offset)
+
     def configure_for_simulation_collision_check(
         self,
         *,
@@ -316,7 +389,12 @@ class RealRobotSession:
         simulation_timeout_s: float = SIMULATION_SWITCH_TIMEOUT_S,
     ) -> None:
         """Dynamics setup plus controller simulation mode and self-collision detection."""
-        self.configure_for_dynamics(clear_tcp_offset=clear_tcp_offset)
+        self._require_config_write("configure_for_simulation_collision_check", allow_sim=True)
+        if not self.simulation_unlocked:
+            raise SafetyGateError(
+                "configure_for_simulation_collision_check refused: ControllerSimApproval required"
+            )
+        self._apply_dynamics_config(clear_tcp_offset=clear_tcp_offset)
         arm = self.arm
         _check_config_code("set_simulation_robot(True)", arm.set_simulation_robot(on_off=True))
         self.wait_for_simulation_robot(True, timeout_s=simulation_timeout_s)
@@ -580,6 +658,7 @@ class RealRobotSession:
         move_strategy: str = MOVE_STRATEGY_DIRECT,
     ) -> int:
         checked_speed = validate_dynamics_move_speed(speed_rad_s)
+        self._require_motion_authorized("move_to")
         target = np.asarray(q, dtype=np.float64).reshape(-1)
         q_start, _, _ = self.get_joint_states()
         waypoints = build_motion_waypoints(q_start, target, strategy=move_strategy)

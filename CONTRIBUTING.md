@@ -22,12 +22,12 @@ Dependencies are declared only in `pyproject.toml`.
 ```bash
 ruff check .
 python -m pytest tests -m "not slow"   # day to day
-python -m pytest tests                  # full suite, as CI and the release acceptance run it
+python -m pytest tests                  # full suite (CI runs this on py3.14 and on v* tags; local release acceptance runs it)
 ```
 
 - Tests that need an optional package are skipped when it is missing.
 - Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
-- On a 28-thread desktop (Python 3.14, MuJoCo 4.0.1), `-m "not slow"` takes about eight minutes and the full suite, which loads every model, about 18 minutes; both peak at about 8–9 GB of memory. Run one `pytest` process at a time.
+- On a 28-thread desktop (Python 3.14.6, MuJoCo 4.0.1), `-m "not slow"` takes about 7.5 minutes (peak RSS ~4.2 GiB) and the full suite, which loads every model, about 15.5 minutes (peak RSS ~5.4 GiB). Run one `pytest` process at a time.
 - While iterating, run the files that cover your change, for example `python -m pytest tests/test_robot_control.py`.
 - Examples must keep running with `--headless`. The commands CI runs are in the `Example smoke tests` step of [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
@@ -36,18 +36,18 @@ CI runs these jobs on every pull request:
 | Job | Checks |
 | :--- | :--- |
 | `lint` | `ruff check .` with ruff 0.17.1 |
-| `test` | the test suite and the headless example smoke tests on Python 3.12, 3.13 and 3.14 with MuJoCo 4 |
-| `build` | sdist and wheel, `twine check`, `scripts/accept_installed.py --check-dist` |
+| `test` | full `pytest` on Python 3.14 and `-m "not slow"` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus sampled headless example smoke tests with MuJoCo 4 |
+| `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
 
 ### Release Acceptance
 
-Maintainers run a local acceptance before pushing a release. It covers Python 3.12, 3.13 and 3.14, each with MuJoCo 4.x; MuJoCo 3 is not tested. In each environment, one at a time:
+Maintainers run a local acceptance before pushing a release (`dev/accept.sh`). It defaults to `py314` (MuJoCo 4.x) with fail-fast, leaving the 3-Python matrix (`3.12` / `3.13` / `3.14`) to CI (pass `--all-envs` to run all three locally one at a time; MuJoCo 3 is not tested):
 
-- the full `pytest` suite and the CI example smoke tests;
-- every static `ufactory_mujoco/models/*/*/*.xml` and every composed model compiles without errors or warnings;
-- zero drift: the 30 task reports (`pick-place` and `box-pack` variants for the five arms, written with `--report`) are byte-identical to the previous release in the same environment, unless the change is meant to alter them;
+- the full `pytest` suite (including zero-warning compilation of all static and composed models in `test_all_models.py`) and the CI example smoke tests;
 - sdist and wheel built from the tree, `twine check --strict`, `scripts/accept_installed.py --check-dist`, and the wheel installed into a clean virtual environment and checked by `scripts/accept_installed.py`.
+
+For behaviour-preserving refactors, the 30-report byte-for-byte zero-drift check (`pick-place` and `box-pack` variants for the five arms, written with `--report`) can be run on demand via `dev/accept_golden.sh`.
 
 Commits that are not pushed do not need this acceptance.
 

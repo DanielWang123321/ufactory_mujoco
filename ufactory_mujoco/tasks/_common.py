@@ -334,6 +334,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             config_sha256=config.sha256,
             program_sha256=program.sha256,
             sdk_evidence=evidence,
+            require_sdk_evidence=True,
         )
         robot.unlock_motion(approval)
         grasp_gap_m = float(task_cfg.grasp_gap_m)

@@ -324,6 +324,17 @@ def _phase(name: str, reasons: list[str | None]) -> PhaseResult:
     return PhaseResult(name, "ok", None)
 
 
+def _check_grasp_phase(name: str, spec, grasp_gap_m: float, *, allow_vacuum: bool) -> PhaseResult:
+    """Validate gripper compatibility and target gap for the grasp/close phase."""
+    if allow_vacuum and spec is not None and spec.kind == "vacuum":
+        return PhaseResult(name, "ok", None)  # suction on, no jaw gap to check
+    if spec is None or spec.kind != "jaw":
+        return PhaseResult(name, "fail", "unsupported_gripper")
+    if not spec.closed_gap_m - 1e-9 <= grasp_gap_m <= spec.open_gap_m + 1e-9:
+        return PhaseResult(name, "fail", "grasp_gap")
+    return PhaseResult(name, "ok", None)
+
+
 def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
              checker: CollisionChecker, segments: dict[str, SegmentPlan], line=None) -> list[str | None]:
     """Plan ``pairs``. ``line(q0, q1)`` gives the joints along a TCP straight line; deploy moves
@@ -383,14 +394,7 @@ def preflight_pick_place(robot, config) -> PreflightReport:
     phases.append(_phase("接近", approach_reasons))
 
     spec = robot._gripper_spec
-    if spec is not None and spec.kind == "vacuum":
-        phases.append(PhaseResult("闭合", "ok", None))  # suction on, no jaw gap to check
-    elif spec is None or spec.kind != "jaw":
-        phases.append(PhaseResult("闭合", "fail", "ik"))
-    elif not spec.closed_gap_m - 1e-9 <= task.grasp_gap_m <= spec.open_gap_m + 1e-9:
-        phases.append(PhaseResult("闭合", "fail", "joint_limit"))
-    else:
-        phases.append(PhaseResult("闭合", "ok", None))
+    phases.append(_check_grasp_phase("闭合", spec, task.grasp_gap_m, allow_vacuum=True))
 
     def motion(name: str, q0, q1) -> None:
         if q0 is None or q1 is None:
@@ -485,12 +489,7 @@ def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
             ], checker, segments, line))
         phases.append(_phase(f"接近{tag}", approach_reasons))
 
-        if spec is None or spec.kind != "jaw":
-            phases.append(PhaseResult(f"抓取{tag}", "fail", "ik"))
-        elif not spec.closed_gap_m - 1e-9 <= task.grasp_gap_m <= spec.open_gap_m + 1e-9:
-            phases.append(PhaseResult(f"抓取{tag}", "fail", "joint_limit"))
-        else:
-            phases.append(PhaseResult(f"抓取{tag}", "ok", None))
+        phases.append(_check_grasp_phase(f"抓取{tag}", spec, task.grasp_gap_m, allow_vacuum=False))
 
         def motion(name: str, q0, q1) -> None:
             if q0 is None or q1 is None:

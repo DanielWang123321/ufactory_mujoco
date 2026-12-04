@@ -19,6 +19,7 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot
+from ufactory_mujoco.config import ConfigError, task_gripper_mode_error
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
@@ -68,6 +69,11 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
     """
     if type(cycles) is not int or cycles <= 0:
         raise ValueError("cycles must be a positive integer")
+    mode_error = task_gripper_mode_error(
+        "box_pack", config.robot, config.gripper, "dry-run" if dry_run else "sim"
+    )
+    if mode_error is not None:
+        raise ConfigError(mode_error)
     report = preflight_box_pack(robot, config, cycles)
     _common.print_phases(report)
     if dry_run or not report.ok:
@@ -77,8 +83,6 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
         return report if dry_run else []
 
     task = config.box_pack
-    if robot.gripper_kind != "jaw":
-        raise ValueError("Box-packing requires a jaw gripper")
     s = task.speed_scale
     mover = _common.Mover(robot, config.executor, task.cart_v_m_s * s, task.cart_a_m_s2 * s * s,
                           np.deg2rad(90.0) * s, 3.5 * s)

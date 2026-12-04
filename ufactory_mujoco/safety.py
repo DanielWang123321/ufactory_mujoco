@@ -57,6 +57,7 @@ class MotionApproval:
     program_sha256: str
     cycles: int
     issued_at_unix_s: float
+    scope: str
 
     def __init__(
         self,
@@ -68,6 +69,7 @@ class MotionApproval:
         program_sha256: str,
         cycles: int,
         issued_at_unix_s: float,
+        scope: str = "task",
         _issuer: object = None,
     ) -> None:
         if _issuer is not _ISSUER:
@@ -78,6 +80,30 @@ class MotionApproval:
         object.__setattr__(self, "config_sha256", config_sha256)
         object.__setattr__(self, "program_sha256", program_sha256)
         object.__setattr__(self, "cycles", int(cycles))
+        object.__setattr__(self, "issued_at_unix_s", float(issued_at_unix_s))
+        object.__setattr__(self, "scope", str(scope))
+
+
+@dataclass(frozen=True, init=False)
+class ControllerSimApproval:
+    """Unforgeable token authorizing controller internal simulation (physical joints stationary)."""
+
+    robot: str
+    serial_number: str | None
+    issued_at_unix_s: float
+
+    def __init__(
+        self,
+        *,
+        robot: str,
+        serial_number: str | None,
+        issued_at_unix_s: float,
+        _issuer: object = None,
+    ) -> None:
+        if _issuer is not _ISSUER:
+            raise SafetyGateError("ControllerSimApproval can only be issued by authorize_controller_sim()")
+        object.__setattr__(self, "robot", robot)
+        object.__setattr__(self, "serial_number", serial_number)
         object.__setattr__(self, "issued_at_unix_s", float(issued_at_unix_s))
 
 
@@ -401,6 +427,77 @@ def check_controller_tcp_offset(
     return result
 
 
+_SN_PREFIX_TO_ROBOT = {
+    "XF": "xarm5",
+    "XI": "xarm6",
+    "XS": "xarm7",
+    "LI": "lite6",
+    "FX": "uf850",
+}
+
+
+def verify_ready_state(arm: Any, *, label: str = "set_state(0)") -> int:
+    """Verify controller readiness via ``get_state()`` after enabling/setting mode."""
+    state: int | None = None
+    state_getter = getattr(arm, "get_state", None)
+    if callable(state_getter):
+        res = state_getter()
+        if isinstance(res, tuple) and len(res) == 2:
+            code = res[0]
+            if isinstance(code, (int, np.integer)) and not isinstance(code, bool):
+                if int(code) != 0:
+                    try:
+                        arm.set_state(REPORT_STATE_STOPPING)
+                    except Exception:
+                        pass
+                    raise SafetyGateError(
+                        f"get_state() after {label} failed with SDK code {code}; controller stopped"
+                    )
+                state = int(res[1])
+    if state is None:
+        raw = getattr(arm, "state", REPORT_STATE_STOPPING)
+        state = (
+            int(raw)
+            if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool)
+            else REPORT_STATE_STOPPING
+        )
+    if state in (REPORT_STATE_STOPPING, REPORT_STATE_PAUSED):
+        try:
+            arm.set_state(REPORT_STATE_STOPPING)
+        except Exception:
+            pass
+        raise SafetyGateError(
+            f"controller did not enter ready state after {label} (state={state}); controller stopped"
+        )
+    return state
+
+
+def assert_arm_still(
+    arm: Any,
+    dof: int,
+    *,
+    window_s: float = STILLNESS_WINDOW_S,
+    tol_rad: float = STILLNESS_TOL_RAD,
+    context: str = "sdk-sim",
+) -> np.ndarray:
+    """Refuse to enter simulation/replay while the controller is in motion; return joint angles."""
+    code_state, state_now = arm.get_state()
+    if int(code_state) == 0 and int(state_now) == REPORT_STATE_IN_MOTION:
+        raise SafetyGateError(
+            f"controller reports state 1 (in motion); {context} refused until the arm is still"
+        )
+    q_probe = read_arm_joint_positions(arm, dof)
+    if window_s > 0.0:
+        time.sleep(window_s)
+    q_after = read_arm_joint_positions(arm, dof)
+    moved = float(np.max(np.abs(q_after - q_probe)))
+    if moved > tol_rad:
+        raise SafetyGateError(
+            f"joints moved {moved:.3g} rad within {window_s:g} s; {context} refused until the arm is still"
+        )
+    return q_after
+
+
 def authorize_real_motion(
     arm: Any,
     *,
@@ -412,16 +509,36 @@ def authorize_real_motion(
     config_sha256: str = "",
     program_sha256: str = "",
     sdk_evidence: SdkSimEvidence | None = None,
+    require_sdk_evidence: bool = False,
 ) -> MotionApproval:
-    """Issue a MotionApproval token only when every safety gate condition passes."""
+    """Issue a task-scoped MotionApproval token only when every safety gate condition passes."""
     enforce_single_cycle(cycles, "real")
     sn, calib = verify_hardware_identity_and_calibration(
         arm, robot=robot, calibration_path=calibration
     )
     if not preflight_ok:
         raise SafetyGateError("preflight failed; real motion is forbidden")
-    if sdk_evidence is not None and not sdk_evidence.passed:
-        raise SafetyGateError("sdk-sim validation failed; real motion is forbidden")
+    if require_sdk_evidence and sdk_evidence is None:
+        raise SafetyGateError("sdk-sim validation evidence is required before real motion")
+    if sdk_evidence is not None:
+        if not isinstance(sdk_evidence, SdkSimEvidence):
+            raise SafetyGateError("sdk_evidence must be an SdkSimEvidence instance")
+        if not sdk_evidence.passed:
+            raise SafetyGateError("sdk-sim validation failed; real motion is forbidden")
+        if sdk_evidence.robot != calib.robot_key:
+            raise SafetyGateError(
+                f"sdk-sim evidence robot {sdk_evidence.robot!r} != {calib.robot_key!r}; real motion is forbidden"
+            )
+        if sdk_evidence.serial_number != sn:
+            raise SafetyGateError(
+                f"sdk-sim evidence serial_number {sdk_evidence.serial_number!r} != {sn!r}; real motion is forbidden"
+            )
+        if sdk_evidence.calibration_sha256 != calib.sha256:
+            raise SafetyGateError("sdk-sim evidence calibration_sha256 mismatch; real motion is forbidden")
+        if config_sha256 and sdk_evidence.config_sha256 != config_sha256:
+            raise SafetyGateError("sdk-sim evidence config_sha256 mismatch; real motion is forbidden")
+        if program_sha256 and sdk_evidence.program_sha256 != program_sha256:
+            raise SafetyGateError("sdk-sim evidence program_sha256 mismatch; real motion is forbidden")
     if not confirm_real:
         raise SafetyGateError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
@@ -438,7 +555,103 @@ def authorize_real_motion(
         program_sha256=program_sha256,
         cycles=cycles,
         issued_at_unix_s=time.time(),
+        scope="task",
         _issuer=_ISSUER,
+    )
+
+
+def authorize_dynamics_hardware_check(
+    arm: Any,
+    *,
+    robot: str,
+    confirm_real: bool,
+    calibration: KinematicsCalibration | str | Any | None = None,
+    preflight_ok: bool = True,
+    cycles: int = 1,
+    config_sha256: str = "",
+    program_sha256: str = "",
+) -> MotionApproval:
+    """Issue a ``dynamics-hardware-check`` scoped MotionApproval after read-only prechecks."""
+    if type(cycles) is not int or cycles < 1:
+        raise SafetyGateError(f"cycles must be a positive integer, got {cycles!r}")
+    if calibration is not None:
+        sn, calib = verify_hardware_identity_and_calibration(
+            arm, robot=robot, calibration_path=calibration
+        )
+        robot_key = calib.robot_key
+        calib_sha = calib.sha256
+    else:
+        robot_key = canonical_robot_key(robot)
+        assert_controller_healthy(arm)
+        verify_controller_robot(arm, robot_key)
+        try:
+            sn = get_robot_sn(arm)
+        except CalibrationError as exc:
+            raise SafetyGateError(str(exc)) from exc
+        calib_sha = "nominal"
+    if not preflight_ok:
+        raise SafetyGateError("preflight failed; real motion is forbidden")
+    if not confirm_real:
+        raise SafetyGateError(
+            "real motion requires explicit confirmation (--confirm-real); refusing to move"
+        )
+    if not config_sha256:
+        config_sha256 = hashlib.sha256(f"dynamics-hw:{robot_key}:{calib_sha}".encode("utf-8")).hexdigest()
+    if not program_sha256:
+        program_sha256 = hashlib.sha256(f"dynamics-poses:{calib_sha}".encode("utf-8")).hexdigest()
+    return MotionApproval(
+        robot=robot_key,
+        serial_number=sn,
+        calibration_sha256=calib_sha,
+        config_sha256=config_sha256,
+        program_sha256=program_sha256,
+        cycles=cycles,
+        issued_at_unix_s=time.time(),
+        scope="dynamics-hardware-check",
+        _issuer=_ISSUER,
+    )
+
+
+def authorize_controller_sim(
+    arm: Any,
+    *,
+    robot: str,
+    confirm_controller_sim: bool,
+    stillness_window_s: float = STILLNESS_WINDOW_S,
+) -> tuple[ControllerSimApproval, np.ndarray]:
+    """Authorize controller internal simulation mode only when healthy, model-matched, and still."""
+    if not confirm_controller_sim:
+        raise SafetyGateError(
+            "controller simulation requires explicit confirmation (--confirm-controller-sim)"
+        )
+    robot_key = canonical_robot_key(robot)
+    assert_controller_healthy(arm)
+    verify_controller_robot(arm, robot_key)
+    sn: str | None = None
+    try:
+        sn = get_robot_sn(arm)
+    except CalibrationError:
+        sn = None
+    if sn:
+        expected_robot = _SN_PREFIX_TO_ROBOT.get(sn[:2].upper())
+        if expected_robot is not None and expected_robot != robot_key:
+            raise SafetyGateError(
+                f"connected SN {sn!r} ({expected_robot}) does not match selected robot {robot_key!r}"
+            )
+    q_before = assert_arm_still(
+        arm,
+        ARMS[robot_key].dof,
+        window_s=stillness_window_s,
+        context="controller-sim",
+    )
+    return (
+        ControllerSimApproval(
+            robot=robot_key,
+            serial_number=sn,
+            issued_at_unix_s=time.time(),
+            _issuer=_ISSUER,
+        ),
+        q_before,
     )
 
 
@@ -517,20 +730,12 @@ def run_sdk_simulation(
     _ = read_tcp_offset(arm)
 
     # Never take over an arm that is moving (another program, UFACTORY Studio, or hand guiding).
-    code_state, state_now = arm.get_state()
-    if int(code_state) == 0 and int(state_now) == REPORT_STATE_IN_MOTION:
-        raise SafetyGateError("controller reports state 1 (in motion); sdk-sim refused until the arm is still")
-    q_probe = read_arm_joint_positions(arm, dof)
-    if step_dt_s > 0.0:
-        time.sleep(STILLNESS_WINDOW_S)
-
-    # Record physical joint positions BEFORE switching to simulation mode
-    q_physical_before = read_arm_joint_positions(arm, dof)
-    moved = float(np.max(np.abs(q_physical_before - q_probe)))
-    if moved > STILLNESS_TOL_RAD:
-        raise SafetyGateError(
-            f"joints moved {moved:.3g} rad within {STILLNESS_WINDOW_S:g} s; sdk-sim refused until the arm is still"
-        )
+    q_physical_before = assert_arm_still(
+        arm,
+        dof,
+        window_s=STILLNESS_WINDOW_S if step_dt_s > 0.0 else 0.0,
+        context="sdk-sim",
+    )
     start_q = shadow[0].copy()
 
     def _require_ok(label: str, code: int) -> None:

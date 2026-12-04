@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+import inspect
 import io
 import json
 import math
@@ -45,6 +46,10 @@ from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
 from ufactory_mujoco.safety import (
+    ControllerSimApproval,
+    SdkSimEvidence,
+    authorize_controller_sim,
+    authorize_dynamics_hardware_check,
     authorize_real_motion,
     check_controller_tcp_offset,
     expected_tool_tcp_offset,
@@ -137,8 +142,8 @@ class FakeXArmAPI:
         q = self.virtual_q if self.is_simulation_robot else self.physical_q
         return 0, q.tolist()
 
-    def get_joint_states(self, is_radian: bool = True):
-        del is_radian
+    def get_joint_states(self, is_radian: bool = True, num: int = 3):
+        del is_radian, num
         self.calls.append(("get_joint_states", ()))
         q = self.virtual_q if self.is_simulation_robot else self.physical_q
         return 0, (q.tolist(), [0.0] * 7, self.tau.tolist())
@@ -188,8 +193,19 @@ class FakeXArmAPI:
             self.virtual_q = self.physical_q.copy()
         return 0
 
-    def set_servo_angle(self, angle=None, speed=0, acc=0, mvacc=0, wait=True, is_radian=True):
-        del speed, acc, mvacc, wait, is_radian
+    def set_servo_angle(
+        self,
+        servo_id=None,
+        angle=None,
+        speed=None,
+        mvacc=None,
+        mvtime=None,
+        is_radian=True,
+        wait=True,
+        radius=None,
+        **kwargs,
+    ):
+        del servo_id, speed, mvacc, mvtime, is_radian, wait, radius, kwargs
         q = np.asarray(angle, dtype=float)
         self.calls.append(("set_servo_angle", (tuple(q.tolist()),)))
         if self.is_simulation_robot:
@@ -202,7 +218,7 @@ class FakeXArmAPI:
     servo_j_hook = None
     physical_servo_j = 0
 
-    def set_servo_angle_j(self, angles=None, speed=0, mvacc=0, mvtime=0, is_radian=True):
+    def set_servo_angle_j(self, angles, speed=0, mvacc=0, mvtime=0, is_radian=True):
         del speed, mvacc, mvtime, is_radian
         q = np.asarray(angles, dtype=float)
         self.calls.append(("set_servo_angle_j", (tuple(q.tolist()),)))
@@ -246,8 +262,9 @@ class FakeXArmAPI:
     # -- vacuum gripper (TGPIO) -------------------------------------------------
     tgpio_outputs = [0, 1, 0, 0, 1]
 
-    def set_vacuum_gripper(self, on, wait=False, hardware_version=1, **kwargs):
-        self.calls.append(("set_vacuum_gripper", (bool(on), int(hardware_version), tuple(sorted(kwargs)))))
+    def set_vacuum_gripper(self, on, wait=False, timeout=3, delay_sec=None, sync=True, hardware_version=1):
+        del wait, timeout, delay_sec
+        self.calls.append(("set_vacuum_gripper", (bool(on), int(hardware_version), bool(sync))))
         suction, release = {1: (0, 1), 2: (3, 4)}[hardware_version]
         self.tgpio_outputs = list(self.tgpio_outputs)
         self.tgpio_outputs[suction], self.tgpio_outputs[release] = (1, 0) if on else (0, 1)
@@ -473,9 +490,93 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
         fake.state = 5
         self.assertEqual(fake.motion_calls, [])
 
-        # Valid approval unlocks motion
+        with self.assertRaises(SafetyGateError):
+            ControllerSimApproval(robot="xarm6", serial_number=SN, issued_at_unix_s=0.0)
+
+        # require_sdk_evidence=True enforces presence and exact identity/hash binding
+        with self.assertRaisesRegex(SafetyGateError, "required before real motion"):
+            authorize_real_motion(
+                fake,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                preflight_ok=True,
+                confirm_real=True,
+                cycles=1,
+                require_sdk_evidence=True,
+            )
+        calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
+        valid_ev = SdkSimEvidence(
+            schema_version=2,
+            passed=True,
+            robot="xarm6",
+            serial_number=SN,
+            calibration_sha256=calib_obj.sha256,
+            config_sha256="cfg_ok",
+            program_sha256="prog_ok",
+            shadow_stream_sha256="s_sha",
+            firmware_stream_sha256="f_sha",
+            samples=2,
+            max_joint_error_rad=0.0,
+            max_ee_error_m=0.0,
+            min_distance_m=0.1,
+            physical_joint_drift_rad=0.0,
+            created_at_unix_s=0.0,
+        )
+        for field_name, bad_val, err_pat in (
+            ("passed", False, "sdk-sim validation failed"),
+            ("robot", "xarm5", "evidence robot"),
+            ("serial_number", "OTHER", "serial_number"),
+            ("calibration_sha256", "bad_cal", "calibration_sha256"),
+            ("config_sha256", "bad_cfg", "config_sha256"),
+            ("program_sha256", "bad_prog", "program_sha256"),
+        ):
+            bad_ev = SdkSimEvidence(**{**valid_ev.__dict__, field_name: bad_val})
+            with self.assertRaisesRegex(SafetyGateError, err_pat):
+                authorize_real_motion(
+                    fake,
+                    robot="xarm6",
+                    calibration=CALIB_PATH,
+                    preflight_ok=True,
+                    confirm_real=True,
+                    cycles=1,
+                    config_sha256="cfg_ok",
+                    program_sha256="prog_ok",
+                    sdk_evidence=bad_ev,
+                    require_sdk_evidence=True,
+                )
+
+        # Scope isolation: dynamics-hardware-check token & ControllerSimApproval cannot unlock XArmRobot
+        dyn_approval = authorize_dynamics_hardware_check(
+            fake, robot="xarm6", confirm_real=True, calibration=CALIB_PATH
+        )
+        self.assertEqual(dyn_approval.scope, "dynamics-hardware-check")
+        sim_approval, _ = authorize_controller_sim(
+            fake, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+        )
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=True,
+            arm_api=fake,
+        ) as ro_scope_test:
+            with self.assertRaisesRegex(SafetyGateError, "scope"):
+                ro_scope_test.unlock_motion(dyn_approval)
+            with self.assertRaisesRegex(SafetyGateError, "MotionApproval"):
+                ro_scope_test.unlock_motion(sim_approval)  # type: ignore[arg-type]
+
+        # Valid approval unlocks motion and verifies get_state() after set_state(0)
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake,
+            robot="xarm6",
+            calibration=CALIB_PATH,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256="cfg_ok",
+            program_sha256="prog_ok",
+            sdk_evidence=valid_ev,
+            require_sdk_evidence=True,
         )
         with XArmRobot(
             robot="xarm6",
@@ -642,6 +743,29 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 raise RuntimeError("boom")
         self.assertIn(("set_state", (4,)), fake2.calls)
 
+    def test_prepare_mode_verifies_ready_state_via_get_state(self):
+        fake = FakeXArmAPI()
+        approval = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=False,
+            approval=approval,
+            arm_api=fake,
+        ) as robot:
+            fake.calls.clear()
+            # Pre-check sees healthy state=5, then set_state(0) returns 0 yet state stays STOP(4)
+            fake.set_state = lambda state=0: (  # type: ignore[method-assign]
+                fake.calls.append(("set_state", (int(state),))),
+                setattr(fake, "state", 4),
+            ) and 0
+            with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
+                robot.enter_position_mode()
+            self.assertEqual(fake.calls[-1], ("set_state", (4,)))
+
 
 class CliAndDynamicsGateTests(unittest.TestCase):
     def _run_cli(self, args: list[str]) -> int:
@@ -726,7 +850,18 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             fake.state = 5
             return fake
 
-        with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake):
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake) as mock_conn,
+            patch("time.sleep"),
+        ):
+            # Missing --confirm-real refuses before connecting or calling sdk-sim
+            rep_unconfirmed = run_hardware_dynamics_validation(
+                "xarm6", mode="real", ip="192.168.1.60", calibration=CALIB_PATH, confirm_real=False
+            )
+            self.assertFalse(rep_unconfirmed["success"])
+            self.assertTrue(any("--confirm-real" in f for f in rep_unconfirmed["failures"]))
+            self.assertEqual(mock_conn.call_count, 0)
+
             # Attached tool (tcp_load=0.82 kg) without --gripper is blocked in real mode
             rep_no_grip = run_hardware_dynamics_validation(
                 "xarm6", mode="real", ip="192.168.1.60", calibration=CALIB_PATH, confirm_real=True
@@ -749,7 +884,8 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertFalse(rep_zero["preflight"]["success"])
             self.assertEqual(fake.motion_calls, [])
 
-            # At a safe elevated pose with --gripper gripper_g2, real mode succeeds without visiting zeros
+            # At a safe elevated pose with --gripper gripper_g2, real mode replays sdk-sim and streams identical q
+            fake.calls.clear()
             fake.physical_q[:] = [0.0, -0.5, -0.4, 0.0, 0.9, 0.0, 0.0]
             rep_ok = run_hardware_dynamics_validation(
                 "xarm6",
@@ -761,6 +897,47 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             )
             self.assertTrue(rep_ok["success"], rep_ok["failures"])
             self.assertEqual(rep_ok["preflight"]["start_q_rad"], [0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+            self.assertTrue(rep_ok["sdk_sim"]["passed"])
+            self.assertEqual(rep_ok["real_motion"]["program_sha256"], rep_ok["sdk_sim"]["program_sha256"])
+            self.assertGreater(rep_ok["real_motion"]["stream"]["sent_samples"], 0)
+            sim_on = fake.calls.index(("set_simulation_robot", (True,)))
+            sim_off = fake.calls.index(("set_simulation_robot", (False,)))
+            virtual_stream = [c[1][0] for c in fake.calls[sim_on:sim_off] if c[0] == "set_servo_angle_j"]
+            physical_stream = [c[1][0] for c in fake.calls[sim_off:] if c[0] == "set_servo_angle_j"]
+            self.assertTrue(virtual_stream)
+            self.assertEqual(physical_stream, virtual_stream)
+
+        # Failed sdk-sim replay blocks physical motion in mode="real"
+        bad_fake = FakeXArmAPI()
+        bad_fake.physical_q[:] = [0.0, -0.5, -0.4, 0.0, 0.9, 0.0, 0.0]
+        orig_servo_j = bad_fake.set_servo_angle_j
+
+        def drift_virtual(angles, speed=0, mvacc=0, mvtime=0, is_radian=True):
+            rc = orig_servo_j(angles, speed=speed, mvacc=mvacc, mvtime=mvtime, is_radian=is_radian)
+            if bad_fake.is_simulation_robot:
+                bad_fake.virtual_q[0] += 0.25
+            return rc
+
+        bad_fake.set_servo_angle_j = drift_virtual  # type: ignore[method-assign]
+        with (
+            patch(
+                "ufactory_mujoco.xarm_robot._connect_xarm_sdk",
+                side_effect=lambda _ip: setattr(bad_fake, "connected", True) or bad_fake,
+            ),
+            patch("time.sleep"),
+        ):
+            rep_bad_sim = run_hardware_dynamics_validation(
+                "xarm6",
+                mode="real",
+                ip="192.168.1.60",
+                calibration=CALIB_PATH,
+                confirm_real=True,
+                gripper="gripper_g2",
+            )
+        self.assertFalse(rep_bad_sim["success"])
+        self.assertFalse(rep_bad_sim["completed"])
+        self.assertFalse(rep_bad_sim["sdk_sim"]["passed"])
+        self.assertEqual(bad_fake.physical_servo_j, 0)
 
     @pytest.mark.slow
     def test_ft_sensor_read_only_and_safety_gates(self):
@@ -1124,7 +1301,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
         self.assertEqual(payload["vacuum_hardware_version"], 2)
         suction = [c[1][:2] for c in fake.calls if c[0] == "set_vacuum_gripper"]
         self.assertEqual(suction, [(False, 2), (True, 2), (False, 2)])
-        self.assertTrue(all(c[1][2] == () for c in fake.calls if c[0] == "set_vacuum_gripper"))  # sync stays default
+        self.assertTrue(all(c[1][2] is True for c in fake.calls if c[0] == "set_vacuum_gripper"))  # sync stays default
         self.assertEqual(fake.tgpio_outputs[3:5], [0, 1])
 
     def test_vacuum_shutdown_writes_outputs_directly_when_paused(self):
@@ -1392,8 +1569,12 @@ class HardwareStreamTests(unittest.TestCase):
         self.assertEqual(rc, 0, payload)
         self.assertIs(payload["base_plate"], False)
         self.assertEqual(payload["table_z_mm"], 0.0)
-        self.assertEqual(table_line(True, -0.008), "Base plate: on; table at z = -8.0 mm in the arm base frame")
-        self.assertEqual(table_line(False, 0.0), "Base plate: off; table at z = 0.0 mm in the arm base frame")
+        on_line = table_line(True, -0.008)
+        off_line = table_line(False, 0.0)
+        self.assertIn("on", on_line)
+        self.assertIn("-8.0 mm", on_line)
+        self.assertIn("off", off_line)
+        self.assertIn("0.0 mm", off_line)
 
     @pytest.mark.slow
     def test_robotiq_object_detection_and_drop_are_reported(self):
@@ -1472,6 +1653,58 @@ class HardwareStreamTests(unittest.TestCase):
                     if label != "start":
                         self.assertIn(("set_state", (4,)), fake.calls)
                     self.assertEqual(fake.physical_servo_j > 0, label != "start")
+
+
+def test_fake_xarm_api_matches_real_sdk_signatures():
+    xarm_wrapper = pytest.importorskip("xarm.wrapper")
+    XArmAPI = xarm_wrapper.XArmAPI
+    from _helpers import _XArmAPISpec
+    from test_robotiq import _StubXArmAPI
+
+    required_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+    for cls in (FakeXArmAPI, _StubXArmAPI, _XArmAPISpec):
+        for name, fake_fn in inspect.getmembers(cls, predicate=inspect.isfunction):
+            if name.startswith("_"):
+                continue
+            real_fn = getattr(XArmAPI, name, None)
+            assert callable(real_fn), f"{cls.__name__}.{name} missing from xarm.wrapper.XArmAPI"
+
+            fake_params = {k: p for k, p in inspect.signature(fake_fn).parameters.items() if k != "self"}
+            real_params = {k: p for k, p in inspect.signature(real_fn).parameters.items() if k != "self"}
+
+            for p_name, p in fake_params.items():
+                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                assert p_name in real_params, (
+                    f"{cls.__name__}.{name} has invented parameter {p_name!r} not in XArmAPI.{name}"
+                )
+
+            fake_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fake_params.values())
+            real_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in real_params.values())
+            if fake_has_varkw:
+                assert real_has_varkw, (
+                    f"{cls.__name__}.{name} accepts **kwargs but XArmAPI.{name} does not"
+                )
+
+            for p_name, p in real_params.items():
+                if p.kind in required_kinds and p.default is inspect.Parameter.empty:
+                    assert p_name in fake_params, (
+                        f"{cls.__name__}.{name} omits required XArmAPI parameter {p_name!r}"
+                    )
+                    assert fake_params[p_name].default is inspect.Parameter.empty, (
+                        f"{cls.__name__}.{name}.{p_name} must be required like XArmAPI.{name}"
+                    )
+
+            if cls is _XArmAPISpec:
+                assert list(fake_params) == list(real_params), (
+                    f"_XArmAPISpec.{name} params {list(fake_params)} != XArmAPI params {list(real_params)}"
+                )
+                assert fake_has_varkw == real_has_varkw
 
 
 if __name__ == "__main__":

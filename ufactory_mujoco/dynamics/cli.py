@@ -6,6 +6,8 @@ import argparse
 from collections.abc import Sequence
 import csv
 from dataclasses import dataclass, replace
+import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -77,7 +79,6 @@ from ..calibration import (
     KinematicsCalibration,
     export_kinematics_calibration,
     fetch_robot_sn_from_ip,
-    get_robot_sn,
     has_per_unit_kinematics_calibration,
     kinematics_suffix_from_sn,
     load_kinematics_calibration,
@@ -100,7 +101,11 @@ from ..joint_dynamics import (
     selection_from_args,
 )
 
-from ..safety import resolve_xarm_ip
+from ..safety import (
+    authorize_controller_sim,
+    authorize_dynamics_hardware_check,
+    resolve_xarm_ip,
+)
 
 DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 # Per-unit calibrations committed at the repository root (source checkouts only).
@@ -1365,6 +1370,38 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             )
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
+            cfg_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "robot": runtime.model.key,
+                        "torque_source": args.torque_source,
+                        "speed": float(args.speed),
+                        "z_min_mm": float(args.z_min_mm),
+                        "move_strategy": args.move_strategy,
+                        "clear_tcp_offset": bool(args.clear_tcp_offset),
+                        "clear_tcp_load": bool(args.clear_tcp_load),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            prog_hash = hashlib.sha256(
+                json.dumps([[p.name, p.q.tolist()] for p in safe_poses], separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            approval = authorize_dynamics_hardware_check(
+                session.arm,
+                robot=runtime.model.key,
+                confirm_real=bool(args.confirm_real),
+                calibration=calibration,
+                preflight_ok=bool(safe_poses),
+                cycles=int(args.repeats),
+                config_sha256=cfg_hash,
+                program_sha256=prog_hash,
+            )
+            sn = approval.serial_number
+            run_config.robot_sn = sn or run_config.robot_sn
+            if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
+                ctx.joint_dynamics.calibration.validate_serial(sn)
+            session.unlock_motion(approval)
             session.configure_for_dynamics(clear_tcp_offset=args.clear_tcp_offset)
             session.print_config()
             run_config = make_run_config(
@@ -1377,13 +1414,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 mode="hardware",
                 session=session,
             )
-
-            sn = get_robot_sn(session.arm)
             run_config.robot_sn = sn or run_config.robot_sn
-            if calibration is not None and sn != calibration.serial_number:
-                raise RuntimeError(f"Connected SN {sn!r} != calibration SN {calibration.serial_number!r}")
-            if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
-                ctx.joint_dynamics.calibration.validate_serial(sn)
 
             if args.torque_source == TORQUE_SOURCE_CURRENT:
                 try:
@@ -1672,15 +1703,6 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
             )
 
 
-_SN_PREFIX_TO_ROBOT = {
-    "XF": "xarm5",
-    "XI": "xarm6",
-    "XS": "xarm7",
-    "LI": "lite6",
-    "FX": "uf850",
-}
-
-
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     from .session import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RealRobotSession
 
@@ -1690,10 +1712,11 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ip", type=str, default=None, help="xArm IP (or XARM_IP)")
     parser.add_argument("--robot", default="xarm6", choices=robot_runtime_cli_choices())
     parser.add_argument(
-        "--confirm-real",
+        "--confirm-controller-sim",
         action="store_true",
-        help="Required before enabling motors and configuring controller simulation mode",
+        help="Required before entering controller internal simulation mode (physical arm does not move)",
     )
+    parser.add_argument("--confirm-real", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clear-tcp-offset", action="store_true", help="Zero controller tcp_offset before checks")
     parser.add_argument("--poses", type=str, default=None, help="Comma-separated pose names to run")
     parser.add_argument(
@@ -1706,6 +1729,11 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--report", type=str, default=None, help="CSV report output path")
     args = parser.parse_args(argv)
 
+    if args.confirm_real:
+        parser.error(
+            "--confirm-real is reserved for physical robot motion; "
+            "use --confirm-controller-sim for controller simulation mode"
+        )
     args.ip = resolve_xarm_ip(args.ip)
     if not args.ip:
         parser.error("--ip or XARM_IP is required")
@@ -1717,8 +1745,8 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         args.speed = validate_dynamics_move_speed(args.speed)
     except ValueError as exc:
         parser.error(str(exc))
-    if not args.confirm_real:
-        parser.error("--confirm-real is required before controller simulation configuration")
+    if not args.confirm_controller_sim:
+        parser.error("--confirm-controller-sim is required before controller simulation configuration")
 
     configs = dynamics_default_configs(runtime.model.robot_name)
     configs, missing = _select_poses(configs, args.poses)
@@ -1746,18 +1774,12 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     sim_completed = False
     q_physical_before: np.ndarray | None = None
     try:
-        try:
-            sn = get_robot_sn(session.arm)
-            expected_robot = _SN_PREFIX_TO_ROBOT.get(sn[:2].upper())
-            if expected_robot is not None and expected_robot != runtime.model.robot_name:
-                print(
-                    f"[FAIL] Connected SN {sn!r} ({expected_robot}) does not match "
-                    f"--robot {runtime.model.robot_name!r}"
-                )
-                return 1
-        except Exception:
-            pass
-        q_physical_before, _, _ = session.get_joint_states()
+        sim_approval, q_physical_before = authorize_controller_sim(
+            session.arm,
+            robot=runtime.model.key,
+            confirm_controller_sim=bool(args.confirm_controller_sim),
+        )
+        session.unlock_controller_sim(sim_approval)
         sim_entered = True
         session.configure_for_simulation_collision_check(clear_tcp_offset=args.clear_tcp_offset)
         session.print_config()

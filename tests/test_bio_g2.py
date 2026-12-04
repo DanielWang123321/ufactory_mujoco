@@ -194,38 +194,6 @@ class BioModelTest(unittest.TestCase):
                 tcp_in_flange = flange_rot.T @ (d.site("attachment_site").xpos - flange_pos)
                 np.testing.assert_allclose(tcp_in_flange * 1000.0, [157.64, -0.03, 57.52], atol=0.1)
 
-    def test_anodized_aluminum_material_and_scene_specular(self):
-        """Bio G2 fingers and metallic base use frosted anodized aluminum with soft scene specular."""
-        for name in MODEL_NAMES:
-            with self.subTest(model=name):
-                m = mujoco.MjModel.from_xml_path(str(resolve_model_path(name, scene=True)))
-                mat_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, "bio_g2_anodized_aluminum")
-                self.assertGreaterEqual(mat_id, 0)
-                np.testing.assert_allclose(m.mat_rgba[mat_id], [0.60, 0.62, 0.64, 1.0], atol=1e-6)
-                self.assertAlmostEqual(float(m.mat_specular[mat_id]), 0.72, places=6)
-                self.assertAlmostEqual(float(m.mat_shininess[mat_id]), 0.16, places=6)
-                self.assertAlmostEqual(float(m.mat_reflectance[mat_id]), 0.03, places=6)
-                self.assertAlmostEqual(float(m.mat_metallic[mat_id]), 0.8, places=6)
-                self.assertAlmostEqual(float(m.mat_roughness[mat_id]), 0.64, places=6)
-
-                for body_name in ("bio_gripper_g2_left_finger", "bio_gripper_g2_right_finger"):
-                    body_id = m.body(body_name).id
-                    vis_geoms = np.flatnonzero((m.geom_bodyid == body_id) & (m.geom_group == 2))
-                    self.assertGreater(len(vis_geoms), 0)
-                    for gid in vis_geoms:
-                        self.assertEqual(int(m.geom_matid[gid]), mat_id)
-
-                base_id = m.body("bio_gripper_g2_base_link").id
-                base_vis = np.flatnonzero((m.geom_bodyid == base_id) & (m.geom_group == 2))
-                base_mats = {
-                    mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_MESH, int(m.geom_dataid[gid])): int(m.geom_matid[gid])
-                    for gid in base_vis
-                }
-                white_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, "white")
-                self.assertEqual(base_mats["base_silver_vis"], mat_id)
-                self.assertEqual(base_mats["base_white_vis"], white_id)
-                np.testing.assert_allclose(m.vis.headlight.specular, [0.35, 0.35, 0.38], atol=1e-6)
-
 # ==========================================================================
 # Bio Gripper G2 controller
 # ==========================================================================

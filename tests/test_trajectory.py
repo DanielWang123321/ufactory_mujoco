@@ -22,7 +22,6 @@ from ufactory_mujoco import model_dir
 ROOT = Path(__file__).resolve().parent.parent
 XARM6_XML = model_dir("xarm6") / "xarm6.xml"
 XARM6_GRIPPER_SCENE = "xarm6_with_gripper"
-XARM6_FT_GRIPPER_SCENE = resolve_model_path("xarm6_with_ft_sensor_and_gripper")
 READY = np.array([0.0, -0.8, -1.2, 1.0, 0.3, 0.0])
 TARGET = np.array([0.3, -1.2, -1.0, 0.6, 0.6, 0.5])
 
@@ -342,7 +341,7 @@ class SimRobotExecuteTrajectoryTests(unittest.TestCase):
             self.assertLess(np.linalg.norm(p_final - p_target) * 1000.0, 2.0)
             self.assertLess(np.linalg.norm(quat_error(quat_final, quat_target)), 0.01)
 
-        with SimRobot(XARM6_FT_GRIPPER_SCENE, viewer=False) as robot:
+        with SimRobot(resolve_model_path("xarm6_with_ft_sensor_and_gripper"), viewer=False) as robot:
             robot.move_joints(READY, duration=1.0)
             p_ft0, quat_ft0 = fk_pose(robot.model, robot.eval_data, "ft_sensor_site", robot.data.qpos.copy())
             p_tcp0, _ = robot.get_tcp_pose()

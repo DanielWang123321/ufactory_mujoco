@@ -10,7 +10,7 @@ import pytest
 
 import mujoco
 
-from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, initial_keyframe, is_composed_model
+from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, compose_spec, initial_keyframe, is_composed_model
 from ufactory_mujoco import (
     MODEL_CATEGORIES,
     MODELS_ROOT,
@@ -187,6 +187,191 @@ class AllModelsLoadingTest(unittest.TestCase):
         # Nonexistent model should raise FileNotFoundError
         with self.assertRaises(FileNotFoundError):
             resolve_model_path("non_existent_robot_123")
+
+    def test_scene_headlight_and_part_materials_xml(self):
+        """Compile-free XML check of scene headlight speculars and part PBR materials / geom bindings."""
+
+        def _floats(text: str) -> list[float]:
+            return [float(tok) for tok in text.split()]
+
+        def _xml_materials(root: ET.Element) -> dict[str, dict[str, object]]:
+            mats: dict[str, dict[str, object]] = {}
+            for el in root.findall("./asset/material"):
+                name = el.get("name")
+                if name:
+                    mats[name] = {
+                        k: _floats(v) if k == "rgba" else float(v)
+                        for k, v in el.attrib.items()
+                        if k != "name"
+                    }
+            return mats
+
+        def _default_groups(root: ET.Element) -> dict[str, str]:
+            groups: dict[str, str] = {}
+
+            def _walk(node: ET.Element, inherited: str | None) -> None:
+                geom_el = node.find("geom")
+                grp = geom_el.get("group") if geom_el is not None and geom_el.get("group") is not None else inherited
+                cls = node.get("class")
+                if cls and grp is not None:
+                    groups[cls] = grp
+                for child in node.findall("default"):
+                    _walk(child, grp)
+
+            for top in root.findall("./default"):
+                _walk(top, None)
+            return groups
+
+        def _body_visual_materials(root: ET.Element, body_name: str) -> dict[str, str]:
+            groups = _default_groups(root)
+            body = root.find(f".//body[@name='{body_name}']")
+            self.assertIsNotNone(body, body_name)
+            bindings: dict[str, str] = {}
+            for g in body.findall("geom"):
+                grp = g.get("group") or groups.get(g.get("class", ""))
+                if grp == "2" and g.get("mesh"):
+                    bindings[g.get("mesh")] = g.get("material", "")
+            return bindings
+
+        # 1. Headlight specular values in static and composed scenes (without MjModel compilation).
+        for model_name, expected_spec in (
+            ("xarm6", [0.0, 0.0, 0.0]),
+            ("lite6", [0.0, 0.0, 0.0]),
+            ("vacuum_gripper", [0.0, 0.0, 0.0]),
+            ("gripper_g2", [0.35, 0.35, 0.38]),
+            ("xarm5_with_gripper", [0.35, 0.35, 0.38]),
+            ("xarm6_with_gripper", [0.35, 0.35, 0.38]),
+            ("bio_gripper_g2", [0.35, 0.35, 0.38]),
+            ("xarm6_with_bio_gripper", [0.35, 0.35, 0.38]),
+            ("robotiq_mounting", [0.35, 0.35, 0.38]),
+            ("robotiq_2f_85", [0.35, 0.35, 0.38]),
+            ("robotiq_2f_140", [0.35, 0.35, 0.38]),
+            ("xarm_base_plate", [0.35, 0.35, 0.38]),
+            ("uf850_base_plate", [0.35, 0.35, 0.38]),
+            ("lite6_base_plate", [0.35, 0.35, 0.38]),
+            ("camera_stand", [0.35, 0.35, 0.38]),
+            ("d405", [0.35, 0.35, 0.38]),
+            ("d435", [0.35, 0.35, 0.38]),
+            ("gemini_305", [0.35, 0.35, 0.38]),
+            ("zed_x_nano", [0.35, 0.35, 0.38]),
+            ("camera_stand_with_d435", [0.35, 0.35, 0.38]),
+            ("xarm6_with_d435", [0.35, 0.35, 0.38]),
+            ("lite6_with_d435", [0.35, 0.35, 0.38]),
+            ("lite6_with_gripper_and_d435", [0.35, 0.35, 0.38]),
+            ("al0700", [0.35, 0.35, 0.38]),
+            ("ft_sensor", [0.55, 0.57, 0.60]),
+            ("xarm6_with_ft_sensor_and_gripper", [0.55, 0.57, 0.60]),
+        ):
+            with self.subTest(headlight=model_name):
+                root = ET.parse(resolve_model_path(model_name, scene=True)).getroot()
+                hl = root.find("./visual/headlight")
+                self.assertIsNotNone(hl, model_name)
+                np.testing.assert_allclose(_floats(hl.get("specular", "")), expected_spec, atol=1e-6)
+
+        ft_cam_xml = compose_spec(
+            arm="xarm6", ft_sensor=True, gripper="gripper_g2", camera="d435", scene=True
+        ).to_xml()
+        ft_cam_hl = ET.fromstring(ft_cam_xml).find("./visual/headlight")
+        self.assertIsNotNone(ft_cam_hl)
+        np.testing.assert_allclose(_floats(ft_cam_hl.get("specular", "")), [0.55, 0.57, 0.60], atol=1e-6)
+
+        # 2. Frosted anodized aluminum reference on Gripper G2, plus G2 base & silicone bindings.
+        g2_root = ET.parse(model_dir("gripper_g2") / "gripper_g2.xml").getroot()
+        g2_mats = _xml_materials(g2_root)
+        g2_alu = g2_mats["g2_anodized_aluminum"]
+        np.testing.assert_allclose(g2_alu["rgba"], [0.60, 0.62, 0.64, 1.0], atol=1e-6)
+        for key, expected in (
+            ("specular", 0.72),
+            ("shininess", 0.16),
+            ("reflectance", 0.03),
+            ("metallic", 0.8),
+            ("roughness", 0.64),
+        ):
+            self.assertAlmostEqual(float(g2_alu[key]), expected, places=6, msg=key)
+
+        g2_ab = g2_mats["g2_anodized_black"]
+        np.testing.assert_allclose(g2_ab["rgba"], [0.12, 0.12, 0.125, 1.0], atol=1e-6)
+        for key, expected in (
+            ("specular", 0.50),
+            ("shininess", 0.18),
+            ("reflectance", 0.02),
+            ("metallic", 0.8),
+            ("roughness", 0.62),
+        ):
+            self.assertAlmostEqual(float(g2_ab[key]), expected, places=6, msg=key)
+
+        g2_sil = g2_mats["g2_silicone"]
+        np.testing.assert_allclose(g2_sil["rgba"], [0.92, 0.92, 0.90, 0.75], atol=1e-6)
+        for key, expected in (("specular", 0.45), ("shininess", 0.55), ("metallic", 0.0), ("roughness", 0.30)):
+            self.assertAlmostEqual(float(g2_sil[key]), expected, places=6, msg=key)
+
+        self.assertEqual(
+            _body_visual_materials(g2_root, "xarm_gripper_base_link"),
+            {
+                "base_white_vis": "white",
+                "base_silver_vis": "g2_anodized_aluminum",
+                "base_black_vis": "black",
+                "base_anodized_black_vis": "g2_anodized_black",
+            },
+        )
+        for side in ("left", "right"):
+            self.assertEqual(
+                _body_visual_materials(g2_root, f"{side}_finger"),
+                {f"{side}_finger_black_vis": "black", f"{side}_finger_silicone_vis": "g2_silicone"},
+            )
+        composed_g2_root = ET.parse(resolve_model_path("xarm6_with_ft_sensor_and_gripper", scene=True)).getroot()
+        self.assertEqual(
+            _body_visual_materials(composed_g2_root, "left_finger"),
+            {"g2_left_finger_black_vis": "black", "g2_left_finger_silicone_vis": "g2_silicone"},
+        )
+
+        # 3. Shared frosted anodized aluminum across Bio G2, base plates, stand, Robotiq adapter, cameras.
+        def _assert_same_material(actual: dict[str, object], ref: dict[str, object], msg: str) -> None:
+            for attr in ("rgba", "specular", "shininess", "reflectance", "metallic", "roughness"):
+                np.testing.assert_allclose(actual[attr], ref[attr], atol=1e-6, err_msg=f"{msg}:{attr}")
+
+        bio_root = ET.parse(model_dir("bio_gripper_g2") / "bio_gripper_g2.xml").getroot()
+        bio_mats = _xml_materials(bio_root)
+        _assert_same_material(bio_mats["bio_g2_anodized_aluminum"], g2_alu, "bio_g2")
+        self.assertEqual(
+            _body_visual_materials(bio_root, "bio_gripper_g2_base_link"),
+            {"base_white_vis": "white", "base_silver_vis": "bio_g2_anodized_aluminum"},
+        )
+        for side in ("left", "right"):
+            self.assertEqual(
+                _body_visual_materials(bio_root, f"bio_gripper_g2_{side}_finger"),
+                {f"{side}_finger_vis": "bio_g2_anodized_aluminum"},
+            )
+
+        for model_name, mat_name in (
+            ("xarm_base_plate", "xarm_plate_material"),
+            ("uf850_base_plate", "uf850_plate_material"),
+            ("lite6_base_plate", "lite6_plate_material"),
+            ("robotiq_mounting", "robotiq_mounting_aluminum"),
+            ("camera_stand", "stand_anodized_aluminum"),
+            ("d405", "d405_anodized_aluminum"),
+            ("d435", "d435_anodized_aluminum"),
+            ("gemini_305", "gemini_305_anodized_aluminum"),
+        ):
+            with self.subTest(aluminum=model_name):
+                mats = _xml_materials(ET.parse(model_dir(model_name) / f"{model_name}.xml").getroot())
+                _assert_same_material(mats[mat_name], g2_alu, model_name)
+
+        zed_mats = _xml_materials(ET.parse(model_dir("zed_x_nano") / "zed_x_nano.xml").getroot())
+        np.testing.assert_allclose(zed_mats["zed_x_nano_anodized_aluminum"]["rgba"], [0.15, 0.16, 0.17, 1.0], atol=1e-6)
+        for cam in ("d405", "d435", "gemini_305", "zed_x_nano"):
+            cam_mats = _xml_materials(ET.parse(model_dir(cam) / f"{cam}.xml").getroot())
+            np.testing.assert_allclose(cam_mats[f"{cam}_optical_glass"]["rgba"], [0.025, 0.03, 0.035, 1.0], atol=1e-6)
+
+        # 4. AI1500 F/T sensor stainless steel adapter ring vs matte output housing.
+        ft_mats = _xml_materials(ET.parse(model_dir("ft_sensor") / "ft_sensor.xml").getroot())
+        ring = ft_mats["ft_sensor_part_02_mat"]
+        output = ft_mats["ft_sensor_part_01_mat"]
+        self.assertTrue(ring["rgba"][0] < ring["rgba"][1] < ring["rgba"][2] < 0.85)
+        self.assertGreaterEqual(float(ring["specular"]), 0.95)
+        self.assertGreaterEqual(float(ring["metallic"]), 0.9)
+        self.assertTrue(0.0 <= float(ring["roughness"]) <= 0.2)
+        self.assertLessEqual(float(output["specular"]), 0.4)
 
     @pytest.mark.slow
     def test_every_model_compiles_steps_and_starts_from_its_keyframes(self):

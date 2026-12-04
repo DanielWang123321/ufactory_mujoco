@@ -70,20 +70,14 @@ class KinematicsTests(unittest.TestCase):
             self._fk(_Q0[:-1])
 
     # -- Jacobian --------------------------------------------------------
-    def test_position_jacobian_matches_finite_difference(self):
-        jacp, _ = site_jacobian(self.model, self.data, self.site, _Q0)
-        fd_p, _ = self._fd_jacobian(_Q0)
-        np.testing.assert_allclose(jacp, fd_p, rtol=1e-4, atol=1e-5)
-
-    def test_rotational_jacobian_matches_finite_difference(self):
-        _, jacr = site_jacobian(self.model, self.data, self.site, _Q0)
-        _, fd_r = self._fd_jacobian(_Q0)
-        np.testing.assert_allclose(jacr, fd_r, rtol=1e-4, atol=1e-5)
-
-    def test_pose_jacobian_is_stacked(self):
-        J = pose_jacobian(self.model, self.data, self.site, _Q0)
+    def test_jacobians_match_finite_difference(self):
         jacp, jacr = site_jacobian(self.model, self.data, self.site, _Q0)
-        np.testing.assert_allclose(J, np.vstack([jacp, jacr]), atol=0)
+        fd_p, fd_r = self._fd_jacobian(_Q0)
+        np.testing.assert_allclose(jacp, fd_p, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(jacr, fd_r, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(
+            pose_jacobian(self.model, self.data, self.site, _Q0), np.vstack([jacp, jacr]), atol=0
+        )
 
     # -- orientation error ----------------------------------------------
     def test_quat_error_is_sign_invariant(self):
@@ -176,9 +170,15 @@ class KinematicsTests(unittest.TestCase):
 class FreeJointModelTests(unittest.TestCase):
     """nq != nv (free-joint scene): full-q FK/Jacobian must still work."""
 
-    def setUp(self):
-        self.model = arm_scene_spec("xarm6", "gripper_g2", "pick_place").compile()
-        self.data = mujoco.MjData(self.model)
+    @classmethod
+    def setUpClass(cls):
+        cls.model = arm_scene_spec("xarm6", "gripper_g2", "pick_place").compile()
+        cls.data = mujoco.MjData(cls.model)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.model = None
+        cls.data = None
 
     def test_fk_and_jacobian_with_full_qpos(self):
         self.assertGreater(self.model.nq, self.model.nv)

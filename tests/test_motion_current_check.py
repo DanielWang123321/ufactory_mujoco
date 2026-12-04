@@ -8,7 +8,7 @@ import socket
 import struct
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
@@ -465,7 +465,7 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
 
     # Inject a huge +25 Nm motion bias: the motion report sees it, yet Overall stays PASS (informational only).
     rec = _synthetic_motion_recording("xarm6", duration_s=3.0, lead_ms=16.0, bias_nm=np.full(6, 25.0))
-    stream = MagicMock()
+    stream = create_autospec(RT30000Client, instance=True)
     stream.error = None
     stream.stop.return_value = rec
 
