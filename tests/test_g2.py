@@ -514,7 +514,9 @@ def test_float32_controller_tracks_recorded_scalar_reference(model, name):
     case = next(case for case in REFERENCE["cases"] if case["name"] == name)
     _replay_reference(model, case, np.float32, 2e-4)
 
-@pytest.mark.parametrize("dtype,tolerance", [(np.float64, 0.0), (np.float32, 0.0)])
+# num_envs == 1 float64 uses the math.acos/cos/sin scalar fast path, which can differ
+# from vectorized NumPy SIMD transcendentals by ~1 ULP across CPUs and NumPy builds.
+@pytest.mark.parametrize("dtype,tolerance", [(np.float64, 1e-12), (np.float32, 0.0)])
 def test_batch_rows_match_independent_single_environment_controllers(model, dtype, tolerance):
     batch = G2Controller(model, num_envs=4, dtype=dtype)
     single = [G2Controller(model, dtype=dtype) for _ in range(4)]
