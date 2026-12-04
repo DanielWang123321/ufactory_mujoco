@@ -262,18 +262,18 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         table_z = scene_table_z(robot.model)
         print(table_line(config.base_plate, table_z))
         if command == "pick-place":
-            report = preflight_pick_place(robot, config)
-            make_task_checker = make_checker
+            task_checker = make_checker(config.scene_spec())
+            report = preflight_pick_place(robot, config, checker=task_checker)
             task_cfg = config.pick_place
         else:
-            report = preflight_box_pack(robot, config, cycles=1)
-            make_task_checker = make_box_pack_checker
+            task_checker = make_box_pack_checker(config.scene_spec())
+            report = preflight_box_pack(robot, config, cycles=1, checker=task_checker)
             task_cfg = config.box_pack
 
         tcp_check = check_controller_tcp_offset(
             robot._arm, tool=config.gripper, mode=mode, expected_load=robot.tool_load()
         )
-        program = compile_hardware_program(robot, report, task_cfg, make_task_checker(config.scene_spec()))
+        program = compile_hardware_program(robot, report, task_cfg, task_checker)
         payload = report.as_dict(mode)
         payload.update(
             robot=config.robot,
@@ -296,7 +296,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             robot=config.robot,
             calibration=robot.calibration,
             shadow_joint_stream_rad=program.stream,
-            checker=make_task_checker(config.scene_spec()),
+            checker=task_checker,
             preflight_ok=report.ok,
             cycles=args.cycles,
             config_sha256=config.sha256,

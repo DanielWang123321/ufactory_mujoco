@@ -35,6 +35,7 @@ from ufactory_mujoco.calibration import (
     flange_m_quat_to_tcp_mm_rpy,
     pose_flange_to_tcp,
     pose_tcp_to_flange,
+    read_tcp_offset_settled as _orig_read_tcp_offset_settled,
     tcp_mm_rpy_to_flange_m_quat,
 )
 from ufactory_mujoco.cli import main as cli_main
@@ -66,8 +67,28 @@ CALIB_PATH = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
 SN = "XI130505L56A01"
 
 
+def _instant_tcp_offset_settled(arm, **_kw):
+    return _orig_read_tcp_offset_settled(arm, timeout_s=0.0)
+
+
+def tearDownModule() -> None:
+    FakeXArmAPI._CACHED_MODEL = None
+
+
 class FakeXArmAPI:
     """Deterministic fake xArm SDK controller for offline safety and sdk-sim tests."""
+
+    _CACHED_MODEL: mujoco.MjModel | None = None
+
+    @classmethod
+    def _shared_model(cls) -> mujoco.MjModel:
+        if cls._CACHED_MODEL is None:
+            model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+            if CALIB_PATH.is_file():
+                calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
+                apply_calibration_to_model(model, calib, mujoco.MjData(model))
+            cls._CACHED_MODEL = model
+        return cls._CACHED_MODEL
 
     def __init__(self, ip: str = "192.168.1.60", *, dof: int = 6, sn: str = SN):
         self.ip = ip
@@ -93,12 +114,9 @@ class FakeXArmAPI:
         self.gripper_pos = 850.0
         self.calls: list[tuple[str, tuple]] = []
 
-        # Calibrated reference model for accurate FK responses
-        self._model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+        # Read-only shared calibrated model + private MjData for fast FK responses
+        self._model = self._shared_model()
         self._data = mujoco.MjData(self._model)
-        if CALIB_PATH.is_file():
-            calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
-            apply_calibration_to_model(self._model, calib, self._data)
 
     @property
     def motion_calls(self) -> list[tuple[str, tuple]]:
@@ -782,7 +800,12 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             fake.connected = True
             return fake
 
-        with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake):
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            patch("time.sleep"),
+            patch("ufactory_mujoco.safety.read_tcp_offset_settled", _instant_tcp_offset_settled),
+            patch("ufactory_mujoco.calibration.read_tcp_offset_settled", _instant_tcp_offset_settled),
+        ):
             # Missing calibration
             self.assertEqual(
                 self._run_cli(["pick-place", "--mode", "sdk-sim", "--ip", "192.168.1.60"]),
@@ -956,7 +979,12 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             fake.connected = True
             return fake
 
-        with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake):
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=connect_fake),
+            patch("time.sleep"),
+            patch("ufactory_mujoco.safety.read_tcp_offset_settled", _instant_tcp_offset_settled),
+            patch("ufactory_mujoco.calibration.read_tcp_offset_settled", _instant_tcp_offset_settled),
+        ):
             # 1. Read-only FT read succeeds with zero motion calls and without calling get_ft_sensor_error
             with XArmRobot(
                 "192.168.1.60", robot="xarm6", gripper="ft_sensor", calibration=CALIB_PATH, read_only=True
@@ -1367,8 +1395,9 @@ class TaskGripperHardwareTests(unittest.TestCase):
         with XArmRobot(robot="xarm6", gripper="robotiq_2f_140", calibration=CALIB_PATH, read_only=True,
                        arm_api=approval_fake) as robot:
             robot.unlock_motion(approval)
-            robot.close_gripper()
-            robot.close_gripper()
+            with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+                robot.close_gripper()
+                robot.close_gripper()
         names = [c[0] for c in approval_fake.calls]
         self.assertEqual(names.count("robotiq_set_activate"), 1)
         self.assertNotIn("robotiq_reset", names)

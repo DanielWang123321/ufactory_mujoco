@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import os
+
+import mujoco
 
 try:
     _LIBC = ctypes.CDLL("libc.so.6")
@@ -19,6 +22,24 @@ try:
     _MALLOC_TRIM.restype = ctypes.c_int
 except OSError:
     _MALLOC_TRIM = None
+
+
+def _default_cache_mib() -> int:
+    override = os.environ.get("UFACTORY_MUJOCO_CACHE_MIB")
+    if override:
+        mib = int(override)
+        if mib <= 0:
+            raise ValueError(f"UFACTORY_MUJOCO_CACHE_MIB must be positive, got {override!r}")
+        return mib
+    ver = tuple(int(part) for part in mujoco.__version__.split(".")[:2])
+    return 1536 if ver >= (4, 1) else 2560
+
+
+def pytest_configure(config) -> None:
+    """Size MuJoCo's asset cache above the working set of the model suite to avoid eviction thrashing."""
+    del config
+    if hasattr(mujoco, "mj_getCache") and hasattr(mujoco, "mj_setCacheCapacity"):
+        mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), _default_cache_mib() * 1024 * 1024)
 
 
 def pytest_runtest_teardown(item, nextitem) -> None:

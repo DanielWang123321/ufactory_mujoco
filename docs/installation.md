@@ -5,7 +5,7 @@
 | Component | Supported range | Verified versions | Notes |
 | :--- | :--- | :--- | :--- |
 | **Python** | **3.12, 3.13, 3.14** (`>=3.12`) | `3.12.13`, `3.13.13`, `3.14.6` | Covered by CI and release checks; **Python ≤ 3.11 is unsupported**; Python ≥ 3.15 is untested |
-| **MuJoCo** | **≥ 4.0, < 5** | `4.0.0`, `4.0.1` | MuJoCo 3.x is no longer supported from `v0.1.5` |
+| **MuJoCo** | **≥ 4.0, < 5** | `4.0.0`, `4.0.1`, `4.1.0` | MuJoCo 3.x is no longer supported from `v0.1.5` |
 | Core deps | `numpy>=2.0,<3`, `scipy>=1.14,<2`, `pyyaml>=6.0,<7` | see `requirements-lock.txt` | Installed automatically with `pip install -e .` |
 | `.[test]` (optional) | `pytest>=8` | — | Needed only to run the unit test suite |
 | `xarm-python-sdk` (optional) | matching controller SDK | — | Needed only for `--mode sdk-sim` / `real` / `real-read-only`, `dynamics-hardware-check` / `dynamics-sim-collision-check`, and calibration export |
@@ -18,7 +18,7 @@ git clone --depth 1 https://github.com/DanielWang123321/ufactory_mujoco.git && c
 python -m pip install -e .
 ```
 
-`requirements-lock.txt` pins the exact versions verified in CI (MuJoCo 4.0.0).
+`requirements-lock.txt` pins the exact versions verified in CI (MuJoCo 4.1.0).
 
 **Upgrading an existing environment from MuJoCo 3 to MuJoCo 4**: MuJoCo 4 splits its Python package into `mujoco-core`, `mujoco-studio` and `mujoco`. Upgrading in place (`pip install -U mujoco`) leaves a broken installation, and `import mujoco` then fails with an error about missing `mujoco-core` bindings. Uninstall first:
 

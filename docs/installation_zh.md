@@ -5,7 +5,7 @@
 | 组件 | 支持范围 | 已验证版本 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **Python** | **3.12、3.13、3.14** (`>=3.12`) | `3.12.13`、`3.13.13`、`3.14.6` | CI 与发版验收全量覆盖三版本；**不支持 Python ≤ 3.11**；Python ≥ 3.15 未测试 |
-| **MuJoCo** | **≥ 4.0、< 5** | `4.0.0`、`4.0.1` | 自 `v0.1.5` 起不再支持 MuJoCo 3.x |
+| **MuJoCo** | **≥ 4.0、< 5** | `4.0.0`、`4.0.1`、`4.1.0` | 自 `v0.1.5` 起不再支持 MuJoCo 3.x |
 | 核心依赖 | `numpy>=2.0,<3`、`scipy>=1.14,<2`、`pyyaml>=6.0,<7` | 见 `requirements-lock.txt` | 执行 `pip install -e .` 时自动安装 |
 | `.[test]`（可选） | `pytest>=8` | — | 仅运行单元测试套件时需要 |
 | `xarm-python-sdk`（可选） | 与控制器匹配的版本 | — | 仅 `--mode sdk-sim` / `real` / `real-read-only`、`dynamics-hardware-check` / `dynamics-sim-collision-check` 与标定导出需要 |
@@ -18,7 +18,7 @@ git clone --depth 1 https://github.com/DanielWang123321/ufactory_mujoco.git && c
 python -m pip install -e .
 ```
 
-`requirements-lock.txt` 固定了 CI 测试使用的精确版本（MuJoCo 4.0.0）。
+`requirements-lock.txt` 固定了 CI 测试使用的精确版本（MuJoCo 4.1.0）。
 
 **把已有环境从 MuJoCo 3 升级到 MuJoCo 4**：MuJoCo 4 把 Python 包拆成了 `mujoco-core`、`mujoco-studio` 和 `mujoco`。原地升级（`pip install -U mujoco`）会得到损坏的安装，之后 `import mujoco` 报错，提示缺少 `mujoco-core`。请先卸载再安装：
 

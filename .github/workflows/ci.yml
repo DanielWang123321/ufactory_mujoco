@@ -17,6 +17,9 @@ defaults:
   run:
     shell: bash
 
+env:
+  MALLOC_ARENA_MAX: "2"
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -118,6 +121,12 @@ jobs:
           name: distributions
           path: dist/
           compression-level: 0
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+          compression-level: 0
       - name: Upload standalone acceptance tools
         uses: actions/upload-artifact@v4
         with:
@@ -146,7 +155,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: actions/download-artifact@v4
         with:
-          name: distributions
+          name: wheel
           path: distributions
       - uses: actions/download-artifact@v4
         with:

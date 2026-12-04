@@ -8,8 +8,9 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from .compose import load_model
+from .compose import compose_spec, is_composed_model, resolve_model_path
 from .grippers import GRIPPER_ACTUATOR_NAMES
+from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, inject_joint_dynamics
 
 
 def arm_joint_limits(model: mujoco.MjModel) -> tuple[int, np.ndarray, np.ndarray]:
@@ -34,6 +35,45 @@ def arm_joint_limits(model: mujoco.MjModel) -> tuple[int, np.ndarray, np.ndarray
     return len(qpos_adr), lo, hi
 
 
+def _strip_visual_meshes(spec: mujoco.MjSpec) -> None:
+    """Drop visual-only mesh geoms (and unreferenced meshes) from an uncompiled MjSpec."""
+    for geom in list(spec.geoms):
+        if (
+            geom.type == mujoco.mjtGeom.mjGEOM_MESH
+            and geom.group == 2
+            and geom.contype == 0
+            and geom.conaffinity == 0
+            and (geom.parent == spec.worldbody or geom.parent.explicitinertial)
+        ):
+            spec.delete(geom)
+    used_meshes = {geom.meshname for geom in spec.geoms if geom.meshname}
+    for mesh in list(spec.meshes):
+        if mesh.name not in used_meshes:
+            spec.delete(mesh)
+
+
+def _compile_collision_model(scene: str | Path | mujoco.MjSpec | mujoco.MjModel) -> mujoco.MjModel:
+    if isinstance(scene, mujoco.MjModel):
+        return copy.deepcopy(scene)
+    if isinstance(scene, str) and scene.lstrip().startswith("<"):
+        spec = mujoco.MjSpec.from_string(scene)
+        _strip_visual_meshes(spec)
+        return spec.compile()
+    if isinstance(scene, mujoco.MjSpec):
+        spec = scene.copy()
+    elif isinstance(scene, (str, Path)):
+        if isinstance(scene, str) and is_composed_model(scene) and not Path(scene).is_file():
+            spec = compose_spec(scene)
+        else:
+            spec = mujoco.MjSpec.from_file(str(resolve_model_path(scene)))
+    else:
+        raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
+    _strip_visual_meshes(spec)
+    compiled = spec.compile()
+    inject_joint_dynamics(compiled, DEFAULT_JOINT_DYNAMICS)
+    return compiled
+
+
 class CollisionChecker:
     """Arm-joint collision queries against a private copy of a scene model."""
 
@@ -43,14 +83,7 @@ class CollisionChecker:
             raise ValueError("safety_margin must be finite and non-negative")
         if not np.isfinite(query_margin) or query_margin < safety_margin or query_margin <= 0:
             raise ValueError("query_margin must be finite, positive and >= safety_margin")
-        if isinstance(scene, str) and scene.lstrip().startswith("<"):
-            self.model = mujoco.MjModel.from_xml_string(scene)
-        elif isinstance(scene, mujoco.MjModel):
-            self.model = copy.deepcopy(scene)
-        elif isinstance(scene, (str, Path, mujoco.MjSpec)):
-            self.model = load_model(scene)
-        else:
-            raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
+        self.model = _compile_collision_model(scene)
         self.data = mujoco.MjData(self.model)
         self.safety_margin = float(safety_margin)
         self.query_margin = float(query_margin)
@@ -63,7 +96,13 @@ class CollisionChecker:
         self.model.geom_margin[active] = query_margin
 
         self._ignore: set[frozenset[int]] = set()
-        for pair in ignore_pairs:
+        self._ignore_bodies: set[int] = set()
+        self.add_ignore_pairs(ignore_pairs)
+        self.add_ignore_bodies(ignore_bodies)
+
+    def add_ignore_pairs(self, pairs) -> None:
+        """Ignore contacts between each ``(body1, body2)`` pair."""
+        for pair in pairs:
             b1, b2 = pair
             id1 = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, b1)
             id2 = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, b2)
@@ -71,8 +110,9 @@ class CollisionChecker:
                 raise ValueError(f"unknown body in ignore_pairs: {pair}")
             self._ignore.add(frozenset((id1, id2)))
 
-        self._ignore_bodies: set[int] = set()
-        for name in ignore_bodies:
+    def add_ignore_bodies(self, bodies) -> None:
+        """Ignore all contacts involving any body name present in ``bodies``."""
+        for name in bodies:
             body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
             if body_id >= 0:
                 self._ignore_bodies.add(body_id)

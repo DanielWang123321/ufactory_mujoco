@@ -15,7 +15,7 @@ python -m pip install ruff==0.17.1
 
 Dependencies are declared only in `pyproject.toml`.
 
-`requirements-lock.txt` (MuJoCo 4.0.0) pins the versions CI tests with. To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
+`requirements-lock.txt` (MuJoCo 4.1.0) pins the versions CI tests with. To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
 
 ## Checks
 

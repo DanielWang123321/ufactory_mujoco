@@ -43,6 +43,17 @@ def resource_reference(*, licenses=False):
     from ufactory_mujoco.config import list_task_presets, load_task_config
     from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODELS_ROOT
 
+    if hasattr(mujoco, "mj_getCache") and hasattr(mujoco, "mj_setCacheCapacity"):
+        override = os.environ.get("UFACTORY_MUJOCO_CACHE_MIB")
+        if override:
+            cache_mib = int(override)
+            if cache_mib <= 0:
+                raise ValueError(f"UFACTORY_MUJOCO_CACHE_MIB must be positive, got {override!r}")
+        else:
+            ver = tuple(int(part) for part in mujoco.__version__.split(".")[:2])
+            cache_mib = 1536 if ver >= (4, 1) else 2560
+        mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), cache_mib * 1024 * 1024)
+
     result = {
         "models": {},
         "composed_models": {},

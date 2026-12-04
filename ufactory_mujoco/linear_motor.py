@@ -389,7 +389,7 @@ class RailSimulation:
         mujoco.mj_step(self.model, self.data)
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
-        if any(warning.number for warning in self.data.warning):
+        if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
         if self.ft_sensor is not None:
             last_time = self.ft_sensor._last_time

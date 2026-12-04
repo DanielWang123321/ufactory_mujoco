@@ -289,25 +289,20 @@ def _base_world_pairs(names: set[str]) -> list[tuple[str, str]]:
 
 def make_checker(scene) -> CollisionChecker:
     """Penetration-only checker that checks floor contacts while ignoring base-floor, cube, and finger pair."""
-    probe = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
-    names = {probe.model.body(i).name for i in range(probe.model.nbody)}
-    return CollisionChecker(
-        scene, safety_margin=0.0, query_margin=0.01,
-        ignore_pairs=[*_finger_pairs(names), *_base_world_pairs(names)],
-        ignore_bodies=_IGNORED_BODIES,
-    )
+    checker = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
+    names = {checker.model.body(i).name for i in range(checker.model.nbody)}
+    checker.add_ignore_pairs([*_finger_pairs(names), *_base_world_pairs(names)])
+    checker.add_ignore_bodies(_IGNORED_BODIES)
+    return checker
 
 
 def make_box_pack_checker(scene) -> CollisionChecker:
     """Penetration-only checker: feed props and base-floor ignored, floor and pack box are checked."""
-    probe = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
-    names = {probe.model.body(i).name for i in range(probe.model.nbody)}
-    ignored = [n for n in names if n.startswith(_BOX_PACK_PREFIXES)]
-    return CollisionChecker(
-        scene, safety_margin=0.0, query_margin=0.01,
-        ignore_pairs=[*_finger_pairs(names), *_base_world_pairs(names)],
-        ignore_bodies=tuple(ignored),
-    )
+    checker = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
+    names = {checker.model.body(i).name for i in range(checker.model.nbody)}
+    checker.add_ignore_pairs([*_finger_pairs(names), *_base_world_pairs(names)])
+    checker.add_ignore_bodies([n for n in names if n.startswith(_BOX_PACK_PREFIXES)])
+    return checker
 
 
 def _ik_full(robot, pos: np.ndarray, q_init: np.ndarray) -> np.ndarray | None:
@@ -351,10 +346,10 @@ def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
     return reasons
 
 
-def preflight_pick_place(robot, config) -> PreflightReport:
+def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = None) -> PreflightReport:
     """Plan one pick-and-place cycle and check it without stepping physics."""
     task = config.pick_place
-    checker = make_checker(config.scene_spec())
+    checker = make_checker(config.scene_spec()) if checker is None else checker
     calib = getattr(robot, "calibration", None)
     if calib is not None:
         apply_calibration_to_model(checker.model, calib, checker.data)
@@ -435,13 +430,13 @@ def _drop_in_box(task, xy: np.ndarray) -> bool:
             and abs(float(xy[1]) - cy) + task.cube_half_m <= hy + 1e-9)
 
 
-def preflight_box_pack(robot, config, cycles: int = 1) -> PreflightReport:
+def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChecker | None = None) -> PreflightReport:
     """Plan ``cycles`` box-pack cycles and check them without stepping physics."""
     task = config.box_pack
     n_blocks = len(task.feed_xy)
     if not 1 <= cycles <= n_blocks:
         raise ValueError(f"cycles must be within 1..{n_blocks}, got {cycles}")
-    checker = make_box_pack_checker(config.scene_spec())
+    checker = make_box_pack_checker(config.scene_spec()) if checker is None else checker
     calib = getattr(robot, "calibration", None)
     if calib is not None:
         apply_calibration_to_model(checker.model, calib, checker.data)

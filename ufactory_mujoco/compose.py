@@ -2,11 +2,13 @@
 
 Every arm + end effector, F/T sensor, camera stand + camera and base plate combination, and
 every pick-place / box-pack scene, is built in memory from the parts under ``models/`` and
-the data in ``robots``. Each build is serialized once with ``MjSpec.to_xml()``; in-memory
-loads, exported files and cached paths all come from that XML.
+the data in ``robots``. Each build is serialized once without recompiling via ``MjSpec.to_file()``;
+in-memory loads, exported files and cached paths all come from that XML.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import contextlib
 import dataclasses
@@ -182,14 +184,17 @@ def _mount_camera(stand: mujoco.MjSpec, camera: str, root: Path) -> None:
     _attach(stand, part, frame=stand.body("camera_stand").add_frame())
 
 
-def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, dict[str, Any]]:
-    """Model spec of ``recipe`` and the scene adjustments it needs."""
+KeySpec = tuple[str, list[float], list[float]]
+
+
+def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, dict[str, Any], list[KeySpec]]:
+    """Model spec of ``recipe``, the scene adjustments it needs, and deferred keyframes."""
     scene: dict[str, Any] = {"env": recipe.arm or "camera_stand"}
     if recipe.arm is None:
         spec = _part("camera_stand", root)
         _mount_camera(spec, recipe.camera, root)
         spec.modelname = name
-        return spec, scene
+        return spec, scene, []
 
     arm = recipe.arm
     if recipe.linear_motor and recipe.base_plate:
@@ -219,15 +224,14 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         plate_body.pos = _round((-(c * pos[0] + s * pos[1]), s * pos[0] - c * pos[1], -pos[2]))
         if yaw:
             plate_body.quat = _round((math.cos(yaw / 2.0), 0.0, 0.0, -math.sin(yaw / 2.0)))
-        keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in arm_part.keys]
+        arm_keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in arm_part.keys]
         _attach(spec, arm_part, frame=spec.worldbody.add_frame())
-        for key_name, qpos, ctrl in keys:
-            spec.add_key(name=key_name, qpos=qpos, ctrl=ctrl)
         scene["floor_z"] = _env(plate, root).geom("floor").pos[2]
-        arm_keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in spec.keys]
     else:
         spec = _part(arm, root)
         arm_keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in spec.keys]
+    for key in list(spec.keys):
+        spec.delete(key)
     spec.modelname = name
 
     anchor = spec.site("attachment_site")
@@ -293,15 +297,24 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         if robots.needs_combo_init(recipe):
             arm_keys.append(("init", ready, ready))
     if mounted or recipe.linear_motor:
-        for key in list(spec.keys):
-            spec.delete(key)
         qhead = [0.0] if recipe.linear_motor else []
         chead = [0.0] if recipe.linear_motor else []
         qtail = [v for qpos, _ in tails for v in qpos]
         ctail = [v for _, ctrl in tails for v in ctrl]
-        for key_name, qpos, ctrl in arm_keys:
-            spec.add_key(name=key_name, qpos=qhead + qpos + qtail, ctrl=chead + ctrl + ctail)
-    return spec, scene
+        pending_keys = [
+            (key_name, qhead + qpos + qtail, chead + ctrl + ctail)
+            for key_name, qpos, ctrl in arm_keys
+        ]
+    else:
+        pending_keys = arm_keys
+    return spec, scene, pending_keys
+
+
+def _apply_keys(spec: mujoco.MjSpec, keys: list[KeySpec], qpos_tail: Sequence[float] = ()) -> None:
+    """Add deferred keyframes after all ``attach()`` calls so ``to_file()`` needs no compile."""
+    tail = list(qpos_tail)
+    for key_name, qpos, ctrl in keys:
+        spec.add_key(name=key_name, qpos=qpos + tail, ctrl=ctrl)
 
 
 def _add_env(spec: mujoco.MjSpec, env: mujoco.MjSpec) -> None:
@@ -329,12 +342,15 @@ def _scene_env(scene: dict[str, Any], root: Path) -> mujoco.MjSpec:
 
 
 def _to_xml(spec: mujoco.MjSpec) -> str:
-    # Write the authored values exactly; MuJoCo's default writes compiled values with 6 digits.
+    # Write the authored values directly via to_file(), avoiding spec.to_xml()'s forced Compile().
     spec.compiler.savecompiled = False
     spec.compiler.savecanonical = False
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=_EMPTY_PREFIX, category=UserWarning)
-        return spec.to_xml()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "model.xml"
+            spec.to_file(str(out))
+            return out.read_text(encoding="utf-8")
 
 
 def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, gripper=None, camera=None,
@@ -376,10 +392,11 @@ def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, g
 
 @functools.lru_cache(maxsize=256)
 def _composite_xml(name: str, recipe: Recipe, scene: bool, root: Path) -> str:
-    spec, adjust = _build_robot(recipe, name, root)
+    spec, adjust, keys = _build_robot(recipe, name, root)
     if scene:
         spec.modelname = f"{name} scene"
         _add_env(spec, _scene_env(adjust, root))
+    _apply_keys(spec, keys)
     return _to_xml(spec)
 
 
@@ -479,7 +496,7 @@ def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base
     recipe = RECIPES[name]
     if base_plate:
         recipe = dataclasses.replace(recipe, base_plate=True)
-    spec, adjust = _build_robot(recipe, name, root)
+    spec, adjust, keys = _build_robot(recipe, name, root)
     spec.modelname = f"{name} {task} scene"
     env = _env(robot, root)
     env.stat.center = list(robots.TASK_STATISTIC_CENTER[(robot, task)])
@@ -489,8 +506,9 @@ def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base
     table_z = adjust.get("floor_z", 0.0)
     if base_plate:
         env.geom("floor").pos = [0, 0, table_z]
-    _add_task_props(env.worldbody, robots.TASK_STANDS.get(robot, {}).get(task), task, params, table_z)
+    prop_qpos = _add_task_props(env.worldbody, robots.TASK_STANDS.get(robot, {}).get(task), task, params, table_z)
     _add_env(spec, env)
+    _apply_keys(spec, keys, prop_qpos)
     spec.option.noslip_iterations = _TASK_NOSLIP_ITERATIONS
     return _to_xml(spec)
 
@@ -501,16 +519,18 @@ _GRAY = (0.4, 0.4, 0.4, 1)
 _BOX = mujoco.mjtGeom.mjGEOM_BOX
 
 
-def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> None:
-    """Add the task props of ``p`` on the table at height ``table_z``."""
+def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> list[float]:
+    """Add the task props of ``p`` on the table at height ``table_z``; return free-joint qpos0."""
     lift = 2 * stand[2] if stand else 0.0
     cube_z = _round([p.cube_half_m + lift + table_z])[0]
+    prop_qpos: list[float] = []
 
     def cube(name: str, xy, rgba) -> None:
         body = world.add_body(name=name, pos=[*xy, cube_z])
         body.add_freejoint(name=name)
         body.add_geom(name=f"{name}_geom", type=_BOX, size=[p.cube_half_m] * 3, mass=p.cube_mass_kg,
                       rgba=list(rgba), friction=list(_PROP_FRICTION))
+        prop_qpos.extend((float(xy[0]), float(xy[1]), float(cube_z), 1.0, 0.0, 0.0, 0.0))
 
     def stand_at(name: str, xy) -> None:
         world.add_geom(name=name, type=_BOX, size=list(stand), pos=[*xy, _round([stand[2] + table_z])[0]],
@@ -523,7 +543,7 @@ def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> No
         cube("cube", p.cube_xy, _CUBE_RGBA[0])
         world.add_geom(name="target_marker", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.02, 0, 0],
                        pos=[*p.target_xy, cube_z], rgba=[0.1, 0.9, 0.1, 1], contype=0, conaffinity=0)
-        return
+        return prop_qpos
     if stand:
         for i, xy in enumerate(p.feed_xy):
             stand_at(f"feed_stand_{i}", xy)
@@ -543,6 +563,7 @@ def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> No
     for geom_name, size, pos, rgba in walls:
         box.add_geom(name=geom_name, type=_BOX, size=_round(size), pos=_round(pos), rgba=list(rgba),
                      friction=list(_PROP_FRICTION))
+    return prop_qpos
 
 
 # ----------------------------------------------------------------------------
@@ -735,7 +756,7 @@ def export_model(
                 if not target.exists():
                     shutil.copyfile(source, target)
                 mesh.file = f"assets/{relative.as_posix()}"
-            spec.modelfiledir = f"{out}{os.sep}"  # to_xml compiles; resolve the copied meshes
+            spec.modelfiledir = f"{out}{os.sep}"  # keep mesh paths relative to the exported directory
         stem = spec.modelname.removesuffix(" scene")
         _atomic_write(scene_path if scene else out / f"{stem}.xml", _to_xml(spec))
     return scene_path
