@@ -15,7 +15,7 @@ import pytest
 from scipy.optimize import least_squares
 
 from ufactory_mujoco import model_dir, resolve_model_path
-from _helpers import body_inertia_tensor, read_binary_stl
+from _helpers import body_inertia_tensor, read_binary_stl, read_msh
 
 
 PLATES: dict[str, dict] = {
@@ -89,10 +89,11 @@ def _point_on_top_surface(triangles_mm: np.ndarray, point: tuple[float, float]) 
 
 @pytest.mark.parametrize("plate", tuple(PLATES))
 def test_stl_dimensions_surfaces_and_openings(plate):
-    """Verify binary visual/collision STLs, envelope dimensions, z=0 top face, and open holes."""
+    """Verify binary visual MSH / collision STLs, envelope dimensions, z=0 top face, and open holes."""
     cfg = PLATES[plate]
     asset_root = model_dir(f"{plate}_base_plate") / "assets" / f"{plate}_base_plate"
-    vis_triangles_mm = read_binary_stl(asset_root / "visual" / "visual.stl", max_triangles=200_000) * 1000.0
+    vis_v, _, vis_f = read_msh(asset_root / "visual" / "visual.msh", max_triangles=200_000)
+    vis_triangles_mm = vis_v[vis_f] * 1000.0
     col_paths = sorted((asset_root / "collision").glob("collision_*.stl"))
     assert len(col_paths) == cfg["collision_count"]
 
@@ -223,16 +224,10 @@ def test_sphere_lands_on_solid_and_filled_holes(plate, where):
 
 
 def _upstream_base_vertices_mm(arm: str) -> np.ndarray:
-    obj = "link_base_white.obj" if arm == "lite6" else "link_base.obj"
+    msh = "link_base_white.msh" if arm == "lite6" else "link_base.msh"
     mesh_arm = "xarm6" if arm in ("xarm5", "xarm7") else arm
-    path = model_dir(mesh_arm) / "assets" / mesh_arm / "visual" / obj
-    return np.array(
-        [
-            [float(v) * 1000.0 for v in line.split()[1:4]]
-            for line in path.open(encoding="utf-8")
-            if line.startswith("v ")
-        ]
-    )
+    path = model_dir(mesh_arm) / "assets" / mesh_arm / "visual" / msh
+    return read_msh(path)[0] * 1000.0
 
 
 def _nominal_robot_holes_mm(arm: str) -> tuple[np.ndarray, np.ndarray, float]:

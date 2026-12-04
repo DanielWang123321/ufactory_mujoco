@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -20,6 +21,34 @@ def read_binary_stl(path: Path, max_triangles: int | None = None) -> np.ndarray:
     assert len(raw) == 84 + 50 * count, f"STL byte length {len(raw)} does not match {count} faces in {path}"
     assert count > 0 and (max_triangles is None or count <= max_triangles), f"STL face count {count} in {path}"
     return np.frombuffer(raw, dtype=STL_TRIANGLE, offset=84, count=count)["points"].astype(np.float64)
+
+
+def read_msh(path: Path, max_triangles: int | None = None) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Read a MuJoCo binary ``.msh`` into ``(verts_f64, normals_f64_or_None, faces_i64)`` after header/size checks."""
+    raw = Path(path).read_bytes()
+    assert len(raw) >= 16, f"MSH file too short: {path}"
+    nvert, nnormal, ntexcoord, nface = struct.unpack_from("<4i", raw, 0)
+    assert nvert >= 4, f"MSH vertex count {nvert} in {path}"
+    assert nnormal in (0, nvert), f"MSH normal count {nnormal} != 0 or {nvert} in {path}"
+    assert ntexcoord >= 0 and nface > 0, f"Invalid MSH counts {(nvert, nnormal, ntexcoord, nface)} in {path}"
+    assert max_triangles is None or nface <= max_triangles, f"MSH face count {nface} > {max_triangles} in {path}"
+    expected_bytes = 16 + 4 * (3 * nvert + 3 * nnormal + 2 * ntexcoord + 3 * nface)
+    assert len(raw) == expected_bytes, f"MSH byte length {len(raw)} != {expected_bytes} in {path}"
+
+    offset = 16
+    verts = np.frombuffer(raw, dtype="<f4", count=3 * nvert, offset=offset).reshape(nvert, 3).astype(np.float64)
+    offset += 12 * nvert
+    normals: np.ndarray | None = None
+    if nnormal:
+        normals = (
+            np.frombuffer(raw, dtype="<f4", count=3 * nnormal, offset=offset).reshape(nnormal, 3).astype(np.float64)
+        )
+        offset += 12 * nnormal
+    if ntexcoord:
+        offset += 8 * ntexcoord
+    faces = np.frombuffer(raw, dtype="<i4", count=3 * nface, offset=offset).reshape(nface, 3).astype(np.int64)
+    assert int(faces.min()) >= 0 and int(faces.max()) < nvert, f"Out-of-range face index in {path}"
+    return verts, normals, faces
 
 
 def body_inertia_tensor(model: mujoco.MjModel, body_id: int) -> np.ndarray:

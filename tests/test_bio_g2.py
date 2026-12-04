@@ -32,6 +32,7 @@ from ufactory_mujoco.bio_g2 import (
 )
 from ufactory_mujoco.grippers import GripperSpec, gripper_object_contact_forces_n
 from ufactory_mujoco.sim_robot import SimRobot
+from _helpers import read_msh
 
 # ==========================================================================
 # Bio Gripper G2 model
@@ -281,12 +282,12 @@ class BioG2ControllerTest(unittest.TestCase):
                 for side in ("left", "right"):
                     name = f"bio_gripper_g2_{side}_finger"
                     q = gap_to_q(gap) * (-1.0 if side == "left" else 1.0)
-                    visual = trimesh.load(ASSETS_DIR / f"visual/{name}.obj", force="mesh")
-                    visual.apply_translation([0.059, GLB_FINGER_VISUAL_Y_OFFSET_M[name] + q, 0.027])
+                    vis_verts, _, _ = read_msh(ASSETS_DIR / f"visual/{name}.msh")
+                    vis_pts = vis_verts + np.array([0.059, GLB_FINGER_VISUAL_Y_OFFSET_M[name] + q, 0.027])
                     collision = trimesh.load(ASSETS_DIR / f"collision/{name}_convex_0.stl", force="mesh")
                     collision.apply_translation([0.059, q, 0.027])
-                    for surface, mesh in (("visual", visual), ("collision", collision)):
-                        tip = mesh.vertices[mesh.vertices[:, 0] > 0.09]
+                    for surface, verts in (("visual", vis_pts), ("collision", np.asarray(collision.vertices))):
+                        tip = verts[verts[:, 0] > 0.09]
                         bounds[(side, surface)] = float(
                             tip[:, 1].max() if side == "left" else tip[:, 1].min()
                         )
@@ -475,40 +476,13 @@ _ADAPTER_RIMS = {
 
 
 def _load_bio_g2_adapter_silver_half() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Parse first-half geometry of bio_gripper_g2_base_silver.obj into adapter frame (mm)."""
-    path = ASSETS_DIR / "visual" / "bio_gripper_g2_base_silver.obj"
-    verts: list[list[float]] = []
-    norms: list[list[float]] = []
-    faces_v: list[list[int]] = []
-    faces_n: list[list[int]] = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.startswith("v "):
-                verts.append([float(t) for t in line.split()[1:4]])
-            elif line.startswith("vn "):
-                norms.append([float(t) for t in line.split()[1:4]])
-            elif line.startswith("f "):
-                fv, fn = [], []
-                for tok in line.split()[1:]:
-                    parts = tok.split("/")
-                    v_idx = int(parts[0]) - 1
-                    n_idx = int(parts[2]) - 1 if len(parts) > 2 and parts[2] else v_idx
-                    fv.append(v_idx)
-                    fn.append(n_idx)
-                faces_v.append(fv)
-                faces_n.append(fn)
-
-    half_faces = len(faces_v) // 2
-    half_norms = len(norms) // 2
-    v_arr = np.asarray(verts, dtype=np.float64)
-    n_arr = np.asarray(norms[:half_norms], dtype=np.float64)
-    fv_arr = np.asarray(faces_v[:half_faces], dtype=np.int64)
-    fn_arr = np.asarray(faces_n[:half_faces], dtype=np.int64)
-    if n_arr.shape != v_arr.shape or not np.array_equal(fv_arr, fn_arr):
-        # Remap vertex normals if OBJ face normal indices differ from vertex indices.
-        mapped = np.zeros_like(v_arr)
-        mapped[fv_arr] = n_arr[fn_arr]
-        n_arr = mapped
+    """Parse first-half geometry of bio_gripper_g2_base_silver.msh into adapter frame (mm)."""
+    verts, norms, faces = read_msh(ASSETS_DIR / "visual" / "bio_gripper_g2_base_silver.msh")
+    assert norms is not None and len(verts) % 2 == 0 and len(faces) % 2 == 0
+    hv, hf = len(verts) // 2, len(faces) // 2
+    v_arr = verts[:hv]
+    n_arr = norms[:hv]
+    fv_arr = faces[:hf]
 
     rotation = Rotation.from_euler("xyz", np.radians([0.031, 0.254, 0.360])).as_matrix()
     points_mm = (v_arr * 1000.0 - np.array([-22.636, -0.956, -2.516])) @ rotation

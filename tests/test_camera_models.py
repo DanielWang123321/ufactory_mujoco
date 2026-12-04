@@ -18,7 +18,7 @@ import pytest
 
 from ufactory_mujoco.compose import compose_model, initial_keyframe
 from ufactory_mujoco import model_dir, resolve_model_path
-from _helpers import body_inertia_tensor, read_binary_stl
+from _helpers import body_inertia_tensor, read_binary_stl, read_msh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CAMERAS = ("d405", "d435", "gemini_305", "zed_x_nano")
@@ -63,41 +63,23 @@ EXPECTED_CAMERA_INERTIALS: dict[str, tuple[float, tuple[float, float, float], tu
 }
 
 
-def _stl_extents(paths: list[Path], scale: float) -> np.ndarray:
+def _msh_extents(paths: list[Path], scale: float) -> np.ndarray:
     low = np.full(3, np.inf)
     high = np.full(3, -np.inf)
     for p in paths:
-        pts = read_binary_stl(p, STL_MAX_TRIANGLES).reshape(-1, 3) * scale
+        pts = read_msh(p, STL_MAX_TRIANGLES)[0] * scale
         low = np.minimum(low, pts.min(axis=0))
         high = np.maximum(high, pts.max(axis=0))
     return high - low
 
 
-def _read_obj_vertices(path: Path) -> np.ndarray:
-    verts = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("v "):
-                parts = line.split()
-                verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
-    return np.asarray(verts, dtype=np.float64)
+def _read_msh_vertices(path: Path) -> np.ndarray:
+    return read_msh(path)[0]
 
 
-def _parse_obj_triangles(path: Path) -> np.ndarray:
-    verts: list[list[float]] = []
-    faces: list[tuple[int, int, int]] = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("v "):
-                parts = line.split()
-                verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
-            elif line.startswith("f "):
-                idx = [int(tok.split("/")[0]) - 1 for tok in line.split()[1:]]
-                for k in range(1, len(idx) - 1):
-                    faces.append((idx[0], idx[k], idx[k + 1]))
-    v = np.asarray(verts, dtype=np.float64)
-    f = np.asarray(faces, dtype=np.int64)
-    return v[f]
+def _msh_triangles(path: Path) -> np.ndarray:
+    verts, _, faces = read_msh(path)
+    return verts[faces]
 
 
 def _slice_triangles_xy_mm(triangles_mm: np.ndarray, z_mm: float) -> np.ndarray:
@@ -151,24 +133,24 @@ def _min_geom_distance(model: mujoco.MjModel, data: mujoco.MjData, group_a: list
 
 class CameraAndBracketModelsTest(unittest.TestCase):
     def test_stl_integrity_and_vendor_dimensions(self) -> None:
-        """Verify binary STL face counts and scaled bounding boxes against vendor specs."""
-        total_stls = 0
+        """Verify visual MSH / collision STL integrity and scaled bounding boxes against vendor specs."""
+        total_vis = 0
         for cam, (nominal, scale, tol) in EXPECTED_DIMENSIONS.items():
-            vis_paths = sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.stl"))
-            self.assertGreaterEqual(len(vis_paths), 2, f"Expected >=2 split visual STLs for {cam}")
-            total_stls += len(vis_paths)
-            ext = _stl_extents(vis_paths, scale)
+            vis_paths = sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.msh"))
+            self.assertGreaterEqual(len(vis_paths), 2, f"Expected >=2 split visual MSHs for {cam}")
+            total_vis += len(vis_paths)
+            ext = _msh_extents(vis_paths, scale)
             np.testing.assert_allclose(ext, nominal, atol=tol, rtol=0, err_msg=f"{cam} envelope mismatch")
 
         stand_assets = model_dir("camera_stand") / "assets" / "camera_stand"
-        stand_vis = stand_assets / "visual" / "stand_mm.stl"
+        stand_vis = stand_assets / "visual" / "stand_mm.msh"
         stand_cols = sorted((stand_assets / "collision").glob("piece_*.stl"))
         self.assertGreaterEqual(len(stand_cols), 1)
         self.assertLessEqual(len(stand_cols), 64)
-        total_stls += 1 + len(stand_cols)
-        self.assertGreater(total_stls, len(EXPECTED_DIMENSIONS) * 2)
+        total_meshes = total_vis + 1 + len(stand_cols)
+        self.assertGreater(total_meshes, len(EXPECTED_DIMENSIONS) * 2)
 
-        stand_ext = _stl_extents([stand_vis], 0.001)
+        stand_ext = _msh_extents([stand_vis], 0.001)
         np.testing.assert_allclose(stand_ext, (0.126, 0.003, 0.075), atol=0.0001, rtol=0)
         for col_stl in stand_cols:
             read_binary_stl(col_stl, STL_MAX_TRIANGLES)
@@ -275,17 +257,17 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             plane_pos = d.site_xpos[s_mount]
             scale = EXPECTED_DIMENSIONS[cam][1]
             min_signed = float("inf")
-            for stl in sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.stl")):
-                verts = read_binary_stl(stl, STL_MAX_TRIANGLES).reshape(-1, 3) * scale
+            for msh in sorted((model_dir(cam) / "assets" / cam / "visual").glob("visual_*.msh")):
+                verts = read_msh(msh, STL_MAX_TRIANGLES)[0] * scale
                 signed = (verts @ body_rot.T + body_pos - plane_pos) @ n_stand
                 min_signed = min(min_signed, float(np.min(signed)))
             self.assertGreater(min_signed, -1e-7, f"{cam} visual vertices cross bracket mounting plane")
 
     def test_plan_a_flange_section_partition_and_pin_bound(self) -> None:
         """Plan A Rule 1: strict zero flange overlap everywhere including (0, -25) mm locating pin (r <= 3.00 mm)."""
-        base_objs = sorted((model_dir("gripper_g2") / "assets" / "gripper_g2" / "visual").glob("base_*.obj"))
-        self.assertEqual(len(base_objs), 4)
-        tris_mm = np.concatenate([_parse_obj_triangles(p) for p in base_objs], axis=0) * 1000.0
+        base_mshs = sorted((model_dir("gripper_g2") / "assets" / "gripper_g2" / "visual").glob("base_*.msh"))
+        self.assertEqual(len(base_mshs), 4)
+        tris_mm = np.concatenate([_msh_triangles(p) for p in base_mshs], axis=0) * 1000.0
         # In xarm6_with_gripper_and_*, xarm_gripper_base_link is shifted +3.0 mm along link6 +Z.
         tris_mm[:, :, 2] += 3.0
 
@@ -703,8 +685,8 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         """Verify D435 meshes, flange aviation/pogo sides, human-eye upright view, and base Y- USB-C port."""
         d435_pts = np.concatenate(
             [
-                read_binary_stl(p, STL_MAX_TRIANGLES).reshape(-1, 3)
-                for p in sorted((model_dir("d435") / "assets" / "d435" / "visual").glob("visual_body_*.stl"))
+                read_msh(p, STL_MAX_TRIANGLES)[0]
+                for p in sorted((model_dir("d435") / "assets" / "d435" / "visual").glob("visual_body_*.msh"))
             ],
             axis=0,
         )
@@ -721,11 +703,11 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             body = root.find(f".//body[@name='{LAST_LINKS[arm]}']")
             assert body is not None
             by_mat = {g.get("material"): meshes[g.get("mesh", "")] for g in body.findall("geom[@class='visual']")}
-            avi_verts = _read_obj_vertices(by_mat["white"])
-            pogo_verts = _read_obj_vertices(by_mat["black"])
+            avi_verts = _read_msh_vertices(by_mat["white"])
+            pogo_verts = _read_msh_vertices(by_mat["black"])
             self.assertLess(float(avi_verts[:, 1].mean()), -0.040, f"{arm} aviation connector must lie on flange -Y")
             self.assertGreater(float(pogo_verts[:, 1].mean()), 0.020, f"{arm} pogo-pin block must lie on flange +Y")
-        uf_verts = _read_obj_vertices(model_dir("uf850") / "assets" / "uf850" / "visual" / "link6.obj")
+        uf_verts = _read_msh_vertices(model_dir("uf850") / "assets" / "uf850" / "visual" / "link6.msh")
         uf_protrusions = uf_verts[np.hypot(uf_verts[:, 0], uf_verts[:, 1]) > 0.0422]
         self.assertLess(float(uf_protrusions[:, 1].mean()), -0.035, "uf850 aviation connector must lie on flange -Y")
 

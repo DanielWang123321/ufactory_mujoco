@@ -13,18 +13,18 @@
     <material name="black" rgba="0.15 0.15 0.15 1" specular="0.2" shininess="0.1"/>
 
     <!-- High-fidelity visual OBJs -->
-    <mesh name="link_base_white_vis" file="lite6/visual/link_base_white.obj"/>
-    <mesh name="link_base_gray_vis" file="lite6/visual/link_base_gray.obj"/>
-    <mesh name="link1_white_vis" file="lite6/visual/link1_white.obj"/>
-    <mesh name="link1_gray_vis" file="lite6/visual/link1_gray.obj"/>
-    <mesh name="link2_white_vis" file="lite6/visual/link2_white.obj"/>
-    <mesh name="link2_gray_vis" file="lite6/visual/link2_gray.obj" inertia="shell"/>
-    <mesh name="link3_vis" file="lite6/visual/link3.obj"/>
-    <mesh name="link4_white_vis" file="lite6/visual/link4_white.obj"/>
-    <mesh name="link4_gray_vis" file="lite6/visual/link4_gray.obj"/>
-    <mesh name="link5_vis" file="lite6/visual/link5.obj"/>
-    <mesh name="link6_silver_vis" file="lite6/visual/link6_silver.obj" inertia="shell"/>
-    <mesh name="link6_seal_vis" file="lite6/visual/link6_seal.obj" inertia="shell"/>
+    <mesh name="link_base_white_vis" file="lite6/visual/link_base_white.msh"/>
+    <mesh name="link_base_gray_vis" file="lite6/visual/link_base_gray.msh"/>
+    <mesh name="link1_white_vis" file="lite6/visual/link1_white.msh"/>
+    <mesh name="link1_gray_vis" file="lite6/visual/link1_gray.msh"/>
+    <mesh name="link2_white_vis" file="lite6/visual/link2_white.msh"/>
+    <mesh name="link2_gray_vis" file="lite6/visual/link2_gray.msh" inertia="shell"/>
+    <mesh name="link3_vis" file="lite6/visual/link3.msh"/>
+    <mesh name="link4_white_vis" file="lite6/visual/link4_white.msh"/>
+    <mesh name="link4_gray_vis" file="lite6/visual/link4_gray.msh"/>
+    <mesh name="link5_vis" file="lite6/visual/link5.msh"/>
+    <mesh name="link6_silver_vis" file="lite6/visual/link6_silver.msh" inertia="shell"/>
+    <mesh name="link6_seal_vis" file="lite6/visual/link6_seal.msh" inertia="shell"/>
 
     <!-- Multi-convex collision STLs -->
     <mesh name="lite6_link1_col_00" file="lite6/collision/lite6_link1_col_00.stl"/>

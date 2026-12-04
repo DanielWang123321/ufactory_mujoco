@@ -12,21 +12,21 @@
     <material name="seal" rgba="0.8 0.82 0.85 1" specular="0.3" shininess="0.2"/>
 
     <!-- High-fidelity visual OBJs (shared with xarm6) -->
-    <mesh name="link_base_vis" file="xarm6/visual/link_base.obj"/>
-    <mesh name="link1_seal_vis" file="xarm6/visual/link1_seal.obj" inertia="shell"/>
-    <mesh name="link1_white_vis" file="xarm6/visual/link1_white.obj"/>
-    <mesh name="link1_silver_vis" file="xarm6/visual/link1_silver.obj"/>
-    <mesh name="link2_white_vis" file="xarm6/visual/link2_white.obj"/>
-    <mesh name="link2_silver_vis" file="xarm6/visual/link2_silver.obj"/>
-    <mesh name="link3_white_vis" file="xarm6/visual/link3_white.obj"/>
-    <mesh name="link3_silver_vis" file="xarm6/visual/link3_silver.obj"/>
-    <mesh name="link4_white_vis" file="xarm6/visual/link4_white.obj"/>
-    <mesh name="link4_silver_vis" file="xarm6/visual/link4_silver.obj" inertia="shell"/>
-    <mesh name="link5_white_vis" file="xarm6/visual/link5_white.obj"/>
-    <mesh name="link5_silver_vis" file="xarm6/visual/link5_silver.obj"/>
-    <mesh name="link6_white_vis" file="xarm6/visual/link6_white.obj" inertia="shell"/>
-    <mesh name="link6_black_vis" file="xarm6/visual/link6_black.obj" inertia="shell"/>
-    <mesh name="link6_silver_vis" file="xarm6/visual/link6_silver.obj" inertia="shell"/>
+    <mesh name="link_base_vis" file="xarm6/visual/link_base.msh"/>
+    <mesh name="link1_seal_vis" file="xarm6/visual/link1_seal.msh" inertia="shell"/>
+    <mesh name="link1_white_vis" file="xarm6/visual/link1_white.msh"/>
+    <mesh name="link1_silver_vis" file="xarm6/visual/link1_silver.msh"/>
+    <mesh name="link2_white_vis" file="xarm6/visual/link2_white.msh"/>
+    <mesh name="link2_silver_vis" file="xarm6/visual/link2_silver.msh"/>
+    <mesh name="link3_white_vis" file="xarm6/visual/link3_white.msh"/>
+    <mesh name="link3_silver_vis" file="xarm6/visual/link3_silver.msh"/>
+    <mesh name="link4_white_vis" file="xarm6/visual/link4_white.msh"/>
+    <mesh name="link4_silver_vis" file="xarm6/visual/link4_silver.msh" inertia="shell"/>
+    <mesh name="link5_white_vis" file="xarm6/visual/link5_white.msh"/>
+    <mesh name="link5_silver_vis" file="xarm6/visual/link5_silver.msh"/>
+    <mesh name="link6_white_vis" file="xarm6/visual/link6_white.msh" inertia="shell"/>
+    <mesh name="link6_black_vis" file="xarm6/visual/link6_black.msh" inertia="shell"/>
+    <mesh name="link6_silver_vis" file="xarm6/visual/link6_silver.msh" inertia="shell"/>
 
     <!-- Multi-convex collision STLs (shared with xarm6) -->
     <mesh name="xarm6_link1_col_00" file="xarm6/collision/xarm6_link1_col_00.stl"/>

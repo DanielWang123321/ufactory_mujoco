@@ -13,18 +13,18 @@
     <material name="g2_silicone" rgba="0.92 0.92 0.90 0.75" specular="0.45" shininess="0.55" metallic="0.0" roughness="0.30"/>
 
     <!-- Visual OBJs -->
-    <mesh name="base_white_vis" file="gripper_g2/visual/base_white.obj" inertia="shell"/>
-    <mesh name="base_silver_vis" file="gripper_g2/visual/base_silver.obj" inertia="shell"/>
-    <mesh name="base_black_vis" file="gripper_g2/visual/base_black.obj" inertia="shell"/>
-    <mesh name="base_anodized_black_vis" file="gripper_g2/visual/base_anodized_black.obj" inertia="shell"/>
-    <mesh name="left_outer_knuckle_vis" file="gripper_g2/visual/left_outer_knuckle.obj" inertia="shell"/>
-    <mesh name="left_finger_black_vis" file="gripper_g2/visual/left_finger_black.obj" inertia="shell"/>
-    <mesh name="left_finger_silicone_vis" file="gripper_g2/visual/left_finger_silicone.obj"/>
-    <mesh name="left_inner_knuckle_vis" file="gripper_g2/visual/left_inner_knuckle.obj" inertia="shell"/>
-    <mesh name="right_outer_knuckle_vis" file="gripper_g2/visual/right_outer_knuckle.obj" inertia="shell"/>
-    <mesh name="right_finger_black_vis" file="gripper_g2/visual/right_finger_black.obj" inertia="shell"/>
-    <mesh name="right_finger_silicone_vis" file="gripper_g2/visual/right_finger_silicone.obj"/>
-    <mesh name="right_inner_knuckle_vis" file="gripper_g2/visual/right_inner_knuckle.obj" inertia="shell"/>
+    <mesh name="base_white_vis" file="gripper_g2/visual/base_white.msh" inertia="shell"/>
+    <mesh name="base_silver_vis" file="gripper_g2/visual/base_silver.msh" inertia="shell"/>
+    <mesh name="base_black_vis" file="gripper_g2/visual/base_black.msh" inertia="shell"/>
+    <mesh name="base_anodized_black_vis" file="gripper_g2/visual/base_anodized_black.msh" inertia="shell"/>
+    <mesh name="left_outer_knuckle_vis" file="gripper_g2/visual/left_outer_knuckle.msh" inertia="shell"/>
+    <mesh name="left_finger_black_vis" file="gripper_g2/visual/left_finger_black.msh" inertia="shell"/>
+    <mesh name="left_finger_silicone_vis" file="gripper_g2/visual/left_finger_silicone.msh"/>
+    <mesh name="left_inner_knuckle_vis" file="gripper_g2/visual/left_inner_knuckle.msh" inertia="shell"/>
+    <mesh name="right_outer_knuckle_vis" file="gripper_g2/visual/right_outer_knuckle.msh" inertia="shell"/>
+    <mesh name="right_finger_black_vis" file="gripper_g2/visual/right_finger_black.msh" inertia="shell"/>
+    <mesh name="right_finger_silicone_vis" file="gripper_g2/visual/right_finger_silicone.msh"/>
+    <mesh name="right_inner_knuckle_vis" file="gripper_g2/visual/right_inner_knuckle.msh" inertia="shell"/>
 
     <!-- Collision STLs -->
     <mesh name="base_link_col_00" file="gripper_g2/collision/base_link_col_00.stl"/>

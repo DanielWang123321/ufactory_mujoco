@@ -33,39 +33,28 @@ from ufactory_mujoco import (
 )
 from ufactory_mujoco.linear_motor import AL0700_MOUNT_ROTATION
 from ufactory_mujoco.robots import RAIL_ARMS, RECIPES, needs_combo_init
+from _helpers import read_msh
 
 ROOT = Path(__file__).resolve().parents[1]
 AL0700_DIR = model_dir("al0700")
 
 
-def _read_obj_vertices_and_faces(path: Path) -> tuple[np.ndarray, int]:
-    verts: list[list[float]] = []
-    faces = 0
-    with path.open(encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("v "):
-                verts.append([float(t) for t in line.split()[1:4]])
-            elif line.startswith("f "):
-                faces += 1
-    return np.asarray(verts, dtype=float), faces
-
-
 def test_al0700_assets_materials_inertials_and_relocation() -> None:
-    """Verify 51 watertight OBJs, 9 collision STLs, sRGB/PBR materials, 20 kg mass, and relocation."""
+    """Verify 51 watertight MSHs, 9 collision STLs, sRGB/PBR materials, 20 kg mass, and relocation."""
     entries = {p.name for p in AL0700_DIR.iterdir()}
     assert entries == {"al0700.xml", "scene.xml", "assets"}
 
     vis_dir = AL0700_DIR / "assets" / "al0700" / "visual"
     col_dir = AL0700_DIR / "assets" / "al0700" / "collision"
-    objs = sorted(vis_dir.glob("*.obj"))
+    mshs = sorted(vis_dir.glob("*.msh"))
     stls = sorted(col_dir.glob("*.stl"))
-    assert len(objs) > 0
+    assert len(mshs) > 0
     assert len(stls) > 0
 
     all_verts: list[np.ndarray] = []
-    for obj in objs:
-        verts, nfaces = _read_obj_vertices_and_faces(obj)
-        assert len(verts) > 0 and nfaces > 0
+    for msh in mshs:
+        verts, _, faces = read_msh(msh)
+        assert len(verts) > 0 and len(faces) > 0
         all_verts.append(verts)
     bounds = np.vstack(all_verts)
     np.testing.assert_allclose(np.ptp(bounds, axis=0), [1.0926, 0.213, 0.10702], atol=1e-7)
@@ -86,9 +75,9 @@ def test_al0700_assets_materials_inertials_and_relocation() -> None:
                 resolved = (meshdir / file_attr).resolve()
                 assert resolved.is_file(), resolved
                 referenced_files.add(resolved)
-            if file_attr.endswith(".obj"):
+            if file_attr.endswith(".msh"):
                 assert "inertia" not in mesh_el.attrib
-    assert {p.resolve() for p in (*objs, *stls)} == referenced_files
+    assert {p.resolve() for p in (*mshs, *stls)} == referenced_files
 
     # Check sRGB/PBR materials and 20 kg total mass + positive-definite inertia.
     xml_root = ET.parse(AL0700_DIR / "al0700.xml").getroot()

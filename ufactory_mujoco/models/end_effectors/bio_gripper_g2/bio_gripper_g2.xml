@@ -8,10 +8,10 @@
     <material name="white" rgba="0.95 0.95 0.95 1" specular="0.4" shininess="0.3"/>
     <material name="bio_g2_anodized_aluminum" rgba="0.60 0.62 0.64 1" specular="0.72" shininess="0.16" reflectance="0.03" metallic="0.8" roughness="0.64"/>
 
-    <mesh name="base_white_vis" file="bio_gripper_g2/visual/bio_gripper_g2_base_white.obj" inertia="shell"/>
-    <mesh name="base_silver_vis" file="bio_gripper_g2/visual/bio_gripper_g2_base_silver.obj" inertia="shell"/>
-    <mesh name="left_finger_vis" file="bio_gripper_g2/visual/bio_gripper_g2_left_finger.obj" inertia="shell"/>
-    <mesh name="right_finger_vis" file="bio_gripper_g2/visual/bio_gripper_g2_right_finger.obj" inertia="shell"/>
+    <mesh name="base_white_vis" file="bio_gripper_g2/visual/bio_gripper_g2_base_white.msh" inertia="shell"/>
+    <mesh name="base_silver_vis" file="bio_gripper_g2/visual/bio_gripper_g2_base_silver.msh" inertia="shell"/>
+    <mesh name="left_finger_vis" file="bio_gripper_g2/visual/bio_gripper_g2_left_finger.msh" inertia="shell"/>
+    <mesh name="right_finger_vis" file="bio_gripper_g2/visual/bio_gripper_g2_right_finger.msh" inertia="shell"/>
 
     <mesh name="base_col_0" file="bio_gripper_g2/collision/bio_gripper_g2_base_link_convex_0.stl"/>
     <mesh name="left_finger_col_0" file="bio_gripper_g2/collision/bio_gripper_g2_left_finger_convex_0.stl"/>

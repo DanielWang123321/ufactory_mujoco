@@ -10,20 +10,20 @@
     <material name="robotiq_silver" rgba="0.78 0.79 0.80 1" specular="0.80" shininess="0.35" reflectance="0.04" metallic="0.80" roughness="0.42"/>
 
     <!-- Visual OBJs -->
-    <mesh name="robotiq_2f_85_base_dark_vis" file="robotiq_2f_85/visual/base_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_base_silver_vis" file="robotiq_2f_85/visual/base_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_outer_knuckle_dark_vis" file="robotiq_2f_85/visual/left_outer_knuckle_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_outer_knuckle_silver_vis" file="robotiq_2f_85/visual/left_outer_knuckle_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_finger_dark_vis" file="robotiq_2f_85/visual/left_finger_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_finger_silver_vis" file="robotiq_2f_85/visual/left_finger_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_inner_knuckle_dark_vis" file="robotiq_2f_85/visual/left_inner_knuckle_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_left_inner_knuckle_silver_vis" file="robotiq_2f_85/visual/left_inner_knuckle_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_outer_knuckle_dark_vis" file="robotiq_2f_85/visual/right_outer_knuckle_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_outer_knuckle_silver_vis" file="robotiq_2f_85/visual/right_outer_knuckle_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_finger_dark_vis" file="robotiq_2f_85/visual/right_finger_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_finger_silver_vis" file="robotiq_2f_85/visual/right_finger_silver.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_inner_knuckle_dark_vis" file="robotiq_2f_85/visual/right_inner_knuckle_dark.obj" inertia="shell"/>
-    <mesh name="robotiq_2f_85_right_inner_knuckle_silver_vis" file="robotiq_2f_85/visual/right_inner_knuckle_silver.obj" inertia="shell"/>
+    <mesh name="robotiq_2f_85_base_dark_vis" file="robotiq_2f_85/visual/base_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_base_silver_vis" file="robotiq_2f_85/visual/base_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_outer_knuckle_dark_vis" file="robotiq_2f_85/visual/left_outer_knuckle_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_outer_knuckle_silver_vis" file="robotiq_2f_85/visual/left_outer_knuckle_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_finger_dark_vis" file="robotiq_2f_85/visual/left_finger_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_finger_silver_vis" file="robotiq_2f_85/visual/left_finger_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_inner_knuckle_dark_vis" file="robotiq_2f_85/visual/left_inner_knuckle_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_left_inner_knuckle_silver_vis" file="robotiq_2f_85/visual/left_inner_knuckle_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_outer_knuckle_dark_vis" file="robotiq_2f_85/visual/right_outer_knuckle_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_outer_knuckle_silver_vis" file="robotiq_2f_85/visual/right_outer_knuckle_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_finger_dark_vis" file="robotiq_2f_85/visual/right_finger_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_finger_silver_vis" file="robotiq_2f_85/visual/right_finger_silver.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_inner_knuckle_dark_vis" file="robotiq_2f_85/visual/right_inner_knuckle_dark.msh" inertia="shell"/>
+    <mesh name="robotiq_2f_85_right_inner_knuckle_silver_vis" file="robotiq_2f_85/visual/right_inner_knuckle_silver.msh" inertia="shell"/>
 
     <!-- Collision STLs -->
     <mesh name="robotiq_2f_85_base_col_00" file="robotiq_2f_85/collision/robotiq_2f_85_base_col_00.stl"/>

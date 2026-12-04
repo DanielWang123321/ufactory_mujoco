@@ -78,7 +78,7 @@ def test_mjcf_authoring_and_scene_step_contracts():
         root = ET.parse(resolve_model_path(name, scene=False)).getroot()
         for mesh_el in root.findall("./asset/mesh"):
             file_attr = mesh_el.get("file", "")
-            if file_attr.endswith(".obj") and "ft_sensor/visual/" in file_attr:
+            if file_attr.endswith(".msh") and "ft_sensor/visual/" in file_attr:
                 assert mesh_el.get("inertia") == "shell", name
 
     for name in ("ft_sensor", "xarm6_with_ft_sensor_and_gripper"):

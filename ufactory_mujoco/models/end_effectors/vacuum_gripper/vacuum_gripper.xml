@@ -9,9 +9,9 @@
     <material name="silver" rgba="0.85 0.85 0.88 1" specular="0.9" shininess="0.8" reflectance="0.05"/>
     <material name="gray" rgba="0.784 0.784 0.784 1" specular="0.3" shininess="0.2"/>
 
-    <mesh name="vacuum_silver_vis" file="vacuum_gripper/visual/vacuum_gripper_silver.obj"/>
-    <mesh name="vacuum_white_vis" file="vacuum_gripper/visual/vacuum_gripper_white.obj" inertia="shell"/>
-    <mesh name="vacuum_gray_vis" file="vacuum_gripper/visual/vacuum_gripper_gray.obj"/>
+    <mesh name="vacuum_silver_vis" file="vacuum_gripper/visual/vacuum_gripper_silver.msh"/>
+    <mesh name="vacuum_white_vis" file="vacuum_gripper/visual/vacuum_gripper_white.msh" inertia="shell"/>
+    <mesh name="vacuum_gray_vis" file="vacuum_gripper/visual/vacuum_gripper_gray.msh"/>
 
     <mesh name="vac_hull_000_flange" file="vacuum_gripper/collision/hull_000_flange.stl"/>
     <mesh name="vac_hull_001_body" file="vacuum_gripper/collision/hull_001_body.stl"/>

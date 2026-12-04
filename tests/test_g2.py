@@ -5,11 +5,11 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-import struct
 import unittest
 import mujoco
 import numpy as np
 import pytest
+from _helpers import read_binary_stl, read_msh
 from ufactory_mujoco.g2 import gripper_g2_gap_m_to_sim_drive
 from ufactory_mujoco.grippers import gripper_object_contact_forces_n, identify_gripper, measured_g2_pad_gap_mm
 from ufactory_mujoco.sim_robot import SimRobot
@@ -55,37 +55,17 @@ ASSETS = G2 / "assets/gripper_g2"
 REFERENCE_CSV = ROOT / "tests/fixtures/g2_reference_opening_axial_length.csv"
 
 def _vertices(path):
-    if path.suffix == ".obj":
-        with path.open() as stream:
-            return np.array([[float(x) for x in line.split()[1:4]] for line in stream if line.startswith("v ")])
-    data = path.read_bytes()
-    count = struct.unpack_from("<I", data, 80)[0]
-    triangles = np.frombuffer(data, dtype=np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)),
-                                                    ("attr", "<u2")]), count=count, offset=84)
-    return triangles["vertices"].reshape(-1, 3).astype(float)
+    if path.suffix == ".msh":
+        return read_msh(path)[0]
+    return read_binary_stl(path).reshape(-1, 3)
 
-def _load_front_half_obj(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load vertices (mm), front-half vertex normals, and front-half triangle vertex indices."""
-    verts, normals, faces = [], [], []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.startswith("v "):
-                verts.append([float(x) for x in line.split()[1:4]])
-            elif line.startswith("vn "):
-                normals.append([float(x) for x in line.split()[1:4]])
-            elif line.startswith("f "):
-                tokens = line.split()[1:]
-                v_idx = [int(tok.split("/")[0]) - 1 for tok in tokens]
-                n_idx = [int(tok.split("/")[2]) - 1 for tok in tokens]
-                faces.append((v_idx, n_idx))
-    half_faces = faces[: len(faces) // 2]
-    half_normals = np.asarray(normals[: len(normals) // 2], dtype=np.float64)
-    v_arr = np.asarray(verts, dtype=np.float64) * 1000.0
-    fv_arr = np.asarray([fv for fv, _ in half_faces], dtype=np.int64)
-    fn_arr = np.asarray([fn for _, fn in half_faces], dtype=np.int64)
-    vert_normals = np.zeros_like(v_arr)
-    vert_normals[fv_arr] = half_normals[fn_arr]
-    return v_arr, vert_normals, fv_arr
+
+def _load_front_half_msh(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load vertices (mm), front-half vertex normals, and front-half triangle vertex indices from a double-sided MSH."""
+    verts, normals, faces = read_msh(path)
+    assert normals is not None and len(verts) % 2 == 0 and len(faces) % 2 == 0
+    hv, hf = len(verts) // 2, len(faces) // 2
+    return verts[:hv] * 1000.0, normals[:hv], faces[:hf]
 
 
 def _section_mm(tri_mm: np.ndarray, z_mm: float) -> np.ndarray:
@@ -116,24 +96,24 @@ def test_base_flange_and_mesh_correspondence():
     for name in ("base", "left_finger", "right_finger", "left_inner_knuckle", "right_inner_knuckle",
                  "left_outer_knuckle", "right_outer_knuckle"):
         if name == "base":
-            base_objs = sorted((ASSETS / "visual").glob("base_*.obj"))
-            assert [p.name for p in base_objs] == [
-                "base_anodized_black.obj",
-                "base_black.obj",
-                "base_silver.obj",
-                "base_white.obj",
+            base_mshs = sorted((ASSETS / "visual").glob("base_*.msh"))
+            assert [p.name for p in base_mshs] == [
+                "base_anodized_black.msh",
+                "base_black.msh",
+                "base_silver.msh",
+                "base_white.msh",
             ]
-            visual = np.vstack([_vertices(p) for p in base_objs])
+            visual = np.vstack([_vertices(p) for p in base_mshs])
             base_stls = sorted((ASSETS / "collision").glob("base_link_col_*.stl"))
             assert len(base_stls) >= 2
             collision = np.vstack([_vertices(p) for p in base_stls])
         elif name in ("left_finger", "right_finger"):
-            finger_objs = sorted((ASSETS / "visual").glob(f"{name}_*.obj"))
-            assert [p.name for p in finger_objs] == [f"{name}_black.obj", f"{name}_silicone.obj"]
-            visual = np.vstack([_vertices(p) for p in finger_objs])
+            finger_mshs = sorted((ASSETS / "visual").glob(f"{name}_*.msh"))
+            assert [p.name for p in finger_mshs] == [f"{name}_black.msh", f"{name}_silicone.msh"]
+            visual = np.vstack([_vertices(p) for p in finger_mshs])
             collision = _vertices(ASSETS / f"collision/{name}.stl")
         else:
-            visual = _vertices(ASSETS / f"visual/{name}.obj")
+            visual = _vertices(ASSETS / f"visual/{name}.msh")
             collision = _vertices(ASSETS / f"collision/{name}.stl")
         bounds_v = np.array([visual.min(axis=0), visual.max(axis=0)])
         bounds_c = np.array([collision.min(axis=0), collision.max(axis=0)])
@@ -157,7 +137,7 @@ def test_85_reference_openings_and_axial_lengths():
     np.testing.assert_allclose(model.site("link_tcp").pos, [0, 0, 0.1735], atol=1e-12)
     vertices = {
         (side, kind): (
-            np.vstack([_vertices(ASSETS / f"visual/{side}_finger_{part}.obj") for part in ("black", "silicone")])
+            np.vstack([_vertices(ASSETS / f"visual/{side}_finger_{part}.msh") for part in ("black", "silicone")])
             if kind == "visual"
             else _vertices(ASSETS / f"collision/{side}_finger.stl")
         )
@@ -222,12 +202,11 @@ def test_standalone_orientation_flange_up_tcp_down():
 def test_finger_silicone_pad_geometry():
     """G2 finger inner silicone pads match CAD bounds and pad inner Y."""
     for side in ("left", "right"):
-        obj_path = ASSETS / f"visual/{side}_finger_silicone.obj"
-        lines = obj_path.read_text(encoding="utf-8").splitlines()
-        verts = np.array([[float(x) for x in line.split()[1:4]] for line in lines if line.startswith("v ")]) * 1000.0
-        n_faces = sum(line.startswith("f ") for line in lines)
+        msh_path = ASSETS / f"visual/{side}_finger_silicone.msh"
+        verts_m, _, faces = read_msh(msh_path)
+        verts = verts_m * 1000.0
         assert len(verts) > 0
-        assert n_faces > 0
+        assert len(faces) > 0
         want_y_min, want_y_max = (-26.0, -23.0) if side == "left" else (23.0, 26.0)
         assert verts.min(0) == pytest.approx([-14.75, want_y_min, 22.26], abs=0.05)
         assert verts.max(0) == pytest.approx([14.75, want_y_max, 59.75], abs=0.05)
@@ -237,9 +216,9 @@ def test_finger_silicone_pad_geometry():
 
 def test_flange_outer_circle_boss_and_locating_pin_geometry():
     """Base flange outer rim, boss, cover, bearing cover, and slotted round pin match analytic CAD geometry."""
-    silver_pts, silver_nrm, silver_faces = _load_front_half_obj(ASSETS / "visual/base_silver.obj")
-    black_pts, black_nrm, black_faces = _load_front_half_obj(ASSETS / "visual/base_black.obj")
-    bearing_pts, _, _ = _load_front_half_obj(ASSETS / "visual/base_anodized_black.obj")
+    silver_pts, silver_nrm, silver_faces = _load_front_half_msh(ASSETS / "visual/base_silver.msh")
+    black_pts, black_nrm, black_faces = _load_front_half_msh(ASSETS / "visual/base_black.msh")
+    bearing_pts, _, _ = _load_front_half_msh(ASSETS / "visual/base_anodized_black.msh")
 
     assert bearing_pts[:, 0].min() > -14.6 and bearing_pts[:, 0].max() < 14.4
     assert bearing_pts[:, 1].min() > -15.1 and bearing_pts[:, 1].max() < 15.1
