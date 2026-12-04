@@ -332,6 +332,102 @@ def test_robotiq_controller_unit(variant):
     np.testing.assert_array_equal(before, batch.position_mm)
 
 
+@pytest.mark.parametrize("variant", ["robotiq_2f_85", "robotiq_2f_140"])
+def test_robotiq_scalar_fast_path_matches_vectorized_and_validates(variant):
+    """Verify RobotiqController's num_envs=1 float64 scalar path matches the vectorized path and rejects bad inputs."""
+    rmodel = RobotiqModel.load(variant)
+    spec = rmodel.spec
+    single = RobotiqController(rmodel, num_envs=1, dtype=np.float64)
+    batch = RobotiqController(rmodel, num_envs=2, dtype=np.float64)
+
+    def assert_step_matches(q_in, vel_in, dt=0.02, measured=None):
+        s_in_q = q_in
+        s_in_v = vel_in
+        b_q = np.array([float(np.asarray(q_in).reshape(-1)[0]), 0.3], dtype=np.float64)
+        b_v = np.array([float(np.asarray(vel_in).reshape(-1)[0]), -0.1], dtype=np.float64)
+        if measured is None:
+            out_s = single.update(s_in_q, s_in_v, dt)
+            out_b = batch.update(b_q, b_v, dt)
+        else:
+            b_m = np.array([float(np.asarray(measured).reshape(-1)[0]), spec.open_gap_mm * 0.5], dtype=np.float64)
+            out_s = single.update(s_in_q, s_in_v, dt, measured_gap_mm=measured)
+            out_b = batch.update(b_q, b_v, dt, measured_gap_mm=b_m)
+        for f in dataclasses.fields(out_s):
+            np.testing.assert_allclose(getattr(out_s, f.name), getattr(out_b, f.name)[:1], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(single.reference_gap_mm, batch.reference_gap_mm[:1], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(single.integral_torque_nm, batch.integral_torque_nm[:1], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(single._paused_hold_sign, batch._paused_hold_sign[:1], rtol=0, atol=1e-12)
+
+    def issue_cmd(pos, spd, frc):
+        single.command(pos, spd, frc)
+        batch.command([pos, spec.open_gap_mm * 0.25], [spd, 40.0], [frc, 60.0])
+
+    rng = np.random.default_rng(42)
+    q_open = spec.linkage.drive_for_gap_m(spec.open_gap_mm / 1000.0)
+    q_mid = spec.linkage.drive_for_gap_m(spec.open_gap_mm * 0.5 / 1000.0)
+    q_closed = spec.linkage.drive_for_gap_m(0.0)
+
+    # 1. Normal closing, mid-stroke reversal (_reverse_pending), scalar vs (1,) inputs & measured_gap_mm
+    issue_cmd(0.0, 90.0, 70.0)
+    for step_idx in range(10):
+        q_cur = q_open + 0.03 * step_idx
+        q_arg = float(q_cur) if step_idx % 2 == 0 else np.array([q_cur], dtype=np.float64)
+        v_arg = 0.4 if step_idx % 2 == 0 else np.array([0.4], dtype=np.float64)
+        m_arg = None if step_idx % 3 == 0 else (spec.open_gap_mm * 0.6)
+        assert_step_matches(q_arg, v_arg, 0.02, m_arg)
+
+    issue_cmd(spec.open_gap_mm, 80.0, 60.0)  # triggers _reverse_pending
+    for step_idx in range(6):
+        q_cur = float(rng.uniform(q_open, q_closed))
+        assert_step_matches(q_cur, -0.35, 0.02, np.array([spec.open_gap_mm * 0.7]))
+
+    # 2. High-speed pause (abs(vel) > 0.02), then stalled pause (abs(vel) <= 0.02) & force reduction while paused
+    issue_cmd(0.0, 0.0, 60.0)  # pause while moving fast -> preload & _paused_hold_sign == 0
+    assert_step_matches(q_mid, 0.3, 0.02, spec.open_gap_mm * 0.5)
+
+    issue_cmd(0.0, 100.0, 90.0)
+    for _ in range(25):  # saturate integral torque while stalled against object
+        assert_step_matches(q_mid, 0.0, 0.02)
+
+    issue_cmd(0.0, 0.0, 90.0)  # stalled pause -> _paused_hold_sign != 0
+    assert_step_matches(q_mid, 0.005, 0.02)
+    assert float(single._paused_hold_sign[0]) != 0.0
+
+    issue_cmd(0.0, 0.0, 15.0)  # lower force_percent while paused
+    assert_step_matches(q_mid, 0.0, 0.02)
+
+    # 3. Same-cycle reverse + pause (consecutive command() calls before update())
+    issue_cmd(spec.open_gap_mm, 75.0, 80.0)
+    issue_cmd(spec.open_gap_mm, 0.0, 80.0)
+    assert bool(single._reverse_pending[0]) and bool(single._pause_pending[0])
+    assert_step_matches(np.array([q_mid]), np.array([0.0]), 0.02, spec.open_gap_mm * 0.45)
+
+    # 4. Random fuzzy steps with scalar & (1,) inputs
+    for _ in range(30):
+        if rng.random() < 0.35:
+            issue_cmd(
+                float(rng.uniform(0.0, spec.open_gap_mm)),
+                float(rng.choice([0.0, 10.0, 55.0, 100.0])),
+                float(rng.uniform(1.0, 100.0)),
+            )
+        q_cur = float(rng.uniform(q_open, q_closed))
+        v_cur = float(rng.uniform(-1.0, 1.0))
+        meas = None if rng.random() < 0.5 else float(rng.uniform(-5.0, spec.open_gap_mm + 5.0))
+        assert_step_matches(q_cur, v_cur, 0.01, meas)
+
+    # 5. Scalar fast-path input validation
+    with pytest.raises(ValueError, match="position_rad"):
+        single.update(np.nan, 0.0, 0.02)
+    with pytest.raises(ValueError, match="velocity_rad_s"):
+        single.update(q_mid, np.inf, 0.02)
+    with pytest.raises(ValueError, match="position_rad"):
+        single.update([0.1, 0.2], 0.0, 0.02)
+    with pytest.raises(ValueError, match="measured_gap_mm"):
+        single.update(q_mid, 0.0, 0.02, measured_gap_mm=[10.0, 20.0])
+    with pytest.raises(ValueError, match="dt"):
+        single.update(q_mid, 0.0, 0.0)
+
+
 @pytest.mark.slow
 def test_robotiq_mounted_arm_assemblies_and_guards():
     """Verify xArm6 and UF850 Robotiq assemblies, init keyframe rules, lite6/ft_sensor guards, and XArmRobot."""

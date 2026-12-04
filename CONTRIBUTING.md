@@ -39,6 +39,7 @@ CI runs these jobs on every pull request:
 | `test` | full `pytest` on Python 3.14 and `-m "not slow"` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus sampled headless example smoke tests with MuJoCo 4 |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
+| `release` | `v*` tag pushes only: after all checks pass, verifies tag parity with `pyproject.toml`, writes `SHA256SUMS.txt`, and creates/updates a Draft GitHub Release with wheel, sdist, checksums, and extracted changelog notes |
 
 ### Release Acceptance
 

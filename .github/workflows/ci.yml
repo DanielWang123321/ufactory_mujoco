@@ -20,6 +20,9 @@ defaults:
 env:
   MALLOC_ARENA_MAX: "2"
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -180,3 +183,194 @@ jobs:
         with:
           name: installed-logs-${{ matrix.python-version }}
           path: reports/
+
+  release:
+    needs: [lint, test, build, installed]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-logs
+          path: build/ci
+      - name: Prepare release checksums and notes
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+          import zipfile
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              raise SystemExit(f"Expected tag starting with 'v', got {tag!r}")
+          version = tag[1:]
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          if pkg_version != version:
+              raise SystemExit(
+                  f"Tag version {version!r} does not match pyproject.toml version {pkg_version!r}"
+              )
+
+          dist_dir = Path("dist")
+          whl_name = f"ufactory_mujoco-{version}-py3-none-any.whl"
+          sdist_name = f"ufactory_mujoco-{version}.tar.gz"
+          actual_archives = sorted(
+              p.name
+              for p in dist_dir.iterdir()
+              if p.is_file() and (p.name.endswith(".whl") or p.name.endswith(".tar.gz"))
+          )
+          expected_archives = sorted([whl_name, sdist_name])
+          if actual_archives != expected_archives:
+              raise SystemExit(
+                  f"Unexpected dist archives: expected {expected_archives}, found {actual_archives}"
+              )
+
+          checksum_lines = []
+          for name in (whl_name, sdist_name):
+              digest = hashlib.sha256((dist_dir / name).read_bytes()).hexdigest()
+              checksum_lines.append(f"{digest}  {name}\n")
+          (dist_dir / "SHA256SUMS.txt").write_text("".join(checksum_lines), encoding="utf-8")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s*-.*)?$", re.MULTILINE)
+          heading_match = heading_re.search(changelog)
+          if heading_match is None:
+              raise SystemExit(f"Missing CHANGELOG.md section for version {version!r}")
+          body_start = changelog.find("\n", heading_match.end())
+          body_start = len(changelog) if body_start == -1 else body_start + 1
+          next_match = re.search(r"^## \[", changelog[body_start:], re.MULTILINE)
+          section_body = (
+              changelog[body_start : body_start + next_match.start()]
+              if next_match is not None
+              else changelog[body_start:]
+          ).strip()
+
+          sub_match = re.search(r"^###\s+", section_body, re.MULTILINE)
+          if sub_match is not None:
+              overview = section_body[: sub_match.start()].strip()
+              subsections = section_body[sub_match.start() :].strip()
+          else:
+              overview = section_body
+              subsections = ""
+
+          whl_path = dist_dir / whl_name
+          whl_bytes = whl_path.stat().st_size
+          resource_bytes = None
+          dist_json = Path("build/ci/distribution.json")
+          if dist_json.is_file():
+              report = json.loads(dist_json.read_text(encoding="utf-8"))
+              for archive in report.get("archives", []):
+                  if archive.get("file") == whl_name:
+                      whl_bytes = int(archive.get("bytes", whl_bytes))
+                      if "resource_bytes" in archive:
+                          resource_bytes = int(archive["resource_bytes"])
+                      break
+          if resource_bytes is None:
+              with zipfile.ZipFile(whl_path) as zf:
+                  resource_bytes = sum(
+                      info.file_size
+                      for info in zf.infolist()
+                      if info.filename.startswith(("ufactory_mujoco/models/", "ufactory_mujoco/configs/"))
+                  )
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "DanielWang123321/ufactory_mujoco")
+          changelog_url = f"https://github.com/{repo}/blob/{tag}/CHANGELOG.md"
+          intro = (
+              f"{overview} See [CHANGELOG.md]({changelog_url})."
+              if overview
+              else f"See [CHANGELOG.md]({changelog_url}) for full release notes."
+          )
+          install_block = "\n".join(
+              [
+                  "### Install",
+                  "",
+                  "```bash",
+                  f"pip install {whl_name}   # attached below; Python 3.12\u20133.14",
+                  "ufactory-mujoco pick-place --robot xarm6              # opens the viewer; add --headless without a display",
+                  'python -c "import ufactory_mujoco; print(ufactory_mujoco.__version__)"',
+                  "```",
+                  "",
+                  (
+                      f"The wheel is a {whl_bytes / 1048576:.1f} MiB download "
+                      f"({resource_bytes / 1048576:.1f} MiB of bundled models, meshes, task configs and licenses once installed) "
+                      "and requires MuJoCo `>=4,<5`."
+                  ),
+              ]
+          )
+          notes_parts = [intro, install_block]
+          if subsections:
+              notes_parts.append(subsections)
+          notes_path = Path("build/ci/release_notes.md")
+          notes_path.parent.mkdir(parents=True, exist_ok=True)
+          notes_path.write_text("\n\n".join(notes_parts) + "\n", encoding="utf-8")
+          print(f"Prepared release notes ({notes_path}) and checksums for {tag}")
+          PY
+      - name: Create or update draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          ASSETS=(
+            "dist/ufactory_mujoco-${VERSION}-py3-none-any.whl"
+            "dist/ufactory_mujoco-${VERSION}.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+          RELEASE_JSON=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft)
+          STATUS=$(TAG="$TAG" python3 -c '
+          import json, os, sys
+          tag = os.environ["TAG"]
+          releases = json.loads(sys.stdin.read())
+          match = next((r for r in releases if r["tagName"] == tag), None)
+          if match is None:
+              print("missing")
+          elif match["isDraft"]:
+              print("draft")
+          else:
+              print("published")
+          ' <<<"$RELEASE_JSON")
+          case "$STATUS" in
+            published)
+              echo "Release $TAG is already published; refusing to overwrite." >&2
+              exit 1
+              ;;
+            draft)
+              gh release upload "$TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file build/ci/release_notes.md
+              ;;
+            missing)
+              EXTRA=()
+              if [[ "$VERSION" =~ [a-zA-Z] ]]; then
+                EXTRA+=(--prerelease)
+              fi
+              gh release create "$TAG" "${ASSETS[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --verify-tag \
+                --title "$TAG" \
+                --notes-file build/ci/release_notes.md \
+                "${EXTRA[@]}"
+              ;;
+            *)
+              echo "Unexpected release lookup status: $STATUS" >&2
+              exit 1
+              ;;
+          esac
