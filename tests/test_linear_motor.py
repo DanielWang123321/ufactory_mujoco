@@ -269,6 +269,31 @@ def test_mid_motion_reverse_and_stationary_hold() -> None:
     assert abs(sim.rail.get_position_mm() - 100.0) < 0.1
 
 
+@pytest.mark.parametrize(
+    ("ft_sensor", "pose_deg"),
+    [
+        (False, (0, 0, 0, 0, 0, 0)),
+        (False, (0, -30, -60, 0, 90, 0)),
+        (False, (0, -102.1, -146.3, 0, 0, 0)),
+        (True, (0, -30, -60, 0, 90, 0)),
+    ],
+)
+def test_arm_targets_hold_without_droop(ft_sensor: bool, pose_deg: tuple[float, ...]) -> None:
+    """Arm joints get SimRobot's bias-force feedforward: targets hold, and F/T ``ext`` reads zero at rest."""
+    sim = RailSimulation(arm="xarm6", gripper="gripper_g2", ft_sensor=ft_sensor)
+    target = np.deg2rad(pose_deg)
+    for i, angle in enumerate(target):
+        sim.set_arm_target_rad(f"joint{i + 1}", float(angle))
+    for _ in range(1500):
+        sim.step()
+    positions = sim.get_arm_positions_rad()
+    q = np.array([positions[f"joint{i + 1}"] for i in range(target.size)])
+    assert np.abs(q - target).max() < 1e-3  # pure PD drooped 6-26 mrad at these poses
+    if ft_sensor:
+        ext = sim.get_ft_sensor_reading().ext
+        assert np.abs(ext[:3]).max() < 0.05 and np.abs(ext[3:]).max() < 0.005
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("arm", RAIL_ARMS)
 def test_default_speed_joint_step_at_both_limits(arm: str) -> None:

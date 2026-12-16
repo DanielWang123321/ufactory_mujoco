@@ -334,13 +334,18 @@ class RailSimulation:
             if not _ARM_JOINT_RE.fullmatch(joint_name):
                 raise ValueError(f"Unexpected arm joint actuator target: {joint_name!r}")
             self.arm_actuators[joint_name] = actuator
+        # Arm joint DOFs that receive the bias-force feedforward in step().
+        self._arm_dofs = np.array(
+            sorted(int(self.model.jnt_dofadr[self.model.actuator_trnid[a, 0]]) for a in self.arm_actuators.values()),
+            dtype=np.intp,
+        )
 
         self.gripper_spec: GripperSpec | None = identify_gripper(self.model)
         self.ft_sensor: AI1500Reader | None = None
         self._ft_reading: SensorReading | None = None
         if has_ft_sensor(self.model):
             self.ft_sensor = AI1500Reader(self.model, self.data)
-            self._ft_reading = self.ft_sensor.update()
+            self._ft_reading = self._read_ft_sensor()
 
     def __enter__(self) -> RailSimulation:
         return self
@@ -383,10 +388,33 @@ class RailSimulation:
             raise ValueError("Model has no AI1500 force/torque sensor")
         return self._ft_reading
 
+    def _read_ft_sensor(self) -> SensorReading:
+        """Read the F/T sensor with the same arm feedforward that ``step`` applies.
+
+        The reader re-runs ``mj_forward``; without the feedforward the arm would be
+        evaluated as accelerating under gravity instead of holding its pose.
+        """
+        assert self.ft_sensor is not None
+        dofs = self._arm_dofs
+        if dofs.size:
+            mujoco.mj_forward(self.model, self.data)
+            self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
+        try:
+            return self.ft_sensor.update()
+        finally:
+            self.data.qfrc_applied[dofs] = 0.0
+
     def step(self) -> None:
-        """Update the rail command and step physics by one timestep."""
+        """Update the rail command and step physics by one timestep.
+
+        As in ``SimRobot``, the arm joints get the model's bias force (gravity and
+        Coriolis) as feedforward, so arm targets hold without PD droop.
+        """
         self.rail.update()
+        dofs = self._arm_dofs
+        self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
         mujoco.mj_step(self.model, self.data)
+        self.data.qfrc_applied[dofs] = 0.0
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):
@@ -400,7 +428,7 @@ class RailSimulation:
             )
             if needs_reset:
                 self.ft_sensor.reset()
-            self._ft_reading = self.ft_sensor.update()
+            self._ft_reading = self._read_ft_sensor()
 
     def refresh_visuals(self) -> bool:
         """Run forward kinematics and update the drag-chain mesh vertices for current rail travel."""

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **`RailSimulation` arm gravity feedforward**: arm joints on the AL0700 now get the same per-step bias-force feedforward as `SimRobot` (`qfrc_applied = qfrc_bias`, gravity and Coriolis), also while the AI1500 F/T sensor is read, so arm targets hold without PD droop (xArm 6 with Gripper G2 at three poses: `6–26 mrad -> < 1e-8 rad`). Rail motion metrics of example `12` change by less than `1e-6 mm`.
+
 ## [0.2.2] - 2026-12-04
 
 Categorized `ufactory_mujoco/models/` to match `ufactory_genesis`, compacted `camera_stand` collision hulls from 175 to 45 prisms, switched all 187 visual meshes losslessly to MuJoCo binary `.msh` (cutting `.whl` size by 43.6% to 58.1 MiB), converged runtime hardware safety gates (`dynamics --mode real` sdk-sim evidence binding, read-only `RealRobotSession`, and `--confirm-controller-sim`), locked CI to MuJoCo 4.1.0 with major composition/collision/controller speedups, and added stratified CI with automated `v*` Draft Releases. Public model names stay unchanged, while callers manually joining `MODELS_ROOT / "<part>"` should migrate to `model_dir("<part>")`, and `dynamics-sim-collision-check` replaces `--confirm-real` with `--confirm-controller-sim`.
