@@ -64,8 +64,10 @@ from .safety import (
     REPORT_STATE_PAUSED,
     REPORT_STATE_STOPPING,
     SafetyGateError,
+    _strict_int,
     _wait_for_servo_ready,
     assert_controller_healthy,
+    parse_get_state_response,
     prepare_arm_for_motion,
     read_arm_joint_positions,
     tool_load_in_flange,
@@ -214,6 +216,8 @@ class XArmRobot(RobotInterface):
         self._owns_connection = arm_api is None
         self._arm = _connect_xarm_sdk(self.ip) if arm_api is None else arm_api
         self._motion_prepared_mode: int | None = None
+        self._has_prepared_motion: bool = False
+        self._stopped_mid_session: bool = False
 
         try:
             if not self.read_only and calibration is None:
@@ -369,36 +373,71 @@ class XArmRobot(RobotInterface):
                 f"{action} refused: session is read-only or lacks MotionApproval (--confirm-real)"
             )
         assert_controller_healthy(self._arm)
+        if self._stopped_mid_session:
+            raise SafetyGateError(
+                f"{action} refused: session entered STOP (state=4); refusing to auto-resume motion"
+            )
+        if self._has_prepared_motion or self._motion_prepared_mode is not None:
+            state_getter = getattr(self._arm, "get_state", None)
+            if callable(state_getter):
+                code, state_val = parse_get_state_response(state_getter(), label=f"{action} get_state()")
+                if code != 0:
+                    raise SafetyGateError(f"{action} get_state() failed with SDK code {code}")
+            else:
+                state_val = _strict_int(getattr(self._arm, "state", None))
+                if state_val is None:
+                    raise SafetyGateError(f"{action} refused: controller state is unreadable")
+            if state_val == REPORT_STATE_STOPPING:
+                self._stopped_mid_session = True
+                self._motion_prepared_mode = None
+                raise SafetyGateError(
+                    f"{action} refused: controller entered STOP state (4) mid-session; "
+                    "refusing to auto-resume motion"
+                )
         self._assert_ft_sensor_model_match()
 
     def _prepare_mode(self, mode: int) -> None:
         self._require_motion_unlocked(f"set_mode({mode})")
-        actual_mode = getattr(self._arm, "mode", None)
-        actual_state = int(getattr(self._arm, "state", 0) or 0)
+        already_prepared = self._has_prepared_motion or (self._motion_prepared_mode is not None)
+        actual_mode_raw = getattr(self._arm, "mode", None)
+        actual_mode = None if actual_mode_raw is None else _strict_int(actual_mode_raw)
         state_getter = getattr(self._arm, "get_state", None)
         if callable(state_getter):
-            res = state_getter()
-            if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-                actual_state = int(res[1])
+            code, actual_state = parse_get_state_response(state_getter(), label="set_mode get_state()")
+            if code != 0:
+                raise SafetyGateError(f"get_state() before set_mode({mode}) failed with SDK code {code}")
+        else:
+            actual_state = _strict_int(getattr(self._arm, "state", None))
+            if actual_state is None:
+                raise SafetyGateError("controller state is unreadable before set_mode")
+        if already_prepared and actual_state == REPORT_STATE_STOPPING:
+            self._stopped_mid_session = True
+            self._motion_prepared_mode = None
+            raise SafetyGateError(
+                "controller entered STOP state (4) mid-session; refusing to auto-resume motion"
+            )
         if (
             self._motion_prepared_mode == mode
-            and (actual_mode is None or int(actual_mode) == mode)
+            and (actual_mode_raw is None or actual_mode == mode)
             and actual_state in REPORT_READY_STATES
         ):
+            self._has_prepared_motion = True
             return
         prepare_arm_for_motion(
             self._arm,
             mode=mode,
             dof=self.n_arm,
             label=f"set_mode({mode})/set_state(0)",
+            allow_initial_stop=not already_prepared,
         )
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             reported_mode = getattr(self._arm, "mode", None)
-            if reported_mode is None or int(reported_mode) == mode:
+            if reported_mode is None or _strict_int(reported_mode) == mode:
                 break
             time.sleep(0.01)
         self._motion_prepared_mode = mode
+        self._has_prepared_motion = True
 
     def enter_position_mode(self) -> None:
         """Hold the arm in position mode (mode 0), where point-to-point moves and gripper commands run."""
@@ -1087,6 +1126,8 @@ class XArmRobot(RobotInterface):
 
     def stop(self) -> None:
         """Send software STOP (state=4) to halt motion and flush queued commands."""
+        if self.motion_unlocked or self._has_prepared_motion or self._motion_prepared_mode is not None:
+            self._stopped_mid_session = True
         self._motion_prepared_mode = None
         if self._arm is not None and bool(getattr(self._arm, "connected", False)):
             try:

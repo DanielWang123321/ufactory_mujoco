@@ -243,3 +243,123 @@ def test_monitor_argument_validation() -> None:
         ArmTorqueMonitor(model, [0], tol=-1e-3)
     with pytest.raises(IndexError):
         ArmTorqueMonitor(model, [model.nu])
+
+
+def test_runtime_forcerange_changes_update_monitor_limits() -> None:
+    """Issue #09: runtime tighten/widen/re-tighten of forcerange updates counts, alerts, and events."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", TorqueOverloadWarning)
+        with SimRobot("xarm6", overload_mode="warn") as robot:
+            # Tighten joint2 after construction
+            robot.model.actuator_forcerange[1] = [-1.0, 1.0]
+            robot.step()
+            s1 = robot.torque_overload_summary()
+            assert s1.overload_steps == 1
+            assert s1.overload_episodes == 1
+            assert s1.peak_event is not None
+            assert s1.peak_event.joint_name == "joint2"
+            assert s1.peak_event.limit_low == pytest.approx(-1.0)
+            assert s1.peak_event.limit_high == pytest.approx(1.0)
+            warns1 = [w for w in caught if issubclass(w.category, TorqueOverloadWarning)]
+            assert len(warns1) == 1
+            assert "[-1.000, 1.000]" in str(warns1[0].message)
+
+            # Widen back within torque range -> no new overload, closes episode
+            robot.model.actuator_forcerange[1] = [-50.0, 50.0]
+            for _ in range(3):
+                robot.step()
+            s2 = robot.torque_overload_summary()
+            assert s2.overload_steps == 1
+            assert s2.overload_episodes == 1
+
+            # Re-tighten to +-2 Nm -> triggers a second overload episode with live [-2, 2] limits
+            robot.model.actuator_forcerange[1] = [-2.0, 2.0]
+            robot.step()
+            s3 = robot.torque_overload_summary()
+            assert s3.overload_steps == 2
+            assert s3.overload_episodes == 2
+            warns2 = [w for w in caught if issubclass(w.category, TorqueOverloadWarning)]
+            assert len(warns2) == 2
+            assert "[-2.000, 2.000]" in str(warns2[1].message)
+
+    # raise mode reflects current tightened limits in TorqueOverloadError.event
+    with SimRobot("xarm6", overload_mode="raise") as robot_raise:
+        robot_raise.model.actuator_forcerange[1] = [-2.0, 2.0]
+        with pytest.raises(TorqueOverloadError) as exc_info:
+            robot_raise.step()
+        assert exc_info.value.event.limit_low == pytest.approx(-2.0)
+        assert exc_info.value.event.limit_high == pytest.approx(2.0)
+
+    # Actuator starting with (0, 0) forcerange is tracked if given finite non-zero limits later
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    model.actuator_forcerange[1] = [0.0, 0.0]
+    monitor = ArmTorqueMonitor(model, [1], mode="raise")
+    data = mujoco.MjData(model)
+    model.actuator_forcerange[1] = [-1.5, 1.5]
+    with pytest.raises(TorqueOverloadError) as exc_info2:
+        monitor.check_step(data, tau_ff=np.array([4.0]))
+    assert exc_info2.value.event.limit_low == pytest.approx(-1.5)
+    assert exc_info2.value.event.limit_high == pytest.approx(1.5)
+
+
+def test_nonfinite_torques_raise_and_do_not_count_as_recovery() -> None:
+    """Issue #11: non-finite ff or fb torques raise ValueError and never clear contiguous overload state."""
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+
+    for mode in ("raise", "warn", "ignore"):
+        mon1 = ArmTorqueMonitor(model, [1], mode=mode)
+        data = mujoco.MjData(model)
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Non-finite feedforward"):
+                mon1.check_step(data, tau_ff=np.array([bad_val]))
+            assert mon1.summary().steps == 0
+            assert mon1.summary().max_utilization == 0.0
+            assert mon1.summary().overload_steps == 0
+
+            data.actuator_force[1] = bad_val
+            with pytest.raises(ValueError, match="Non-finite feedback"):
+                mon1.check_step(data, tau_ff=np.array([0.0]))
+            data.actuator_force[1] = 0.0
+            assert mon1.summary().steps == 0
+
+        # Overflow to Inf when summing huge finite ff and fb
+        data.actuator_force[1] = 1e308
+        with pytest.raises(ValueError, match="Non-finite total"):
+            mon1.check_step(data, tau_ff=np.array([1e308]))
+        data.actuator_force[1] = 0.0
+
+    # Invalid NaN samples between overload steps must NOT reset _contiguous or split an episode
+    model.actuator_forcerange[1] = [-1.0, 1.0]
+    mon_multi = ArmTorqueMonitor(model, range(6), mode="warn", min_steps=2)
+    data = mujoco.MjData(model)
+    ff_over = np.array([0.0, 5.0, 0.0, 0.0, 0.0, 0.0])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", TorqueOverloadWarning)
+        # Step 1: overload (contiguous = 1)
+        mon_multi.check_step(data, tau_ff=ff_over)
+        assert mon_multi.summary().overload_steps == 1
+        assert mon_multi.summary().overload_episodes == 0
+
+        # Invalid NaN feedforward & feedback on later joint -> raises ValueError, preserves contiguous == 1
+        with pytest.raises(ValueError, match="Non-finite feedforward"):
+            mon_multi.check_step(data, tau_ff=np.array([0.0, 0.0, float("nan"), 0.0, 0.0, 0.0]))
+        data.actuator_force[3] = float("nan")
+        with pytest.raises(ValueError, match="Non-finite feedback"):
+            mon_multi.check_step(data, tau_ff=np.zeros(6))
+        data.actuator_force[3] = 0.0
+        assert mon_multi.summary().steps == 1
+
+        # Step 2: overload completes contiguous == 2 -> triggers the single episode
+        mon_multi.check_step(data, tau_ff=ff_over)
+        assert mon_multi.summary().steps == 2
+        assert mon_multi.summary().overload_steps == 2
+        assert mon_multi.summary().overload_episodes == 1
+        assert len([w for w in caught if issubclass(w.category, TorqueOverloadWarning)]) == 1
+
+        # Active episode must NOT close on a NaN sample and reopen on the next overload step
+        with pytest.raises(ValueError, match="Non-finite feedforward"):
+            mon_multi.check_step(data, tau_ff=np.array([0.0, float("nan"), 0.0, 0.0, 0.0, 0.0]))
+        mon_multi.check_step(data, tau_ff=ff_over)
+        assert mon_multi.summary().overload_episodes == 1
+        assert len([w for w in caught if issubclass(w.category, TorqueOverloadWarning)]) == 1

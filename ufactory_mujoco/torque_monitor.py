@@ -68,6 +68,10 @@ class TorqueOverloadSummary:
 
 def _signed_utilization(value: float, low: float, high: float) -> float:
     """Return signed limit utilization ratio (>= 0 for normal symmetric ranges)."""
+    if not (math.isfinite(value) and math.isfinite(low) and math.isfinite(high)):
+        raise ValueError(
+            f"Non-finite torque utilization inputs: value={value!r}, low={low!r}, high={high!r}"
+        )
     if value > 0.0:
         return value / high if high > 0.0 else float("inf")
     if value < 0.0:
@@ -94,15 +98,13 @@ class ArmTorqueMonitor:
         if not math.isfinite(tol) or tol < 0.0:
             raise ValueError(f"overload tol must be finite and >= 0, got {tol!r}")
 
+        self._model = model
         self.mode: OverloadMode = mode
         self.min_steps = int(min_steps)
         self.tol = float(tol)
 
         act_ids: list[int] = []
         dof_ids: list[int] = []
-        gears: list[float] = []
-        lows: list[float] = []
-        highs: list[float] = []
         names: list[str] = []
 
         for raw_aid in actuator_ids:
@@ -111,28 +113,14 @@ class ArmTorqueMonitor:
                 raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
             if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
                 continue
-            lo_act, hi_act = (float(x) for x in model.actuator_forcerange[aid])
-            gear = float(model.actuator_gear[aid, 0])
-            if not (math.isfinite(lo_act) and math.isfinite(hi_act) and math.isfinite(gear) and gear != 0.0):
-                continue
-            if lo_act >= hi_act or (lo_act == 0.0 and hi_act == 0.0):
-                continue
-            lim_a, lim_b = lo_act * gear, hi_act * gear
-            lo, hi = (lim_a, lim_b) if lim_a < lim_b else (lim_b, lim_a)
             jid = int(model.actuator_trnid[aid, 0])
             jname = model.joint(jid).name or f"joint_{jid}"
             act_ids.append(aid)
             dof_ids.append(int(model.jnt_dofadr[jid]))
-            gears.append(gear)
-            lows.append(lo)
-            highs.append(hi)
             names.append(jname)
 
         self._act_ids = np.asarray(act_ids, dtype=np.intp)
         self._dof_ids = np.asarray(dof_ids, dtype=np.intp)
-        self._gears = np.asarray(gears, dtype=np.float64)
-        self._lows = np.asarray(lows, dtype=np.float64)
-        self._highs = np.asarray(highs, dtype=np.float64)
         self._joint_names: tuple[str, ...] = tuple(names)
         self.reset()
 
@@ -157,11 +145,11 @@ class ArmTorqueMonitor:
         """Inspect one completed physics step and enforce ``self.mode``.
 
         Must be called after ``mj_step`` while feedforward remains in ``data.qfrc_applied``
-        (or passed explicitly via ``tau_ff``).
+        (or passed explicitly via ``tau_ff``). Reads live ``actuator_forcerange`` and
+        ``actuator_gear`` from ``model`` and rejects non-finite torques before updating state.
         """
-        step_idx = self._steps
-        self._steps += 1
         if len(self._act_ids) == 0:
+            self._steps += 1
             return None
 
         if tau_ff is None:
@@ -169,20 +157,56 @@ class ArmTorqueMonitor:
         else:
             ff_arr = np.asarray(tau_ff, dtype=np.float64)
             ff = ff_arr if ff_arr.shape == (len(self._act_ids),) else ff_arr[self._dof_ids]
-        fb = self._gears * np.asarray(data.actuator_force[self._act_ids], dtype=np.float64)
-        total = ff + fb
+        if ff.shape != (len(self._act_ids),):
+            raise ValueError(f"tau_ff shape mismatch: expected ({len(self._act_ids)},), got {ff.shape}")
 
+        forcerange = self._model.actuator_forcerange
+        gear_arr = self._model.actuator_gear
+        act_force = data.actuator_force
+        act_ids = self._act_ids
+
+        # Pass 1: validate finiteness for every monitored joint before mutating any state.
+        validated: list[tuple[int, str, float, float, float, float, float]] = []
+        for idx, jname in enumerate(self._joint_names):
+            aid = int(act_ids[idx])
+            lo_act = float(forcerange[aid, 0])
+            hi_act = float(forcerange[aid, 1])
+            gear = float(gear_arr[aid, 0])
+            if not (math.isfinite(lo_act) and math.isfinite(hi_act) and math.isfinite(gear)):
+                raise ValueError(
+                    f"Non-finite actuator limit/gear for joint {jname}: "
+                    f"forcerange=({lo_act!r}, {hi_act!r}), gear={gear!r}"
+                )
+            val_ff = float(ff[idx])
+            if not math.isfinite(val_ff):
+                raise ValueError(f"Non-finite feedforward torque {val_ff!r} for joint {jname}")
+            raw_fb = float(act_force[aid])
+            val_fb = gear * raw_fb
+            if not (math.isfinite(raw_fb) and math.isfinite(val_fb)):
+                raise ValueError(
+                    f"Non-finite feedback torque (force={raw_fb!r}, gear={gear!r}) for joint {jname}"
+                )
+            val_total = val_ff + val_fb
+            if not math.isfinite(val_total):
+                raise ValueError(
+                    f"Non-finite total torque {val_total!r} (ff={val_ff!r}, fb={val_fb!r}) for joint {jname}"
+                )
+            if gear == 0.0 or lo_act >= hi_act or (lo_act == 0.0 and hi_act == 0.0):
+                continue
+            lim_a, lim_b = lo_act * gear, hi_act * gear
+            lo, hi = (lim_a, lim_b) if lim_a < lim_b else (lim_b, lim_a)
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                raise ValueError(f"Non-finite scaled torque limits ({lo!r}, {hi!r}) for joint {jname}")
+            validated.append((idx, jname, lo, hi, val_ff, val_fb, val_total))
+
+        # Pass 2: all inputs finite; record step, utilization, and overload state.
+        step_idx = self._steps
+        self._steps += 1
         step_peak_event: TorqueOverloadEvent | None = None
         any_overloaded = False
         sim_time = float(data.time)
 
-        for idx, jname in enumerate(self._joint_names):
-            lo = float(self._lows[idx])
-            hi = float(self._highs[idx])
-            val_ff = float(ff[idx])
-            val_fb = float(fb[idx])
-            val_total = float(total[idx])
-
+        for idx, jname, lo, hi, val_ff, val_fb, val_total in validated:
             u_total = _signed_utilization(val_total, lo, hi)
             u_ff = _signed_utilization(val_ff, lo, hi)
             if u_total > self._max_utilization:

@@ -1814,6 +1814,231 @@ def test_fake_xarm_api_matches_real_sdk_signatures():
                 assert fake_has_varkw == real_has_varkw
 
 
+def test_verify_ready_state_rejects_non_integer_and_boolean_states():
+    bad_responses = (
+        (0, 2.9),
+        (0, 2.0),
+        (0, "2"),
+        (0, True),
+        (0, False),
+        (0, np.bool_(True)),
+        (0.0, 2),
+        (False, 2),
+        ("0", 2),
+        (0, None),
+        [0, 2],
+    )
+    for bad_res in bad_responses:
+        fake = FakeXArmAPI()
+        fake.state = 2
+        fake.get_state = lambda _r=bad_res: (fake.calls.append(("get_state", ())) or _r)  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            with pytest.raises(SafetyGateError, match="invalid response"):
+                verify_ready_state(fake, label="strict-int-check")
+        assert fake.calls[-1] == ("set_state", (4,))
+
+    for good_res in ((0, 2), (np.int64(0), np.int64(2))):
+        fake_ok = FakeXArmAPI()
+        fake_ok.get_state = lambda _r=good_res: _r  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            assert verify_ready_state(fake_ok, label="strict-int-ok") == 2
+
+
+def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
+    # First-time ready allows fault-free initial state 4 and 5
+    for init_state in (4, 5):
+        fake = FakeXArmAPI()
+        fake.state = init_state
+        approval = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=False,
+            approval=approval,
+            arm_api=fake,
+        ) as robot:
+            q0 = robot.get_joint_positions()
+            with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+                robot.move_joints(q0 + np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=0.5)
+            assert fake.state == 2
+
+    # Mid-session STOP (state=4) between segments aborts and refuses to resume
+    fake = FakeXArmAPI()
+    fake.state = 5
+    approval = authorize_real_motion(
+        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=False,
+        approval=approval,
+        arm_api=fake,
+    ) as robot:
+        q0 = robot.get_joint_positions()
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            robot.move_joints(q0 + np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=0.5)
+            fake.calls.clear()
+            fake.state = 4
+            for action in (
+                lambda: robot.move_joints(q0 + np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=0.5),
+                lambda: robot.set_joint_positions(q0 + np.array([0.06, 0.0, 0.0, 0.0, 0.0, 0.0])),
+                lambda: robot.stream_joint_positions(
+                    np.vstack([q0 + np.array([0.05, 0, 0, 0, 0, 0]), q0 + np.array([0.06, 0, 0, 0, 0, 0])]),
+                    0.02,
+                ),
+                lambda: robot.set_gripper(0.5),
+            ):
+                with pytest.raises(SafetyGateError, match="STOP"):
+                    action()
+            assert [c for c in fake.calls if c[0] in ("set_state", "set_servo_angle", "set_servo_angle_j",
+                                                        "set_gripper_position", "motion_enable")] == []
+
+    # Calling robot.stop() mid-session also prevents subsequent moves
+    fake_stop = FakeXArmAPI()
+    approval_stop = authorize_real_motion(
+        fake_stop, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=False,
+        approval=approval_stop,
+        arm_api=fake_stop,
+    ) as robot:
+        q0 = robot.get_joint_positions()
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            robot.move_joints(q0 + np.array([0.03, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=0.5)
+            robot.stop()
+            fake_stop.state = 2
+            fake_stop.calls.clear()
+            with pytest.raises(SafetyGateError, match="STOP"):
+                robot.move_joints(q0, duration=0.5)
+            assert [c for c in fake_stop.calls if c[0] in ("set_state", "set_servo_angle")] == []
+
+    # Mid-session state 5 (firmware mode/param transition) can still re-ready when error_code == 0
+    fake5 = FakeXArmAPI()
+    approval5 = authorize_real_motion(
+        fake5, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=False,
+        approval=approval5,
+        arm_api=fake5,
+    ) as robot:
+        q0 = robot.get_joint_positions()
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            robot.move_joints(q0 + np.array([0.03, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=0.5)
+            fake5.state = REPORT_STATE_DECEL_STOP
+            robot.move_joints(q0, duration=0.5)
+            assert fake5.state == 2
+
+
+def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim():
+    checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
+    shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (4, 1))
+
+    # Pre-existing simulation or unreadable flag refused before any writes (#05)
+    for bad_flag in (True, None, "true"):
+        fake = FakeXArmAPI()
+        fake.is_simulation_robot = bad_flag  # type: ignore[assignment]
+        with pytest.raises(SafetyGateError, match="already in simulation|unreadable"):
+            authorize_controller_sim(fake, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
+        with pytest.raises(SafetyGateError, match="already in simulation|unreadable"):
+            run_sdk_simulation(
+                fake,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                shadow_joint_stream_rad=shadow,
+                checker=checker,
+                preflight_ok=True,
+                cycles=1,
+                step_dt_s=0.0,
+            )
+        assert fake.motion_calls == []
+        assert not any(c[0] == "set_simulation_robot" for c in fake.calls)
+
+    # Exiting simulation during ready-settle wait before preposition aborts before set_servo_angle (#03)
+    for dropped_flag in (False, None, "false"):
+        fake = FakeXArmAPI()
+        orig_set_state = fake.set_state
+
+        def drop_sim_on_preposition_ready(state=0, _orig=orig_set_state, _f=fake, _df=dropped_flag):
+            rc = _orig(state)
+            if int(state) == 0 and _f.is_simulation_robot is True:
+                _f.is_simulation_robot = _df  # type: ignore[assignment]
+            return rc
+
+        fake.set_state = drop_sim_on_preposition_ready  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
+            with pytest.raises(SafetyGateError, match="simulation mode|cleanup failed"):
+                run_sdk_simulation(
+                    fake,
+                    robot="xarm6",
+                    calibration=CALIB_PATH,
+                    shadow_joint_stream_rad=shadow,
+                    checker=checker,
+                    preflight_ok=True,
+                    cycles=1,
+                    step_dt_s=0.0,
+                )
+        assert not any(c[0] in ("set_servo_angle", "set_servo_angle_j") for c in fake.calls)
+
+    # Exiting simulation mid-stream between set_servo_angle_j steps aborts before next sample (#03)
+    fake_mid = FakeXArmAPI()
+    orig_servo_j = fake_mid.set_servo_angle_j
+    sent_count = {"n": 0}
+
+    def drop_mid_stream(angles, **kwargs):
+        sent_count["n"] += 1
+        rc = orig_servo_j(angles, **kwargs)
+        if sent_count["n"] == 1:
+            fake_mid.is_simulation_robot = False
+        return rc
+
+    fake_mid.set_servo_angle_j = drop_mid_stream  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
+        with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
+            run_sdk_simulation(
+                fake_mid,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                shadow_joint_stream_rad=shadow,
+                checker=checker,
+                preflight_ok=True,
+                cycles=1,
+                step_dt_s=0.0,
+            )
+    assert sent_count["n"] == 1
+
+    # Primary failure + cleanup failure preserves both errors (#08)
+    fake_err = FakeXArmAPI()
+    fake_err.set_servo_angle = lambda **_kw: 11  # type: ignore[method-assign]
+    fake_err.set_simulation_robot = lambda on_off: (  # type: ignore[method-assign]
+        setattr(fake_err, "is_simulation_robot", True) or 0 if on_off else 12
+    )
+    with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
+        with pytest.raises(SafetyGateError, match=r"11.*12"):
+            run_sdk_simulation(
+                fake_err,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                shadow_joint_stream_rad=shadow,
+                checker=checker,
+                preflight_ok=True,
+                cycles=1,
+                step_dt_s=0.0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
 

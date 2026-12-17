@@ -808,7 +808,7 @@ def _sample_hardware_poses(
                 status = ValidationStatus.NOT_SETTLED if not sim_sample.settled else ValidationStatus.SATURATED
                 print(
                     f"  [{pose.name}] repeat {repeat_i + 1}: {status.value}; "
-                    "MuJoCo PD hold check failed; not moving hardware"
+                    f"MuJoCo PD hold check failed ({gate.reason}); not moving hardware"
                 )
                 results.append(
                     _skipped_dynamics_sample(
@@ -817,8 +817,12 @@ def _sample_hardware_poses(
                         status=status,
                         settled=sim_sample.settled,
                         skip_reason=status.value.lower(),
+                        notes=[f"MuJoCo PD hold check failed ({gate.reason})"],
                     )
                 )
+                if not motion_started:
+                    hardware_abort = True
+                    break
                 continue
 
             sim_for_compare = sim_sample_for_torque_compare(sim_sample, gate)
@@ -949,6 +953,7 @@ def _finalize_hardware_session(
     joint_lower: np.ndarray | None,
     joint_upper: np.ndarray | None,
     rt_stream: Any | None = None,
+    interrupted: bool = False,
 ) -> tuple[RT30000Recording | None, str | None, bool]:
     from .session import read_session_q_for_path
 
@@ -1024,9 +1029,14 @@ def _finalize_hardware_session(
             session.stop()
     finally:
         _stop_rt()
+        preserve_stop = bool(interrupted or not completed_without_interrupt)
         restore_fn = getattr(session, "restore_controller_config", None)
         if callable(restore_fn):
-            for err in restore_fn():
+            try:
+                restore_msgs = restore_fn(preserve_stop=preserve_stop)
+            except TypeError:
+                restore_msgs = restore_fn()
+            for err in restore_msgs:
                 print(f"[WARN] {err}")
         session.disconnect()
     return rt_recording, rt_error, home_return_unsafe
@@ -1209,12 +1219,15 @@ def _emit_hardware_check_reports(
     n_pass = sum(1 for r in eval_results if r.status == ValidationStatus.PASS)
     n_total = len(eval_results)
     n_unsafe = sum(1 for r in results if r.status == ValidationStatus.UNSAFE)
-    all_passed = n_total > 0 and n_pass == n_total and n_unsafe == 0
+    n_blocked = sum(1 for r in results if r.status in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED})
+    all_passed = n_total > 0 and n_pass == n_total and n_unsafe == 0 and n_blocked == 0
     overall_ok = all_passed and not strict_static_fail and not home_return_unsafe
     print("\n" + "=" * 78)
     print(f"SUMMARY: {n_pass}/{n_total} evaluated poses passed")
     if n_unsafe:
         print(f"UNSAFE: {n_unsafe} poses skipped/aborted")
+    if n_blocked:
+        print(f"BLOCKED: {n_blocked} poses failed MuJoCo PD hold check (NOT_SETTLED/SATURATED)")
     print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")
     if strict_static_fail:
         print("STATIC: FAIL (--strict-static L2/L3 thresholds exceeded)")
@@ -1459,7 +1472,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         interrupted = True
         print("\n[ABORT] Interrupted by user (Ctrl-C); stopping controller immediately without return_home")
-        if session is not None:
+        if session is not None and (
+            getattr(session, "motion_unlocked", False) or getattr(session, "simulation_unlocked", False)
+        ):
             session.stop()
     finally:
         rt_recording, rt_runtime_error, home_return_unsafe = _finalize_hardware_session(
@@ -1473,6 +1488,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             joint_lower=joint_lower,
             joint_upper=joint_upper,
             rt_stream=rt_stream,
+            interrupted=interrupted,
         )
 
     if (
@@ -1794,6 +1810,8 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     results: list[SimCollisionResult] = []
     physical_drift = float("nan")
     sim_completed = False
+    interrupted = False
+    primary_exc: BaseException | None = None
     settings_before = None
     sim_requested = False
     sc_requested = False
@@ -1822,16 +1840,26 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
             move_strategy=args.move_strategy,
         )
         sim_completed = True
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[ABORT] Interrupted by user (Ctrl-C); stopping controller and cleaning up simulation state")
+        if getattr(session, "simulation_unlocked", False) or getattr(session, "motion_unlocked", False):
+            session.stop()
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
         try:
-            if settings_before is not None:
-                sim_requested = bool(getattr(session, "_sim_collision_sim_requested", True))
-                sc_requested = bool(getattr(session, "_sim_collision_sc_requested", True))
+            if settings_before is not None and (
+                getattr(session, "simulation_unlocked", False) or getattr(session, "motion_unlocked", False)
+            ):
+                sim_requested = bool(getattr(session, "_sim_collision_sim_requested", False))
+                sc_requested = bool(getattr(session, "_sim_collision_sc_requested", False))
                 cleanup_errors = session.finish_simulation_collision_check(
                     settings_before,
                     leave_simulation=sim_requested,
                     restore_self_collision=sc_requested,
-                    restore_ready=sim_completed,
+                    restore_ready=sim_completed and not interrupted,
                     settle_timeout_s=2.0 if (sim_requested or sc_requested) else 0.0,
                 )
             if q_physical_before is not None:
@@ -1843,7 +1871,42 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             cleanup_errors.append(f"cleanup failed: {exc}")
         finally:
-            session.disconnect()
+            try:
+                session.disconnect()
+            except Exception as exc:
+                cleanup_errors.append(f"disconnect failed: {exc}")
+
+        if primary_exc is not None and cleanup_errors:
+            for err in cleanup_errors:
+                print(f"  [CLEANUP ERROR] {err}")
+            print(
+                "[FAIL] controller settings or simulation state may remain altered after error; "
+                "inspect before motion"
+            )
+            try:
+                setattr(primary_exc, "cleanup_errors", list(cleanup_errors))
+            except Exception:
+                pass
+            if hasattr(primary_exc, "add_note"):
+                primary_exc.add_note(
+                    "Cleanup errors (controller state may remain altered): " + "; ".join(cleanup_errors)
+                )
+            if getattr(primary_exc, "args", None) and isinstance(primary_exc.args[0], str):
+                primary_exc.args = (
+                    f"{primary_exc.args[0]} | cleanup errors: {'; '.join(cleanup_errors)}",
+                    *primary_exc.args[1:],
+                )
+
+    if interrupted:
+        print("\n" + "=" * 78)
+        print(f"SUMMARY: interrupted after {len(results)} pose(s)")
+        print(f"physical_joint_drift_rad: {physical_drift:.6f} rad (limit <= 0.001000)")
+        for err in cleanup_errors:
+            print(f"  [CLEANUP ERROR] {err}")
+        if cleanup_errors:
+            print("[FAIL] controller settings or simulation state differ from before the check; inspect before motion")
+        print("=" * 78)
+        return 130
 
     n_pass = sum(1 for r in results if r.passed)
     n_fail = len(results) - n_pass
