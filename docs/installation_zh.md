@@ -28,7 +28,7 @@ pip uninstall -y mujoco && pip install "mujoco>=4,<5"
 
 环境已经损坏时，用 `pip install --force-reinstall --no-deps mujoco mujoco-core mujoco-studio` 修复。新建的环境不受影响。
 
-**wheel**：自 v0.1.0 起，[GitHub Release](https://github.com/DanielWang123321/ufactory_mujoco/releases) 附带自包含 wheel，内含全部模型、场景、任务配置和许可证。用 `pip install ufactory_mujoco-<version>-py3-none-any.whl` 安装后，`ufactory-mujoco` 与 `dynamics-*` 命令可在任意目录运行。也可用 `python -m build` 自行构建。
+**wheel / PyPI**：可通过 PyPI（`pip install ufactory_mujoco`）或 [GitHub Release](https://github.com/DanielWang123321/ufactory_mujoco/releases) 附带的 wheel 安装，随包提供核心模型、场景、任务配置和许可证，`ufactory-mujoco` 与 `dynamics-*` 命令可在任意目录运行（可用 `python -m build` 自行构建）。受第三方 CAD 再分发限制，wheel 与 sdist 分发包不含 `gemini_305` 与 `zed_x_nano` 相机资产（缺失时加载会抛出 `ModelResourceError`）；如在安装版中需要这两款相机，请从源码可编辑安装（`pip install -e .`）或将环境变量 `UFACTORY_MUJOCO_MODELS` 指向源码仓库的 `ufactory_mujoco/models` 目录。
 
 ## 平台说明
 

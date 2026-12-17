@@ -111,10 +111,14 @@ def test_base_flange_and_mesh_correspondence():
             finger_mshs = sorted((ASSETS / "visual").glob(f"{name}_*.msh"))
             assert [p.name for p in finger_mshs] == [f"{name}_black.msh", f"{name}_silicone.msh"]
             visual = np.vstack([_vertices(p) for p in finger_mshs])
-            collision = _vertices(ASSETS / f"collision/{name}.stl")
+            col_stls = sorted((ASSETS / "collision").glob(f"g2_{name}_col_*.stl"))
+            assert col_stls, f"Missing g2_{name}_col_*.stl"
+            collision = np.vstack([_vertices(p) for p in col_stls])
         else:
             visual = _vertices(ASSETS / f"visual/{name}.msh")
-            collision = _vertices(ASSETS / f"collision/{name}.stl")
+            col_stls = sorted((ASSETS / "collision").glob(f"g2_{name}_col_*.stl"))
+            assert col_stls, f"Missing g2_{name}_col_*.stl"
+            collision = np.vstack([_vertices(p) for p in col_stls])
         bounds_v = np.array([visual.min(axis=0), visual.max(axis=0)])
         bounds_c = np.array([collision.min(axis=0), collision.max(axis=0)])
         # Collision hulls omit decorative details; Y/Z bounds retain the linkage and pad geometry.
@@ -139,7 +143,10 @@ def test_85_reference_openings_and_axial_lengths():
         (side, kind): (
             np.vstack([_vertices(ASSETS / f"visual/{side}_finger_{part}.msh") for part in ("black", "silicone")])
             if kind == "visual"
-            else _vertices(ASSETS / f"collision/{side}_finger.stl")
+            else np.vstack([
+                _vertices(p)
+                for p in sorted((ASSETS / "collision").glob(f"g2_{side}_finger_col_*.stl"))
+            ])
         )
         for side in ("left", "right") for kind in ("visual", "collision")
     }

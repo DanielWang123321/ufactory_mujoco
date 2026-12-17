@@ -16,9 +16,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+from importlib import metadata
 import ipaddress
 import math
 from pathlib import Path
+import re
 import socket
 import struct
 import sys
@@ -121,8 +123,97 @@ def get_robot_sn(arm: Any) -> str:
     return sn_text
 
 
-def read_tcp_offset(arm: Any) -> np.ndarray:
-    """Read 6-DOF controller TCP offset ``[x_mm, y_mm, z_mm, roll_rad, pitch_rad, yaw_rad]``."""
+# xArm SDK < 1.18.15 report handlers stop updating ``tcp_offset`` while error_code is 1-17:
+# ``arm.tcp_offset`` stays all-zero if the error predates connecting (fixed upstream in 1.18.15).
+_SDK_UNREPORTED_ERROR_CODES = range(1, 18)
+_SDK_FIXED_TCP_OFFSET_VERSION = (1, 18, 15)
+
+
+def _parse_sdk_version(version_str: str | None) -> tuple[int, int, int] | None:
+    if not version_str:
+        return None
+    parts: list[int] = []
+    for token in str(version_str).strip().lstrip("vV").split(".")[:3]:
+        match = re.match(r"(\d+)", token)
+        if not match:
+            return None
+        parts.append(int(match.group(1)))
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def _installed_xarm_sdk_version() -> str | None:
+    mod = sys.modules.get("xarm")
+    if mod is not None:
+        ver = getattr(mod, "__version__", None)
+        if isinstance(ver, str) and ver:
+            return ver
+    for dist_name in ("xarm-python-sdk", "xArm-Python-SDK"):
+        try:
+            return metadata.version(dist_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def _sync_controller_error_once(arm: object) -> int | None:
+    """Query ``get_err_warn_code()`` once when available so connect races cannot hide error 1-17."""
+    getter = getattr(arm, "get_err_warn_code", None)
+    if not callable(getter):
+        return None
+    try:
+        result = getter()
+    except Exception:
+        return None
+    if (
+        isinstance(result, (tuple, list))
+        and len(result) == 2
+        and isinstance(result[0], (int, np.integer))
+        and not isinstance(result[0], bool)
+        and int(result[0]) == 0
+        and isinstance(result[1], (tuple, list))
+        and len(result[1]) >= 1
+        and isinstance(result[1][0], (int, np.integer))
+        and not isinstance(result[1][0], bool)
+    ):
+        return int(result[1][0])
+    return None
+
+
+def tcp_offset_unreported_error(arm: object, *, sdk_version: str | None = None) -> int | None:
+    """Return controller error code when ``xarm-python-sdk < 1.18.15`` freezes ``tcp_offset``, else ``None``."""
+    resolved = sdk_version if sdk_version is not None else _installed_xarm_sdk_version()
+    parsed = _parse_sdk_version(resolved)
+    if parsed is not None and parsed >= _SDK_FIXED_TCP_OFFSET_VERSION:
+        return None
+    raw_err = getattr(arm, "error_code", 0) or 0
+    if isinstance(raw_err, bool) or not isinstance(raw_err, (int, np.integer)):
+        return None
+    code = int(raw_err)
+    return code if code in _SDK_UNREPORTED_ERROR_CODES else None
+
+
+def _raise_if_tcp_offset_unreported(arm: object, *, sdk_version: str | None = None, sync_rpc: bool = False) -> None:
+    resolved = sdk_version if sdk_version is not None else _installed_xarm_sdk_version()
+    parsed = _parse_sdk_version(resolved)
+    if parsed is not None and parsed >= _SDK_FIXED_TCP_OFFSET_VERSION:
+        return
+    code = tcp_offset_unreported_error(arm, sdk_version=resolved)
+    if code is None and sync_rpc:
+        rpc_code = _sync_controller_error_once(arm)
+        if rpc_code in _SDK_UNREPORTED_ERROR_CODES:
+            code = rpc_code
+        else:
+            code = tcp_offset_unreported_error(arm, sdk_version=resolved)
+    if code is not None:
+        raise CalibrationError(
+            f"controller error code {code}: xarm-python-sdk < 1.18.15 does not report tcp_offset while error 1-17 "
+            "is active; clear the error in UFACTORY Studio or upgrade xarm-python-sdk >= 1.18.15, then retry"
+        )
+
+
+def _read_tcp_offset_raw(arm: Any) -> np.ndarray:
     raw = getattr(arm, "tcp_offset", None)
     if raw is None:
         return np.zeros(6, dtype=np.float64)
@@ -132,24 +223,46 @@ def read_tcp_offset(arm: Any) -> np.ndarray:
     return arr.copy()
 
 
-def read_tcp_offset_settled(arm: Any, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> np.ndarray:
+def read_tcp_offset(arm: Any, *, sdk_version: str | None = None) -> np.ndarray:
+    """Read 6-DOF controller TCP offset ``[x_mm, y_mm, z_mm, roll_rad, pitch_rad, yaw_rad]``."""
+    _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=True)
+    return _read_tcp_offset_raw(arm)
+
+
+def read_tcp_offset_settled(
+    arm: Any,
+    *,
+    timeout_s: float = 2.0,
+    poll_s: float = 0.05,
+    sdk_version: str | None = None,
+) -> np.ndarray:
     """Read the controller TCP offset once the SDK report stream has filled it in.
 
     Right after connecting the SDK can still report zeros. A non-zero offset is returned after a
     second read confirms it; an offset that stays zero until ``timeout_s`` is returned as zero.
+    On ``xarm-python-sdk < 1.18.15``, raises ``CalibrationError`` while error 1-17 freezes the report.
     """
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    offset = read_tcp_offset(arm)
+    if float(timeout_s) < 0.0:
+        raise ValueError("timeout_s must be >= 0")
+    if float(poll_s) <= 0.0:
+        raise ValueError("poll_s must be > 0")
+    _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=True)
+    deadline = time.monotonic() + float(timeout_s)
+    offset = _read_tcp_offset_raw(arm)
     while True:
+        _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
         if np.any(offset != 0.0):
-            confirm = read_tcp_offset(arm)
+            confirm = _read_tcp_offset_raw(arm)
+            _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
             if np.allclose(confirm, offset, rtol=0.0, atol=1e-6):
                 return confirm
             offset = confirm
         if time.monotonic() >= deadline:
+            _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
             return offset
         time.sleep(poll_s)
-        offset = read_tcp_offset(arm)
+        _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
+        offset = _read_tcp_offset_raw(arm)
 
 
 def _validate_joints(

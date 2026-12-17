@@ -290,7 +290,9 @@ def empty_motion_report() -> dict:
         "success": False, "completed": False, "steps": 0,
         "observations": 0, "simulated_seconds": 0.0,
         "max_penetration_m": 0.0, "max_joint_limit_excess_rad": 0.0,
-        "max_arrival_error_rad": 0.0, "warnings": {}, "phases": [], "failures": [],
+        "max_arrival_error_rad": 0.0,
+        "torque_overload_steps": 0, "max_total_torque_utilization": 0.0,
+        "warnings": {}, "phases": [], "failures": [],
     }
 
 
@@ -303,7 +305,7 @@ class MonitoredSimRobot(SimRobot):
     """
 
     def __init__(self, scene, checker, *, viewer=False):
-        super().__init__(scene, viewer=viewer)
+        super().__init__(scene, viewer=viewer, overload_mode="ignore")
         self.checker = checker
         self.motion_report = empty_motion_report()
         self._start_time = float(self.data.time)
@@ -320,6 +322,18 @@ class MonitoredSimRobot(SimRobot):
         self.motion_report["warnings"] = warnings
         if warnings:
             raise ValidationFailure(f"MuJoCo warning: {warnings}")
+        summary = self.torque_overload_summary()
+        self.motion_report["torque_overload_steps"] = summary.overload_steps
+        self.motion_report["max_total_torque_utilization"] = float(summary.max_utilization)
+        if summary.overload_steps > 0:
+            peak = summary.peak_event
+            detail = (
+                f"{peak.joint_name} at step {peak.step}: "
+                f"{peak.tau_total:.3f} Nm exceeds [{peak.limit_low:.3f}, {peak.limit_high:.3f}] Nm"
+                if peak is not None
+                else f"{summary.overload_steps} overload step(s)"
+            )
+            raise ValidationFailure(f"arm torque overload ({detail})")
         if self._viewer is not None and not self._viewer.is_running():
             raise ValidationFailure("viewer closed before validation completed")
 

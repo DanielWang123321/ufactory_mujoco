@@ -27,11 +27,12 @@ from typing import Any
 
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
-    REPORT_STATE_STOPPING,
     SafetyGateError,
     assert_controller_healthy,
+    prepare_arm_for_motion as _prepare_arm_for_motion,
     resolve_xarm_ip,
     verify_controller_robot,
+    verify_ready_state,
 )
 
 FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE = 0, 1, 2
@@ -210,26 +211,15 @@ def validate_collision_rebound_distance(values: Sequence[Any], *, is_radian: boo
     return _bounded(values, (COLLISION_REBOUND_POS_MM_BOUNDS,) * 3 + (rot,) * 3, "rebound_distance")
 
 
-def prepare_arm_for_motion(arm: Any, *, timeout_s: float = 2.0, poll_s: float = 0.15) -> None:
-    """Enable the arm in position mode (0) and wait until it is not stopped; stop it on any failure."""
-    try:
-        for label, call in (
-            ("motion_enable", lambda: arm.motion_enable(enable=True)),
-            ("set_mode(0)", lambda: arm.set_mode(0)),
-            ("set_state(0)", lambda: arm.set_state(0)),
-        ):
-            _sdk_code(label, call())
-        deadline = time.monotonic() + timeout_s
-        while int(getattr(arm, "state", 0) or 0) == REPORT_STATE_STOPPING:
-            if time.monotonic() >= deadline:
-                raise SafetyGateError(f"controller stayed stopped for {timeout_s:g} s after enabling")
-            time.sleep(poll_s)
-    except Exception:
-        try:
-            arm.set_state(REPORT_STATE_STOPPING)
-        except Exception:
-            pass
-        raise
+def prepare_arm_for_motion(
+    arm: Any,
+    *,
+    mode: int = 0,
+    dof: int | None = None,
+    settle_s: float | None = None,
+) -> int:
+    """Delegate arm preparation to ``safety.prepare_arm_for_motion`` (no fault clearing, state 2 check)."""
+    return _prepare_arm_for_motion(arm, mode=mode, dof=dof, settle_s=settle_s, label="ft-sensor prepare")
 
 
 # ---------------------------------------------------------------- controller wrapper
@@ -353,6 +343,7 @@ class XArmFTSensor:
         if target != FT_MODE_OFF:
             # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
             _sdk_code("set_state(0)", self.arm.set_state(0))
+            verify_ready_state(self.arm, label=f"set_ft_sensor_mode({target})/set_state(0)")
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
         """Return to mode 0 (and optionally disable the sensor); both calls are sent before any check."""

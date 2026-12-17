@@ -66,9 +66,25 @@ from .linear_motor import (
 from .planning import CollisionChecker, PlanningError, plan_collision_free, shortcut_path
 from .robot_interface import RobotInterface
 from .robotiq import RobotiqController
-from .robots import ARMS, MODEL_CATEGORIES, MODELS_ROOT, SCENES, ArmSpec, model_dir
+from .robots import (
+    ARMS,
+    MODEL_CATEGORIES,
+    MODELS_ROOT,
+    SCENES,
+    WHEEL_EXCLUDED_CAMERAS,
+    ArmSpec,
+    ModelResourceError,
+    model_dir,
+)
 from .safety import MotionApproval, SafetyGateError
 from .sim_robot import SimRobot
+from .torque_monitor import (
+    ArmTorqueMonitor,
+    TorqueOverloadError,
+    TorqueOverloadEvent,
+    TorqueOverloadSummary,
+    TorqueOverloadWarning,
+)
 from .trajectory import (
     JointTrajectory,
     plan_cartesian_line,
@@ -92,6 +108,7 @@ __all__ = [
     "resolve_arm_scene",
     "MODELS_ROOT",
     "MODEL_CATEGORIES",
+    "WHEEL_EXCLUDED_CAMERAS",
     "model_dir",
     "resolve_model_path",
     "load_model",
@@ -117,6 +134,11 @@ __all__ = [
     # dynamics
     "ArmDynamics",
     "attach_payload",
+    "ArmTorqueMonitor",
+    "TorqueOverloadError",
+    "TorqueOverloadEvent",
+    "TorqueOverloadSummary",
+    "TorqueOverloadWarning",
     "JointDynamicsSelection",
     "JointDynamicsValues",
     "DynamicsCalibration",
@@ -149,6 +171,7 @@ __all__ = [
     "TaskConfig",
     "load_task_config",
     "ConfigError",
+    "ModelResourceError",
     # hardware
     "MotionApproval",
     "SafetyGateError",

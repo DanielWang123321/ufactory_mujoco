@@ -513,7 +513,8 @@ def test_torque_plot_layouts_generation_and_optional_matplotlib_skip(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table():
+def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table(monkeypatch):
+    monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     session = object.__new__(RealRobotSession)
     arm = make_mock_arm_api()
     arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
@@ -534,7 +535,14 @@ def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table():
     reasons = dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6))
     assert reasons == ["home: EE z -60.00 mm <= 0.00 mm"]
 
+    # Legacy SDK (< 1.18.15) error 1..17 freezing tcp_offset fails closed
     arm.tcp_offset = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    arm.error_code = 14
+    monkeypatch.setattr("ufactory_mujoco.calibration._installed_xarm_sdk_version", lambda: "1.18.4")
+    err_reasons = dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6))
+    assert len(err_reasons) == 1 and "error code 14" in err_reasons[0]
+
+    arm.error_code = 0
     assert dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6)) == []
 
 
@@ -664,7 +672,8 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
     assert arm.set_servo_angle.call_count == 1
 
 
-def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state():
+def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(monkeypatch):
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     arm = make_mock_arm_api()
     arm.get_err_warn_code.return_value = (0, [22, 0])
     arm.get_state.return_value = (0, 4)
@@ -676,18 +685,33 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state():
         session.ensure_ready()
     arm.clean_error.assert_not_called()
 
-    # Post-enable get_state() returning STOP(4) stops and fails closed
-    arm2 = make_mock_arm_api()
-    arm2.motion_enable.return_value = 0
-    arm2.set_mode.return_value = 0
-    arm2.set_state.return_value = 0
-    arm2.get_state.side_effect = [(0, 2), (0, 4)]
-    session2 = object.__new__(RealRobotSession)
-    session2.arm = arm2
-    session2._motion_mode = 0
-    with pytest.raises(SafetyGateError, match="did not enter ready state"):
-        session2.ensure_ready()
-    assert arm2.set_state.call_args_list[-1].args == (4,)
+    # Initial stop states (4/5) succeed when error_code == 0 and set_state(0) transitions to 2
+    for init_state in (4, 5):
+        arm_ok = make_mock_arm_api()
+        arm_ok.state = init_state
+        arm_ok.motion_enable.return_value = 0
+        arm_ok.set_mode.return_value = 0
+        arm_ok.set_state.return_value = 0
+        arm_ok.get_state.side_effect = [(0, 2)]
+        s_ok = object.__new__(RealRobotSession)
+        s_ok.arm = arm_ok
+        s_ok._motion_mode = 0
+        s_ok.ensure_ready()
+        arm_ok.set_state.assert_called_once_with(0)
+
+    # Post-enable get_state() returning STOP(4) or DECEL_STOP(5) stops and fails closed
+    for bad_post in (4, 5):
+        arm2 = make_mock_arm_api()
+        arm2.motion_enable.return_value = 0
+        arm2.set_mode.return_value = 0
+        arm2.set_state.return_value = 0
+        arm2.get_state.side_effect = [(0, bad_post)]
+        session2 = object.__new__(RealRobotSession)
+        session2.arm = arm2
+        session2._motion_mode = 0
+        with pytest.raises(SafetyGateError, match="did not enter ready state"):
+            session2.ensure_ready()
+        assert arm2.set_state.call_args_list[-1].args == (4,)
 
 
 def test_real_robot_collect_hold_samples_uses_statistics():
@@ -1130,6 +1154,8 @@ def test_hold_current_only_is_strictly_read_only_and_rejects_conflicting_flags(m
 
 
 def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(monkeypatch, tmp_path):
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.82, [0.0, 0.0, 48.0]]
@@ -1145,7 +1171,7 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     fake_session.configure_for_dynamics.assert_not_called()
     fake_session.sample_at_hold.assert_not_called()
 
-    # Verify RealRobotSession.restore_controller_config restores captured load/offset/collision
+    # Verify RealRobotSession.restore_controller_config restores captured load/offset/gravity/tau
     arm = make_mock_arm_api()
     arm.tcp_load = [0.82, [0.0, 0.0, 48.0]]
     arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
@@ -1160,7 +1186,6 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     arm.set_tcp_load.return_value = 0
     arm.set_report_tau_or_i.return_value = 0
     arm.set_simulation_robot.return_value = 0
-    arm.is_simulation_robot = True
     arm.set_self_collision_detection.return_value = 0
 
     session = object.__new__(RealRobotSession)
@@ -1176,23 +1201,53 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     session._modified_dynamics = False
     session._modified_tcp_offset = False
     session._modified_self_collision = False
+    session._sim_collision_sim_requested = False
+    session._sim_collision_sc_requested = False
 
-    sim_approval, _ = authorize_controller_sim(
-        arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-    )
-    session.unlock_controller_sim(sim_approval)
-    session.configure_for_simulation_collision_check(clear_tcp_offset=True)
+    hw_approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
+    session.unlock_motion(hw_approval)
+    session.configure_for_dynamics(clear_tcp_offset=True)
     arm.set_tcp_load.reset_mock()
     arm.set_tcp_offset.reset_mock()
-    arm.set_self_collision_detection.reset_mock()
     arm.set_report_tau_or_i.reset_mock()
 
+    # Idle/stop state=5 without active fault must NOT skip restore
+    arm.state = 5
     errors = session.restore_controller_config()
     assert errors == []
     arm.set_tcp_load.assert_called_once_with(0.82, [0.0, 0.0, 48.0])
     arm.set_tcp_offset.assert_called_once_with([0.0, 0.0, 172.0, 0.0, 0.0, 0.0])
-    arm.set_self_collision_detection.assert_called_once_with(False)
     arm.set_report_tau_or_i.assert_called_once_with(1)
+
+    # Zero-config-write simulation collision setup never writes tool/dynamics settings
+    from ufactory_mujoco.dynamics.session import read_controller_settings
+
+    arm.set_tcp_load.reset_mock()
+    arm.set_tcp_offset.reset_mock()
+    arm.set_gravity_direction.reset_mock()
+    arm.set_report_tau_or_i.reset_mock()
+    arm.set_self_collision_detection.reset_mock()
+    sim_approval, _ = authorize_controller_sim(
+        arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+    session.unlock_controller_sim(sim_approval)
+    settings_before = read_controller_settings(arm)
+    arm.is_simulation_robot = True
+    session.configure_for_simulation_collision_check()
+    arm.set_tcp_load.assert_not_called()
+    arm.set_tcp_offset.assert_not_called()
+    arm.set_gravity_direction.assert_not_called()
+    arm.set_report_tau_or_i.assert_not_called()
+    arm.is_simulation_robot = False
+    arm.set_self_collision_detection.side_effect = lambda val: setattr(
+        arm, "self_collision_params", [bool(val), 0, [0] * 6]
+    ) or 0
+    arm.self_collision_params = [True, 0, [0] * 6]
+    cleanup_problems = session.finish_simulation_collision_check(settings_before, settle_timeout_s=0.0)
+    assert cleanup_problems == []
+    assert ("set_self_collision_detection", (False,), {}) in [
+        (c[0], c[1], c[2]) for c in arm.mock_calls
+    ]
 
 
 def test_cli_hardware_check_authorizes_before_controller_writes(monkeypatch, tmp_path):
@@ -1295,18 +1350,31 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     assert exc_legacy.value.code == 2
     assert "--confirm-controller-sim" in capsys.readouterr().err
 
-    # Prepare both autospec sessions before monkeypatching RealRobotSession
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_clear:
+        dyn_cli.cli_sim_collision_check(
+            ["--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim", "--clear-tcp-offset"]
+        )
+    assert exc_clear.value.code == 2
+    assert "zero-config-write" in capsys.readouterr().err
+
+    # Prepare mock sessions before monkeypatching RealRobotSession
     moving_session = make_mock_real_session()
     moving_session.arm.get_state.return_value = (0, 1)
     moving_session.restore_controller_config.return_value = []
 
     ok_session = make_mock_real_session()
     ok_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
-    ok_session.disable_simulation_robot.return_value = []
-    ok_session.restore_controller_config.return_value = []
+    ok_session.finish_simulation_collision_check.return_value = []
     order: list[str] = []
     ok_session.unlock_controller_sim.side_effect = lambda _app: order.append("unlock_sim")
     ok_session.configure_for_simulation_collision_check.side_effect = lambda **_kw: order.append("configure_sim")
+
+    drift_session = make_mock_real_session()
+    drift_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    drift_session.finish_simulation_collision_check.return_value = [
+        "tcp_offset: [0,0,0,0,0,0] -> [0,0,1,0,0,0]"
+    ]
 
     # Moving arm refused before configuring controller simulation mode
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: moving_session)
@@ -1317,9 +1385,10 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     moving_session.configure_for_simulation_collision_check.assert_not_called()
     moving_session.disconnect.assert_called_once()
 
-    # Happy path with --confirm-controller-sim runs authorize_controller_sim -> unlock_controller_sim -> sim chain
+    # Happy path runs unlock_controller_sim -> zero-write configure -> finish_simulation_collision_check
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: ok_session)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
     rc_ok = dyn_cli.cli_sim_collision_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
@@ -1328,8 +1397,18 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     )
     assert rc_ok == 0
     assert order == ["unlock_sim", "configure_sim"]
-    ok_session.disable_simulation_robot.assert_called_once_with(restore_ready=True)
+    ok_session.finish_simulation_collision_check.assert_called_once()
     ok_session.disconnect.assert_called_once()
+
+    # Exit readback drift fails closed with exit code 1
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: drift_session)
+    rc_drift = dyn_cli.cli_sim_collision_check(
+        [
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+            "--poses", "0", "--report", str(tmp_path / "sim_col_drift.csv"),
+        ]
+    )
+    assert rc_drift == 1
 
     arm = make_mock_arm_api()
     arm.error_code = 0
@@ -1430,3 +1509,72 @@ def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monk
     assert "--gripper ft_sensor" in out_block
     fake_session.sample_at_hold.assert_not_called()
     fake_session.arm.get_ft_sensor_error.assert_not_called()
+
+
+def test_real_robot_session_premotion_drift_and_return_home_propagation(monkeypatch):
+    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    arm = make_mock_arm_api()
+    arm.motion_enable.return_value = 0
+    arm.set_mode.return_value = 0
+    arm.set_state.return_value = 0
+    arm.set_servo_angle.return_value = 0
+
+    session = object.__new__(RealRobotSession)
+    session.arm = arm
+    session.dof = 6
+    session.home_qpos = np.zeros(6)
+    session._motion_mode = 0
+    session._robot_key = "xarm6"
+    session.read_only = True
+    session._motion_approval = None
+    session._sim_approval = None
+
+    approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
+    session.unlock_motion(approval)
+
+    # Dual-read sees > 1 deg drift -> raises PreMotionCheckError BEFORE motion_enable / set_servo_angle
+    drifted = np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
+    arm.get_joint_states.return_value = (0, [drifted.tolist(), [0.0] * 6, [0.0] * 6])
+    with pytest.raises(PreMotionCheckError, match="drifted before motion start"):
+        session.move_to(np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]), expected_start_q=np.zeros(6))
+    arm.set_servo_angle.assert_not_called()
+    arm.motion_enable.assert_not_called()
+
+    # return_home propagates motion errors rather than swallowing with [WARN]
+    arm.get_joint_states.return_value = (0, [[0.2, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0] * 6, [0.0] * 6])
+    arm.set_servo_angle.return_value = 11
+    with pytest.raises(RobotMotionError, match="code=11"):
+        session.return_home(expected_start_q=np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]))
+
+
+def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, capsys):
+    from ufactory_mujoco.dynamics.session import RealRobotSample
+
+    monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    fake_session = make_mock_real_session()
+    fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    fake_session.arm.tcp_offset = [0.0] * 6
+    fake_session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
+    fake_session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
+    fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    fake_session.restore_controller_config.return_value = []
+    fake_session.sample_at_hold.return_value = RealRobotSample(
+        q=np.zeros(6), qvel=np.zeros(6), tau=np.zeros(6), settled=True, n_samples=5
+    )
+    fake_session.return_home.side_effect = RuntimeError("home return refused")
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: fake_session)
+
+    capsys.readouterr()
+    rc = dyn_cli.cli_hardware_check(
+        [
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model",
+            "--poses", "0", "--report", str(tmp_path / "rh_fail.csv"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "RETURN_HOME: FAIL" in out

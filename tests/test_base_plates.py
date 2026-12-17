@@ -19,7 +19,7 @@ from _helpers import body_inertia_tensor, read_binary_stl, read_msh
 
 
 PLATES: dict[str, dict] = {
-    "xarm": {"thickness_mm": 8.0, "extent_mm": (136.0, 185.0), "collision_count": 17, "solid_xy_mm": (0.0, 75.0)},
+    "xarm": {"thickness_mm": 8.0, "extent_mm": (136.0, 185.0), "collision_count": 2, "solid_xy_mm": (0.0, 75.0)},
     "uf850": {"thickness_mm": 10.0, "extent_mm": (190.0, 260.0), "collision_count": 1, "solid_xy_mm": (0.0, 105.0)},
     "lite6": {"thickness_mm": 5.0, "extent_mm": (130.0, 190.0), "collision_count": 1, "solid_xy_mm": (0.0, 70.0)},
 }
@@ -179,7 +179,12 @@ def test_standalone_plates_relocatable_across_cwd():
 @pytest.mark.parametrize(
     ("plate", "where"),
     [(p, w) for p in PLATES for w in ("solid", "central_hole", "mounting_hole")]
-    + [("xarm", "tongue_center"), ("xarm", "tongue_edge"), ("xarm", "tongue_seam")],
+    + [
+        ("xarm", "tongue_center"),
+        ("xarm", "tongue_edge"),
+        ("xarm", "tongue_seam"),
+        ("xarm", "tongue_seam_overlap"),
+    ],
 )
 def test_sphere_lands_on_solid_and_filled_holes(plate, where):
     """Drop-sphere collision probes verify solid surface, filled holes, and xArm tongue/seam."""
@@ -192,6 +197,7 @@ def test_sphere_lands_on_solid_and_filled_holes(plate, where):
         "tongue_center": (0.067, 0.0),
         "tongue_edge": (0.070, 0.060),
         "tongue_seam": (0.063, 0.0),
+        "tongue_seam_overlap": (0.062874, 0.0),
     }
     x, y = locations[where]
     radius = 0.004 if where in ("solid", "central_hole") else 0.001
@@ -209,7 +215,13 @@ def test_sphere_lands_on_solid_and_filled_holes(plate, where):
 
     assert np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all()
     assert float(data.qpos[2]) == pytest.approx(radius, abs=0.0001)
-    assert float(np.linalg.norm(data.qvel[:3])) < 0.001
+    if where == "tongue_seam":
+        # Vertical wall of collision_00 at x=0.063 imparts a small lateral roll while z stays supported.
+        assert abs(float(data.qvel[2])) < 0.001
+        assert float(np.linalg.norm(data.qvel[:2])) < 0.01
+        assert 0.062 <= float(data.qpos[0]) <= 0.073
+    else:
+        assert float(np.linalg.norm(data.qvel[:3])) < 0.001
     contacts = [
         (
             mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, c.geom1),

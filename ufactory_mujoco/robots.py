@@ -154,6 +154,9 @@ def combo_name(robot: str, gripper: str) -> str:
 # ----------------------------------------------------------------------------
 
 CAMERAS = ("d405", "d435", "gemini_305", "zed_x_nano")
+# Third-party camera CAD excluded from PyPI wheel/sdist builds; available in source checkouts
+# or via UFACTORY_MUJOCO_MODELS.
+WHEEL_EXCLUDED_CAMERAS: tuple[str, ...] = ("gemini_305", "zed_x_nano")
 
 
 @dataclass(frozen=True)

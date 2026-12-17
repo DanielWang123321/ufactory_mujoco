@@ -1,5 +1,5 @@
 <mujoco model="robotiq_2f_85">
-  <!-- Robotiq 2F-85 parallel/adaptive gripper (0..85 mm jaw gap, 0.92 kg, 11-hull collision STLs). -->
+  <!-- Robotiq 2F-85 parallel/adaptive gripper (0..85 mm jaw gap, 0.92 kg, 12-hull collision STLs). -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
   <option integrator="implicitfast"/>
@@ -27,6 +27,7 @@
 
     <!-- Collision STLs -->
     <mesh name="robotiq_2f_85_base_col_00" file="robotiq_2f_85/collision/robotiq_2f_85_base_col_00.stl"/>
+    <mesh name="robotiq_2f_85_base_col_01" file="robotiq_2f_85/collision/robotiq_2f_85_base_col_01.stl"/>
     <mesh name="robotiq_2f_85_left_outer_knuckle_col_0" file="robotiq_2f_85/collision/robotiq_2f_85_left_outer_knuckle_col_0.stl"/>
     <mesh name="robotiq_2f_85_left_outer_finger_col_1" file="robotiq_2f_85/collision/robotiq_2f_85_left_outer_finger_col_1.stl"/>
     <mesh name="robotiq_2f_85_left_finger_pad" file="robotiq_2f_85/collision/robotiq_2f_85_left_finger_pad.stl"/>
@@ -62,6 +63,7 @@
       <geom class="rq85_visual" mesh="robotiq_2f_85_base_dark_vis" material="robotiq_dark_metal"/>
       <geom class="rq85_visual" mesh="robotiq_2f_85_base_silver_vis" material="robotiq_silver"/>
       <geom class="rq85_collision" mesh="robotiq_2f_85_base_col_00"/>
+      <geom class="rq85_collision" mesh="robotiq_2f_85_base_col_01"/>
 
       <!-- Left finger chain -->
       <body name="robotiq_2f_85_left_outer_knuckle" pos="0 0.03060114 0.05490452">

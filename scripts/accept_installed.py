@@ -36,12 +36,16 @@ def source_licenses():
     return files
 
 
-def resource_reference(*, licenses=False):
+def _is_excluded_model_rel(rel_posix: str, excluded_cameras: tuple[str, ...]) -> bool:
+    return any(rel_posix.startswith(f"cameras/{cam}/") for cam in excluded_cameras)
+
+
+def resource_reference(*, licenses=False, include_excluded=False):
     import mujoco
     import numpy as np
     from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model
     from ufactory_mujoco.config import list_task_presets, load_task_config
-    from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODELS_ROOT
+    from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODELS_ROOT, RECIPES, WHEEL_EXCLUDED_CAMERAS
 
     if hasattr(mujoco, "mj_getCache") and hasattr(mujoco, "mj_setCacheCapacity"):
         override = os.environ.get("UFACTORY_MUJOCO_CACHE_MIB")
@@ -63,16 +67,21 @@ def resource_reference(*, licenses=False):
         "licenses": {},
     }
     for path in sorted(MODELS_ROOT.glob("*/*/*.xml")):
+        rel = path.relative_to(MODELS_ROOT).as_posix()
+        if not include_excluded and _is_excluded_model_rel(rel, WHEEL_EXCLUDED_CAMERAS):
+            continue
         model = mujoco.MjModel.from_xml_path(str(path))
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
         mass = np.empty((model.nv, model.nv))
         mujoco.mj_fullM(model, data, mass)
-        result["models"][path.relative_to(MODELS_ROOT).as_posix()] = {
+        result["models"][rel] = {
             "nq": model.nq, "nv": model.nv, "nu": model.nu, "sha256": digest(path),
             "mass_matrix": mass.tolist(),
         }
     for name in COMPOSED_MODELS:
+        if not include_excluded and RECIPES[name].camera in WHEEL_EXCLUDED_CAMERAS:
+            continue
         model = compose_model(name, scene=True)
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -82,8 +91,13 @@ def resource_reference(*, licenses=False):
             "nq": model.nq, "nv": model.nv, "nu": model.nu,
             "mass_matrix": mass.tolist(),
         }
-    result["meshes"] = {p.relative_to(MODELS_ROOT).as_posix(): digest(p)
-                        for p in sorted(MODELS_ROOT.glob("*/*/assets/**/*")) if p.is_file()}
+    result["meshes"] = {}
+    for p in sorted(MODELS_ROOT.glob("*/*/assets/**/*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(MODELS_ROOT).as_posix()
+        if include_excluded or not _is_excluded_model_rel(rel, WHEEL_EXCLUDED_CAMERAS):
+            result["meshes"][rel] = digest(p)
     for path in sorted(CONFIGS_ROOT.rglob("*.yaml")):
         key = path.relative_to(CONFIGS_ROOT).as_posix()
         result["configs"][key] = digest(path)
@@ -140,7 +154,10 @@ def check_archive(path, reference):
             assert hashlib.sha256(data[f"{prefix}/{name}"]).hexdigest() == sha, f"Changed {prefix}/{name}"
     for name, baseline in reference["models"].items():
         assert hashlib.sha256(data[f"models/{name}"]).hexdigest() == baseline["sha256"], name
+    assert "ufactory_mujoco/py.typed" in files, "Missing PEP 561 marker ufactory_mujoco/py.typed"
+    excluded_prefixes = ("ufactory_mujoco/models/cameras/gemini_305/", "ufactory_mujoco/models/cameras/zed_x_nano/")
     for name in files:
+        assert not name.startswith(excluded_prefixes), f"Excluded camera asset leaked into archive: {name}"
         parts = Path(name).parts
         assert not ({"dev", "build", "__pycache__", "logs", "weights"} & set(parts)), name
         assert not name.endswith((".pyc", ".zip", ".log", ".pt", ".pth")), name

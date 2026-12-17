@@ -1,0 +1,11 @@
+include LICENSE NOTICE README.md pyproject.toml
+graft licenses
+graft ufactory_mujoco
+prune ufactory_mujoco/models/cameras/gemini_305
+prune ufactory_mujoco/models/cameras/zed_x_nano
+prune dev
+prune reports
+prune calibrations
+prune build
+prune dist
+global-exclude __pycache__ *.py[cod] .DS_Store

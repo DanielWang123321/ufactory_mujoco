@@ -1,0 +1,258 @@
+"""Runtime arm joint torque overload detection for MuJoCo simulations.
+
+Both ``SimRobot`` and ``RailSimulation`` apply model-based bias-force feedforward
+(``data.qfrc_applied = data.qfrc_bias``) on arm DOFs alongside position-servo feedback
+(``data.actuator_force``). MuJoCo clamps ``actuator_force`` to ``actuator_forcerange``
+alone, so the combined joint torque ``tau_total = tau_ff + tau_fb`` can exceed the
+hardware joint torque limit under heavy payloads or external disturbances without
+clamping. ``ArmTorqueMonitor`` detects and summarizes those exceedances.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import math
+from typing import Literal
+import warnings
+
+import mujoco
+import numpy as np
+
+OverloadMode = Literal["warn", "raise", "ignore"]
+_VALID_MODES: tuple[OverloadMode, ...] = ("warn", "raise", "ignore")
+
+
+class TorqueOverloadWarning(RuntimeWarning):
+    """Issued once per contiguous arm joint torque overload episode in ``warn`` mode."""
+
+
+class TorqueOverloadError(RuntimeError):
+    """Raised when arm joint torque exceeds hardware actuator limits in ``raise`` mode."""
+
+    def __init__(self, message: str, *, event: TorqueOverloadEvent) -> None:
+        super().__init__(message)
+        self.event = event
+
+
+@dataclass(frozen=True)
+class TorqueOverloadEvent:
+    """Snapshot of the worst arm joint torque exceedance on a simulation step."""
+
+    step: int
+    sim_time: float
+    joint_name: str
+    joint_index: int
+    tau_ff: float
+    tau_fb: float
+    tau_total: float
+    limit_low: float
+    limit_high: float
+    utilization: float
+    excess: float
+
+
+@dataclass(frozen=True)
+class TorqueOverloadSummary:
+    """Aggregated torque utilization and overload statistics across simulation steps."""
+
+    steps: int
+    overload_steps: int
+    overload_episodes: int
+    max_contiguous_overload_steps: int
+    max_utilization: float
+    max_feedforward_utilization: float
+    per_joint_overload_steps: dict[str, int]
+    peak_event: TorqueOverloadEvent | None
+
+
+def _signed_utilization(value: float, low: float, high: float) -> float:
+    """Return signed limit utilization ratio (>= 0 for normal symmetric ranges)."""
+    if value > 0.0:
+        return value / high if high > 0.0 else float("inf")
+    if value < 0.0:
+        return value / low if low < 0.0 else float("inf")
+    return 0.0
+
+
+class ArmTorqueMonitor:
+    """Monitor combined feedforward + feedback arm joint torques against ``forcerange``."""
+
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        actuator_ids: Sequence[int],
+        *,
+        mode: OverloadMode = "warn",
+        min_steps: int = 1,
+        tol: float = 1e-6,
+    ) -> None:
+        if mode not in _VALID_MODES:
+            raise ValueError(f"overload mode must be one of {_VALID_MODES}, got {mode!r}")
+        if isinstance(min_steps, bool) or int(min_steps) < 1:
+            raise ValueError(f"overload min_steps must be an integer >= 1, got {min_steps!r}")
+        if not math.isfinite(tol) or tol < 0.0:
+            raise ValueError(f"overload tol must be finite and >= 0, got {tol!r}")
+
+        self.mode: OverloadMode = mode
+        self.min_steps = int(min_steps)
+        self.tol = float(tol)
+
+        act_ids: list[int] = []
+        dof_ids: list[int] = []
+        gears: list[float] = []
+        lows: list[float] = []
+        highs: list[float] = []
+        names: list[str] = []
+
+        for raw_aid in actuator_ids:
+            aid = int(raw_aid)
+            if not (0 <= aid < int(model.nu)):
+                raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
+            if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
+                continue
+            lo_act, hi_act = (float(x) for x in model.actuator_forcerange[aid])
+            gear = float(model.actuator_gear[aid, 0])
+            if not (math.isfinite(lo_act) and math.isfinite(hi_act) and math.isfinite(gear) and gear != 0.0):
+                continue
+            if lo_act >= hi_act or (lo_act == 0.0 and hi_act == 0.0):
+                continue
+            lim_a, lim_b = lo_act * gear, hi_act * gear
+            lo, hi = (lim_a, lim_b) if lim_a < lim_b else (lim_b, lim_a)
+            jid = int(model.actuator_trnid[aid, 0])
+            jname = model.joint(jid).name or f"joint_{jid}"
+            act_ids.append(aid)
+            dof_ids.append(int(model.jnt_dofadr[jid]))
+            gears.append(gear)
+            lows.append(lo)
+            highs.append(hi)
+            names.append(jname)
+
+        self._act_ids = np.asarray(act_ids, dtype=np.intp)
+        self._dof_ids = np.asarray(dof_ids, dtype=np.intp)
+        self._gears = np.asarray(gears, dtype=np.float64)
+        self._lows = np.asarray(lows, dtype=np.float64)
+        self._highs = np.asarray(highs, dtype=np.float64)
+        self._joint_names: tuple[str, ...] = tuple(names)
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear accumulated step counters, episode state, and peak overload event."""
+        self._steps = 0
+        self._overload_steps = 0
+        self._overload_episodes = 0
+        self._contiguous = 0
+        self._max_contiguous = 0
+        self._max_utilization = 0.0
+        self._max_ff_utilization = 0.0
+        self._per_joint_overload_steps: dict[str, int] = {name: 0 for name in self._joint_names}
+        self._peak_event: TorqueOverloadEvent | None = None
+
+    def check_step(
+        self,
+        data: mujoco.MjData,
+        *,
+        tau_ff: np.ndarray | None = None,
+    ) -> TorqueOverloadEvent | None:
+        """Inspect one completed physics step and enforce ``self.mode``.
+
+        Must be called after ``mj_step`` while feedforward remains in ``data.qfrc_applied``
+        (or passed explicitly via ``tau_ff``).
+        """
+        step_idx = self._steps
+        self._steps += 1
+        if len(self._act_ids) == 0:
+            return None
+
+        if tau_ff is None:
+            ff = np.asarray(data.qfrc_applied[self._dof_ids], dtype=np.float64)
+        else:
+            ff_arr = np.asarray(tau_ff, dtype=np.float64)
+            ff = ff_arr if ff_arr.shape == (len(self._act_ids),) else ff_arr[self._dof_ids]
+        fb = self._gears * np.asarray(data.actuator_force[self._act_ids], dtype=np.float64)
+        total = ff + fb
+
+        step_peak_event: TorqueOverloadEvent | None = None
+        any_overloaded = False
+        sim_time = float(data.time)
+
+        for idx, jname in enumerate(self._joint_names):
+            lo = float(self._lows[idx])
+            hi = float(self._highs[idx])
+            val_ff = float(ff[idx])
+            val_fb = float(fb[idx])
+            val_total = float(total[idx])
+
+            u_total = _signed_utilization(val_total, lo, hi)
+            u_ff = _signed_utilization(val_ff, lo, hi)
+            if u_total > self._max_utilization:
+                self._max_utilization = u_total
+            if u_ff > self._max_ff_utilization:
+                self._max_ff_utilization = u_ff
+
+            excess = max(0.0, val_total - hi, lo - val_total)
+            if excess > self.tol:
+                any_overloaded = True
+                self._per_joint_overload_steps[jname] += 1
+                event = TorqueOverloadEvent(
+                    step=step_idx,
+                    sim_time=sim_time,
+                    joint_name=jname,
+                    joint_index=idx,
+                    tau_ff=val_ff,
+                    tau_fb=val_fb,
+                    tau_total=val_total,
+                    limit_low=lo,
+                    limit_high=hi,
+                    utilization=u_total,
+                    excess=excess,
+                )
+                if step_peak_event is None or (event.utilization, event.excess) > (
+                    step_peak_event.utilization,
+                    step_peak_event.excess,
+                ):
+                    step_peak_event = event
+
+        if not any_overloaded or step_peak_event is None:
+            self._contiguous = 0
+            return None
+
+        self._overload_steps += 1
+        self._contiguous += 1
+        if self._contiguous > self._max_contiguous:
+            self._max_contiguous = self._contiguous
+        if self._peak_event is None or (step_peak_event.utilization, step_peak_event.excess) > (
+            self._peak_event.utilization,
+            self._peak_event.excess,
+        ):
+            self._peak_event = step_peak_event
+
+        if self._contiguous == self.min_steps:
+            self._overload_episodes += 1
+            if self.mode != "ignore":
+                msg = (
+                    f"Arm joint {step_peak_event.joint_name} torque overload at step {step_peak_event.step} "
+                    f"(t={step_peak_event.sim_time:.4f}s): total={step_peak_event.tau_total:.3f} Nm "
+                    f"(ff={step_peak_event.tau_ff:.3f} + fb={step_peak_event.tau_fb:.3f}) exceeds "
+                    f"[{step_peak_event.limit_low:.3f}, {step_peak_event.limit_high:.3f}] Nm "
+                    f"({step_peak_event.utilization * 100.0:.1f}% limit, excess={step_peak_event.excess:.4g} Nm)."
+                )
+                if self.mode == "warn":
+                    warnings.warn(msg, TorqueOverloadWarning, stacklevel=3)
+                elif self.mode == "raise":
+                    raise TorqueOverloadError(msg, event=step_peak_event)
+
+        return step_peak_event
+
+    def summary(self) -> TorqueOverloadSummary:
+        """Return an immutable snapshot of accumulated torque statistics."""
+        return TorqueOverloadSummary(
+            steps=self._steps,
+            overload_steps=self._overload_steps,
+            overload_episodes=self._overload_episodes,
+            max_contiguous_overload_steps=self._max_contiguous,
+            max_utilization=self._max_utilization,
+            max_feedforward_utilization=self._max_ff_utilization,
+            per_joint_overload_steps=dict(self._per_joint_overload_steps),
+            peak_event=self._peak_event,
+        )

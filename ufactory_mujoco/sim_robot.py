@@ -55,6 +55,7 @@ from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_
 from .linear_motor import has_linear_motor
 from .robots import model_dir
 from .robot_interface import RobotInterface
+from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
 from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
 
@@ -89,7 +90,9 @@ class SimRobot(RobotInterface):
                  viewer: bool = False, *, viewer_hz: float = 30.0,
                  low_power_rendering: bool = False,
                  start: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
-                 joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS):
+                 joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+                 overload_mode: OverloadMode = "warn",
+                 overload_min_steps: int = 1):
         if not np.isfinite(viewer_hz) or viewer_hz <= 0:
             raise ValueError("viewer_hz must be finite and positive")
         self.model = load_model(model_path, joint_dynamics=joint_dynamics)
@@ -271,6 +274,12 @@ class SimRobot(RobotInterface):
                 )
 
         mujoco.mj_forward(self.model, self.data)
+        self._torque_monitor = ArmTorqueMonitor(
+            self.model,
+            range(self._n_arm_actuators),
+            mode=overload_mode,
+            min_steps=overload_min_steps,
+        )
         self._ft_sensor: AI1500Reader | None = None
         self._ft_sensor_last_reading: SensorReading | None = None
         if has_ft_sensor(self.model):
@@ -293,6 +302,19 @@ class SimRobot(RobotInterface):
     def n_arm_actuators(self) -> int:
         """Number of arm actuators (excluding gripper actuator)."""
         return self._n_arm_actuators
+
+    @property
+    def torque_monitor(self) -> ArmTorqueMonitor:
+        """Arm joint torque overload monitor tracking combined feedforward + feedback torques."""
+        return self._torque_monitor
+
+    def torque_overload_summary(self) -> TorqueOverloadSummary:
+        """Return aggregated arm torque overload and utilization statistics."""
+        return self._torque_monitor.summary()
+
+    def reset_torque_monitor(self) -> None:
+        """Reset accumulated torque overload statistics and episode state."""
+        self._torque_monitor.reset()
 
     @property
     def has_viewer(self) -> bool:
@@ -408,8 +430,11 @@ class SimRobot(RobotInterface):
         elif self._bio_g2_controller is not None:
             dt = float(self.model.opt.timestep)
             self._bio_g2_last_output = self._bio_g2_controller.apply(dt)
-        mujoco.mj_step(self.model, self.data)
-        self.data.qfrc_applied[:] = 0.0
+        try:
+            mujoco.mj_step(self.model, self.data)
+            self._torque_monitor.check_step(self.data)
+        finally:
+            self.data.qfrc_applied[:] = 0.0
         for hook in tuple(self._step_hooks):
             hook()
         if self._ft_sensor is not None:

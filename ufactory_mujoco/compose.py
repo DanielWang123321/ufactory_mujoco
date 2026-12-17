@@ -35,10 +35,13 @@ from .joint_dynamics import (
 )
 from .robots import (
     ARMS,
+    BASE_PLATE_MOUNT,
     MODEL_CATEGORIES,
     MODELS_ROOT,
+    PART_CATEGORY,
     RECIPES,
     TOOLS,
+    WHEEL_EXCLUDED_CAMERAS,
     ConfigError,
     ModelResourceError,
     Recipe,
@@ -46,6 +49,7 @@ from .robots import (
 )
 
 COMPOSED_MODELS: tuple[str, ...] = tuple(RECIPES)
+_INITIAL_MODELS_ROOT = MODELS_ROOT
 _EMPTY_PREFIX = "Attaching a spec with an empty prefix"
 _DEFAULT_SITE_RGBA = (0.5, 0.5, 0.5, 1.0)
 _STUB = b"<mujoco><worldbody/></mujoco>"
@@ -95,8 +99,49 @@ def _load(path: Path, include: dict[str, bytes] | None = None) -> mujoco.MjSpec:
     return spec
 
 
+def _resolve_root(models_root: Path | None) -> Path:
+    if models_root is not None:
+        return Path(models_root)
+    return MODELS_ROOT if MODELS_ROOT != _INITIAL_MODELS_ROOT else robots.MODELS_ROOT
+
+
+def _missing_part_error(part_name: str, xml_path: Path) -> ModelResourceError:
+    if part_name in WHEEL_EXCLUDED_CAMERAS:
+        return ModelResourceError(
+            f"Model '{part_name}' ({xml_path}) is not bundled in PyPI wheel/sdist distributions "
+            "due to third-party CAD redistribution terms. Use a source checkout or set "
+            "UFACTORY_MUJOCO_MODELS to a source ufactory_mujoco/models directory."
+        )
+    return ModelResourceError(f"Model part '{part_name}' XML does not exist: {xml_path}")
+
+
+def _recipe_required_parts(recipe: Recipe) -> tuple[str, ...]:
+    parts: list[str] = []
+    if recipe.arm is not None:
+        parts.append(recipe.arm)
+    if recipe.base_plate:
+        if recipe.arm not in BASE_PLATE_MOUNT:
+            raise ConfigError(f"{recipe.arm} has no mounting base plate")
+        parts.append(BASE_PLATE_MOUNT[recipe.arm][0])
+    if recipe.linear_motor:
+        parts.append("al0700")
+    if recipe.ft_sensor:
+        parts.append("ft_sensor")
+    if recipe.tool is not None:
+        adapter = TOOLS[recipe.tool].adapter
+        if adapter:
+            parts.append(adapter)
+        parts.append(recipe.tool)
+    if recipe.camera is not None:
+        parts.extend(("camera_stand", recipe.camera))
+    return tuple(parts)
+
+
 def _part(name: str, root: Path) -> mujoco.MjSpec:
-    return _load(model_dir(name, root) / f"{name}.xml")
+    xml_path = model_dir(name, root) / f"{name}.xml"
+    if not xml_path.is_file():
+        raise _missing_part_error(name, xml_path)
+    return _load(xml_path)
 
 
 def _env(name: str, root: Path) -> mujoco.MjSpec:
@@ -406,7 +451,7 @@ def _static_xml(name: str, scene: bool, root: Path) -> str:
 
 
 def _xml(name: str | None, scene: bool, models_root: Path | None, **components) -> str:
-    root = Path(models_root) if models_root is not None else MODELS_ROOT
+    root = _resolve_root(models_root)
     static = name if name is not None and name not in RECIPES else None
     if static is None and name is None:
         if components.get("arm") and not any(v for k, v in components.items() if k != "arm"):
@@ -417,6 +462,9 @@ def _xml(name: str | None, scene: bool, models_root: Path | None, **components) 
         static_dir = model_dir(static, root)
         if (static_dir / f"{static}.xml").is_file() and (static_dir / "scene.xml").is_file():
             return _static_xml(static, scene, root)
+        if static in PART_CATEGORY:
+            target_file = static_dir / ("scene.xml" if scene else f"{static}.xml")
+            raise _missing_part_error(static, target_file)
     model_name, recipe = _recipe_for(name, **components)
     return _composite_xml(model_name, recipe, scene, root)
 
@@ -571,8 +619,8 @@ def _add_task_props(world, stand, task: str, p: Any, table_z: float = 0.0) -> li
 # ----------------------------------------------------------------------------
 
 def available_models(models_root: Path | None = None) -> list[str]:
-    """Return sorted names of all static and composite models."""
-    root = Path(models_root) if models_root is not None else MODELS_ROOT
+    """Return sorted names of all loadable static and composite models."""
+    root = _resolve_root(models_root)
     static: set[str] = set()
     if root.is_dir():
         for category in MODEL_CATEGORIES:
@@ -580,9 +628,15 @@ def available_models(models_root: Path | None = None) -> list[str]:
             if cat_dir.is_dir():
                 static.update(
                     d.name for d in cat_dir.iterdir()
-                    if d.is_dir() and (d / "scene.xml").is_file()
+                    if d.is_dir() and (d / "scene.xml").is_file() and (d / f"{d.name}.xml").is_file()
                 )
-    return sorted(static | set(COMPOSED_MODELS)) if static else []
+    if not static:
+        return []
+    composed = {
+        name for name, recipe in RECIPES.items()
+        if all(part in static for part in _recipe_required_parts(recipe))
+    }
+    return sorted(static | composed)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -613,7 +667,8 @@ def resolve_model_path(model_arg: str | Path, *, scene: bool = True) -> Path:
     if path.is_file():
         return path
     name = str(model_arg)
-    part_dir = model_dir(name)
+    root = _resolve_root(None)
+    part_dir = model_dir(name, root)
     candidates = [part_dir / "scene.xml", part_dir / f"{name}.xml"]
     if not scene:
         candidates.reverse()
@@ -621,10 +676,12 @@ def resolve_model_path(model_arg: str | Path, *, scene: bool = True) -> Path:
         if candidate.is_file():
             return candidate
     if is_composed_model(name):
-        return cached_xml_path(name, _xml(name, scene, None), "scene.xml" if scene else f"{name}.xml")
+        return cached_xml_path(name, _xml(name, scene, root), "scene.xml" if scene else f"{name}.xml", root=root)
+    if name in PART_CATEGORY:
+        raise _missing_part_error(name, candidates[0])
     raise FileNotFoundError(
         f"Model '{model_arg}' not found. Searched:\n  - {path}\n  - {candidates[0]}\n  - {candidates[1]}\n"
-        f"Available models: {available_models()}"
+        f"Available models: {available_models(root)}"
     )
 
 
@@ -740,7 +797,7 @@ def export_model(
                       camera=camera, camera_stand=camera_stand, linear_motor=linear_motor)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    root = (Path(models_root) if models_root is not None else MODELS_ROOT).resolve()
+    root = _resolve_root(models_root).resolve()
     scene_path = out / "scene.xml"
     for scene in (False, True):
         spec = mujoco.MjSpec.from_string(_xml(name, scene, models_root, **components))

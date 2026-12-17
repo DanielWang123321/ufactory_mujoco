@@ -45,7 +45,6 @@
     <mesh name="xarm7_link4_col_01" file="xarm7/collision/xarm7_link4_col_01.stl"/>
     <mesh name="xarm7_link4_col_02" file="xarm7/collision/xarm7_link4_col_02.stl"/>
     <mesh name="xarm7_link4_col_03" file="xarm7/collision/xarm7_link4_col_03.stl"/>
-    <mesh name="xarm7_link4_col_04" file="xarm7/collision/xarm7_link4_col_04.stl"/>
     <mesh name="xarm7_link5_col_00" file="xarm7/collision/xarm7_link5_col_00.stl"/>
     <mesh name="xarm7_link5_col_01" file="xarm7/collision/xarm7_link5_col_01.stl"/>
     <mesh name="xarm7_link5_col_02" file="xarm7/collision/xarm7_link5_col_02.stl"/>
@@ -130,7 +129,6 @@
               <geom class="collision" mesh="xarm7_link4_col_01"/>
               <geom class="collision" mesh="xarm7_link4_col_02"/>
               <geom class="collision" mesh="xarm7_link4_col_03"/>
-              <geom class="collision" mesh="xarm7_link4_col_04"/>
               <body name="link5" pos="0.0775 -0.3425 0" quat="0.707105 0.707108 0 0">
                 <inertial pos="0.000192 0.014597 -0.02198" mass="1.36"
                   fullinertia="0.0048876 0.0041832 0.001731 -1.13e-05 -3.8e-06 7.5e-06"/>

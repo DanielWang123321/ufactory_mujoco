@@ -1,0 +1,245 @@
+"""Tests for runtime arm joint torque overload detection (SimRobot, RailSimulation, tasks.dynamics)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import warnings
+
+import mujoco
+import numpy as np
+import pytest
+
+from ufactory_mujoco import (
+    ArmTorqueMonitor,
+    RailSimulation,
+    SimRobot,
+    TorqueOverloadError,
+    TorqueOverloadEvent,
+    TorqueOverloadSummary,
+    TorqueOverloadWarning,
+    load_model,
+    model_dir,
+    resolve_arm_scene,
+)
+from ufactory_mujoco.tasks import dynamics as dynamics_task
+
+
+def _loaded_xarm6_spec(payload_kg: float = 0.0) -> mujoco.MjSpec:
+    spec = mujoco.MjSpec.from_file(str(resolve_arm_scene("xarm6", None, "scene")))
+    if payload_kg > 0.0:
+        site = next(s for s in spec.sites if s.name == "attachment_site")
+        body = site.parent
+        payload = body.add_body(name="heavy_payload", pos=[0.0, 0.0, 0.05])
+        payload.mass = payload_kg
+        payload.inertia = [0.02, 0.02, 0.02]
+    return spec
+
+
+def test_unloaded_smooth_motion_has_zero_overload() -> None:
+    """Normal smooth motion stays within hardware forcerange and emits no overload warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", TorqueOverloadWarning)
+        with SimRobot("xarm6") as robot:
+            q0 = robot.get_joint_positions()
+            q1 = q0 + np.array([0.2, -0.3, -0.2, 0.2, 0.3, 0.1])
+            robot.move_joints(q1, duration=0.4)
+            summary = robot.torque_overload_summary()
+
+    overload_warns = [w for w in caught if issubclass(w.category, TorqueOverloadWarning)]
+    assert overload_warns == []
+    assert isinstance(summary, TorqueOverloadSummary)
+    assert summary.steps > 100
+    assert summary.overload_steps == 0
+    assert summary.overload_episodes == 0
+    assert summary.max_contiguous_overload_steps == 0
+    assert 0.0 < summary.max_utilization <= 1.0
+    assert summary.max_feedforward_utilization <= 1.0
+    assert summary.peak_event is None
+    assert all(count == 0 for count in summary.per_joint_overload_steps.values())
+
+
+def test_warn_mode_emits_once_per_contiguous_episode() -> None:
+    """Default warn mode warns once per contiguous overload episode and warns again after recovery."""
+    # Hold out horizontally with a 25 kg overload payload so joint2/joint3 ff exceeds actuator limits immediately.
+    spec = _loaded_xarm6_spec(payload_kg=25.0)
+    horizontal_q = np.array([0.0, 1.3, 0.0, 0.0, 0.0, 0.0])
+
+    with SimRobot(spec, start=horizontal_q) as robot:
+        assert robot.torque_monitor.mode == "warn"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            for _ in range(15):
+                robot.step()
+            episode1 = robot.torque_overload_summary()
+            warns1 = [w for w in caught if issubclass(w.category, TorqueOverloadWarning)]
+            assert len(warns1) == 1
+            assert episode1.overload_steps == 15
+            assert episode1.overload_episodes == 1
+            assert episode1.max_contiguous_overload_steps == 15
+            assert episode1.max_utilization > 1.0
+            assert episode1.peak_event is not None
+            assert isinstance(episode1.peak_event, TorqueOverloadEvent)
+
+            # Move to upright posture where gravity torque fits inside limits to close the episode.
+            robot.data.qpos[: robot.n_arm] = 0.0
+            robot.data.qvel[: robot.n_arm] = 0.0
+            robot.data.ctrl[: robot.n_arm] = 0.0
+            mujoco.mj_forward(robot.model, robot.data)
+            for _ in range(10):
+                robot.step()
+
+            # Re-enter overloaded posture and confirm a second episode emits a second warning.
+            robot.data.qpos[: robot.n_arm] = horizontal_q
+            robot.data.qvel[: robot.n_arm] = 0.0
+            robot.data.ctrl[: robot.n_arm] = horizontal_q
+            mujoco.mj_forward(robot.model, robot.data)
+            for _ in range(10):
+                robot.step()
+            episode2 = robot.torque_overload_summary()
+            warns2 = [w for w in caught if issubclass(w.category, TorqueOverloadWarning)]
+            assert len(warns2) == 2
+            assert episode2.overload_episodes == 2
+            assert episode2.overload_steps == 25
+
+        robot.reset_torque_monitor()
+        cleared = robot.torque_overload_summary()
+        assert cleared.steps == 0
+        assert cleared.overload_steps == 0
+        assert cleared.overload_episodes == 0
+        assert cleared.peak_event is None
+
+
+def test_raise_mode_raises_and_clears_qfrc_applied() -> None:
+    """raise mode raises TorqueOverloadError with event details and still zeros data.qfrc_applied."""
+    spec = _loaded_xarm6_spec(payload_kg=25.0)
+    horizontal_q = np.array([0.0, 1.3, 0.0, 0.0, 0.0, 0.0])
+
+    with SimRobot(spec, start=horizontal_q, overload_mode="raise") as robot:
+        with pytest.raises(TorqueOverloadError) as exc_info:
+            robot.step()
+        event = exc_info.value.event
+        assert event.step == 0
+        assert event.utilization > 1.0
+        assert event.excess > 0.0
+        assert event.joint_name.startswith("joint")
+        assert np.all(robot.data.qfrc_applied == 0.0)
+
+
+def test_ignore_mode_and_min_steps_filtering() -> None:
+    """ignore mode records stats silently; min_steps filters brief transients."""
+    spec = _loaded_xarm6_spec(payload_kg=25.0)
+    horizontal_q = np.array([0.0, 1.3, 0.0, 0.0, 0.0, 0.0])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", TorqueOverloadWarning)
+        with SimRobot(spec, start=horizontal_q, overload_mode="ignore") as robot:
+            for _ in range(5):
+                robot.step()
+            summary = robot.torque_overload_summary()
+    assert [w for w in caught if issubclass(w.category, TorqueOverloadWarning)] == []
+    assert summary.overload_steps == 5
+    assert summary.max_utilization > 1.0
+    assert summary.peak_event is not None
+
+    # min_steps=5: 2-step overloaded run does not warn; clean upright step resets; 5-step run warns once.
+    with SimRobot(spec, start=horizontal_q, overload_mode="warn", overload_min_steps=5) as robot:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            robot.step()
+            robot.step()
+            assert [w for w in caught if issubclass(w.category, TorqueOverloadWarning)] == []
+            assert robot.torque_overload_summary().overload_episodes == 0
+            assert robot.torque_overload_summary().overload_steps == 2
+
+            # Clean upright step resets contiguous counter.
+            robot.data.qpos[: robot.n_arm] = 0.0
+            robot.data.qvel[: robot.n_arm] = 0.0
+            robot.data.ctrl[: robot.n_arm] = 0.0
+            mujoco.mj_forward(robot.model, robot.data)
+            robot.step()
+            assert robot.torque_overload_summary().overload_steps == 2
+
+            robot.data.qpos[: robot.n_arm] = horizontal_q
+            robot.data.qvel[: robot.n_arm] = 0.0
+            robot.data.ctrl[: robot.n_arm] = horizontal_q
+            mujoco.mj_forward(robot.model, robot.data)
+            for _ in range(5):
+                robot.step()
+            assert len([w for w in caught if issubclass(w.category, TorqueOverloadWarning)]) == 1
+            assert robot.torque_overload_summary().overload_episodes == 1
+            assert robot.torque_overload_summary().overload_steps == 7
+
+
+def test_rail_simulation_overload_detection() -> None:
+    """RailSimulation monitors arm joints and clears qfrc_applied even in raise mode."""
+    with RailSimulation("xarm6_with_al0700", overload_mode="warn") as sim:
+        sim.step()
+        assert sim.torque_overload_summary().overload_steps == 0
+
+    tight_warn_model = load_model("xarm6_with_al0700")
+    j2_act = mujoco.mj_name2id(tight_warn_model, mujoco.mjtObj.mjOBJ_ACTUATOR, "act2")
+    tight_warn_model.actuator_forcerange[j2_act] = [-1.0, 1.0]
+    with RailSimulation(tight_warn_model, overload_mode="warn") as sim:
+        sim.set_arm_target_rad("joint2", 1.2)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            for _ in range(5):
+                sim.step()
+            assert len([w for w in caught if issubclass(w.category, TorqueOverloadWarning)]) == 1
+            assert sim.torque_overload_summary().overload_steps == 5
+
+    tight_raise_model = load_model("xarm6_with_al0700")
+    j2_act = mujoco.mj_name2id(tight_raise_model, mujoco.mjtObj.mjOBJ_ACTUATOR, "act2")
+    tight_raise_model.actuator_forcerange[j2_act] = [-1.0, 1.0]
+    with RailSimulation(tight_raise_model, overload_mode="raise") as sim:
+        sim.set_arm_target_rad("joint2", 1.2)
+        with pytest.raises(TorqueOverloadError):
+            sim.step()
+        assert np.all(sim.data.qfrc_applied == 0.0)
+
+
+def test_dynamics_monitored_sim_robot_fails_on_torque_overload(tmp_path: Path) -> None:
+    """tasks.dynamics MonitoredSimRobot fails validation if combined arm torque exceeds limits."""
+    # Build a temporary xArm6 scene with a 25 kg tip payload so normal motion triggers overload.
+    src_scene = resolve_arm_scene("xarm6", None, "scene")
+    xml_text = src_scene.read_text(encoding="utf-8")
+    assets_link = tmp_path / "assets"
+    assets_link.symlink_to(model_dir("xarm6") / "assets")
+    (tmp_path / "xarm6.xml").write_text(
+        (model_dir("xarm6") / "xarm6.xml")
+        .read_text(encoding="utf-8")
+        .replace(
+            '<site name="attachment_site" pos="0 0 0"/>',
+            '<site name="attachment_site" pos="0 0 0"/>'
+            '<body name="overload_mass" pos="0 0 0.05">'
+            '<inertial pos="0 0 0" mass="25" diaginertia="0.02 0.02 0.02"/>'
+            "</body>",
+        ),
+        encoding="utf-8",
+    )
+    overloaded_scene = tmp_path / "scene.xml"
+    overloaded_scene.write_text(xml_text, encoding="utf-8")
+
+    checker = dynamics_task.make_checker(overloaded_scene)
+    with dynamics_task.MonitoredSimRobot(overloaded_scene, checker) as robot:
+        segments = (dynamics_task.MotionSegment("overloaded", np.array([0.0, 1.3, 0.0, 0.0, 0.0, 0.0]), 0.4),)
+        report = dynamics_task.execute_motion(robot, segments)
+    assert not report["success"]
+    assert report["torque_overload_steps"] > 0
+    assert report["max_total_torque_utilization"] > 1.0
+    assert any("arm torque overload" in failure for failure in report["failures"])
+
+
+def test_monitor_argument_validation() -> None:
+    """ArmTorqueMonitor validates mode, min_steps, tol, and actuator range bounds."""
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    with pytest.raises(ValueError, match="overload mode"):
+        ArmTorqueMonitor(model, [0], mode="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_steps"):
+        ArmTorqueMonitor(model, [0], min_steps=0)
+    with pytest.raises(ValueError, match="min_steps"):
+        ArmTorqueMonitor(model, [0], min_steps=True)
+    with pytest.raises(ValueError, match="tol"):
+        ArmTorqueMonitor(model, [0], tol=-1e-3)
+    with pytest.raises(IndexError):
+        ArmTorqueMonitor(model, [model.nu])

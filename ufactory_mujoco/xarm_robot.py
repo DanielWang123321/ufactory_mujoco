@@ -58,17 +58,19 @@ from .config import arm_scene_spec
 from .robots import ARMS
 from .safety import (
     MotionApproval,
+    REPORT_READY_STATES,
+    REPORT_STATE_DECEL_STOP,
     REPORT_STATE_IN_MOTION,
     REPORT_STATE_PAUSED,
     REPORT_STATE_STOPPING,
     SafetyGateError,
     _wait_for_servo_ready,
     assert_controller_healthy,
+    prepare_arm_for_motion,
     read_arm_joint_positions,
     tool_load_in_flange,
     verify_controller_robot,
     verify_hardware_identity_and_calibration,
-    verify_ready_state,
 )
 from .trajectory import JointTrajectory
 
@@ -381,19 +383,15 @@ class XArmRobot(RobotInterface):
         if (
             self._motion_prepared_mode == mode
             and (actual_mode is None or int(actual_mode) == mode)
-            and actual_state not in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING)
+            and actual_state in REPORT_READY_STATES
         ):
             return
-        for label, fn in (
-            ("motion_enable", lambda: self._arm.motion_enable(enable=True)),
-            (f"set_mode({mode})", lambda: self._arm.set_mode(mode)),
-            ("set_state(0)", lambda: self._arm.set_state(0)),
-        ):
-            code = int(fn())
-            if code != 0:
-                self._arm.set_state(REPORT_STATE_STOPPING)
-                raise SafetyGateError(f"{label} failed with SDK code {code}; controller stopped")
-        verify_ready_state(self._arm, label=f"set_mode({mode})/set_state(0)")
+        prepare_arm_for_motion(
+            self._arm,
+            mode=mode,
+            dof=self.n_arm,
+            label=f"set_mode({mode})/set_state(0)",
+        )
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             reported_mode = getattr(self._arm, "mode", None)
@@ -737,7 +735,7 @@ class XArmRobot(RobotInterface):
         state = int(getattr(self._arm, "state", 0) or 0)
         if err or warn:
             raise SafetyGateError(f"controller reported error_code={err} warn_code={warn} at sample {sample}")
-        if state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING):
+        if state not in REPORT_READY_STATES:
             raise SafetyGateError(f"controller entered state {state} at sample {sample}")
 
     # -- gripper control (gated) --------------------------------------------
@@ -1035,8 +1033,11 @@ class XArmRobot(RobotInterface):
                 self._suction_on = False
                 return 0
         state = getattr(self._arm, "state", None)
-        if isinstance(state, int) and not isinstance(state, bool) and state in (REPORT_STATE_PAUSED,
-                                                                                REPORT_STATE_STOPPING):
+        if (
+            isinstance(state, int)
+            and not isinstance(state, bool)
+            and state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING, REPORT_STATE_DECEL_STOP)
+        ):
             # set_vacuum_gripper waits until the arm leaves the paused state; write the outputs directly
             # (the SDK numbers TGPIO outputs from 1).
             tgpio_set = getattr(getattr(getattr(self._arm, "_arm", None), "arm_cmd", None), "tgpio_set_digital", None)

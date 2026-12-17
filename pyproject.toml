@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
@@ -48,7 +49,15 @@ include = ["ufactory_mujoco*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-ufactory_mujoco = ["models/**/*", "configs/*.yaml"]
+ufactory_mujoco = ["py.typed", "models/**/*", "configs/*.yaml"]
+
+[tool.setuptools.exclude-package-data]
+ufactory_mujoco = [
+    "models/cameras/gemini_305/*",
+    "models/cameras/gemini_305/**/*",
+    "models/cameras/zed_x_nano/*",
+    "models/cameras/zed_x_nano/**/*",
+]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "tests"]

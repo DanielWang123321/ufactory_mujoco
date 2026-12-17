@@ -8,7 +8,8 @@
     <material name="white" rgba="0.95 0.95 0.95 1" specular="0.4" shininess="0.3"/>
 
     <mesh name="vacuum_vis" file="lite6_vacuum_gripper/visual/vacuum_gripper.msh"/>
-    <mesh name="vacuum_col" file="lite6_vacuum_gripper/collision/vacuum_gripper_lite.stl"/>
+    <mesh name="vacuum_col_00" file="lite6_vacuum_gripper/collision/lite6_vacuum_col_00.stl"/>
+    <mesh name="vacuum_col_01" file="lite6_vacuum_gripper/collision/lite6_vacuum_col_01.stl"/>
   </asset>
 
   <default>
@@ -26,7 +27,8 @@
     <body name="uflite_vacuum_gripper_link" pos="0 0 0.17" quat="0 1 0 0" childclass="vg">
       <inertial pos="0 0 0.03" mass="0.14" fullinertia="0.00047106 0.00033072 0.00025642 0.00000039292 0.0000026537 -0.000010975"/>
       <geom class="vg_visual" mesh="vacuum_vis" material="white"/>
-      <geom class="vg_collision" mesh="vacuum_col"/>
+      <geom class="vg_collision" mesh="vacuum_col_00"/>
+      <geom class="vg_collision" mesh="vacuum_col_01"/>
       <site name="suction_site" pos="0 0 0.061" size="0.01" rgba="0 1 0 0.5"/>
     </body>
   </worldbody>

@@ -28,7 +28,7 @@ pip uninstall -y mujoco && pip install "mujoco>=4,<5"
 
 If the environment is already broken, repair it with `pip install --force-reinstall --no-deps mujoco mujoco-core mujoco-studio`. New environments are not affected.
 
-**Wheel**: [GitHub Releases](https://github.com/DanielWang123321/ufactory_mujoco/releases) from v0.1.0 on include a self-contained wheel with all models, scenes, task configs and licenses bundled. Install it with `pip install ufactory_mujoco-<version>-py3-none-any.whl`; the `ufactory-mujoco` and `dynamics-*` commands then run from any directory. Build one yourself with `python -m build`.
+**Wheel / PyPI**: install from PyPI (`pip install ufactory_mujoco`) or the wheel attached to [GitHub Releases](https://github.com/DanielWang123321/ufactory_mujoco/releases) to bundle core models, scenes, task configs, and licenses so `ufactory-mujoco` and `dynamics-*` run from any directory (`python -m build` builds locally). Due to third-party CAD redistribution limits, packaged distributions (PyPI wheel and sdist) exclude `gemini_305` and `zed_x_nano` camera assets; loading them without a source checkout raises `ModelResourceError`. To use those two cameras with a wheel install, clone the repository and set `UFACTORY_MUJOCO_MODELS=/path/to/ufactory_mujoco/ufactory_mujoco/models` (or install editable `pip install -e .` from source).
 
 ## Platform Notes
 

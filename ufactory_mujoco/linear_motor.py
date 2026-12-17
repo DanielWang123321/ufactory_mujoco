@@ -17,6 +17,7 @@ from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
 from .grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, identify_gripper
+from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
 
 AL0700_STROKE_MM = 700.0
 AL0700_SLIDE_JOINT = "al0700_slide"
@@ -278,6 +279,8 @@ class RailSimulation:
         camera: str | None = None,
         config: RailConfig | None = None,
         joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+        overload_mode: OverloadMode = "warn",
+        overload_min_steps: int = 1,
     ):
         has_components = any((arm is not None, gripper is not None, ft_sensor, camera is not None))
         if model is not None and has_components:
@@ -339,6 +342,12 @@ class RailSimulation:
             sorted(int(self.model.jnt_dofadr[self.model.actuator_trnid[a, 0]]) for a in self.arm_actuators.values()),
             dtype=np.intp,
         )
+        self._torque_monitor = ArmTorqueMonitor(
+            self.model,
+            list(self.arm_actuators.values()),
+            mode=overload_mode,
+            min_steps=overload_min_steps,
+        )
 
         self.gripper_spec: GripperSpec | None = identify_gripper(self.model)
         self.ft_sensor: AI1500Reader | None = None
@@ -352,6 +361,19 @@ class RailSimulation:
 
     def __exit__(self, *_exc) -> None:
         return None
+
+    @property
+    def torque_monitor(self) -> ArmTorqueMonitor:
+        """Arm joint torque overload monitor for the rail-mounted manipulator."""
+        return self._torque_monitor
+
+    def torque_overload_summary(self) -> TorqueOverloadSummary:
+        """Return aggregated arm torque overload and utilization statistics."""
+        return self._torque_monitor.summary()
+
+    def reset_torque_monitor(self) -> None:
+        """Reset accumulated torque overload statistics and episode state."""
+        self._torque_monitor.reset()
 
     def set_arm_target_rad(self, joint: str, value: float) -> None:
         """Set one arm actuator target independently of the rail (radians)."""
@@ -413,8 +435,11 @@ class RailSimulation:
         self.rail.update()
         dofs = self._arm_dofs
         self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
-        mujoco.mj_step(self.model, self.data)
-        self.data.qfrc_applied[dofs] = 0.0
+        try:
+            mujoco.mj_step(self.model, self.data)
+            self._torque_monitor.check_step(self.data)
+        finally:
+            self.data.qfrc_applied[dofs] = 0.0
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):

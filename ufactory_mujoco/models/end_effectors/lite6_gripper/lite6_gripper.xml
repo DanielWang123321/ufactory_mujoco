@@ -17,7 +17,8 @@
     <mesh name="finger2_silver_vis" file="lite6_gripper/visual/finger2_silver.msh"/>
     <mesh name="finger2_black_vis" file="lite6_gripper/visual/finger2_black.msh"/>
 
-    <mesh name="shell_col" file="lite6_gripper/collision/shell.stl"/>
+    <mesh name="shell_col_00" file="lite6_gripper/collision/lite6_gripper_shell_col_00.stl"/>
+    <mesh name="shell_col_01" file="lite6_gripper/collision/lite6_gripper_shell_col_01.stl"/>
   </asset>
 
   <default>
@@ -38,7 +39,8 @@
     <body name="uflite_gripper_link" pos="0 0 0.18" quat="0 1 0 0" childclass="lg">
       <inertial pos="0 0 0.03" mass="0.25" fullinertia="0.00047106 0.00033072 0.00025642 0.00000039292 0.0000026537 -0.000010975"/>
       <geom class="lg_visual" mesh="shell_vis" material="white"/>
-      <geom class="lg_collision" mesh="shell_col"/>
+      <geom class="lg_collision" mesh="shell_col_00"/>
+      <geom class="lg_collision" mesh="shell_col_01"/>
 
       <body name="uflite_finger1" pos="0 0 0.0543">
         <inertial pos="0 0.01 0.0086" mass="0.0163" fullinertia="1.425e-06 1.63e-06 8.63e-07 0 0 -3.1e-07"/>

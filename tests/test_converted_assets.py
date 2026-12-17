@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+from scipy.spatial import ConvexHull
 from ufactory_mujoco import MODELS_ROOT, model_dir
 from _helpers import read_binary_stl, read_msh
 
@@ -82,17 +84,17 @@ def _flat_normal_area_ratio(model: mujoco.MjModel, mesh_id: int) -> float:
 
 EXPECTED_TARGETS = {
     "xarm6": {"min_mshs": 15, "min_stls": 22},
-    "xarm7": {"min_mshs": 12, "min_stls": 23},
+    "xarm7": {"min_mshs": 12, "min_stls": 22},
     "uf850": {"min_mshs": 11, "min_stls": 27},
     "lite6": {"min_mshs": 12, "min_stls": 19},
-    "gripper_g2": {"min_mshs": 12, "min_stls": 16},
+    "gripper_g2": {"min_mshs": 12, "min_stls": 24},
     "bio_gripper_g2": {"min_mshs": 4, "min_stls": 11},
-    "lite6_gripper": {"min_mshs": 7, "min_stls": 1},
-    "lite6_vacuum_gripper": {"min_mshs": 1, "min_stls": 1},
-    "vacuum_gripper": {"min_mshs": 3, "min_stls": 33},
+    "lite6_gripper": {"min_mshs": 7, "min_stls": 2},
+    "lite6_vacuum_gripper": {"min_mshs": 1, "min_stls": 2},
+    "vacuum_gripper": {"min_mshs": 3, "min_stls": 8},
     "robotiq_mounting": {"min_mshs": 1, "min_stls": 2},
-    "robotiq_2f_85": {"min_mshs": 14, "min_stls": 11},
-    "robotiq_2f_140": {"min_mshs": 12, "min_stls": 11},
+    "robotiq_2f_85": {"min_mshs": 14, "min_stls": 12},
+    "robotiq_2f_140": {"min_mshs": 12, "min_stls": 12},
     "al0700": {"min_mshs": 51, "min_stls": 9},
 }
 
@@ -125,7 +127,7 @@ class ConvertedAssetsTest(unittest.TestCase):
         all_mshs = {p.resolve() for p in MODELS_DIR.glob("*/*/assets/*/visual/*.msh")}
         all_stls = {p.resolve() for p in MODELS_DIR.glob("*/*/assets/*/*/*.stl")}
         self.assertEqual(len(all_mshs), 187, f"Expected 187 visual MSHs, got {len(all_mshs)}")
-        self.assertGreater(len(all_stls), 200, "Expected at least 200 unique STLs")
+        self.assertGreater(len(all_stls), 180, "Expected at least 180 unique STLs")
 
         referenced: set[Path] = set()
         for xml in sorted(MODELS_DIR.glob("*/*/*.xml")):
@@ -367,6 +369,40 @@ class ConvertedAssetsTest(unittest.TestCase):
         self.assertGreater(float(l1_white_mm[outer_mask, 2].min()) - z_max, 0.3)
         skirt_mask = outer_mask & (l1_white_mm[:, 2] >= 151.0) & (l1_white_mm[:, 2] <= 185.0)
         self.assertGreater(2.0 * float(np.median(r_l1[skirt_mask])), 97.0)
+
+    def test_collision_stls_are_watertight_convex_and_compact(self) -> None:
+        """Every collision STL must be a closed, outward-oriented, strictly convex hull <= 480 faces."""
+        col_stls = sorted(MODELS_DIR.glob("*/*/assets/*/collision/*.stl"))
+        self.assertGreater(len(col_stls), 180)
+        for stl_path in col_stls:
+            tris = read_binary_stl(stl_path).astype(np.float64)
+            n_faces = len(tris)
+            rel = stl_path.relative_to(MODELS_DIR)
+            self.assertLessEqual(n_faces, 480, f"{rel}: {n_faces} faces > 480")
+
+            dir_edges: Counter[tuple[tuple[float, ...], tuple[float, ...]]] = Counter()
+            undir_edges: Counter[tuple[tuple[float, ...], tuple[float, ...]]] = Counter()
+            for tri in tris:
+                verts = [tuple(float(x) for x in tri[k]) for k in range(3)]
+                self.assertEqual(len(set(verts)), 3, f"{rel}: degenerate triangle")
+                for i in range(3):
+                    a, b = verts[i], verts[(i + 1) % 3]
+                    dir_edges[(a, b)] += 1
+                    undir_edges[(a, b) if a < b else (b, a)] += 1
+            self.assertTrue(
+                all(count == 2 for count in undir_edges.values()),
+                f"{rel}: non-manifold or open boundary edge",
+            )
+            self.assertTrue(
+                all(count == 1 and dir_edges[(b, a)] == 1 for (a, b), count in dir_edges.items()),
+                f"{rel}: inconsistent winding orientation",
+            )
+
+            vol = float(np.sum(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))) / 6.0)
+            self.assertGreater(vol, 0.0, f"{rel}: non-positive signed volume {vol}")
+            hull = ConvexHull(tris.reshape(-1, 3))
+            conv_err = abs(1.0 - vol / hull.volume)
+            self.assertLessEqual(conv_err, 1e-5, f"{rel}: non-convex mesh (rel_err={conv_err:.2e})")
 
 if __name__ == "__main__":
     unittest.main()

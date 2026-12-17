@@ -33,10 +33,13 @@ _ISSUER = object()
 
 # Controller reported states (xArm API)
 REPORT_STATE_IN_MOTION = 1
-REPORT_STATE_SLEEPING = 2
+REPORT_STATE_SLEEPING = 2  # stationary ready state after set_state(0)
 REPORT_STATE_PAUSED = 3
-REPORT_STATE_STOPPING = 4
-REPORT_STATE_READY = 5
+REPORT_STATE_STOPPING = 4  # high-deceleration emergency/fast stop
+REPORT_STATE_DECEL_STOP = 5  # smooth deceleration / mode-or-parameter-reset stop
+REPORT_READY_STATES = (REPORT_STATE_IN_MOTION, REPORT_STATE_SLEEPING)
+# Post-set_state(0) settle time: covers firmware transition and port-30002 report refresh.
+READY_SETTLE_S = 0.5
 # sdk-sim starts only on a still arm: target angles of an idle controller are constant.
 STILLNESS_WINDOW_S = 0.5
 STILLNESS_TOL_RAD = 1e-4
@@ -186,7 +189,7 @@ def enforce_single_cycle(cycles: int, mode: str) -> None:
 
 
 def assert_controller_healthy(arm: Any) -> None:
-    """Check controller connection, error/warning codes, and stop state without auto-clearing."""
+    """Check controller connection and error/warning codes without auto-clearing faults."""
     if not bool(getattr(arm, "connected", False)):
         raise SafetyGateError("controller is not connected")
     err_code = int(getattr(arm, "error_code", 0) or 0)
@@ -203,16 +206,6 @@ def assert_controller_healthy(arm: Any) -> None:
     if warn_code != 0:
         raise SafetyGateError(
             f"controller has active warn_code={warn_code}; inspect and recover manually in xArm Studio"
-        )
-    state = int(getattr(arm, "state", 0) or 0)
-    state_getter = getattr(arm, "get_state", None)
-    if callable(state_getter):
-        res = state_getter()
-        if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-            state = int(res[1])
-    if state == REPORT_STATE_STOPPING:
-        raise SafetyGateError(
-            "controller is in STOP state (state=4); release physical E-stop or enable in xArm Studio"
         )
 
 
@@ -436,40 +429,114 @@ _SN_PREFIX_TO_ROBOT = {
 }
 
 
-def verify_ready_state(arm: Any, *, label: str = "set_state(0)") -> int:
-    """Verify controller readiness via ``get_state()`` after enabling/setting mode."""
-    state: int | None = None
-    state_getter = getattr(arm, "get_state", None)
-    if callable(state_getter):
+def are_motors_enabled(arm: Any, *, dof: int | None = None) -> bool:
+    """Return True when all ``dof`` joint motors are enabled and their brakes are released."""
+    count = dof if dof is not None else _reported_positive_int(getattr(arm, "axis", None))
+    if count is None or count <= 0:
+        return False
+    enable = getattr(arm, "motor_enable_states", None)
+    brake = getattr(arm, "motor_brake_states", None)
+    if not isinstance(enable, (list, tuple)) or not isinstance(brake, (list, tuple)):
+        return False
+    if len(enable) < count or len(brake) < count:
+        return False
+    return all(
+        not isinstance(e, bool)
+        and not isinstance(b, bool)
+        and isinstance(e, (int, np.integer))
+        and isinstance(b, (int, np.integer))
+        and int(e) == 1
+        and int(b) == 1
+        for e, b in zip(enable[:count], brake[:count], strict=True)
+    )
+
+
+def verify_ready_state(
+    arm: Any,
+    *,
+    label: str = "set_state(0)",
+    settle_s: float | None = None,
+) -> int:
+    """Wait ``settle_s`` (default 0.5 s) and verify ``get_state() == (0, 2)`` (stationary ready)."""
+    wait_s = READY_SETTLE_S if settle_s is None else float(settle_s)
+    if wait_s > 0.0:
+        time.sleep(wait_s)
+    try:
+        assert_controller_healthy(arm)
+        state_getter = getattr(arm, "get_state", None)
+        if not callable(state_getter):
+            raise SafetyGateError(f"get_state() after {label} is unavailable; controller stopped")
         res = state_getter()
-        if isinstance(res, tuple) and len(res) == 2:
-            code = res[0]
-            if isinstance(code, (int, np.integer)) and not isinstance(code, bool):
-                if int(code) != 0:
-                    try:
-                        arm.set_state(REPORT_STATE_STOPPING)
-                    except Exception:
-                        pass
-                    raise SafetyGateError(
-                        f"get_state() after {label} failed with SDK code {code}; controller stopped"
-                    )
-                state = int(res[1])
-    if state is None:
-        raw = getattr(arm, "state", REPORT_STATE_STOPPING)
-        state = (
-            int(raw)
-            if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool)
-            else REPORT_STATE_STOPPING
-        )
-    if state in (REPORT_STATE_STOPPING, REPORT_STATE_PAUSED):
+        if (
+            not isinstance(res, tuple)
+            or len(res) != 2
+            or not isinstance(res[0], (int, np.integer))
+            or isinstance(res[0], bool)
+        ):
+            raise SafetyGateError(
+                f"get_state() after {label} returned invalid response {res!r}; controller stopped"
+            )
+        code = int(res[0])
+        if code != 0:
+            raise SafetyGateError(f"get_state() after {label} failed with SDK code {code}; controller stopped")
+        state = int(res[1])
+        if state != REPORT_STATE_SLEEPING:
+            raise SafetyGateError(
+                f"controller did not enter ready state {REPORT_STATE_SLEEPING} after {label} "
+                f"(state={state}); controller stopped"
+            )
+        return state
+    except Exception:
         try:
             arm.set_state(REPORT_STATE_STOPPING)
         except Exception:
             pass
-        raise SafetyGateError(
-            f"controller did not enter ready state after {label} (state={state}); controller stopped"
+        raise
+
+
+def prepare_arm_for_motion(
+    arm: Any,
+    *,
+    mode: int = 0,
+    dof: int | None = None,
+    settle_s: float | None = None,
+    label: str | None = None,
+) -> int:
+    """Prepare a fault-free controller without clearing faults or rejecting initial stop states.
+
+    1. Confirm connection and ``error_code == 0`` / ``warn_code == 0`` (never calls ``clean_error``).
+    2. Call ``motion_enable(enable=True)`` only if motors/brakes are not already all enabled.
+    3. Execute ``set_mode(mode)`` and ``set_state(0)``.
+    4. Wait ``settle_s`` (default 0.5 s) and confirm ``get_state() == (0, 2)``.
+    """
+    assert_controller_healthy(arm)
+    operations: list[tuple[str, Any]] = []
+    if not are_motors_enabled(arm, dof=dof):
+        operations.append(("motion_enable", lambda: arm.motion_enable(enable=True)))
+    operations.extend(
+        (
+            (f"set_mode({mode})", lambda: arm.set_mode(mode)),
+            ("set_state(0)", lambda: arm.set_state(0)),
         )
-    return state
+    )
+    ready_label = label or f"set_mode({mode})/set_state(0)"
+    stopped = False
+    try:
+        for op_label, fn in operations:
+            code = int(fn())
+            if code != 0:
+                stopped = True
+                arm.set_state(REPORT_STATE_STOPPING)
+                raise SafetyGateError(f"{op_label} failed with SDK code {code}; controller stopped")
+        stopped = True
+        return verify_ready_state(arm, label=ready_label, settle_s=settle_s)
+    except Exception:
+        if not stopped:
+            try:
+                arm.set_state(REPORT_STATE_STOPPING)
+            except Exception:
+                pass
+        raise
 
 
 def assert_arm_still(
@@ -674,7 +741,7 @@ def _wait_for_servo_ready(arm: Any, timeout_s: float = 2.0) -> None:
         mode_val = getattr(arm, "mode", 1)
         if (
             int(code) == 0
-            and int(state) in (REPORT_STATE_IN_MOTION, REPORT_STATE_SLEEPING, REPORT_STATE_READY)
+            and int(state) in REPORT_READY_STATES
             and int(mode_val if mode_val is not None else 1) in (0, 1)
         ):
             if int(mode_val if mode_val is not None else 1) == 1:
@@ -747,9 +814,7 @@ def run_sdk_simulation(
     firmware_rows: list[np.ndarray] = []
     try:
         if not simulation_enabled:
-            _require_ok("motion_enable", arm.motion_enable(enable=True))
-            _require_ok("set_mode(0)", arm.set_mode(0))
-            _require_ok("set_state(0)", arm.set_state(0))
+            prepare_arm_for_motion(arm, mode=0, dof=dof, label="sdk-sim enable")
             _require_ok("set_simulation_robot(True)", arm.set_simulation_robot(True))
             simulation_enabled = True
 
@@ -759,8 +824,7 @@ def run_sdk_simulation(
         if not bool(getattr(arm, "is_simulation_robot", False)):
             raise SafetyGateError("controller did not confirm simulation mode (is_simulation_robot=False)")
 
-        _require_ok("set_mode(0)", arm.set_mode(0))
-        _require_ok("set_state(0)", arm.set_state(0))
+        prepare_arm_for_motion(arm, mode=0, dof=dof, label="sdk-sim preposition")
         _require_ok(
             "virtual preposition",
             arm.set_servo_angle(
@@ -778,8 +842,7 @@ def run_sdk_simulation(
                 f"sdk-sim virtual start error {start_err:.4f} rad exceeds 0.0200 rad"
             )
 
-        _require_ok("set_mode(1)", arm.set_mode(1))
-        _require_ok("set_state(0)", arm.set_state(0))
+        prepare_arm_for_motion(arm, mode=1, dof=dof, label="sdk-sim servo")
         _wait_for_servo_ready(arm)
 
         firmware_rows.append(virtual_start)
@@ -814,9 +877,10 @@ def run_sdk_simulation(
             if bool(getattr(arm, "is_simulation_robot", False)):
                 cleanup_errors.append("controller still reports is_simulation_robot=True")
             if completed_normally and not cleanup_errors:
-                arm.motion_enable(enable=True)
-                arm.set_mode(0)
-                arm.set_state(0)
+                try:
+                    prepare_arm_for_motion(arm, mode=0, dof=dof, label="sdk-sim exit")
+                except Exception as exc:
+                    cleanup_errors.append(f"post-sim ready restore failed: {exc}")
             if cleanup_errors:
                 raise SafetyGateError("sdk-sim cleanup failed: " + "; ".join(cleanup_errors))
 

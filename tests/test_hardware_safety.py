@@ -35,6 +35,7 @@ from ufactory_mujoco.calibration import (
     flange_m_quat_to_tcp_mm_rpy,
     pose_flange_to_tcp,
     pose_tcp_to_flange,
+    read_tcp_offset,
     read_tcp_offset_settled as _orig_read_tcp_offset_settled,
     tcp_mm_rpy_to_flange_m_quat,
 )
@@ -47,19 +48,24 @@ from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
 from ufactory_mujoco.safety import (
+    READY_SETTLE_S,
+    REPORT_STATE_DECEL_STOP,
     ControllerSimApproval,
     SdkSimEvidence,
+    are_motors_enabled,
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
     authorize_real_motion,
     check_controller_tcp_offset,
     expected_tool_tcp_offset,
+    prepare_arm_for_motion,
     robot_name_for_controller,
     run_sdk_simulation,
     tcp_offset_difference,
     tool_stack_for_gripper_key,
     verify_controller_robot,
     verify_hardware_identity_and_calibration,
+    verify_ready_state,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -493,19 +499,19 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                 fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=2
             )
 
-        # Active controller error or STOP state rejected without auto-clearing
+        # Active controller error rejected without auto-clearing; initial stop states (4/5) are switchable
         fake.error_code = 19
         with self.assertRaisesRegex(SafetyGateError, "error_code=19"):
             authorize_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
             )
         fake.error_code = 0
-        fake.state = 4
-        with self.assertRaisesRegex(SafetyGateError, "STOP"):
-            authorize_real_motion(
+        for init_state in (4, 5):
+            fake.state = init_state
+            token = authorize_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
             )
-        fake.state = 5
+            self.assertEqual(token.serial_number, SN)
         self.assertEqual(fake.motion_calls, [])
 
         with self.assertRaises(SafetyGateError):
@@ -775,14 +781,80 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             arm_api=fake,
         ) as robot:
             fake.calls.clear()
-            # Pre-check sees healthy state=5, then set_state(0) returns 0 yet state stays STOP(4)
-            fake.set_state = lambda state=0: (  # type: ignore[method-assign]
-                fake.calls.append(("set_state", (int(state),))),
-                setattr(fake, "state", 4),
-            ) and 0
-            with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
+            # Pre-check accepts initial state=4/5; post-enable staying in state=4 or 5 fails closed with STOP(4)
+            for bad_post_state in (4, REPORT_STATE_DECEL_STOP):
+                fake.calls.clear()
+                fake._motion_prepared_mode_reset = True  # local marker unused
+                robot._motion_prepared_mode = None
+                fake.state = bad_post_state
+                fake.set_state = lambda state=0, _bs=bad_post_state: (  # type: ignore[method-assign]
+                    fake.calls.append(("set_state", (int(state),))),
+                    setattr(fake, "state", _bs),
+                ) and 0
+                with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+                    with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
+                        robot.enter_position_mode()
+                self.assertEqual(fake.calls[-1], ("set_state", (4,)))
+
+            # state=5 is also treated as NOT ready by _check_stream_health and _prepare_mode cache hit
+            robot._motion_prepared_mode = 0
+            fake.state = REPORT_STATE_DECEL_STOP
+            fake.set_state = FakeXArmAPI.set_state.__get__(fake, FakeXArmAPI)  # type: ignore[method-assign]
+            with self.assertRaisesRegex(SafetyGateError, "entered state 5"):
+                robot._check_stream_health(1)
+            fake.calls.clear()
+            with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
                 robot.enter_position_mode()
-            self.assertEqual(fake.calls[-1], ("set_state", (4,)))
+            self.assertIn(("set_state", (0,)), fake.calls)
+            self.assertEqual(fake.state, 2)
+
+    def test_prepare_arm_for_motion_settle_skip_redundant_enable_and_legacy_sdk_tcp_guard(self):
+        # verify_ready_state sleeps READY_SETTLE_S (0.5 s) by default before querying get_state() == (0, 2)
+        self.assertEqual(READY_SETTLE_S, 0.5)
+        fake = FakeXArmAPI()
+        fake.state = 2
+        with patch("ufactory_mujoco.safety.time.sleep") as sleep_mock:
+            self.assertEqual(verify_ready_state(fake, label="unit"), 2)
+            sleep_mock.assert_called_once_with(0.5)
+
+        # are_motors_enabled skips motion_enable only when both enable & brake states are all 1
+        fake.motor_enable_states = [1] * 6
+        fake.motor_brake_states = [1] * 6
+        self.assertTrue(are_motors_enabled(fake, dof=6))
+        fake.state = 4
+        fake.calls.clear()
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            self.assertEqual(prepare_arm_for_motion(fake, mode=0, dof=6), 2)
+        self.assertNotIn("motion_enable", [c[0] for c in fake.calls])
+        self.assertEqual(fake.state, 2)
+
+        # Partial brake/enable calls motion_enable(enable=True) and recovers initial state=5
+        fake.motor_brake_states = [1, 1, 0, 1, 1, 1]
+        self.assertFalse(are_motors_enabled(fake, dof=6))
+        fake.state = 5
+        fake.calls.clear()
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            self.assertEqual(prepare_arm_for_motion(fake, mode=0, dof=6), 2)
+        self.assertIn("motion_enable", [c[0] for c in fake.calls])
+
+        # Legacy xarm-python-sdk < 1.18.15 raises CalibrationError when error 1..17 freezes tcp_offset
+        err_arm = FakeXArmAPI()
+        err_arm.error_code = 14
+        err_arm.tcp_offset = [0.0] * 6
+        with self.assertRaisesRegex(CalibrationError, "1.18.15"):
+            read_tcp_offset(err_arm, sdk_version="1.18.4")
+        with self.assertRaisesRegex(CalibrationError, "error code 14"):
+            _orig_read_tcp_offset_settled(err_arm, timeout_s=0.05, poll_s=0.01, sdk_version="1.18.14")
+        # Synchronous RPC check catches connect-time error 1..17 even when cached error_code is 0
+        race_arm = FakeXArmAPI()
+        race_arm.error_code = 0
+        race_arm.get_err_warn_code = lambda: (0, (3, 0))  # type: ignore[method-assign]
+        with self.assertRaisesRegex(CalibrationError, "error code 3"):
+            read_tcp_offset(race_arm, sdk_version="1.18.4")
+        # Fixed in >= 1.18.15 and outside 1..17
+        np.testing.assert_allclose(read_tcp_offset(err_arm, sdk_version="1.18.15"), np.zeros(6))
+        err_arm.error_code = 19
+        np.testing.assert_allclose(read_tcp_offset(err_arm, sdk_version="1.18.4"), np.zeros(6))
 
 
 class CliAndDynamicsGateTests(unittest.TestCase):
@@ -1159,8 +1231,9 @@ class ToolTcpOffsetTests(unittest.TestCase):
 class SdkSimEvidenceV2Tests(unittest.TestCase):
     def _run(self, fake, shadow, robot="xarm6", calibration=CALIB_PATH, **kwargs):
         checker = CollisionChecker(model_dir(robot) / "scene.xml", ignore_pairs=[("link_base", "world")])
-        return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
-                                  checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
+                                      checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
 
     def test_schema_two_records_rotation_and_flags(self):
         fake = FakeXArmAPI()
@@ -1353,9 +1426,14 @@ class TaskGripperHardwareTests(unittest.TestCase):
             robot.set_suction(True)
             robot.set_suction(True)  # repeated edge is not resent
             self.assertEqual(len([c for c in fake.calls if c[0] == "set_vacuum_gripper"]), 1)
-            fake.state = 3  # paused: set_vacuum_gripper would block until resumed
-            self.assertEqual(robot.shutdown_suction(), 0)
-        self.assertEqual(tgpio, [(1, 0, True), (2, 1, True)])
+            for state_val in (3, REPORT_STATE_DECEL_STOP):
+                tgpio.clear()
+                fake.tgpio_outputs = [1, 0]
+                robot._suction_on = None
+                robot.set_suction(True)
+                fake.state = state_val  # paused / decel_stop: set_vacuum_gripper would block
+                self.assertEqual(robot.shutdown_suction(), 0)
+                self.assertEqual(tgpio, [(1, 0, True), (2, 1, True)])
         with self.assertRaises(ValueError):
             XArmRobot(robot="xarm6", gripper="vacuum_gripper", read_only=True, arm_api=FakeXArmAPI(),
                       vacuum_hardware_version=3)

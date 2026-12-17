@@ -471,25 +471,9 @@ def _run_sim_samples(
 def _sdk_path_z_reasons(
     session, start_q: Sequence[float], target_q: Sequence[float], z_min_mm: float, steps: int = 10
 ) -> list[str]:
-    reasons: list[str] = []
-    start = np.asarray(start_q, dtype=np.float64)
-    target = np.asarray(target_q, dtype=np.float64)
-    for i in range(steps + 1):
-        alpha = i / steps
-        q = (1.0 - alpha) * start + alpha * target
-        code, sdk_pose = session.arm.get_forward_kinematics(
-            angles=q.tolist(),
-            input_is_radian=True,
-            return_is_radian=True,
-        )
-        if code != 0:
-            reasons.append(f"SDK FK failed at path step {i}: code={code}")
-            break
-        z_mm = float(sdk_pose[2])
-        if z_mm < z_min_mm:
-            reasons.append(f"SDK path step {i}: EE z {z_mm:.2f} mm < z_min {z_min_mm:.2f} mm")
-            break
-    return reasons
+    from .session import sdk_path_z_reasons
+
+    return sdk_path_z_reasons(session, start_q, target_q, z_min_mm=z_min_mm, steps=steps)
 
 
 def _check_controller_tcp_offset_z(
@@ -497,30 +481,10 @@ def _check_controller_tcp_offset_z(
     safe_poses: Sequence[SafePose],
     home_qpos: Sequence[float],
 ) -> list[str]:
-    tcp_offset = list(getattr(session.arm, "tcp_offset", None) or [])
-    if not any(abs(float(v)) > 1e-6 for v in tcp_offset):
-        return []
-    reasons: list[str] = []
-    seen: set[str] = set()
-    check_targets = [("home", np.asarray(home_qpos, dtype=np.float64)), *((p.name, p.q) for p in safe_poses)]
-    for name, q in check_targets:
-        q_arr = np.asarray(q, dtype=np.float64)
-        key = ",".join(f"{float(v):.6f}" for v in q_arr)
-        if key in seen:
-            continue
-        seen.add(key)
-        code, sdk_pose = session.arm.get_forward_kinematics(
-            angles=q_arr.tolist(),
-            input_is_radian=True,
-            return_is_radian=True,
-        )
-        if code != 0:
-            reasons.append(f"{name}: SDK FK failed (code={code})")
-            continue
-        z_mm = float(sdk_pose[2])
-        if z_mm <= 0.0:
-            reasons.append(f"{name}: EE z {z_mm:.2f} mm <= 0.00 mm")
-    return reasons
+    from .session import controller_tool_z_issues
+
+    targets = [("home", np.asarray(home_qpos, dtype=np.float64)), *((p.name, p.q) for p in safe_poses)]
+    return controller_tool_z_issues(session.arm, targets)
 
 
 def _hardware_path_reasons_by_waypoint(
@@ -536,14 +500,24 @@ def _hardware_path_reasons_by_waypoint(
 ) -> list[str]:
     from .session import build_motion_waypoints
 
-    waypoints = build_motion_waypoints(start_q, target_q, strategy=move_strategy)
+    start_arr = np.asarray(start_q, dtype=np.float64).reshape(-1)
+    target_arr = np.asarray(target_q, dtype=np.float64).reshape(-1)
+    if (
+        start_arr.shape != target_arr.shape
+        or start_arr.size == 0
+        or not bool(np.all(np.isfinite(start_arr)))
+        or not bool(np.all(np.isfinite(target_arr)))
+    ):
+        return ["path endpoint invalid or contains NaN or infinity"]
+    waypoints = build_motion_waypoints(start_arr, target_arr, strategy=move_strategy)
     reasons: list[str] = []
-    segment_start = np.asarray(start_q, dtype=np.float64)
+    segment_start = start_arr
     for i, waypoint in enumerate(waypoints, start=1):
         segment_reasons: list[str] = []
         segment_reasons.extend(check_joint_limit_path(segment_start, waypoint, joint_lower, joint_upper))
-        segment_reasons.extend(check_mujoco_path_safety(ctx, segment_start, waypoint, z_min_mm=z_min_mm))
-        segment_reasons.extend(_sdk_path_z_reasons(session, segment_start, waypoint, z_min_mm))
+        if not segment_reasons:
+            segment_reasons.extend(check_mujoco_path_safety(ctx, segment_start, waypoint, z_min_mm=z_min_mm))
+            segment_reasons.extend(_sdk_path_z_reasons(session, segment_start, waypoint, z_min_mm))
         if segment_reasons:
             reasons.extend(f"waypoint {i}/{len(waypoints)} [{move_strategy}]: {r}" for r in segment_reasons)
             break
@@ -782,6 +756,8 @@ def _sample_hardware_poses(
     motion_error_cls: type[BaseException],
     results: list[DynamicsSample],
 ) -> tuple[bool, bool]:
+    from .session import PreMotionCheckError, read_session_q_for_path
+
     motion_started = False
     hardware_abort = False
     for pose in safe_poses:
@@ -789,17 +765,17 @@ def _sample_hardware_poses(
             break
         sim_sample = sim_data[pose.name]
         for repeat_i in range(args.repeats):
-            try:
-                q_now, _, _ = session.get_joint_states()
-            except RuntimeError as exc:
-                print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; telemetry failed: {exc}")
+            q_now, q_err = read_session_q_for_path(session, runtime.model.dof)
+            if q_now is None:
+                err_msg = q_err or "invalid joint feedback"
+                print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; telemetry failed: {err_msg}")
                 results.append(
                     _skipped_dynamics_sample(
                         pose,
                         sim_sample,
                         status=ValidationStatus.UNSAFE,
                         skip_reason="telemetry_error",
-                        notes=[str(exc)],
+                        notes=[err_msg],
                     )
                 )
                 hardware_abort = True
@@ -822,6 +798,9 @@ def _sample_hardware_poses(
                         pose, sim_sample, status=ValidationStatus.UNSAFE, skip_reason="unsafe", notes=unsafe
                     )
                 )
+                if not motion_started:
+                    hardware_abort = True
+                    break
                 continue
 
             gate = evaluate_pd_hold_gate(sim_sample, pose.q, runtime_profile=runtime, reference=reference)
@@ -851,15 +830,30 @@ def _sample_hardware_poses(
 
             print(f"  Moving to [{pose.name}] repeat {repeat_i + 1}/{args.repeats} ...")
             try:
-                motion_started = True
                 real = session.sample_at_hold(
                     pose.q,
                     speed_rad_s=args.speed,
                     move_strategy=args.move_strategy,
                     sample_duration_s=args.sample_duration,
                     sample_poll_s=args.sample_poll,
+                    expected_start_q=q_now,
                 )
+                motion_started = True
+            except PreMotionCheckError as exc:
+                print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; pre-motion check failed: {exc}")
+                results.append(
+                    _skipped_dynamics_sample(
+                        pose,
+                        sim_sample,
+                        status=ValidationStatus.UNSAFE,
+                        skip_reason="pre_motion_check_failed",
+                        notes=[str(exc)],
+                    )
+                )
+                hardware_abort = True
+                break
             except (motion_error_cls, RuntimeError) as exc:
+                motion_started = True
                 print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; motion failed: {exc}")
                 results.append(
                     _skipped_dynamics_sample(
@@ -955,9 +949,12 @@ def _finalize_hardware_session(
     joint_lower: np.ndarray | None,
     joint_upper: np.ndarray | None,
     rt_stream: Any | None = None,
-) -> tuple[RT30000Recording | None, str | None]:
+) -> tuple[RT30000Recording | None, str | None, bool]:
+    from .session import read_session_q_for_path
+
     rt_recording: RT30000Recording | None = None
     rt_error: str | None = None
+    home_return_unsafe = False
 
     def _stop_rt() -> None:
         nonlocal rt_recording, rt_error
@@ -975,7 +972,7 @@ def _finalize_hardware_session(
 
     if session is None:
         _stop_rt()
-        return rt_recording, rt_error
+        return rt_recording, rt_error, home_return_unsafe
     try:
         if (
             not args.hold_current_only
@@ -984,8 +981,14 @@ def _finalize_hardware_session(
             and not hardware_abort
             and not args.no_return_home
         ):
-            try:
-                q_end_now, _, _ = session.get_joint_states()
+            q_end_now, q_end_err = read_session_q_for_path(session, runtime.model.dof, label="return_home")
+            if q_end_now is None:
+                home_return_unsafe = True
+                print(
+                    "\n[FAIL] return_home path check failed; leaving arm stationary without returning home: "
+                    f"{q_end_err}"
+                )
+            else:
                 home_reasons = (
                     _hardware_path_reasons_by_waypoint(
                         session=session,
@@ -1001,12 +1004,22 @@ def _finalize_hardware_session(
                     else []
                 )
                 if home_reasons:
-                    print("\n[WARN] Skipping return_home due to unsafe path: " + "; ".join(home_reasons[:2]))
+                    home_return_unsafe = True
+                    print(
+                        "\n[FAIL] Skipping return_home due to unsafe path; leaving arm stationary: "
+                        + "; ".join(home_reasons[:2])
+                    )
                 else:
-                    print("\n--- Returning to home ---")
-                    session.return_home(speed_rad_s=args.speed, move_strategy=args.move_strategy)
-            except Exception as exc:
-                print(f"[WARN] return_home failed: {exc}")
+                    try:
+                        print("\n--- Returning to home ---")
+                        session.return_home(
+                            speed_rad_s=args.speed,
+                            move_strategy=args.move_strategy,
+                            expected_start_q=q_end_now,
+                        )
+                    except Exception as exc:
+                        home_return_unsafe = True
+                        print(f"\n[FAIL] return_home failed: {exc}")
         elif motion_started and not completed_without_interrupt:
             session.stop()
     finally:
@@ -1016,7 +1029,7 @@ def _finalize_hardware_session(
             for err in restore_fn():
                 print(f"[WARN] {err}")
         session.disconnect()
-    return rt_recording, rt_error
+    return rt_recording, rt_error, home_return_unsafe
 
 
 def _parse_hardware_check_args(
@@ -1129,6 +1142,7 @@ def _emit_hardware_check_reports(
     strict_layers: frozenset[str],
     interrupted: bool,
     motion_analysis: MotionCurrentAnalysis | None = None,
+    home_return_unsafe: bool = False,
 ) -> int:
     if interrupted:
         if results:
@@ -1196,15 +1210,18 @@ def _emit_hardware_check_reports(
     n_total = len(eval_results)
     n_unsafe = sum(1 for r in results if r.status == ValidationStatus.UNSAFE)
     all_passed = n_total > 0 and n_pass == n_total and n_unsafe == 0
+    overall_ok = all_passed and not strict_static_fail and not home_return_unsafe
     print("\n" + "=" * 78)
     print(f"SUMMARY: {n_pass}/{n_total} evaluated poses passed")
     if n_unsafe:
         print(f"UNSAFE: {n_unsafe} poses skipped/aborted")
-    print(f"Overall: {'PASS' if all_passed and not strict_static_fail else 'FAIL'}")
+    print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")
     if strict_static_fail:
         print("STATIC: FAIL (--strict-static L2/L3 thresholds exceeded)")
+    if home_return_unsafe:
+        print("RETURN_HOME: FAIL (unsafe return path or return_home failed; left stationary)")
     print("=" * 78)
-    return 0 if all_passed and not strict_static_fail else 1
+    return 0 if overall_ok else 1
 
 
 def _prepare_hardware_check_scene(
@@ -1445,7 +1462,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         if session is not None:
             session.stop()
     finally:
-        rt_recording, rt_runtime_error = _finalize_hardware_session(
+        rt_recording, rt_runtime_error, home_return_unsafe = _finalize_hardware_session(
             session=session,
             args=args,
             ctx=ctx,
@@ -1495,6 +1512,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         strict_layers=strict_layers,
         interrupted=interrupted,
         motion_analysis=motion_analysis,
+        home_return_unsafe=home_return_unsafe,
     )
 
 
@@ -1704,7 +1722,7 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
 
 
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
-    from .session import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RealRobotSession
+    from .session import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RealRobotSession, read_controller_settings
 
     parser = argparse.ArgumentParser(
         description="xArm controller simulation-mode chained self-collision check for dynamics poses",
@@ -1717,7 +1735,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         help="Required before entering controller internal simulation mode (physical arm does not move)",
     )
     parser.add_argument("--confirm-real", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--clear-tcp-offset", action="store_true", help="Zero controller tcp_offset before checks")
+    parser.add_argument("--clear-tcp-offset", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--poses", type=str, default=None, help="Comma-separated pose names to run")
     parser.add_argument(
         "--speed",
@@ -1729,6 +1747,11 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--report", type=str, default=None, help="CSV report output path")
     args = parser.parse_args(argv)
 
+    if args.clear_tcp_offset:
+        parser.error(
+            "--clear-tcp-offset is no longer supported by dynamics-sim-collision-check: "
+            "controller simulation check now uses a zero-config-write policy and never modifies tcp_offset"
+        )
     if args.confirm_real:
         parser.error(
             "--confirm-real is reserved for physical robot motion; "
@@ -1770,8 +1793,10 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     cleanup_errors: list[str] = []
     results: list[SimCollisionResult] = []
     physical_drift = float("nan")
-    sim_entered = False
     sim_completed = False
+    settings_before = None
+    sim_requested = False
+    sc_requested = False
     q_physical_before: np.ndarray | None = None
     try:
         sim_approval, q_physical_before = authorize_controller_sim(
@@ -1780,8 +1805,8 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
             confirm_controller_sim=bool(args.confirm_controller_sim),
         )
         session.unlock_controller_sim(sim_approval)
-        sim_entered = True
-        session.configure_for_simulation_collision_check(clear_tcp_offset=args.clear_tcp_offset)
+        settings_before = read_controller_settings(session.arm)
+        session.configure_for_simulation_collision_check()
         session.print_config()
         print("\n--- Moving virtual arm to home ---")
         session.move_to(
@@ -1798,19 +1823,27 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         )
         sim_completed = True
     finally:
-        if sim_entered:
-            cleanup_errors = session.disable_simulation_robot(restore_ready=sim_completed)
+        try:
+            if settings_before is not None:
+                sim_requested = bool(getattr(session, "_sim_collision_sim_requested", True))
+                sc_requested = bool(getattr(session, "_sim_collision_sc_requested", True))
+                cleanup_errors = session.finish_simulation_collision_check(
+                    settings_before,
+                    leave_simulation=sim_requested,
+                    restore_self_collision=sc_requested,
+                    restore_ready=sim_completed,
+                    settle_timeout_s=2.0 if (sim_requested or sc_requested) else 0.0,
+                )
             if q_physical_before is not None:
                 try:
                     q_physical_after, _, _ = session.get_joint_states()
                     physical_drift = float(np.max(np.abs(q_physical_after - q_physical_before)))
                 except Exception as exc:
                     cleanup_errors.append(f"failed to verify post-sim physical joints: {exc}")
-        restore_fn = getattr(session, "restore_controller_config", None)
-        if callable(restore_fn):
-            for err in restore_fn():
-                cleanup_errors.append(f"restore_controller_config: {err}")
-        session.disconnect()
+        except Exception as exc:
+            cleanup_errors.append(f"cleanup failed: {exc}")
+        finally:
+            session.disconnect()
 
     n_pass = sum(1 for r in results if r.passed)
     n_fail = len(results) - n_pass
@@ -1834,7 +1867,10 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     write_sim_collision_report(results, report_path)
     print(f"CSV report: {report_path}")
 
-    return 0 if (n_fail == 0 and not cleanup_errors and drift_ok) else 1
+    if cleanup_errors:
+        print("[FAIL] controller settings or simulation state differ from before the check; inspect before motion")
+        return 1
+    return 0 if (n_fail == 0 and drift_ok) else 1
 
 
 def cli_report_compare(argv: Sequence[str] | None = None) -> int:
