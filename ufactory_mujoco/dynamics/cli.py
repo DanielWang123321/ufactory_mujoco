@@ -102,6 +102,7 @@ from ..joint_dynamics import (
 )
 
 from ..safety import (
+    SafetyGateError,
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
     resolve_xarm_ip,
@@ -954,12 +955,13 @@ def _finalize_hardware_session(
     joint_upper: np.ndarray | None,
     rt_stream: Any | None = None,
     interrupted: bool = False,
-) -> tuple[RT30000Recording | None, str | None, bool]:
+) -> tuple[RT30000Recording | None, str | None, bool, bool]:
     from .session import read_session_q_for_path
 
     rt_recording: RT30000Recording | None = None
     rt_error: str | None = None
     home_return_unsafe = False
+    finalize_interrupted = bool(interrupted)
 
     def _stop_rt() -> None:
         nonlocal rt_recording, rt_error
@@ -977,69 +979,86 @@ def _finalize_hardware_session(
 
     if session is None:
         _stop_rt()
-        return rt_recording, rt_error, home_return_unsafe
+        return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
     try:
-        if (
-            not args.hold_current_only
-            and motion_started
-            and completed_without_interrupt
-            and not hardware_abort
-            and not args.no_return_home
-        ):
-            q_end_now, q_end_err = read_session_q_for_path(session, runtime.model.dof, label="return_home")
-            if q_end_now is None:
-                home_return_unsafe = True
-                print(
-                    "\n[FAIL] return_home path check failed; leaving arm stationary without returning home: "
-                    f"{q_end_err}"
-                )
-            else:
-                home_reasons = (
-                    _hardware_path_reasons_by_waypoint(
-                        session=session,
-                        ctx=ctx,
-                        start_q=q_end_now,
-                        target_q=runtime.arm.home_qpos,
-                        joint_lower=joint_lower,
-                        joint_upper=joint_upper,
-                        z_min_mm=args.z_min_mm,
-                        move_strategy=args.move_strategy,
-                    )
-                    if joint_lower is not None and joint_upper is not None
-                    else []
-                )
-                if home_reasons:
+        try:
+            if (
+                not args.hold_current_only
+                and motion_started
+                and completed_without_interrupt
+                and not hardware_abort
+                and not args.no_return_home
+            ):
+                q_end_now, q_end_err = read_session_q_for_path(session, runtime.model.dof, label="return_home")
+                if q_end_now is None:
                     home_return_unsafe = True
                     print(
-                        "\n[FAIL] Skipping return_home due to unsafe path; leaving arm stationary: "
-                        + "; ".join(home_reasons[:2])
+                        "\n[FAIL] return_home path check failed; leaving arm stationary without returning home: "
+                        f"{q_end_err}"
                     )
                 else:
-                    try:
-                        print("\n--- Returning to home ---")
-                        session.return_home(
-                            speed_rad_s=args.speed,
+                    home_reasons = (
+                        _hardware_path_reasons_by_waypoint(
+                            session=session,
+                            ctx=ctx,
+                            start_q=q_end_now,
+                            target_q=runtime.arm.home_qpos,
+                            joint_lower=joint_lower,
+                            joint_upper=joint_upper,
+                            z_min_mm=args.z_min_mm,
                             move_strategy=args.move_strategy,
-                            expected_start_q=q_end_now,
                         )
-                    except Exception as exc:
+                        if joint_lower is not None and joint_upper is not None
+                        else []
+                    )
+                    if home_reasons:
                         home_return_unsafe = True
-                        print(f"\n[FAIL] return_home failed: {exc}")
-        elif motion_started and not completed_without_interrupt:
-            session.stop()
+                        print(
+                            "\n[FAIL] Skipping return_home due to unsafe path; leaving arm stationary: "
+                            + "; ".join(home_reasons[:2])
+                        )
+                    else:
+                        try:
+                            print("\n--- Returning to home ---")
+                            session.return_home(
+                                speed_rad_s=args.speed,
+                                move_strategy=args.move_strategy,
+                                expected_start_q=q_end_now,
+                            )
+                        except Exception as exc:
+                            home_return_unsafe = True
+                            print(f"\n[FAIL] return_home failed: {exc}")
+            elif motion_started and not completed_without_interrupt:
+                session.stop()
+        except KeyboardInterrupt:
+            finalize_interrupted = True
+            print("\n[ABORT] Interrupted by user (Ctrl-C) during return_home; stopping controller immediately")
+            if (
+                getattr(session, "motion_unlocked", False)
+                or getattr(session, "simulation_unlocked", False)
+                or motion_started
+            ):
+                session.stop()
     finally:
-        _stop_rt()
-        preserve_stop = bool(interrupted or not completed_without_interrupt)
-        restore_fn = getattr(session, "restore_controller_config", None)
-        if callable(restore_fn):
+        try:
+            _stop_rt()
+            preserve_stop = bool(finalize_interrupted or not completed_without_interrupt)
+            restore_fn = getattr(session, "restore_controller_config", None)
+            if callable(restore_fn):
+                try:
+                    restore_msgs = restore_fn(preserve_stop=preserve_stop)
+                except TypeError:
+                    restore_msgs = restore_fn()
+                except Exception as exc:
+                    restore_msgs = [f"controller config restore failed: {exc}"]
+                for err in restore_msgs:
+                    print(f"[WARN] {err}")
+        finally:
             try:
-                restore_msgs = restore_fn(preserve_stop=preserve_stop)
-            except TypeError:
-                restore_msgs = restore_fn()
-            for err in restore_msgs:
-                print(f"[WARN] {err}")
-        session.disconnect()
-    return rt_recording, rt_error, home_return_unsafe
+                session.disconnect()
+            except Exception as exc:
+                print(f"[WARN] disconnect failed: {exc}")
+    return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
 
 
 def _parse_hardware_check_args(
@@ -1477,7 +1496,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         ):
             session.stop()
     finally:
-        rt_recording, rt_runtime_error, home_return_unsafe = _finalize_hardware_session(
+        rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted = _finalize_hardware_session(
             session=session,
             args=args,
             ctx=ctx,
@@ -1490,6 +1509,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             rt_stream=rt_stream,
             interrupted=interrupted,
         )
+        interrupted = interrupted or finalize_interrupted
 
     if (
         not interrupted
@@ -1694,6 +1714,8 @@ def run_sim_collision_chain(
                 continue
             results.append(SimCollisionResult(pose_name=name, passed=True))
             print("  PASS")
+        except SafetyGateError:
+            raise
         except RobotMotionError as exc:
             error_code = int(exc.code)
             results.append(
@@ -1855,11 +1877,16 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
             ):
                 sim_requested = bool(getattr(session, "_sim_collision_sim_requested", False))
                 sc_requested = bool(getattr(session, "_sim_collision_sc_requested", False))
+                all_poses_passed = sim_completed and bool(results) and all(r.passed for r in results)
                 cleanup_errors = session.finish_simulation_collision_check(
                     settings_before,
                     leave_simulation=sim_requested,
-                    restore_self_collision=sc_requested,
-                    restore_ready=sim_completed and not interrupted,
+                    restore_self_collision=sim_requested or sc_requested,
+                    restore_ready=(
+                        all_poses_passed
+                        and not interrupted
+                        and (getattr(session, "_stopped", False) is not True)
+                    ),
                     settle_timeout_s=2.0 if (sim_requested or sc_requested) else 0.0,
                 )
             if q_physical_before is not None:

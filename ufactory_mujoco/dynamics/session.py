@@ -66,15 +66,20 @@ def _strict_bool_flag(value: Any) -> bool | None:
 
 
 def _is_controller_stopped(arm: Any) -> bool:
-    """Return True when the controller reports STOP state (4)."""
+    """Return True when the controller reports STOP state (4) or state cannot be safely read."""
     getter = getattr(arm, "get_state", None)
     if callable(getter):
         try:
-            code, state = parse_get_state_response(getter(), label="get_state()")
-            if code == 0:
-                return state == REPORT_STATE_STOPPING
+            res = getter()
+        except Exception:
+            return True
+        try:
+            code, state = parse_get_state_response(res, label="get_state()")
         except SafetyGateError:
-            pass
+            return _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING
+        if code == 0:
+            return state == REPORT_STATE_STOPPING
+        return True
     return _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING
 
 
@@ -88,9 +93,14 @@ def format_arm_status(arm: Any) -> str:
     ]
     getter = getattr(arm, "get_state", None)
     if callable(getter):
-        res = getter()
-        if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-            parts.append(f"get_state()={res[1]}")
+        try:
+            res = getter()
+            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
+                parts.append(f"get_state()={res[1]}")
+            elif isinstance(res, tuple) and len(res) == 2:
+                parts.append(f"get_state()=err({res[0]})")
+        except Exception as exc:
+            parts.append(f"get_state()=err({type(exc).__name__}: {exc})")
     return ", ".join(parts)
 
 
@@ -678,6 +688,8 @@ class RealRobotSession:
         try:
             assert_controller_healthy(arm, reject_stop=not allow_stop)
         except SafetyGateError as exc:
+            if not allow_stop and "STOP state (4)" in str(exc):
+                self._stopped = True
             raise SafetyGateError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
         selected_mode = mode if mode is not None else self._motion_mode
         prepare_arm_for_motion(
@@ -717,6 +729,7 @@ class RealRobotSession:
         self,
         *,
         simulation_timeout_s: float = SIMULATION_SWITCH_TIMEOUT_S,
+        self_collision_timeout_s: float = 2.0,
     ) -> None:
         """Enable controller simulation mode and self-collision detection without modifying tool/dynamics config."""
         self._require_config_write("configure_for_simulation_collision_check", allow_sim=True)
@@ -751,9 +764,14 @@ class RealRobotSession:
             _check_config_code("set_simulation_robot(True)", arm.set_simulation_robot(on_off=True))
             self.wait_for_simulation_robot(True, timeout_s=simulation_timeout_s)
 
-        if before.self_collision_detection is False:
+        current_sc = read_controller_settings(arm).self_collision_detection
+        if current_sc is False:
             self._sim_collision_sc_requested = True
-            _check_config_code("set_self_collision_detection(True)", arm.set_self_collision_detection(True))
+            _check_config_code(
+                "set_self_collision_detection(True)",
+                arm.set_self_collision_detection(True),
+            )
+        self.wait_for_self_collision_detection(True, timeout_s=self_collision_timeout_s)
 
     def finish_simulation_collision_check(
         self,
@@ -784,6 +802,11 @@ class RealRobotSession:
             problems.append("self_collision_detection initial value is unreadable; skipping self-collision restore")
 
         if started:
+            was_stopped_before_cleanup = bool(getattr(self, "_stopped", False)) or _is_controller_stopped(arm)
+            sim_on_entry = read_simulation_robot_flag(arm)
+            sim_lost_before_cleanup = bool(getattr(self, "_sim_collision_sim_requested", False)) and (
+                sim_on_entry is not True
+            )
             do_leave_sim = (
                 bool(leave_simulation)
                 and bool(getattr(self, "_sim_collision_sim_requested", False))
@@ -820,7 +843,13 @@ class RealRobotSession:
                         did_write_sc = True
                     except Exception as exc:
                         problems.append(f"restoring self-collision detection failed: {exc}")
-            if restore_ready and (do_leave_sim or did_write_sc) and not problems:
+            if (
+                restore_ready
+                and (do_leave_sim or did_write_sc)
+                and not problems
+                and not was_stopped_before_cleanup
+                and not sim_lost_before_cleanup
+            ):
                 try:
                     self.ensure_ready(MODE_POSITION, allow_stop=True)
                 except Exception as exc:
@@ -849,14 +878,27 @@ class RealRobotSession:
         errors: list[str] = []
         arm = self.arm
         unrestored = _describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=mod_off, mod_sc=mod_sc)
-        err_code, warn_code = _read_err_warn(arm)
+        if preserve_stop or bool(getattr(self, "_stopped", False)):
+            errors.append(
+                f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
+            )
+            errors.extend(unrestored)
+            return errors
+        try:
+            err_code, warn_code = _read_err_warn(arm)
+        except Exception as exc:
+            errors.append(
+                f"skipped controller config restore because reading error/warning failed ({exc})"
+            )
+            errors.extend(unrestored)
+            return errors
         if err_code != 0 or warn_code != 0:
             errors.append(
                 f"skipped controller config restore because controller has error/warning ({format_arm_status(arm)})"
             )
             errors.extend(unrestored)
             return errors
-        if preserve_stop or bool(getattr(self, "_stopped", False)) or _is_controller_stopped(arm):
+        if _is_controller_stopped(arm):
             errors.append(
                 f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
             )
@@ -919,8 +961,12 @@ class RealRobotSession:
         self._require_config_write("disable_simulation_robot", allow_sim=True)
         if not self.simulation_unlocked:
             raise SafetyGateError("disable_simulation_robot refused: ControllerSimApproval required")
+        if not bool(getattr(self, "_sim_collision_sim_requested", False)):
+            return []
         errors: list[str] = []
         arm = self.arm
+        was_stopped_before_cleanup = bool(getattr(self, "_stopped", False)) or _is_controller_stopped(arm)
+        sim_lost_before_cleanup = read_simulation_robot_flag(arm) is not True
         try:
             stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
             if stop_code is None or stop_code != 0:
@@ -934,13 +980,40 @@ class RealRobotSession:
             self.wait_for_simulation_robot(False, timeout_s=simulation_timeout_s)
         except Exception as exc:
             errors.append(str(exc))
-        if restore_ready and not errors:
+        if read_simulation_robot_flag(arm) is False:
+            self._sim_collision_sim_requested = False
+        if (
+            restore_ready
+            and not errors
+            and not was_stopped_before_cleanup
+            and not sim_lost_before_cleanup
+        ):
             try:
                 self.ensure_ready(MODE_POSITION, allow_stop=True)
             except Exception as exc:
                 errors.append(f"post-sim ready restore failed: {exc}")
         time.sleep(0.2)
         return errors
+
+    def wait_for_self_collision_detection(
+        self,
+        enabled: bool,
+        *,
+        timeout_s: float = 2.0,
+        poll_s: float = SETTLE_POLL_S,
+    ) -> None:
+        """Wait until the controller report stream confirms ``self_collision_detection``."""
+        expected = bool(enabled)
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        current = read_controller_settings(self.arm).self_collision_detection
+        while current is not expected:
+            if time.monotonic() >= deadline:
+                raise SafetyGateError(
+                    f"self_collision_detection did not confirm {expected} within {timeout_s:.1f} s "
+                    f"(readback={current!r}); refusing motion"
+                )
+            time.sleep(poll_s)
+            current = read_controller_settings(self.arm).self_collision_detection
 
     def wait_for_simulation_robot(
         self,
@@ -1112,6 +1185,11 @@ class RealRobotSession:
         limit = float(max_start_drift_rad)
         if not (math.isfinite(limit) and limit >= 0.0):
             raise ValueError("max_start_drift_rad must be finite and >= 0")
+        if not wait and move_strategy == MOVE_STRATEGY_AXIS_SEQUENTIAL:
+            raise ValueError(
+                "move_to(..., wait=False) is not supported with move_strategy='axis-sequential': "
+                "subsequent segment start poses cannot be verified asynchronously; use wait=True"
+            )
         try:
             target = _validate_joint_vector(q, dof=self.dof, exact_length=True, label="target joint command")
         except RuntimeError as exc:
@@ -1146,6 +1224,11 @@ class RealRobotSession:
         waypoints = build_motion_waypoints(q_start, target, strategy=move_strategy)
         if not waypoints:
             return 0
+        if not wait and len(waypoints) > 1:
+            raise ValueError(
+                f"move_to(..., wait=False) is not supported for multi-waypoint motion "
+                f"({len(waypoints)} waypoints); use wait=True"
+            )
 
         sim_only = (not self.motion_unlocked) and self.simulation_unlocked
         for i, waypoint in enumerate(waypoints, start=1):
@@ -1170,7 +1253,7 @@ class RealRobotSession:
                 refs.append(("initial read", q_start))
                 if expected is not None:
                     refs.append(("expected start", expected))
-            elif wait:
+            else:
                 refs.append((f"previous waypoint {i - 1}", waypoints[i - 2]))
             for ref_label, ref_q in refs:
                 drift = float(np.max(np.abs(q_live - ref_q)))
@@ -1181,6 +1264,7 @@ class RealRobotSession:
                         f"({drift:.4f} rad) exceeds limit {math.degrees(limit):.2f} deg ({limit:.4f} rad)",
                         step_index=i,
                     )
+            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} pre-send")
             print(
                 f"    waypoint {i}/{len(waypoints)} [{move_strategy}] "
                 f"speed={checked_speed:.4f} rad/s "
