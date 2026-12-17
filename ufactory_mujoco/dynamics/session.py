@@ -65,22 +65,59 @@ def _strict_bool_flag(value: Any) -> bool | None:
     return None
 
 
-def _is_controller_stopped(arm: Any) -> bool:
-    """Return True when the controller reports STOP state (4) or state cannot be safely read."""
+def read_self_collision_detection_flag(arm: Any) -> bool | None:
+    """Read ``arm.self_collision_params[0]`` strictly (bool or 0/1 int); ``None`` when unreadable."""
+    raw_sc = getattr(arm, "self_collision_params", None)
+    if isinstance(raw_sc, (list, tuple)) and len(raw_sc) >= 1:
+        return _strict_bool_flag(raw_sc[0])
+    return None
+
+
+def _assert_self_collision_enabled(arm: Any, *, action: str) -> None:
+    """Refuse motion in a sim-collision session when self-collision detection is not confirmed True."""
+    current_sc = read_self_collision_detection_flag(arm)
+    if current_sc is not True:
+        raw_sc = getattr(arm, "self_collision_params", None)
+        raise SafetyGateError(
+            f"{action} refused: self_collision_detection is not confirmed True "
+            f"(readback={current_sc!r}, self_collision_params={raw_sc!r})"
+        )
+
+
+def _inspect_controller_stop_state(arm: Any) -> tuple[bool, str | None]:
+    """Inspect live controller state fail-closed.
+
+    Returns ``(blocked, reason)`` where ``blocked`` is True when the controller reports STOP
+    state (4) or its state cannot be validly read (never falls back to cached ``arm.state``
+    when ``get_state()`` is callable and returns an invalid/failed response).
+    """
     getter = getattr(arm, "get_state", None)
     if callable(getter):
         try:
             res = getter()
-        except Exception:
-            return True
+        except Exception as exc:
+            return True, f"get_state() raised {type(exc).__name__}: {exc}"
         try:
             code, state = parse_get_state_response(res, label="get_state()")
-        except SafetyGateError:
-            return _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING
-        if code == 0:
-            return state == REPORT_STATE_STOPPING
-        return True
-    return _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING
+        except SafetyGateError as exc:
+            return True, str(exc)
+        if code != 0:
+            return True, f"get_state() failed with SDK code {code}"
+        if state == REPORT_STATE_STOPPING:
+            return True, "controller is in STOP state (4)"
+        return False, None
+    raw_state = getattr(arm, "state", None)
+    state = _strict_int(raw_state)
+    if state is None:
+        return True, f"controller state is unreadable (state={raw_state!r})"
+    if state == REPORT_STATE_STOPPING:
+        return True, "controller is in STOP state (4)"
+    return False, None
+
+
+def _is_controller_stopped(arm: Any) -> bool:
+    """Return True when the controller reports STOP state (4) or state cannot be safely read."""
+    return _inspect_controller_stop_state(arm)[0]
 
 
 def format_arm_status(arm: Any) -> str:
@@ -95,10 +132,14 @@ def format_arm_status(arm: Any) -> str:
     if callable(getter):
         try:
             res = getter()
-            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
-                parts.append(f"get_state()={res[1]}")
-            elif isinstance(res, tuple) and len(res) == 2:
-                parts.append(f"get_state()=err({res[0]})")
+            try:
+                code, state = parse_get_state_response(res, label="get_state()")
+                if code == 0:
+                    parts.append(f"get_state()={state}")
+                else:
+                    parts.append(f"get_state()=err({code})")
+            except SafetyGateError:
+                parts.append(f"get_state()=invalid({res!r})")
         except Exception as exc:
             parts.append(f"get_state()=err({type(exc).__name__}: {exc})")
     return ", ".join(parts)
@@ -165,11 +206,7 @@ def read_controller_settings(arm: Any) -> ControllerSettings:
         except Exception:
             report_value = None
 
-    raw_sc = getattr(arm, "self_collision_params", None)
-    if isinstance(raw_sc, (list, tuple)) and len(raw_sc) >= 1:
-        self_collision = _strict_bool_flag(raw_sc[0])
-    else:
-        self_collision = None
+    self_collision = read_self_collision_detection_flag(arm)
 
     sim_flag = read_simulation_robot_flag(arm)
 
@@ -507,10 +544,7 @@ def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
         except Exception:
             report_tau_or_i = None
 
-    self_collision: bool | None = None
-    raw_sc = getattr(arm, "self_collision_params", None)
-    if isinstance(raw_sc, (list, tuple)) and len(raw_sc) >= 1:
-        self_collision = _strict_bool_flag(raw_sc[0])
+    self_collision = read_self_collision_detection_flag(arm)
 
     return ControllerConfigSnapshot(
         tcp_load=tcp_load,
@@ -550,6 +584,7 @@ class RealRobotSession:
     """Controlled xArm SDK session for slow position holds and torque sampling."""
 
     _stopped: bool = False
+    _stop_requested_by_session: bool = False
     _ready_established: bool = False
     _modified_dynamics: bool = False
     _modified_tcp_offset: bool = False
@@ -587,6 +622,7 @@ class RealRobotSession:
         self._sim_approval: ControllerSimApproval | None = None
         self._config_snapshot: ControllerConfigSnapshot | None = None
         self._stopped = False
+        self._stop_requested_by_session = False
         self._ready_established = False
         self._modified_dynamics = False
         self._modified_tcp_offset = False
@@ -659,10 +695,16 @@ class RealRobotSession:
         raise SafetyGateError(f"{action} refused: session is read-only ({flag} approval required)")
 
     def _require_motion_authorized(self, action: str) -> None:
+        sim_collision_active = bool(getattr(self, "_sim_collision_active", False))
         if self.motion_unlocked:
+            if sim_collision_active:
+                assert_controller_in_simulation_mode(self.arm, action=action)
+                _assert_self_collision_enabled(self.arm, action=action)
             return
         if self.simulation_unlocked:
             assert_controller_in_simulation_mode(self.arm, action=action)
+            if sim_collision_active:
+                _assert_self_collision_enabled(self.arm, action=action)
             return
         raise SafetyGateError(
             f"{action} refused: session is read-only; "
@@ -764,7 +806,7 @@ class RealRobotSession:
             _check_config_code("set_simulation_robot(True)", arm.set_simulation_robot(on_off=True))
             self.wait_for_simulation_robot(True, timeout_s=simulation_timeout_s)
 
-        current_sc = read_controller_settings(arm).self_collision_detection
+        current_sc = read_self_collision_detection_flag(arm)
         if current_sc is False:
             self._sim_collision_sc_requested = True
             _check_config_code(
@@ -772,6 +814,51 @@ class RealRobotSession:
                 arm.set_self_collision_detection(True),
             )
         self.wait_for_self_collision_detection(True, timeout_s=self_collision_timeout_s)
+
+    def _check_sim_cleanup_entry_state(
+        self,
+        arm: Any,
+        *,
+        require_sim: bool,
+    ) -> tuple[bool, bool, list[str]]:
+        """Inspect controller STOP/invalid-state and simulation flag before cleanup writes.
+
+        Returns ``(was_stopped_or_invalid, sim_lost, problems)``. Normal cleanup's own
+        ``set_state(4)`` happens after this check and never triggers false positives; a
+        deliberate ``session.stop()`` (e.g. Ctrl-C) still blocks ready restore without
+        misreporting an external STOP, whereas invalid ``get_state()`` responses, external
+        STOP (state 4), or lost simulation mode are always recorded in ``problems``.
+        """
+        entry_problems: list[str] = []
+        session_stopped = bool(getattr(self, "_stopped", False))
+        stop_by_session = bool(getattr(self, "_stop_requested_by_session", False))
+        live_blocked, state_reason = _inspect_controller_stop_state(arm)
+        was_stopped_before_cleanup = session_stopped or live_blocked
+        if live_blocked:
+            if state_reason == "controller is in STOP state (4)":
+                self._stopped = True
+                if not stop_by_session:
+                    entry_problems.append(
+                        "controller entered STOP state (4) before cleanup; keeping STOP and skipping ready restore"
+                    )
+            else:
+                entry_problems.append(
+                    f"controller state invalid before cleanup ({state_reason}); keeping STOP and skipping ready restore"
+                )
+        elif session_stopped and not stop_by_session:
+            entry_problems.append(
+                "controller entered STOP state (4) earlier in session; keeping STOP and skipping ready restore"
+            )
+
+        sim_on_entry = read_simulation_robot_flag(arm)
+        sim_lost_before_cleanup = bool(require_sim) and (sim_on_entry is not True)
+        if sim_lost_before_cleanup:
+            raw_sim = getattr(arm, "is_simulation_robot", None)
+            entry_problems.append(
+                f"controller lost simulation mode before cleanup (is_simulation_robot={raw_sim!r}); "
+                "keeping STOP and skipping ready restore"
+            )
+        return was_stopped_before_cleanup, sim_lost_before_cleanup, entry_problems
 
     def finish_simulation_collision_check(
         self,
@@ -802,11 +889,14 @@ class RealRobotSession:
             problems.append("self_collision_detection initial value is unreadable; skipping self-collision restore")
 
         if started:
-            was_stopped_before_cleanup = bool(getattr(self, "_stopped", False)) or _is_controller_stopped(arm)
-            sim_on_entry = read_simulation_robot_flag(arm)
-            sim_lost_before_cleanup = bool(getattr(self, "_sim_collision_sim_requested", False)) and (
-                sim_on_entry is not True
+            require_sim = bool(
+                getattr(self, "_sim_collision_sim_requested", False)
+                or getattr(self, "_sim_collision_active", False)
             )
+            was_stopped_before_cleanup, sim_lost_before_cleanup, entry_problems = (
+                self._check_sim_cleanup_entry_state(arm, require_sim=require_sim)
+            )
+            problems.extend(entry_problems)
             do_leave_sim = (
                 bool(leave_simulation)
                 and bool(getattr(self, "_sim_collision_sim_requested", False))
@@ -830,7 +920,7 @@ class RealRobotSession:
                 and before.self_collision_detection is not None
                 and (bool(getattr(self, "_sim_collision_sc_requested", False)) or do_leave_sim)
             ):
-                current_sc = read_controller_settings(arm).self_collision_detection
+                current_sc = read_self_collision_detection_flag(arm)
                 if current_sc != before.self_collision_detection or (
                     bool(getattr(self, "_sim_collision_sc_requested", False))
                     and before.self_collision_detection is False
@@ -898,10 +988,17 @@ class RealRobotSession:
             )
             errors.extend(unrestored)
             return errors
-        if _is_controller_stopped(arm):
-            errors.append(
-                f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
-            )
+        stopped_or_invalid, state_reason = _inspect_controller_stop_state(arm)
+        if stopped_or_invalid:
+            if state_reason == "controller is in STOP state (4)":
+                errors.append(
+                    f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
+                )
+            else:
+                errors.append(
+                    "skipped controller config restore because controller state is unreadable/invalid "
+                    f"({state_reason}; {format_arm_status(arm)})"
+                )
             errors.extend(unrestored)
             return errors
 
@@ -965,8 +1062,10 @@ class RealRobotSession:
             return []
         errors: list[str] = []
         arm = self.arm
-        was_stopped_before_cleanup = bool(getattr(self, "_stopped", False)) or _is_controller_stopped(arm)
-        sim_lost_before_cleanup = read_simulation_robot_flag(arm) is not True
+        was_stopped_before_cleanup, sim_lost_before_cleanup, entry_errors = (
+            self._check_sim_cleanup_entry_state(arm, require_sim=True)
+        )
+        errors.extend(entry_errors)
         try:
             stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
             if stop_code is None or stop_code != 0:
@@ -1005,7 +1104,7 @@ class RealRobotSession:
         """Wait until the controller report stream confirms ``self_collision_detection``."""
         expected = bool(enabled)
         deadline = time.monotonic() + max(0.0, timeout_s)
-        current = read_controller_settings(self.arm).self_collision_detection
+        current = read_self_collision_detection_flag(self.arm)
         while current is not expected:
             if time.monotonic() >= deadline:
                 raise SafetyGateError(
@@ -1013,7 +1112,7 @@ class RealRobotSession:
                     f"(readback={current!r}); refusing motion"
                 )
             time.sleep(poll_s)
-            current = read_controller_settings(self.arm).self_collision_detection
+            current = read_self_collision_detection_flag(self.arm)
 
     def wait_for_simulation_robot(
         self,
@@ -1223,6 +1322,7 @@ class RealRobotSession:
                 )
         waypoints = build_motion_waypoints(q_start, target, strategy=move_strategy)
         if not waypoints:
+            self._require_motion_authorized("move_to no-op")
             return 0
         if not wait and len(waypoints) > 1:
             raise ValueError(
@@ -1295,6 +1395,26 @@ class RealRobotSession:
                     waypoint_q=waypoint,
                     actual_q=q_now,
                 )
+            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-move")
+            if wait:
+                stopped_or_invalid, state_reason = _inspect_controller_stop_state(self.arm)
+                if stopped_or_invalid:
+                    if state_reason == "controller is in STOP state (4)":
+                        self._stopped = True
+                    # Preserve normal self-collision error_code=22 reporting on the final waypoint
+                    # of a sim-collision check so run_sim_collision_chain() records error_code=22
+                    # as pose FAIL instead of masking it as an unexpected STOP exception.
+                    raw_err = _strict_int(getattr(self.arm, "error_code", 0))
+                    if not (
+                        bool(getattr(self, "_sim_collision_active", False))
+                        and i == len(waypoints)
+                        and raw_err == 22
+                        and state_reason == "controller is in STOP state (4)"
+                    ):
+                        raise SafetyGateError(
+                            f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
+                            f"{state_reason} ({format_arm_status(self.arm)})"
+                        )
         return 0
 
     def sample_at_hold(
@@ -1327,6 +1447,7 @@ class RealRobotSession:
     def stop(self) -> None:
         """Send software STOP (state=4) to immediately halt motion and flush queued commands."""
         self._stopped = True
+        self._stop_requested_by_session = True
         try:
             self.arm.set_state(REPORT_STATE_STOPPING)
         except Exception:
