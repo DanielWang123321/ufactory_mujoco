@@ -27,6 +27,7 @@ from typing import Any
 
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
+    REPORT_READY_STATES,
     SafetyGateError,
     assert_controller_healthy,
     prepare_arm_for_motion as _prepare_arm_for_motion,
@@ -111,10 +112,18 @@ def _choice(value: Any, choices: Sequence[int], name: str) -> int:
     return int(value)
 
 
-def _sdk_code(label: str, result: Any) -> Any:
-    """Raise unless the SDK ``code`` (or ``(code, value)``) is 0; return the value part."""
-    code = result[0] if isinstance(result, (tuple, list)) else result
-    if int(code) != 0:
+def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
+    """Raise unless the SDK ``code`` is 0 (or 2 when ``allow_warning``); return the value part."""
+    if isinstance(result, (tuple, list)):
+        if not result:
+            raise SafetyGateError(f"{label} returned empty SDK response {result!r}")
+        code = result[0]
+    else:
+        code = result
+    if isinstance(code, bool) or not isinstance(code, int):
+        raise SafetyGateError(f"{label} returned invalid SDK code {code!r}")
+    allowed = (0, 2) if allow_warning else (0,)
+    if code not in allowed:
         raise SafetyGateError(f"{label} failed with SDK code {code}")
     return result[1] if isinstance(result, (tuple, list)) and len(result) > 1 else None
 
@@ -241,7 +250,8 @@ class XArmFTSensor:
 
     def read_mode(self) -> int:
         """Active F/T application mode (0 off, 1 admittance, 2 force)."""
-        return _choice(int(_sdk_code("get_ft_sensor_mode", self.arm.get_ft_sensor_mode())), FT_MODES, "ft_mode")
+        code = int(_sdk_code("get_ft_sensor_mode", self.arm.get_ft_sensor_mode(), allow_warning=True))
+        return _choice(code, FT_MODES, "ft_mode")
 
     def read_wrench(self) -> dict[str, Any]:
         """Raw and compensated external wrench ``[Fx, Fy, Fz, Tx, Ty, Tz]`` (N, Nm)."""
@@ -275,7 +285,7 @@ class XArmFTSensor:
         settle = _finite(settle_s, "settle_s")
         if settle < 0.0:
             raise ValueError("settle_s must be non-negative")
-        self._assert_healthy_for_active_ft()
+        assert_controller_healthy(self.arm)
         _sdk_code("set_ft_sensor_zero", self.arm.set_ft_sensor_zero())
         time.sleep(settle)
 
@@ -343,14 +353,31 @@ class XArmFTSensor:
         if target != FT_MODE_OFF:
             # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
             _sdk_code("set_state(0)", self.arm.set_state(0))
-            verify_ready_state(self.arm, label=f"set_ft_sensor_mode({target})/set_state(0)")
+            verify_ready_state(
+                self.arm,
+                label=f"set_ft_sensor_mode({target})/set_state(0)",
+                allowed_states=REPORT_READY_STATES,
+            )
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
-        """Return to mode 0 (and optionally disable the sensor); both calls are sent before any check."""
-        mode_code = self.arm.set_ft_sensor_mode(FT_MODE_OFF)
-        disable_code = self.arm.set_ft_sensor_enable(False) if disable_sensor else 0
-        _sdk_code("set_ft_sensor_mode(0)", mode_code)
-        _sdk_code("set_ft_sensor_enable(False)", disable_code)
+        """Return to mode 0 (and optionally disable the sensor); always attempts both calls."""
+        errors: list[Exception] = []
+        try:
+            mode_code = self.arm.set_ft_sensor_mode(FT_MODE_OFF)
+            _sdk_code("set_ft_sensor_mode(0)", mode_code, allow_warning=True)
+        except Exception as exc:
+            errors.append(exc)
+        if disable_sensor:
+            try:
+                disable_code = self.arm.set_ft_sensor_enable(False)
+                _sdk_code("set_ft_sensor_enable(False)", disable_code, allow_warning=True)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            primary = errors[0]
+            for extra in errors[1:]:
+                primary.add_note(f"secondary cleanup failure: {extra}")
+            raise primary
 
     @contextmanager
     def _session(self, configure, mode: int, *, confirm_real: bool, zero_on_enter: bool,
@@ -360,14 +387,24 @@ class XArmFTSensor:
         self._assert_healthy_for_active_ft()
         self.set_enable(True)
         time.sleep(0.2)
+        primary_exc: BaseException | None = None
         try:
             if zero_on_enter:
                 self.zero()
             configure()
             self.set_mode(mode, confirm_real=True)
             yield self
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            self.stop_force_mode(disable_sensor=disable_on_exit)
+            try:
+                self.stop_force_mode(disable_sensor=disable_on_exit)
+            except BaseException as cleanup_exc:
+                if primary_exc is not None:
+                    primary_exc.add_note(f"cleanup stop_force_mode failed: {cleanup_exc}")
+                else:
+                    raise
 
     def admittance_session(self, params: FTAdmittanceParams, *, confirm_real: bool = False,
                            reaction_threshold: Sequence[float] | None = None, zero_on_enter: bool = False,

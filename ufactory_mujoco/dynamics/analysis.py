@@ -16,6 +16,7 @@ from .report import (
     POS_ERR_TOL,
     REL_ERR_LIMIT,
     SATURATION_MARGIN,
+    VEL_TOL,
     DynamicsSample,
     ModelDynamicsIssue,
     SafePose,
@@ -88,8 +89,18 @@ def evaluate_pd_hold_gate(
         ):
             tracking_limited.append(i)
 
+    qvel = np.asarray(sim_sample.qvel, dtype=np.float64).reshape(-1)
+    non_sat = ~saturated_mask
     saturated_indices = {i for i in range(len(limits)) if saturated_mask[i]}
-    if saturated_indices and saturated_indices == set(tracking_limited):
+    if (
+        saturated_indices
+        and saturated_indices == set(tracking_limited)
+        and qvel.shape == limits.shape
+        and bool(np.isfinite(qvel).all())
+        and bool(np.any(non_sat))
+        and bool(np.all(per_joint_pos_err[non_sat] <= POS_ERR_TOL))
+        and bool(np.all(np.abs(qvel[non_sat]) <= VEL_TOL))
+    ):
         worst_idx = int(np.argmax(per_joint_pos_err))
         if worst_idx in tracking_limited and per_joint_pos_err[worst_idx] > POS_ERR_TOL:
             return PdHoldGateDecision(
@@ -151,7 +162,12 @@ def format_torque_row(values: Sequence[float] | np.ndarray) -> str:
 
 def parse_strict_static_layers(value: str | None) -> frozenset[str]:
     """Parse ``--strict-static-layers`` tokens into canonical layer IDs."""
-    if not value or value.strip().lower() in {"all", "*"}:
+    if value is None:
+        return frozenset(STATIC_LAYERS)
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("--strict-static-layers requires a non-empty comma-separated list (e.g. l2,l3a,all)")
+    if stripped.lower() in {"all", "*"}:
         return frozenset(STATIC_LAYERS)
     layers: set[str] = set()
     alias = {
@@ -160,17 +176,22 @@ def parse_strict_static_layers(value: str | None) -> frozenset[str]:
         "l3a": LAYER_L3A,
         "l3b": LAYER_L3B,
     }
-    for token in value.split(","):
+    for token in stripped.split(","):
         t = token.strip().lower()
         if not t:
-            continue
+            raise ValueError(f"Empty layer token in --strict-static-layers: {value!r}")
         if t == "l2":
             layers.update({LAYER_L2A, LAYER_L2B})
         elif t == "l3":
             layers.update({LAYER_L3A, LAYER_L3B})
         elif t in alias:
             layers.add(alias[t])
-    return frozenset(layers or STATIC_LAYERS)
+        else:
+            raise ValueError(
+                f"Unknown static layer {token.strip()!r} in --strict-static-layers "
+                "(expected l2a, l2b, l3a, l3b, l2, l3, all)"
+            )
+    return frozenset(layers)
 
 
 def estimate_pd_residual(
@@ -459,6 +480,24 @@ def static_layer_l2(analysis: StaticPoseAnalysis, layer_id: str) -> float | None
     return None
 
 
+def _resolve_torque_limits(
+    runtime_profile: RobotRuntimeProfile | None,
+    l2_limit: float | None,
+    rel_limit: float | None,
+) -> tuple[float, float]:
+    eff_l2 = (
+        float(runtime_profile.dynamics.l2_err_limit if runtime_profile is not None else L2_ERR_LIMIT)
+        if l2_limit is None
+        else float(l2_limit)
+    )
+    eff_rel = (
+        float(runtime_profile.dynamics.rel_err_limit if runtime_profile is not None else REL_ERR_LIMIT)
+        if rel_limit is None
+        else float(rel_limit)
+    )
+    return eff_l2, eff_rel
+
+
 def compare_torques(
     tau_sim: np.ndarray,
     tau_real: np.ndarray,
@@ -466,20 +505,21 @@ def compare_torques(
     runtime_profile: RobotRuntimeProfile | None = None,
     effort_limits: np.ndarray | None = None,
     abs_limits: np.ndarray | None = None,
-    l2_limit: float = L2_ERR_LIMIT,
-    rel_limit: float = REL_ERR_LIMIT,
+    l2_limit: float | None = None,
+    rel_limit: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """Compute per-joint absolute/relative error, L2 residual, and L1 pass status."""
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     limits = effort_limits if effort_limits is not None else _effort_limits(runtime)
     abs_lims = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
+    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime_profile, l2_limit, rel_limit)
 
     tau_s = np.asarray(tau_sim, dtype=np.float64).reshape(-1)
     tau_r = np.asarray(tau_real, dtype=np.float64).reshape(-1)
     abs_err = np.abs(tau_s - tau_r)
     rel_err = abs_err / limits
     l2_err = float(np.linalg.norm(abs_err))
-    passed = bool((abs_err <= abs_lims).all() and (rel_err <= rel_limit).all() and l2_err <= l2_limit)
+    passed = bool((abs_err <= abs_lims).all() and (rel_err <= eff_rel_limit).all() and l2_err <= eff_l2_limit)
     return abs_err, rel_err, l2_err, passed
 
 
@@ -493,8 +533,8 @@ def classify_torque_result(
     l2_err: float | None = None,
     runtime_profile: RobotRuntimeProfile | None = None,
     abs_limits: np.ndarray | None = None,
-    l2_limit: float = L2_ERR_LIMIT,
-    rel_limit: float = REL_ERR_LIMIT,
+    l2_limit: float | None = None,
+    rel_limit: float | None = None,
 ) -> ValidationStatus:
     """Classify torque comparison outcome into ``ValidationStatus``."""
     if not settled:
@@ -508,10 +548,11 @@ def classify_torque_result(
 
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     limits = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
-    if bool((abs_err <= limits).all() and (rel_err <= rel_limit).all() and l2_err <= l2_limit):
+    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime_profile, l2_limit, rel_limit)
+    if bool((abs_err <= limits).all() and (rel_err <= eff_rel_limit).all() and l2_err <= eff_l2_limit):
         return ValidationStatus.PASS
     failed = np.where(abs_err > limits)[0]
-    if len(failed) == 1 and l2_err <= l2_limit * 1.25:
+    if len(failed) == 1 and l2_err <= eff_l2_limit * 1.25:
         return ValidationStatus.FAIL_BIAS
     return ValidationStatus.FAIL_MODEL
 
@@ -557,6 +598,7 @@ def build_dynamics_sample(
     skip_reason: str = "",
     notes: list[str] | None = None,
     friction_band: np.ndarray | None = None,
+    real_settled: bool | None = None,
 ) -> DynamicsSample:
     """Assemble ``DynamicsSample`` with L1 verdict and L2/L3 diagnostics.
 
@@ -581,8 +623,11 @@ def build_dynamics_sample(
             rel_limit=runtime.dynamics.rel_err_limit,
         )
 
+    effective_settled = bool(
+        sim_sample.settled and (real_settled is not False) and skip_reason != "not settled"
+    )
     status = classify_torque_result(
-        settled=sim_sample.settled,
+        settled=effective_settled,
         saturated=sim_sample.saturated,
         tau_real=tau_real,
         abs_err=abs_err,
@@ -592,8 +637,6 @@ def build_dynamics_sample(
         l2_limit=runtime.dynamics.l2_err_limit,
         rel_limit=runtime.dynamics.rel_err_limit,
     )
-    if skip_reason == "not settled":
-        status = ValidationStatus.NOT_SETTLED
     if skip_reason == "dry-run" and status == ValidationStatus.INSUFFICIENT_DATA:
         notes = [*(notes or []), "dry-run: no real robot torque data"]
 
@@ -602,7 +645,7 @@ def build_dynamics_sample(
         q=pose.q,
         ee_z_mm=pose.ee_z_mm,
         status=status,
-        settled=sim_sample.settled,
+        settled=effective_settled,
         saturated=sim_sample.saturated,
         q_actual=sim_sample.q_actual,
         qvel=sim_sample.qvel,
@@ -631,7 +674,7 @@ def build_dynamics_sample(
         sim_sample,
         runtime_profile=runtime,
         reference=reference,
-        tau_real=tau_judged,
+        tau_real=tau_judged if effective_settled else None,
     )
     _apply_static_analysis_fields(sample, static_analysis, reference_gravity_tau=reference_gravity_tau)
     if reference_gravity_tau is None and reference is not None:

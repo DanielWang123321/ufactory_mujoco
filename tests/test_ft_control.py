@@ -202,3 +202,76 @@ def test_cli_refuses_before_connecting_and_reports_json(capsys):
     wrong.device_type = 12  # a UF850 controller answering for --robot xarm6
     assert main(["status", "--robot", "xarm6", "--ip", "192.0.2.1"], connect=lambda _ip: wrong) == 1
     assert wrong.names() == ["disconnect"]
+
+
+def test_p2_24_warning_policy_zero_health_and_cleanup_resilience():
+    """P2-24: only read_mode/stop_force_mode allow warning code 2; zero skips F/T err; session preserves primary exc."""
+    arm = FakeFTArm()
+    arm.get_ft_sensor_mode = lambda: (2, 1)  # type: ignore[method-assign]
+    sensor = XArmFTSensor(arm)
+    assert sensor.read_mode() == 1
+
+    # Mutating commands still fail closed on warning code 2.
+    arm.set_ft_sensor_enable = lambda enable=True: 2  # type: ignore[method-assign]
+    with pytest.raises(SafetyGateError, match="code 2"):
+        sensor.set_enable(True)
+
+    # zero() checks controller health without calling get_ft_sensor_error (which drops state 2 -> 5 on v2.8.0).
+    arm2 = FakeFTArm()
+    sensor2 = XArmFTSensor(arm2)
+    with patch("ufactory_mujoco.ft_control.time.sleep", return_value=None):
+        sensor2.zero(settle_s=0.0)
+    assert "get_ft_sensor_error" not in arm2.names()
+    assert "set_ft_sensor_zero" in arm2.names()
+
+    # stop_force_mode still calls set_ft_sensor_enable(False) when set_ft_sensor_mode(0) fails.
+    arm3 = FakeFTArm()
+    arm3.set_ft_sensor_mode = lambda mode=0: (arm3._log("set_ft_sensor_mode", mode), 99)[1]  # type: ignore[method-assign]
+    arm3.set_ft_sensor_enable = lambda enable=True: (arm3._log("set_ft_sensor_enable", enable), 0)[1]  # type: ignore[method-assign]
+    with pytest.raises(SafetyGateError, match="code 99"):
+        XArmFTSensor(arm3).stop_force_mode(disable_sensor=True)
+    assert "set_ft_sensor_enable" in arm3.names()
+
+    # _session preserves primary exception even when cleanup stop_force_mode also raises.
+    arm4 = FakeFTArm()
+    sensor4 = XArmFTSensor(arm4)
+
+    def _boom_mode(mode=0):
+        arm4._log("set_ft_sensor_mode", mode)
+        return 0 if mode != 0 else 88
+
+    arm4.set_ft_sensor_mode = _boom_mode  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="primary failure") as exc_info:
+        with patch("ufactory_mujoco.ft_control.time.sleep", return_value=None):
+            with sensor4.admittance_session(DEFAULT_ADMITTANCE, confirm_real=True):
+                raise RuntimeError("primary failure")
+    assert any("cleanup stop_force_mode failed" in n for n in getattr(exc_info.value, "__notes__", []))
+
+
+def test_set_mode_allows_in_motion_state_1_and_rejects_paused_or_stopped():
+    """Active F/T force/admittance modes can transition directly to state 1 (in motion) after set_state(0)."""
+    arm_motion = FakeFTArm()
+
+    def _set_state_motion(state=0):
+        # First set_state(0) (from prepare_arm_for_motion) enters state 2; after set_ft_sensor_mode(2), enters 1.
+        arm_motion.state = (1 if arm_motion.ft_mode != 0 else 2) if state == 0 else state
+        return arm_motion._log("set_state", state)
+
+    arm_motion.set_state = _set_state_motion  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        XArmFTSensor(arm_motion).set_mode(FT_MODE_FORCE, confirm_real=True)
+    assert arm_motion.state == 1 and arm_motion.ft_mode == FT_MODE_FORCE
+
+    for bad_state in (3, 4, 5):
+        arm_bad = FakeFTArm()
+
+        def _set_state_bad(state=0, _bad=bad_state, _arm=arm_bad):
+            _arm.state = (_bad if _arm.ft_mode != 0 else 2) if state == 0 else state
+            return _arm._log("set_state", state)
+
+        arm_bad.set_state = _set_state_bad  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError, match=f"state={bad_state}"):
+                XArmFTSensor(arm_bad).set_mode(FT_MODE_FORCE, confirm_real=True)
+        assert ("set_state", 4) in arm_bad.calls
+        assert arm_bad.state == 4

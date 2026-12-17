@@ -27,7 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 import numpy as np
 
-from ufactory_mujoco import RailSimulation, create_rail_viewer, move_to_rail_position
+from ufactory_mujoco import (
+    ModelResourceError,
+    RailSimulation,
+    create_rail_viewer,
+    move_to_rail_position,
+)
 from ufactory_mujoco.robots import RAIL_ARMS
 
 
@@ -103,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
             sim.rail.set_target_mm(args.position_mm, args.speed_mm_s)
             for name, rad in joint_targets:
                 sim.set_arm_target_rad(name, rad)
+        except ModelResourceError:
+            exit_code = 1
+            raise
         except (ValueError, FileNotFoundError) as exc:
             exit_code = 2
             raise ValueError(str(exc)) from exc

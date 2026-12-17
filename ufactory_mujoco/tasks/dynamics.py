@@ -29,6 +29,7 @@ from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_real_motion,
     check_controller_tcp_offset,
+    read_simulation_robot_flag,
     resolve_xarm_ip,
     run_sdk_simulation,
     stream_sha256,
@@ -754,9 +755,11 @@ def run_hardware_dynamics_validation(
                 report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
                 report["failures"].append("sdk-sim replay failed; real motion refused")
                 return report
-            if bool(getattr(hw_robot._arm, "is_simulation_robot", False)):
+            if read_simulation_robot_flag(hw_robot._arm) is not False:
                 raise SafetyGateError(
-                    "controller still reports simulation mode after sdk-sim; refusing real motion"
+                    "controller simulation mode unreadable or still active before real motion "
+                    f"(is_simulation_robot={getattr(hw_robot._arm, 'is_simulation_robot', None)!r}); "
+                    "refusing real motion"
                 )
             q_live = hw_robot.get_joint_positions()
             live_drift = float(np.max(np.abs(q_live - start_q)))

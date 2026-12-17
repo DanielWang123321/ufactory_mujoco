@@ -103,7 +103,7 @@ class ProgramSegment:
             "line_start_mm": [round(v * 1000.0, 2) for v in self.line_start_m],
             "line_end_mm": [round(v * 1000.0, 2) for v in self.line_end_m],
             "max_line_dev_mm": round(self.max_line_dev_m * 1000.0, 4),
-            "max_rot_err_rad": self.max_rot_err_rad,
+            "max_rot_err_rad": _finite_or_none(self.max_rot_err_rad),
         }
 
 
@@ -423,6 +423,13 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                 f"hardware program peak joint acceleration {acc:.3f} rad/s^2 exceeds {MAX_JOINT_ACC_RAD_S2:g} rad/s^2")
     lo = checker.q_lo[:n] + JOINT_LIMIT_MARGIN_RAD
     hi = checker.q_hi[:n] - JOINT_LIMIT_MARGIN_RAD
+    outside_pre = (preposition < lo) | (preposition > hi)
+    if np.any(outside_pre):
+        wp, joint = (int(v) for v in np.argwhere(outside_pre)[0])
+        raise SafetyGateError(
+            f"hardware program preposition comes within {JOINT_LIMIT_MARGIN_RAD:g} rad of a joint limit "
+            f"(waypoint {wp}, joint{joint + 1})"
+        )
     outside = (stream < lo) | (stream > hi)
     if np.any(outside):
         sample, joint = (int(v) for v in np.argwhere(outside)[0])
@@ -438,6 +445,41 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     tool_geoms = _tool_collision_geoms(checker.model, f"link{n}") if floor >= 0 else []
     min_dist = math.inf
     clearance = math.inf
+
+    if len(preposition) > 0:
+        q_init_pre = preposition[0]
+        if states.enabled and jaw:
+            open_lo = min(max(float(spec.closed_gap_m), 1e-3), float(spec.open_gap_m))
+            open_gaps = np.linspace(open_lo, float(spec.open_gap_m), STOP_GAP_SAMPLES)
+            for gap in open_gaps:
+                states.apply(float(gap))
+                if checker.in_collision(q_init_pre):
+                    raise SafetyGateError(
+                        f"hardware program: preposition start collides while opening fingers "
+                        f"at {gap * 1000.0:.1f} mm"
+                    )
+                if tool_geoms:
+                    clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
+
+        states.apply(float(spec.open_gap_m) if jaw else None)
+        if checker.in_collision(q_init_pre):
+            raise SafetyGateError("hardware program: preposition start collides (open fingers)")
+        min_dist = min(min_dist, float(checker.min_distance(q_init_pre)))
+        if tool_geoms:
+            clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
+        for seg_idx, (qa, qb) in enumerate(zip(preposition[:-1], preposition[1:], strict=True)):
+            dist = float(np.linalg.norm(qb - qa))
+            n_sub = max(int(np.ceil(dist / 0.02)), 1)
+            for t in np.linspace(0.0, 1.0, n_sub + 1)[1:]:
+                q_pre = qa + float(t) * (qb - qa)
+                if checker.in_collision(q_pre):
+                    raise SafetyGateError(
+                        f"hardware program: preposition segment {seg_idx} collides (open fingers)"
+                    )
+                min_dist = min(min_dist, float(checker.min_distance(q_pre)))
+                if tool_geoms:
+                    clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
+
     for seg in segments:
         if jaw:
             states.apply(float(spec.open_gap_m) if seg.fingers == "open" else grasp_gap)
@@ -494,6 +536,7 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
     vacuum = robot.gripper_kind == "vacuum"
     record: dict[str, Any] = {"streams": [], "gripper_status": {}, "gripper_actuated": False}
     feedback = np.full(program.stream.shape, np.nan)
+    primary_exc: BaseException | None = None
     try:
         robot.enter_position_mode()
         if jaw:
@@ -531,13 +574,19 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
                     robot.set_suction(False)
                     robot.settle(GRIPPER_SETTLE_S)
     except BaseException as exc:
+        primary_exc = exc
         robot.stop()
         exc.hardware_record = record  # type: ignore[attr-defined]
         exc.hardware_feedback = feedback  # type: ignore[attr-defined]
         raise
     finally:
         if vacuum:
-            robot.shutdown_suction()
+            try:
+                robot.shutdown_suction()
+            except Exception as shutdown_exc:
+                record["suction_shutdown_error"] = str(shutdown_exc)
+                if primary_exc is None:
+                    raise
     return record, feedback
 
 

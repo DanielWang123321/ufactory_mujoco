@@ -139,7 +139,10 @@ class CommandTests(unittest.TestCase):
             try:
                 os.chdir(tmp)
                 for command in ("pick-place", "box-pack"):
-                    with self.subTest(command=command), patch.object(mujoco, "mj_step", side_effect=AssertionError):
+                    with self.subTest(command=command), \
+                            patch.object(mujoco, "mj_step", side_effect=AssertionError), \
+                            patch.object(mujoco, "mj_step1", side_effect=AssertionError), \
+                            patch.object(mujoco, "mj_step2", side_effect=AssertionError):
                         report = Path(command) / "nested/report.json"
                         self.assertEqual(exit_code([command, "--dry-run", "--report", str(report)]), 0)
                         self.assertTrue(json.loads(report.read_text())["success"])
@@ -153,7 +156,9 @@ class CommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             report = Path(tmp) / "failed.json"
             with patch.object(pick_place, "_load", return_value=config), \
-                    patch.object(mujoco, "mj_step", side_effect=AssertionError):
+                    patch.object(mujoco, "mj_step", side_effect=AssertionError), \
+                    patch.object(mujoco, "mj_step1", side_effect=AssertionError), \
+                    patch.object(mujoco, "mj_step2", side_effect=AssertionError):
                 self.assertEqual(exit_code(["pick-place", "--dry-run", "--report", str(report)]), 1)
             payload = json.loads(report.read_text())
             self.assertFalse(payload["ok"])
@@ -166,6 +171,8 @@ class TaskPackagingTests(unittest.TestCase):
     def test_five_arm_dry_runs_never_step_physics(self):
         """Sample xarm6 and lite6 locally (all 5 arms are verified in scripts/accept_installed.py)."""
         with patch.object(mujoco, "mj_step", side_effect=AssertionError("dry-run stepped physics")), \
+                patch.object(mujoco, "mj_step1", side_effect=AssertionError("dry-run stepped physics")), \
+                patch.object(mujoco, "mj_step2", side_effect=AssertionError("dry-run stepped physics")), \
                 redirect_stdout(io.StringIO()):
             for section, module in (("pick_place", pick_place), ("box_pack", box_pack)):
                 for arm in ("xarm6", "lite6"):

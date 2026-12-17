@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -231,17 +232,40 @@ def assert_controller_in_simulation_mode(arm: Any, *, action: str = "simulation 
         )
 
 
+def read_err_warn_code(arm: Any, *, label: str = "get_err_warn_code()") -> tuple[int, int]:
+    """Read ``(error_code, warn_code)`` fail-closed from the SDK getter or integer attributes."""
+    getter = getattr(arm, "get_err_warn_code", None)
+    if callable(getter):
+        res = getter()
+        if not isinstance(res, tuple) or len(res) != 2:
+            raise SafetyGateError(f"{label} returned invalid response {res!r}")
+        code = _strict_int(res[0])
+        if code is None or code != 0:
+            raise SafetyGateError(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
+        pair = res[1]
+        if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+            raise SafetyGateError(f"{label} returned invalid payload {res!r}")
+        err_code = _strict_int(pair[0])
+        warn_code = _strict_int(pair[1])
+        if err_code is None or warn_code is None:
+            raise SafetyGateError(f"{label} returned non-integer codes {res!r}")
+        return err_code, warn_code
+    raw_err = getattr(arm, "error_code", 0)
+    raw_warn = getattr(arm, "warn_code", 0)
+    err_code = 0 if raw_err is None else _strict_int(raw_err)
+    warn_code = 0 if raw_warn is None else _strict_int(raw_warn)
+    if err_code is None or warn_code is None:
+        raise SafetyGateError(
+            f"controller error/warn attributes are invalid (error_code={raw_err!r}, warn_code={raw_warn!r})"
+        )
+    return err_code, warn_code
+
+
 def assert_controller_healthy(arm: Any, *, reject_stop: bool = False) -> None:
     """Check controller connection and error/warning codes without auto-clearing faults."""
     if not bool(getattr(arm, "connected", False)):
         raise SafetyGateError("controller is not connected")
-    err_code = int(getattr(arm, "error_code", 0) or 0)
-    warn_code = int(getattr(arm, "warn_code", 0) or 0)
-    getter = getattr(arm, "get_err_warn_code", None)
-    if callable(getter):
-        res = getter()
-        if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-            err_code, warn_code = int(res[1][0]), int(res[1][1])
+    err_code, warn_code = read_err_warn_code(arm)
     if err_code != 0:
         raise SafetyGateError(
             f"controller has active error_code={err_code}; inspect and recover manually in xArm Studio"
@@ -452,28 +476,42 @@ def check_controller_tcp_offset(
         print(f"[WARN] {detail}", file=sys.stderr)
     if expected_load is not None:
         raw_load = getattr(arm, "tcp_load", None)
+        ctrl_mass: float | None = None
+        ctrl_com_list: list[float] | None = None
+        load_ok = False
         try:
-            ctrl_mass = float(raw_load[0])
-            ctrl_com = np.asarray(raw_load[1], dtype=np.float64).reshape(3)
+            mass_val = float(raw_load[0])
+            com_arr = np.asarray(raw_load[1], dtype=np.float64).reshape(3)
+            if math.isfinite(mass_val) and bool(np.all(np.isfinite(com_arr))):
+                ctrl_mass = mass_val
+                ctrl_com_list = com_arr.tolist()
         except (TypeError, ValueError, IndexError):
-            ctrl_mass, ctrl_com = math.nan, np.full(3, math.nan)
+            pass
         exp_mass, exp_com = float(expected_load[0]), np.asarray(expected_load[1], dtype=np.float64).reshape(3)
-        mass_diff = abs(ctrl_mass - exp_mass)
-        com_diff = float(np.linalg.norm(ctrl_com - exp_com))
-        load_ok = bool(mass_diff <= TCP_LOAD_WARN_MASS_KG and com_diff <= TCP_LOAD_WARN_COM_MM)
+        if ctrl_mass is not None and ctrl_com_list is not None:
+            mass_diff = abs(ctrl_mass - exp_mass)
+            com_diff = float(np.linalg.norm(np.asarray(ctrl_com_list) - exp_com))
+            load_ok = bool(mass_diff <= TCP_LOAD_WARN_MASS_KG and com_diff <= TCP_LOAD_WARN_COM_MM)
         result.update(
             expected_tcp_load_kg=exp_mass,
             expected_tcp_load_com_mm=exp_com.tolist(),
             controller_tcp_load_kg=ctrl_mass,
-            controller_tcp_load_com_mm=ctrl_com.tolist(),
+            controller_tcp_load_com_mm=ctrl_com_list,
             tcp_load_matches=load_ok,
         )
         if not load_ok:
-            print(
-                f"[WARN] controller tcp_load {ctrl_mass:.3f} kg @ {np.round(ctrl_com, 1).tolist()} mm differs from "
-                f"the {label} model {exp_mass:.3f} kg @ {np.round(exp_com, 1).tolist()} mm",
-                file=sys.stderr,
-            )
+            if ctrl_mass is not None and ctrl_com_list is not None:
+                print(
+                    f"[WARN] controller tcp_load {ctrl_mass:.3f} kg @ {np.round(ctrl_com_list, 1).tolist()} mm "
+                    f"differs from the {label} model {exp_mass:.3f} kg @ {np.round(exp_com, 1).tolist()} mm",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[WARN] controller tcp_load {raw_load!r} is unreadable or non-finite; expected "
+                    f"{exp_mass:.3f} kg @ {np.round(exp_com, 1).tolist()} mm",
+                    file=sys.stderr,
+                )
     return result
 
 
@@ -513,12 +551,16 @@ def verify_ready_state(
     *,
     label: str = "set_state(0)",
     settle_s: float | None = None,
+    allowed_states: Sequence[int] = (REPORT_STATE_SLEEPING,),
 ) -> int:
-    """Wait ``settle_s`` (default 0.5 s) and verify ``get_state() == (0, 2)`` (stationary ready)."""
+    """Wait ``settle_s`` (default 0.5 s) and verify ``get_state()`` enters ``allowed_states`` (default ``(2,)``)."""
+    allowed = tuple(int(s) for s in allowed_states)
+    if not allowed:
+        raise ValueError("allowed_states must be non-empty")
     wait_s = READY_SETTLE_S if settle_s is None else float(settle_s)
-    if wait_s > 0.0:
-        time.sleep(wait_s)
     try:
+        if wait_s > 0.0:
+            time.sleep(wait_s)
         assert_controller_healthy(arm)
         state_getter = getattr(arm, "get_state", None)
         if not callable(state_getter):
@@ -529,13 +571,14 @@ def verify_ready_state(
         )
         if code != 0:
             raise SafetyGateError(f"get_state() after {label} failed with SDK code {code}; controller stopped")
-        if state != REPORT_STATE_SLEEPING:
+        if state not in allowed:
+            expected_desc = str(allowed[0]) if len(allowed) == 1 else repr(allowed)
             raise SafetyGateError(
-                f"controller did not enter ready state {REPORT_STATE_SLEEPING} after {label} "
+                f"controller did not enter ready state {expected_desc} after {label} "
                 f"(state={state}); controller stopped"
             )
         return state
-    except Exception:
+    except BaseException:
         try:
             arm.set_state(REPORT_STATE_STOPPING)
         except Exception:
@@ -589,14 +632,14 @@ def prepare_arm_for_motion(
         if require_simulation:
             try:
                 assert_controller_in_simulation_mode(arm, action=f"post-ready {ready_label}")
-            except Exception:
+            except BaseException:
                 try:
                     arm.set_state(REPORT_STATE_STOPPING)
                 except Exception:
                     pass
                 raise
         return state
-    except Exception:
+    except BaseException:
         if not stopped:
             try:
                 arm.set_state(REPORT_STATE_STOPPING)
@@ -670,9 +713,17 @@ def authorize_real_motion(
             )
         if sdk_evidence.calibration_sha256 != calib.sha256:
             raise SafetyGateError("sdk-sim evidence calibration_sha256 mismatch; real motion is forbidden")
-        if config_sha256 and sdk_evidence.config_sha256 != config_sha256:
+        if not isinstance(config_sha256, str) or not config_sha256.strip():
+            raise SafetyGateError(
+                "sdk-sim evidence requires non-empty config_sha256; real motion is forbidden"
+            )
+        if not isinstance(program_sha256, str) or not program_sha256.strip():
+            raise SafetyGateError(
+                "sdk-sim evidence requires non-empty program_sha256; real motion is forbidden"
+            )
+        if sdk_evidence.config_sha256 != config_sha256:
             raise SafetyGateError("sdk-sim evidence config_sha256 mismatch; real motion is forbidden")
-        if program_sha256 and sdk_evidence.program_sha256 != program_sha256:
+        if sdk_evidence.program_sha256 != program_sha256:
             raise SafetyGateError("sdk-sim evidence program_sha256 mismatch; real motion is forbidden")
     if not confirm_real:
         raise SafetyGateError(
@@ -975,6 +1026,40 @@ def run_sdk_simulation(
     finally:
         if simulation_entered:
             cleanup_errors: list[str] = []
+            # Check controller STOP/invalid-state and simulation flag BEFORE sending set_state(4).
+            if completed_normally:
+                if read_simulation_robot_flag(arm) is not True:
+                    cleanup_errors.append(
+                        "controller lost simulation mode before cleanup "
+                        f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r})"
+                    )
+                state_getter = getattr(arm, "get_state", None)
+                if callable(state_getter):
+                    try:
+                        st_code, st_val = parse_get_state_response(
+                            state_getter(), label="sdk-sim cleanup get_state()"
+                        )
+                    except SafetyGateError as exc:
+                        cleanup_errors.append(f"controller state invalid before cleanup ({exc})")
+                    else:
+                        if st_code != 0:
+                            cleanup_errors.append(
+                                f"get_state() before cleanup failed with SDK code {st_code}"
+                            )
+                        elif st_val == REPORT_STATE_STOPPING:
+                            cleanup_errors.append(
+                                "controller entered STOP state (4) before cleanup; "
+                                "keeping STOP and skipping ready restore"
+                            )
+                else:
+                    st_val = _strict_int(getattr(arm, "state", None))
+                    if st_val is None:
+                        cleanup_errors.append("controller state unreadable before cleanup")
+                    elif st_val == REPORT_STATE_STOPPING:
+                        cleanup_errors.append(
+                            "controller entered STOP state (4) before cleanup; "
+                            "keeping STOP and skipping ready restore"
+                        )
             # Flush any queued virtual motion commands before leaving simulation mode.
             try:
                 stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))

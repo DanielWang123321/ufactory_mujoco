@@ -42,7 +42,7 @@ from .ft_sensor import (
     read_hardware_ft_sensor,
     read_hardware_ft_sensor_config,
 )
-from .g2 import checked, sdk_position_counts, sdk_speed_rpm, speed_mm_s
+from .g2 import checked, sdk_position_counts, sdk_position_mm, sdk_speed_rpm, speed_mm_s
 from .grippers import (
     GRIPPER_ACTUATOR_NAMES,
     GripperSpec,
@@ -430,12 +430,18 @@ class XArmRobot(RobotInterface):
             label=f"set_mode({mode})/set_state(0)",
             allow_initial_stop=not already_prepared,
         )
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            reported_mode = getattr(self._arm, "mode", None)
-            if reported_mode is None or _strict_int(reported_mode) == mode:
-                break
-            time.sleep(0.01)
+        if actual_mode_raw is not None:
+            deadline = time.monotonic() + 0.5
+            reported_int = _strict_int(getattr(self._arm, "mode", None))
+            while reported_int != mode and time.monotonic() < deadline:
+                time.sleep(0.01)
+                reported_int = _strict_int(getattr(self._arm, "mode", None))
+            if reported_int != mode:
+                self.stop()
+                raise SafetyGateError(
+                    f"controller mode did not switch to {mode} within 0.5 s "
+                    f"(reported mode={getattr(self._arm, 'mode', None)!r}); controller stopped"
+                )
         self._motion_prepared_mode = mode
         self._has_prepared_motion = True
 
@@ -539,18 +545,20 @@ class XArmRobot(RobotInterface):
                 f"{max_step:.4f} rad; use move_joints for point-to-point motion"
             )
         self._prepare_mode(1)
-        code = int(
-            self._arm.set_servo_angle_j(
+        try:
+            raw_code = self._arm.set_servo_angle_j(
                 angles=q_target.tolist(),
                 speed=0,
                 mvacc=0,
                 mvtime=0,
                 is_radian=True,
             )
-        )
-        if code != 0:
-            self._arm.set_state(REPORT_STATE_STOPPING)
-            raise SafetyGateError(f"set_servo_angle_j failed with SDK code {code}")
+            code = _strict_int(raw_code)
+            if code is None or code != 0:
+                raise SafetyGateError(f"set_servo_angle_j failed with SDK code {raw_code!r}")
+        except BaseException:
+            self.stop()
+            raise
         self.data.qpos[: self.n_arm] = q_target
         mujoco.mj_forward(self.model, self.data)
 
@@ -566,18 +574,20 @@ class XArmRobot(RobotInterface):
         floor_default = min(0.1, cap)
         speed = float(np.clip(max(disp / duration * 1.5, floor_default), floor_lo, cap))
         self._prepare_mode(0)
-        code = int(
-            self._arm.set_servo_angle(
+        try:
+            raw_code = self._arm.set_servo_angle(
                 angle=q_target.tolist(),
                 speed=speed,
                 mvacc=2.0,
                 wait=bool(wait),
                 is_radian=True,
             )
-        )
-        if code != 0:
-            self._arm.set_state(REPORT_STATE_STOPPING)
-            raise SafetyGateError(f"set_servo_angle failed with SDK code {code}")
+            code = _strict_int(raw_code)
+            if code is None or code != 0:
+                raise SafetyGateError(f"set_servo_angle failed with SDK code {raw_code!r}")
+        except BaseException:
+            self.stop()
+            raise
         self.get_joint_positions()
 
     def move_tcp(
@@ -588,12 +598,14 @@ class XArmRobot(RobotInterface):
         wait: bool = True,
     ) -> None:
         self._require_motion_unlocked("move_tcp")
-        q_sol, ok = self.solve_tcp(pos, quat, q_init=self.data.qpos.copy())
+        q_sol, ok = self.solve_tcp(pos, quat, q_init=None)
         if not ok:
             raise RuntimeError(f"IK did not converge for target pos={pos} quat={quat}")
         self.move_joints(q_sol[: self.n_arm], duration=duration, wait=wait)
 
     def execute_trajectory(self, traj: JointTrajectory, wait: bool = True) -> None:
+        """Stream ``traj`` over ``stream_joint_positions`` and return to position mode."""
+        del wait
         self._require_motion_unlocked("execute_trajectory")
         if traj.n_joints != self.n_arm:
             raise ValueError(f"trajectory n_joints must be {self.n_arm}, got {traj.n_joints}")
@@ -614,40 +626,41 @@ class XArmRobot(RobotInterface):
                 )
         if np.any(traj.q < self._q_lo[None, :] - 1e-6) or np.any(traj.q > self._q_hi[None, :] + 1e-6):
             raise ValueError("trajectory contains joint positions outside arm joint limits")
-        q_now = self.get_joint_positions()
+
+        q_now = _read_measured_joints(self._arm, self.n_arm)
         start_err = float(np.max(np.abs(traj.q[0] - q_now)))
         if start_err > 0.05:
             raise SafetyGateError(
                 f"trajectory start error {start_err:.4f} rad from current joints exceeds "
                 "0.0500 rad; move_joints to the start pose first"
             )
-        self._prepare_mode(1)
-        dt = max(traj.dt, 0.004)
-        t_end = float(traj.times[-1])
-        cur_t = float(traj.times[0])
-        try:
-            while cur_t <= t_end + 0.5 * dt:
-                q_cmd, _, _ = traj.sample(cur_t)
-                code = int(
-                    self._arm.set_servo_angle_j(
-                        angles=q_cmd.tolist(),
-                        speed=0,
-                        mvacc=0,
-                        mvtime=0,
-                        is_radian=True,
-                    )
-                )
-                if code != 0:
-                    self.stop()
-                    raise SafetyGateError(f"set_servo_angle_j failed with SDK code {code}")
-                time.sleep(dt)
-                cur_t += dt
-        except BaseException:
-            self.stop()
-            raise
-        if wait:
-            self.settle(0.2)
-        self.get_joint_positions()
+
+        if traj.n_steps == 1:
+            waypoints = np.vstack([traj.q[0], traj.q[0]])
+            dt = 0.02
+        else:
+            dts = np.diff(traj.times)
+            total_duration = float(traj.times[-1] - traj.times[0])
+            is_uniform_stream_dt = (
+                float(np.min(dts)) >= 0.02
+                and float(np.max(dts)) <= STREAM_MAX_DT_S
+                and float(np.max(dts) - np.min(dts)) <= 1e-9
+            )
+            if is_uniform_stream_dt:
+                waypoints = np.asarray(traj.q, dtype=np.float64).copy()
+                dt = float(dts[0])
+            else:
+                n_intervals = max(1, int(math.ceil(total_duration / 0.02)))
+                dt = min(STREAM_MAX_DT_S, max(STREAM_MIN_DT_S, total_duration / n_intervals))
+                sample_times = np.linspace(float(traj.times[0]), float(traj.times[-1]), n_intervals + 1)
+                waypoints = np.empty((n_intervals + 1, self.n_arm), dtype=np.float64)
+                for idx, t_val in enumerate(sample_times):
+                    q_cmd, _, _ = traj.sample(float(t_val))
+                    waypoints[idx] = q_cmd
+                waypoints[0] = traj.q[0].copy()
+                waypoints[-1] = traj.q[-1].copy()
+
+        self.stream_joint_positions(waypoints, dt=dt, start_tol_rad=0.05)
 
     def stream_joint_positions(
         self,
@@ -685,7 +698,7 @@ class XArmRobot(RobotInterface):
             )
         if np.any(q < self._q_lo[None, :] - 1e-6) or np.any(q > self._q_hi[None, :] + 1e-6):
             raise ValueError("stream contains joint positions outside arm joint limits")
-        q_now = self.get_joint_positions()
+        q_now = _read_measured_joints(self._arm, self.n_arm)
         start_err = float(np.max(np.abs(q[0] - q_now)))
         if start_err > start_tol_rad:
             raise SafetyGateError(
@@ -794,8 +807,7 @@ class XArmRobot(RobotInterface):
         if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
             getter = getattr(self._arm, "robotiq_get_status", None)
             if callable(getter):
-                code = _sdk_code(getter(number_of_registers=3))
-                status = getattr(self._arm, "robotiq_status", {}) or {}
+                code, status, _ = self._robotiq_status()
                 if code == 0 and "gPO" in status:
                     gap_m = get_robotiq_spec(self._gripper_spec.name).register_to_gap_m(int(status["gPO"]))
                     return gap_to_position(self._gripper_spec, gap_m)
@@ -803,7 +815,35 @@ class XArmRobot(RobotInterface):
         if self._gripper_spec is not None and self._gripper_spec.name == "bio_gripper_g2":
             bio_getter = getattr(self._arm, "get_bio_gripper_g2_position", None)
             if callable(bio_getter):
-                code, gap_mm = bio_getter()
+                if self.read_only:
+                    # SDK 1.18.4 __check_bio_gripper_version() ignores check_baud unless baud checkset is disabled.
+                    disable_baud = getattr(self._arm, "set_baud_checkset_enable", None)
+                    inner = getattr(self._arm, "_arm", None)
+                    if inner is not None and hasattr(inner, "_baud_checkset"):
+                        prev_baud_raw = getattr(inner, "_baud_checkset")
+                    else:
+                        prev_baud_raw = getattr(self._arm, "_baud_checkset", True)
+                    prev_baud_enabled = True if prev_baud_raw is None else bool(prev_baud_raw)
+                    disabled_baud = False
+                    if callable(disable_baud) and prev_baud_enabled:
+                        try:
+                            disable_baud(False)
+                            disabled_baud = True
+                        except Exception:
+                            pass
+                    try:
+                        try:
+                            code, gap_mm = bio_getter(check_baud=False)
+                        except TypeError:
+                            code, gap_mm = bio_getter()
+                    finally:
+                        if disabled_baud:
+                            try:
+                                disable_baud(True)
+                            except Exception:
+                                pass
+                else:
+                    code, gap_mm = bio_getter()
                 if int(code) == 0 and gap_mm is not None:
                     gap_m = float(np.clip(
                         float(gap_mm) / 1000.0,
@@ -824,7 +864,13 @@ class XArmRobot(RobotInterface):
             else:
                 code, pos = getter()
             if int(code) == 0 and pos is not None:
-                # xArm Gripper G2 SDK scale: 850 (open) .. 0 (closed)
+                if self._gripper_spec is not None and self._gripper_spec.name == "gripper_g2":
+                    gap_m = sdk_position_mm(float(pos)) / 1000.0
+                    gap_clamped = float(
+                        np.clip(gap_m, self._gripper_spec.closed_gap_m, self._gripper_spec.open_gap_m)
+                    )
+                    return float(np.clip(gap_to_position(self._gripper_spec, gap_clamped), 0.0, 1.0))
+                # Default xArm gripper SDK scale: 850 (open) .. 0 (closed)
                 return float(np.clip(1.0 - float(pos) / 850.0, 0.0, 1.0))
         return self._commanded_gripper_pos
 
@@ -974,14 +1020,26 @@ class XArmRobot(RobotInterface):
 
         set_pos_fn = getattr(self._arm, "set_gripper_position", None)
         if callable(set_pos_fn):
-            sdk_pulse = float((1.0 - pos_clamped) * 850.0)
+            if self._gripper_spec is not None and self._gripper_spec.name == "gripper_g2":
+                gap_mm = float(np.clip(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0, 0.0, 84.0))
+                sdk_pulse = float(sdk_position_counts(gap_mm))
+            else:
+                sdk_pulse = float((1.0 - pos_clamped) * 850.0)
             code = int(set_pos_fn(sdk_pulse, wait=True))
             if code != 0:
                 raise SafetyGateError(f"set_gripper_position failed with SDK code {code}")
         self._commanded_gripper_pos = pos_clamped
 
     def _robotiq_status(self) -> tuple[int, dict[str, Any], int]:
-        code = _sdk_code(self._arm.robotiq_get_status(number_of_registers=3))
+        getter = self._arm.robotiq_get_status
+        if self.read_only:
+            try:
+                res = getter(number_of_registers=3, check_baud=False)
+            except TypeError:
+                res = getter(number_of_registers=3)
+        else:
+            res = getter(number_of_registers=3)
+        code = _sdk_code(res)
         status = getattr(self._arm, "robotiq_status", {}) or {}
         fault = int(status.get("gFLT", getattr(self._arm, "robotiq_error_code", 0)) or 0)
         return code, status, fault
@@ -1067,7 +1125,7 @@ class XArmRobot(RobotInterface):
         getter = getattr(self._arm, "get_tgpio_output_digital", None)
         if callable(getter):
             code, outputs = getter()
-            values = list(outputs) if int(code) == 0 else []
+            values = list(outputs) if int(code) == 0 and outputs is not None else []
             if len(values) > release_pin and (int(values[suction_pin]), int(values[release_pin])) == (0, 1):
                 self._suction_on = False
                 return 0
@@ -1142,16 +1200,21 @@ class XArmRobot(RobotInterface):
             and self._arm is not None
             and bool(getattr(self._arm, "connected", False))
         ):
-            state_val = int(getattr(self._arm, "state", 0) or 0)
+            need_stop = False
             state_getter = getattr(self._arm, "get_state", None)
             if callable(state_getter):
                 try:
-                    res = state_getter()
-                    if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-                        state_val = int(res[1])
+                    code, state_val = parse_get_state_response(
+                        state_getter(), label="close() get_state()"
+                    )
                 except Exception:
-                    pass
-            if state_val == REPORT_STATE_IN_MOTION:
+                    need_stop = True
+                else:
+                    need_stop = (code != 0) or (state_val == REPORT_STATE_IN_MOTION)
+            else:
+                state_val = _strict_int(getattr(self._arm, "state", None))
+                need_stop = (state_val is None) or (state_val == REPORT_STATE_IN_MOTION)
+            if need_stop:
                 self.stop()
         if self._suction_used and self._arm is not None and bool(getattr(self._arm, "connected", False)):
             try:

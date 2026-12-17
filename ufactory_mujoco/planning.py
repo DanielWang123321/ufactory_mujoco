@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import copy
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from .compose import compose_spec, is_composed_model, resolve_model_path
-from .grippers import GRIPPER_ACTUATOR_NAMES
+from .compose import compose_spec, initial_keyframe, is_composed_model, resolve_model_path
+from .grippers import GRIPPER_ACTUATOR_NAMES, identify_gripper
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, inject_joint_dynamics
+from .robots import TOOLS
 
 
 def arm_joint_limits(model: mujoco.MjModel) -> tuple[int, np.ndarray, np.ndarray]:
@@ -30,8 +32,8 @@ def arm_joint_limits(model: mujoco.MjModel) -> tuple[int, np.ndarray, np.ndarray
     qpos_adr = [int(model.jnt_qposadr[j]) for j in joints]
     if max(qpos_adr) + 1 != len(qpos_adr):
         raise ValueError("arm joint qpos entries are not the leading qpos block")
-    lo = np.array([model.jnt_range[j, 0] for j in joints])
-    hi = np.array([model.jnt_range[j, 1] for j in joints])
+    lo = np.array([float(model.jnt_range[j, 0]) if model.jnt_limited[j] else -np.inf for j in joints])
+    hi = np.array([float(model.jnt_range[j, 1]) if model.jnt_limited[j] else np.inf for j in joints])
     return len(qpos_adr), lo, hi
 
 
@@ -74,17 +76,49 @@ def _compile_collision_model(scene: str | Path | mujoco.MjSpec | mujoco.MjModel)
     return compiled
 
 
+def _gripper_subtree_bodies(model: mujoco.MjModel) -> frozenset[int]:
+    """Body IDs belonging to the mounted gripper tool subtree, if identifiable."""
+    spec = identify_gripper(model)
+    if spec is None or spec.name not in TOOLS:
+        return frozenset()
+    root_name = TOOLS[spec.name].root
+    root_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, root_name)
+    if root_id <= 0:
+        return frozenset()
+    subtree = {root_id}
+    for body_id in range(1, model.nbody):
+        cur = body_id
+        while cur > 0:
+            if cur == root_id:
+                subtree.add(body_id)
+                break
+            cur = int(model.body_parentid[cur])
+    return frozenset(subtree)
+
+
 class CollisionChecker:
     """Arm-joint collision queries against a private copy of a scene model."""
 
     def __init__(self, scene: str | Path | mujoco.MjSpec | mujoco.MjModel, *, safety_margin: float = 0.0,
-                 query_margin: float = 0.05, ignore_pairs=(), ignore_bodies=()):
+                 query_margin: float = 0.05, ignore_pairs=(), ignore_bodies=(),
+                 ignore_intra_gripper: bool = True):
         if not np.isfinite(safety_margin) or safety_margin < 0:
             raise ValueError("safety_margin must be finite and non-negative")
         if not np.isfinite(query_margin) or query_margin < safety_margin or query_margin <= 0:
             raise ValueError("query_margin must be finite, positive and >= safety_margin")
         self.model = _compile_collision_model(scene)
         self.data = mujoco.MjData(self.model)
+        key_id = initial_keyframe(self.model)
+        if key_id >= 0:
+            free_qpos: list[tuple[int, np.ndarray]] = []
+            for j in range(self.model.njnt):
+                if int(self.model.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE):
+                    adr = int(self.model.jnt_qposadr[j])
+                    free_qpos.append((adr, self.model.qpos0[adr:adr + 7].copy()))
+            mujoco.mj_resetDataKeyframe(self.model, self.data, key_id)
+            for adr, q0 in free_qpos:
+                self.data.qpos[adr:adr + 7] = q0
+            mujoco.mj_forward(self.model, self.data)
         self.safety_margin = float(safety_margin)
         self.query_margin = float(query_margin)
 
@@ -97,6 +131,9 @@ class CollisionChecker:
 
         self._ignore: set[frozenset[int]] = set()
         self._ignore_bodies: set[int] = set()
+        self._intra_gripper_bodies: frozenset[int] = (
+            _gripper_subtree_bodies(self.model) if ignore_intra_gripper else frozenset()
+        )
         self.add_ignore_pairs(ignore_pairs)
         self.add_ignore_bodies(ignore_bodies)
 
@@ -129,8 +166,36 @@ class CollisionChecker:
                 continue
             if frozenset((b1, b2)) in self._ignore:
                 continue
+            if b1 in self._intra_gripper_bodies and b2 in self._intra_gripper_bodies:
+                continue
             out.append((b1, b2, float(c.dist)))
         return out
+
+    def set_non_arm_qpos(self, qpos: Sequence[float]) -> None:
+        """Synchronize non-arm generalized coordinates (e.g. gripper jaws or objects)."""
+        arr = np.asarray(qpos, dtype=float).reshape(-1)
+        tail_len = self.model.nq - self.n_arm_qpos
+        if arr.shape == (self.model.nq,):
+            tail = arr[self.n_arm_qpos:]
+        elif arr.shape == (tail_len,):
+            tail = arr
+        else:
+            raise ValueError(
+                f"qpos must have shape ({tail_len},) or ({self.model.nq},), got {arr.shape}"
+            )
+        if not np.all(np.isfinite(tail)):
+            raise ValueError("non-arm qpos must be finite")
+        if tail_len > 0:
+            self.data.qpos[self.n_arm_qpos:] = tail
+            mujoco.mj_forward(self.model, self.data)
+
+    def _resolve_safety_margin(self, safety_margin: float | None) -> float:
+        margin = self.safety_margin if safety_margin is None else float(safety_margin)
+        if not np.isfinite(margin) or margin < 0.0 or margin > self.query_margin:
+            raise ValueError(
+                f"safety_margin must be finite and within [0, query_margin={self.query_margin}], got {margin}"
+            )
+        return margin
 
     def _set_q(self, q: np.ndarray) -> None:
         q = np.asarray(q, dtype=float).reshape(-1)
@@ -143,7 +208,7 @@ class CollisionChecker:
 
     def in_collision(self, q: np.ndarray, *, safety_margin: float | None = None) -> bool:
         """True when any non-ignored contact is closer than the safety margin."""
-        margin = self.safety_margin if safety_margin is None else float(safety_margin)
+        margin = self._resolve_safety_margin(safety_margin)
         return any(dist < margin for _, _, dist in self._contacts(q))
 
     def min_distance(self, q: np.ndarray) -> float:
@@ -205,14 +270,18 @@ def plan_collision_free(q_start, q_goal, *, checker: CollisionChecker,
 
     q_start = _validate_q(q_start, checker, "q_start")
     q_goal = _validate_q(q_goal, checker, "q_goal")
+    margin = checker._resolve_safety_margin(safety_margin)
     for name, q in (("start", q_start), ("goal", q_goal)):
-        if checker.in_collision(q, safety_margin=safety_margin):
+        if checker.in_collision(q, safety_margin=margin):
             raise PlanningError(f"{name} state is in collision")
 
     if _edge_free(checker, q_start, q_goal, check_res, safety_margin):
         return np.vstack([q_start, q_goal])
 
     rng = np.random.default_rng(seed)
+    sample_lo = np.where(np.isfinite(checker.q_lo), checker.q_lo, np.minimum(q_start, q_goal) - np.pi)
+    sample_hi = np.where(np.isfinite(checker.q_hi), checker.q_hi, np.maximum(q_start, q_goal) + np.pi)
+    sample_hi = np.maximum(sample_hi, sample_lo)
     nodes_a, parents_a = [q_start], [-1]
     nodes_b, parents_b = [q_goal], [-1]
 
@@ -248,7 +317,7 @@ def plan_collision_free(q_start, q_goal, *, checker: CollisionChecker,
             grow, grow_p, other, other_p = nodes_b, parents_b, nodes_a, parents_a
             q_bias = q_start
         q_rand = q_bias if rng.random() < goal_bias \
-            else rng.uniform(checker.q_lo, checker.q_hi)
+            else rng.uniform(sample_lo, sample_hi)
 
         idx_new = _extend(grow, grow_p, q_rand)
         if idx_new is not None:
@@ -268,11 +337,17 @@ def shortcut_path(checker: CollisionChecker, waypoints, *, iterations: int = 200
                   check_res: float = 0.05, seed: int | None = None,
                   safety_margin: float | None = None) -> np.ndarray:
     """Random shortcutting: drop intermediate waypoints while segments stay free."""
+    if isinstance(check_res, bool):
+        raise ValueError("check_res must be finite and positive")
+    check_res = float(check_res)
+    if check_res <= 0 or not np.isfinite(check_res):
+        raise ValueError("check_res must be finite and positive")
     path = [_validate_q(w, checker, "waypoint") for w in np.asarray(waypoints, dtype=float)]
     if len(path) < 2:
         raise ValueError("need at least two waypoints")
     if iterations < 0:
         raise ValueError("iterations must be non-negative")
+    margin = checker._resolve_safety_margin(safety_margin)
     rng = np.random.default_rng(seed)
     for _ in range(iterations):
         if len(path) <= 2:
@@ -280,6 +355,6 @@ def shortcut_path(checker: CollisionChecker, waypoints, *, iterations: int = 200
         i, j = sorted(int(k) for k in rng.choice(len(path), 2, replace=False))
         if j - i < 2:
             continue
-        if _edge_free(checker, path[i], path[j], check_res, safety_margin):
+        if _edge_free(checker, path[i], path[j], check_res, margin):
             path = path[:i + 1] + path[j:]
     return np.array(path)

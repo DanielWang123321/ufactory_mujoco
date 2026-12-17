@@ -216,6 +216,13 @@ def _vec2(value: Any, field: str) -> tuple[float, float]:
     return xy
 
 
+def _positive_vec2(value: Any, field: str) -> tuple[float, float]:
+    xy = _vec2(value, field)
+    if xy[0] <= 0.0 or xy[1] <= 0.0:
+        raise ConfigError(f"{field} entries must be positive numbers")
+    return xy
+
+
 def _positive(value: Any, field: str, *, allow_zero: bool = False) -> float:
     number = _as_float(value, field)
     if not math.isfinite(number) or (number < 0.0 if allow_zero else number <= 0.0):
@@ -253,6 +260,11 @@ def _require_box_pack(data: Mapping[str, Any]) -> BoxPackConfig:
     drop_xy = _vec2_list(data["drop_xy"], "box_pack.drop_xy")
     if len(feed_xy) != len(drop_xy):
         raise ConfigError("box_pack.feed_xy and box_pack.drop_xy must have the same length")
+    box_floor_m = _positive(data["box_floor_m"], "box_pack.box_floor_m")
+    box_wall_m = _positive(data["box_wall_m"], "box_pack.box_wall_m")
+    box_rim_z_m = _positive(data["box_rim_z_m"], "box_pack.box_rim_z_m")
+    if box_rim_z_m <= box_floor_m:
+        raise ConfigError("box_pack.box_rim_z_m must be greater than box_pack.box_floor_m")
     return BoxPackConfig(
         feed_xy=feed_xy,
         drop_xy=drop_xy,
@@ -260,10 +272,10 @@ def _require_box_pack(data: Mapping[str, Any]) -> BoxPackConfig:
         cube_mass_kg=_positive(data["cube_mass_kg"], "box_pack.cube_mass_kg"),
         grasp_gap_m=_positive(data["grasp_gap_m"], "box_pack.grasp_gap_m", allow_zero=True),
         box_center_xy=_vec2(data["box_center_xy"], "box_pack.box_center_xy"),
-        box_inner_half_xy=_vec2(data["box_inner_half_xy"], "box_pack.box_inner_half_xy"),
-        box_floor_m=_positive(data["box_floor_m"], "box_pack.box_floor_m"),
-        box_wall_m=_positive(data["box_wall_m"], "box_pack.box_wall_m"),
-        box_rim_z_m=_positive(data["box_rim_z_m"], "box_pack.box_rim_z_m"),
+        box_inner_half_xy=_positive_vec2(data["box_inner_half_xy"], "box_pack.box_inner_half_xy"),
+        box_floor_m=box_floor_m,
+        box_wall_m=box_wall_m,
+        box_rim_z_m=box_rim_z_m,
         release_above_rim_m=_positive(data["release_above_rim_m"], "box_pack.release_above_rim_m"),
         approach_m=_positive(data["approach_m"], "box_pack.approach_m"),
         lift_z_m=_positive(data["lift_z_m"], "box_pack.lift_z_m"),
@@ -310,7 +322,10 @@ def load_task_config(
         for _, layer in layers + later:
             _merge_strict(probe, layer)
         task, robot, entry = preset_key
-        gripper_layer = _gripper_overlay(task, robot, entry, probe["gripper"])
+        probe_gripper = probe["gripper"]
+        if probe_gripper is not None and (not isinstance(probe_gripper, str) or not probe_gripper):
+            raise ConfigError("gripper must be a non-empty string or null")
+        gripper_layer = _gripper_overlay(task, robot, entry, probe_gripper)
         if gripper_layer is not None:
             layers.append((f"preset:{task}/{robot}/{probe['gripper']}", gripper_layer))
     for source, layer in layers + later:

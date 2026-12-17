@@ -135,13 +135,21 @@ def axis_angle_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
 
 
 def rotation_vector(rotation: np.ndarray) -> np.ndarray:
-    """Inverse of ``axis_angle_matrix`` for angles below pi."""
+    """Inverse of ``axis_angle_matrix`` (including pi rotations)."""
     r = np.asarray(rotation, dtype=np.float64)
     vee = 0.5 * np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
     sin_angle = float(np.linalg.norm(vee))
-    angle = math.atan2(sin_angle, (float(np.trace(r)) - 1.0) / 2.0)
-    if sin_angle < 1e-15:
-        return np.zeros(3)
+    cos_angle = (float(np.trace(r)) - 1.0) / 2.0
+    angle = math.atan2(sin_angle, cos_angle)
+    if sin_angle < 1e-12:
+        if cos_angle >= 0.0:
+            return np.zeros(3)
+        sym = 0.5 * (r + r.T) + np.eye(3)
+        col = sym[:, int(np.argmax(np.diag(sym)))]
+        norm = float(np.linalg.norm(col))
+        if norm <= 0.0:
+            return np.array([angle, 0.0, 0.0])
+        return (col / norm) * angle
     return vee / sin_angle * angle
 
 

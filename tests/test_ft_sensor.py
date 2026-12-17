@@ -523,3 +523,60 @@ def test_calibrated_noise_and_hardware_ft_helpers():
     hw.error_code = 11
     with pytest.raises(SafetyGateError, match="controller error"):
         read_hardware_ft_sensor(hw)
+
+
+def test_read_hardware_ft_sensor_uses_raw_for_overrange_and_overload():
+    class _RawOverloadHW:
+        ft_sensor_is_enable = True
+        error_code = 0
+
+        def get_err_warn_code(self):
+            return 0, (0, 0)
+
+        def get_ft_sensor_data(self, is_raw: bool = False):
+            # Heavy tared bias: raw exceeds 600 N overload while tared ext stays well below 400 N range
+            return 0, ([605.0, 0.0, 0.0, 0.0, 0.0, 0.0] if is_raw else [50.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    rd = read_hardware_ft_sensor(_RawOverloadHW())
+    assert bool(rd.overrange[0]) is True
+    assert bool(rd.overload[0]) is True
+    assert not bool(np.any(rd.overrange[1:]))
+    assert not bool(np.any(rd.overload[1:]))
+
+
+def test_p2_25_latches_1khz_transient_overrange_and_overload():
+    """P2-25: 1 kHz transient spike between 200 Hz sample boundaries latches into next committed sample."""
+    from ufactory_mujoco import load_model
+
+    model = load_model("xarm6_with_ft_sensor")
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    reader = AI1500Reader(model, data)
+
+    spike = np.array([700.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    zero = np.zeros(6)
+    step_idx = {"i": 0}
+
+    def _fake_wrench():
+        return (spike.copy() if step_idx["i"] == 2 else zero.copy()), zero.copy()
+
+    with patch.object(reader, "_raw_ideal_and_gravity", side_effect=_fake_wrench):
+        # t=0.0 (initial sample_due): zero
+        r0 = reader.update()
+        assert not bool(r0.overrange[0]) and not bool(r0.overload[0])
+        for i in range(1, 5):
+            step_idx["i"] = i
+            data.time = i * 0.001
+            reader.update()
+        # t=0.005 (sample_due): instantaneous wrench is zero, but t=0.002 transient spike was latched!
+        step_idx["i"] = 5
+        data.time = 0.005
+        r5 = reader.update()
+        assert bool(r5.overrange[0]) is True
+        assert bool(r5.overload[0]) is True
+        # Subsequent clean window clears the latch on the next commit (t=0.010).
+        for i in range(6, 11):
+            step_idx["i"] = i
+            data.time = i * 0.001
+            r_cur = reader.update()
+        assert not bool(r_cur.overrange[0]) and not bool(r_cur.overload[0])

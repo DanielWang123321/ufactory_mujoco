@@ -380,6 +380,26 @@ class BioG2ControllerTest(unittest.TestCase):
         self.assertEqual(controller.integral_n, before)
         self.assertLessEqual(abs(controller.integral_n), 8.0)
 
+    def test_reversal_after_stall_rebases_reference_and_opens_immediately(self):
+        adapter = FakeAdapter()
+        controller = BioGripperG2Controller(adapter)
+        controller.reset(150.0)
+        q_stall = gap_to_q(100.0)
+        adapter.q = q_stall
+        adapter.v = 0.0
+        controller.command(71.0, speed_percent=100.0, force_percent=50.0)
+        for _ in range(150):
+            stall_out = controller.apply(0.002)
+        self.assertLess(stall_out.predicted_force_n, -5.0)
+        self.assertLess(controller.reference_q_m, q_stall)
+
+        controller.command(150.0, speed_percent=100.0, force_percent=50.0)
+        self.assertAlmostEqual(controller.reference_q_m, q_stall, places=12)
+        self.assertEqual(controller.integral_n, 0.0)
+        out = controller.apply(0.002)
+        self.assertGreater(out.reference_q_m, q_stall)
+        self.assertGreater(out.predicted_force_n, 0.0)
+
     def test_mujoco_closed_loop_contact_force_and_speed_calibration(self):
         """Closed-loop MuJoCo grasping of an 85 mm rigid plate tracks 4..20 N force and rate limits."""
         spec_xml = mujoco.MjSpec.from_file(str(model_dir("bio_gripper_g2") / "bio_gripper_g2.xml"))

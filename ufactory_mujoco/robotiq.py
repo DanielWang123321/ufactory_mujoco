@@ -156,18 +156,14 @@ class RobotiqSpec:
         return f"{self.prefix}_drive_joint"
 
     def clamp_gap_m(self, gap_m: float) -> float:
-        value = float(gap_m)
-        if not math.isfinite(value):
-            raise ValueError("gap_m must be finite")
+        value = checked(gap_m, -math.inf, math.inf, "gap_m")
         return max(self.closed_gap_m, min(self.open_gap_m, value))
 
     def gap_m_to_sim_drive(self, gap_m: float) -> float:
         return self.linkage.drive_for_gap_m(self.clamp_gap_m(gap_m))
 
     def sim_drive_to_gap_m(self, drive: float) -> float:
-        value = float(drive)
-        if not math.isfinite(value):
-            raise ValueError("drive must be finite")
+        value = checked(drive, -math.inf, math.inf, "drive")
         clipped = max(self.linkage.drive_lower_rad, min(self.linkage.drive_upper_rad, value))
         return self.clamp_gap_m(self.linkage.pad_gap_m(clipped))
 
@@ -179,16 +175,21 @@ class RobotiqSpec:
 
     def register_to_gap_m(self, register: int) -> float:
         """Map xArm SDK Robotiq register ``[0=open .. 255=closed]`` to pad gap in metres."""
-        clamped = max(0, min(255, int(register)))
+        numeric = checked(register, -math.inf, math.inf, "register")
+        clamped = max(0, min(255, int(numeric)))
         ratio_open = 1.0 - float(clamped) / 255.0
         return self.closed_gap_m + ratio_open * (self.open_gap_m - self.closed_gap_m)
 
     def speed_percent_to_mm_s(self, speed_percent: float) -> float:
-        pct = max(0.0, min(100.0, float(speed_percent)))
+        numeric = checked(speed_percent, -math.inf, math.inf, "speed_percent")
+        pct = max(0.0, min(100.0, numeric))
+        if pct <= 0.0:
+            return 0.0
         return self.speed_min_mm_s + (pct / 100.0) * (self.speed_max_mm_s - self.speed_min_mm_s)
 
     def force_percent_to_n(self, force_percent: float) -> float:
-        pct = max(1.0, min(100.0, float(force_percent)))
+        numeric = checked(force_percent, -math.inf, math.inf, "force_percent")
+        pct = max(1.0, min(100.0, numeric))
         return self.force_min_n + ((pct - 1.0) / 99.0) * (self.force_max_n - self.force_min_n)
 
 
@@ -234,9 +235,7 @@ def get_robotiq_spec(variant: str) -> RobotiqSpec:
 
 def robotiq_percent_to_register(percent: float) -> int:
     """Convert a percentage ``[0..100]`` to a Robotiq 8-bit register value ``[0..255]``."""
-    value = float(percent)
-    if not math.isfinite(value):
-        raise ValueError("percent must be finite")
+    value = checked(percent, -math.inf, math.inf, "percent")
     return int(max(0, min(255, round(max(0.0, min(100.0, value)) * 255.0 / 100.0))))
 
 
@@ -330,11 +329,17 @@ class RobotiqModel:
         q = self.linkage.drive_for_gap_m(checked(gap_mm, 0.0, self.spec.open_gap_mm, "gap_mm") / 1000.0)
         return self.torque_limit_nm(lookup) / self.linkage.gap_jacobian_m_per_rad(q)
 
-    def motor_torque_estimate_nm(self, drive_torque_nm: float) -> float:
+    def torque_utilization(self, drive_torque_nm: float) -> float:
+        """Return normalized torque utilization ratio relative to peak model capacity."""
+        torque = checked(drive_torque_nm, -math.inf, math.inf, "drive_torque_nm")
         peak_nm = self.curve.maximum_force_n * self.reference_jacobian_m_rad
         if peak_nm <= 0.0 or not math.isfinite(peak_nm):
-            return float(drive_torque_nm)
-        return float(drive_torque_nm) / peak_nm
+            return torque
+        return torque / peak_nm
+
+    def motor_torque_estimate_nm(self, drive_torque_nm: float) -> float:
+        """Backwards-compatible alias of :meth:`torque_utilization` returning normalized ratio."""
+        return self.torque_utilization(drive_torque_nm)
 
 
 # ----------------------------------------------------------------------
@@ -497,7 +502,7 @@ class RobotiqController:
         pause = (speed == 0.0) & (self.speed_percent[idx] > 0.0)
         self._reverse_pending[idx] = self._reverse_pending[idx] | reverse
         self.integral_torque_nm[idx] = np.where(reverse, 0.0, self.integral_torque_nm[idx])
-        self._pause_pending[idx] = self._pause_pending[idx] | pause
+        self._pause_pending[idx] = np.where(speed > 0.0, False, self._pause_pending[idx] | pause)
         self._pause_start_limit_nm[idx] = np.where(pause, old_limit, self._pause_start_limit_nm[idx])
         self._pause_start_integral_nm[idx] = np.where(
             pause, self.integral_torque_nm[idx], self._pause_start_integral_nm[idx]
@@ -533,6 +538,16 @@ class RobotiqController:
         self._pause_start_limit_nm[idx] = 0.0
         self._pause_start_integral_nm[idx] = 0.0
         self._paused_hold_sign[idx] = 0.0
+        fallback = np.where(
+            self.last_nonzero_speed_percent[idx] > 0.0,
+            self.last_nonzero_speed_percent[idx],
+            self.dtype.type(50.0),
+        )
+        self.speed_percent[idx] = np.where(
+            self.speed_percent[idx] > 0.0,
+            self.speed_percent[idx],
+            fallback,
+        ).astype(self.dtype, copy=False)
 
     def _scalar_input(self, value: Any, name: str) -> float:
         if isinstance(value, (int, float, np.floating, np.integer)) and not isinstance(value, bool):
@@ -586,7 +601,6 @@ class RobotiqController:
             self._force_min_n + ((fp - 1.0) / 99.0) * (self._force_max_n - self._force_min_n)
         ) * self._ref_jacobian_m_rad
         ref_gap = float(self.reference_gap_mm[0])
-        old_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
 
         if bool(self._reverse_pending[0]):
             ref_gap = measured
@@ -594,6 +608,7 @@ class RobotiqController:
             self._reverse_pending[0] = False
         else:
             integral = float(self.integral_torque_nm[0])
+        old_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
 
         if bool(self._pause_pending[0]):
             preload = float(self._pause_start_integral_nm[0]) + self.kp * (old_q_ref - q)
@@ -661,7 +676,6 @@ class RobotiqController:
         measured = self.gap_mm(q) if measured_gap_mm is None else self._vector(measured_gap_mm, "measured_gap_mm")
         measured = np.clip(measured, 0.0, self.open_gap_mm).astype(self.dtype, copy=False)
         limit = self.torque_limit_nm
-        old_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
         self.reference_gap_mm = np.where(self._reverse_pending, measured, self.reference_gap_mm).astype(
             self.dtype, copy=False
         )
@@ -669,6 +683,7 @@ class RobotiqController:
             self.dtype, copy=False
         )
         self._reverse_pending.fill(False)
+        old_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
         preload = self._pause_start_integral_nm + self.dtype.type(self.kp) * (old_q_ref - q)
         self.integral_torque_nm = np.where(self._pause_pending, preload, self.integral_torque_nm).astype(
             self.dtype, copy=False

@@ -1,10 +1,23 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.3] - 2026-12-17
+
+Hardened real-robot safety gates and controller state machines (non-initial-state readiness, live `get_state()` / `get_err_warn_code()` fail-closed enforcement, zero-config-write `dynamics-sim-collision-check`, mid-session STOP preservation, pre-motion dual-read drift checks, and preposition collision/limit validation), synced 13 convex collision hull groups with `ufactory_genesis`, added runtime arm joint torque overload monitoring (`ArmTorqueMonitor`), fixed `RailSimulation` bias-force feedforward and hardware F/T `raw` overload detection, and completed PyPI packaging compliance (`py.typed`, `MANIFEST.in`, excluded camera fallbacks, and absolute GitHub README links).
+
+### Added
+
+- **Runtime arm joint torque overload monitor** (`ufactory_mujoco.torque_monitor.ArmTorqueMonitor`, `TorqueOverloadWarning`, `TorqueOverloadError`, `TorqueOverloadEvent`, `TorqueOverloadSummary`): checks combined feedforward + feedback arm torques (`data.qfrc_applied + gear * data.actuator_force`) against live `actuator_forcerange` at each step in `SimRobot` and `RailSimulation` (modes `"warn"`, `"raise"`, `"ignore"`), and gates `ufactory-mujoco dynamics` validation on zero overload steps.
+- **PyPI packaging compliance & graceful camera fallback**: added PEP 561 `ufactory_mujoco/py.typed`, `MANIFEST.in`, and `exclude-package-data` excluding `gemini_305` / `zed_x_nano` meshes without open-source redistribution licenses from wheels/sdists while preserving full models in source checkouts; `available_models()` filters missing assets and missing loads raise `ModelResourceError`; converted `README.md` links and GIFs to absolute GitHub URLs.
+
+### Changed
+
+- **Synced 13 convex collision hull groups** (`ufactory_genesis@8544fd4`): compacted `camera_stand` (`45 -> 15` hulls), `vacuum_gripper` (`33 -> 8`), `xarm_base_plate` (`17 -> 2`), `xarm7` `link4` (`5 -> 4`), and gripper link hulls, regenerated static MJCF XMLs, and added watertightness, outward-winding, face-count (`<= 480`), and strict convexity checks in `tests/test_converted_assets.py`.
+- **Hardened hardware safety gates & simulation cleanup**: unified readiness verification on `get_state() == (0, 2)` without rejecting fault-free initial states `4`/`5` or auto-clearing errors; refused non-integer/boolean `get_state()` and non-zero `get_err_warn_code()` responses fail-closed; converted `dynamics-sim-collision-check` to a zero-config-write policy with bidirectional `self_collision_params` readback; preserved mid-session/external STOP and Ctrl-C STOP across `XArmRobot`, `RealRobotSession`, and `run_sdk_simulation`; enforced post-ready drift/simulation re-verification and `preposition` joint-limit/opening-finger collision checks in `compile_hardware_program`.
 
 ### Fixed
 
 - **`RailSimulation` arm gravity feedforward**: arm joints on the AL0700 now get the same per-step bias-force feedforward as `SimRobot` (`qfrc_applied = qfrc_bias`, gravity and Coriolis), also while the AI1500 F/T sensor is read, so arm targets hold without PD droop (xArm 6 with Gripper G2 at three poses: `6–26 mrad -> < 1e-8 rad`). Rail motion metrics of example `12` change by less than `1e-6 mm`.
+- **Hardware F/T overload, `sim-collision-check` C22 reporting & cleanup edge cases**: `read_hardware_ft_sensor()` now evaluates `overrange`/`overload` on total raw strain-gauge wrench `raw` instead of tared `ext`; `run_sim_collision_chain()` records self-collision `error_code=22`, marks remaining poses skipped, and writes the CSV report while preserving STOP; `cli_hardware_check` restores captured finite controller settings on pre-motion errors without preserving STOP unnecessarily; `ProgramSegment.as_dict()`, `check_controller_tcp_offset()`, and `execute_hardware_program()` avoid `NaN` JSON failures and protect primary exceptions during `shutdown_suction()`; `export_model()` validates resources before creating `out_dir`; legacy `xarm-python-sdk` `read_tcp_offset()` error synchronization fixed.
 
 ## [0.2.2] - 2026-12-04
 

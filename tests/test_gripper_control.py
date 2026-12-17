@@ -275,6 +275,47 @@ class GripperControlTest(unittest.TestCase):
             np.testing.assert_allclose(robot.get_joint_positions(), q_before, atol=1e-3)
             np.testing.assert_allclose(robot.data.ctrl[:6], ctrl_before[:6], atol=1e-12)
 
+    def test_p2_27_bodies_in_contact_force_gate_and_speed_zero_ctrl(self):
+        import mujoco
+        from ufactory_mujoco.grippers import bodies_in_contact
+
+        xml = """<mujoco>
+          <worldbody>
+            <body name="a" pos="0 0 0"><geom name="ga" type="box" size="0.05 0.05 0.05"/></body>
+            <body name="b" pos="0 0 0.10005"><geom name="gb" type="box" size="0.05 0.05 0.05"/></body>
+          </worldbody>
+        </mujoco>"""
+        m = mujoco.MjModel.from_xml_string(xml)
+        d = mujoco.MjData(m)
+        mujoco.mj_forward(m, d)
+        # Near-touching (dist > 0) with zero normal force must be False under strict default gate.
+        self.assertFalse(bodies_in_contact(m, d, "a", "b"))
+
+        # Resting gravity contact on floor produces penetration <= 0 and positive normal force.
+        xml2 = """<mujoco>
+          <worldbody>
+            <body name="floor_b"><geom type="plane" size="1 1 0.1"/></body>
+            <body name="box_b" pos="0 0 0.05"><freejoint/><geom type="box" size="0.05 0.05 0.05" mass="1.0"/></body>
+          </worldbody>
+        </mujoco>"""
+        m2 = mujoco.MjModel.from_xml_string(xml2)
+        d2 = mujoco.MjData(m2)
+        for _ in range(50):
+            mujoco.mj_step(m2, d2)
+        self.assertTrue(bodies_in_contact(m2, d2, "floor_b", "box_b"))
+        self.assertFalse(bodies_in_contact(m2, d2, "floor_b", "box_b", min_normal_force_n=500.0))
+        with self.assertRaises(ValueError):
+            bodies_in_contact(m2, d2, "floor_b", "box_b", max_dist=float("nan"))
+        with self.assertRaises(ValueError):
+            bodies_in_contact(m2, d2, "floor_b", "box_b", min_normal_force_n=-1.0)
+
+        with SimRobot(resolve_model_path("xarm6_with_gripper"), viewer=False) as robot:
+            robot.open_gripper(wait=True, speed_percent=100.0)
+            aid = robot._gripper_actuator_id
+            ctrl_open = float(robot.data.ctrl[aid])
+            robot.set_gripper_gap(0.0, speed_percent=0.0)
+            self.assertEqual(float(robot.data.ctrl[aid]), ctrl_open)
+
 
 if __name__ == "__main__":
     unittest.main()

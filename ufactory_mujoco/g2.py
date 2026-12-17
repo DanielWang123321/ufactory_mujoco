@@ -425,7 +425,12 @@ G2_LINKAGE_GEOMETRY = G2LinkageGeometry()
 
 def clamp_gripper_g2_gap_m(gap_m: float) -> float:
     """Clamp a two-finger gap in metres to the Gripper G2 physical range."""
-    return max(GRIPPER_G2_CLOSED_GAP_MM / 1000.0, min(GRIPPER_G2_OPEN_GAP_M, float(gap_m)))
+    if isinstance(gap_m, bool):
+        raise ValueError("gap_m must be finite, got bool")
+    numeric = float(gap_m)
+    if not math.isfinite(numeric):
+        raise ValueError(f"gap_m must be finite, got {gap_m!r}")
+    return max(GRIPPER_G2_CLOSED_GAP_MM / 1000.0, min(GRIPPER_G2_OPEN_GAP_M, numeric))
 
 
 def gripper_g2_gap_m_to_sim_drive(gap_m: float) -> float:
@@ -435,7 +440,12 @@ def gripper_g2_gap_m_to_sim_drive(gap_m: float) -> float:
 
 def gripper_g2_sim_drive_to_gap_m(drive: float) -> float:
     """Map the actual joint angle in radians to a clamped pad gap in metres."""
-    clipped = max(GRIPPER_G2_SIM_OPEN_DRIVE, min(GRIPPER_G2_SIM_CLOSE_DRIVE, float(drive)))
+    if isinstance(drive, bool):
+        raise ValueError("drive must be finite, got bool")
+    numeric = float(drive)
+    if not math.isfinite(numeric):
+        raise ValueError(f"drive must be finite, got {drive!r}")
+    clipped = max(GRIPPER_G2_SIM_OPEN_DRIVE, min(GRIPPER_G2_SIM_CLOSE_DRIVE, numeric))
     return clamp_gripper_g2_gap_m(G2_LINKAGE_GEOMETRY.pad_gap_m(clipped))
 
 
@@ -460,10 +470,15 @@ def sdk_position_counts(position_mm: float) -> int:
 
 def sdk_position_mm(raw_position: float) -> float:
     """Convert SDK raw position counts to a gap in mm."""
-    raw_position = float(raw_position)
-    if not math.isfinite(raw_position):
+    if isinstance(raw_position, bool):
+        raise ValueError("raw_position must be finite, got bool")
+    try:
+        numeric = float(raw_position)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("raw_position must be finite") from exc
+    if not math.isfinite(numeric):
         raise ValueError("raw_position must be finite")
-    return math.sin(math.radians(raw_position / 18.28 - 8.33)) * 110 + 16
+    return math.sin(math.radians(numeric / 18.28 - 8.33)) * 110 + 16
 
 
 REFERENCE_GAP_MM = sdk_position_mm(REFERENCE_RAW_POSITION)
@@ -800,7 +815,7 @@ class G2Controller:
         pause = (speed == 0) & (self.speed_percent[idx] > 0)
         self._reverse_pending[idx] = self._reverse_pending[idx] | reverse
         self.integral_torque_nm[idx] = np.where(reverse, 0.0, self.integral_torque_nm[idx])
-        self._pause_pending[idx] = self._pause_pending[idx] | pause
+        self._pause_pending[idx] = np.where(speed > 0, False, self._pause_pending[idx] | pause)
         self._pause_start_limit_nm[idx] = np.where(pause, old_limit, self._pause_start_limit_nm[idx])
         self._pause_start_integral_nm[idx] = np.where(
             pause, self.integral_torque_nm[idx], self._pause_start_integral_nm[idx]
@@ -831,6 +846,16 @@ class G2Controller:
         self._pause_start_limit_nm[idx] = 0.0
         self._pause_start_integral_nm[idx] = 0.0
         self._paused_hold_sign[idx] = 0.0
+        fallback = np.where(
+            self.last_nonzero_speed_percent[idx] > 0,
+            self.last_nonzero_speed_percent[idx],
+            self.dtype.type(50.0),
+        )
+        self.speed_percent[idx] = np.where(
+            self.speed_percent[idx] > 0,
+            self.speed_percent[idx],
+            fallback,
+        ).astype(self.dtype, copy=False)
 
     def _scalar_input(self, value: Any, name: str) -> float:
         if isinstance(value, (int, float, np.floating, np.integer)) and not isinstance(value, bool):
@@ -888,7 +913,6 @@ class G2Controller:
         measured = min(84.0, max(0.0, measured))
         limit = self._scalar_torque_limit_nm()
         ref_gap = float(self.reference_gap_mm[0])
-        old_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
 
         if bool(self._reverse_pending[0]):
             ref_gap = measured
@@ -896,6 +920,7 @@ class G2Controller:
             self._reverse_pending[0] = False
         else:
             integral = float(self.integral_torque_nm[0])
+        old_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
 
         if bool(self._pause_pending[0]):
             preload = float(self._pause_start_integral_nm[0]) + self.kp * (old_q_ref - q)
@@ -955,10 +980,10 @@ class G2Controller:
         measured = self.gap_mm(q) if measured_gap_mm is None else self._vector(measured_gap_mm, "measured_gap_mm")
         measured = np.clip(measured, 0.0, 84.0)
         limit = self.torque_limit_nm
-        old_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
         self.reference_gap_mm = np.where(self._reverse_pending, measured, self.reference_gap_mm)
         self.integral_torque_nm = np.where(self._reverse_pending, 0.0, self.integral_torque_nm)
         self._reverse_pending.fill(False)
+        old_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
         preload = self._pause_start_integral_nm + self.kp * (old_q_ref - q)
         self.integral_torque_nm = np.where(self._pause_pending, preload, self.integral_torque_nm)
         hold_sign = np.where(

@@ -81,6 +81,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     for cycle in range(1, cycles + 1):
         if viewer_closed():
             break
+        if cycle > 1:
+            _common.set_cube(robot, "cube", task.cube_xy, "pick-place")
         cube_xy = robot.data.body(cube_id).xpos[:2].copy()
         print(f"\n--- Cycle {cycle}/{cycles}: {config.robot} {config.gripper} "
               f"{config.executor}, cube at ({cube_xy[0]:.3f}, {cube_xy[1]:.3f}) ---")
@@ -93,6 +95,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 
         # The approach runs without settles: each motion hands over to the next one.
         robot.open_gripper(wait=True)
+        if viewer_closed():
+            break
         approach = [report.segments.get(name)
                     for name in ("approach_deploy", "approach_pre", "approach_grasp")]
         detour = any(seg is not None and seg.detour for seg in approach)
@@ -100,7 +104,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
         if not detour and _points_down_above(pos, quat, cube_xy, h["pre_grasp_z"]):
             # The task start pose is above the cube: one straight descent to the grasp pose.
             print("  Descend to the grasp pose ...")
-            q_seed = mover.move(grasp, mover.duration(float(pos[2]) - h["grasp_z"]), q_seed,
+            q_seed = mover.move(grasp, mover.duration(abs(float(pos[2]) - h["grasp_z"])), q_seed,
                                 wait=False)
         else:
             print("  Deploy above cube ...")
@@ -119,12 +123,14 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             print("  Descend to the grasp pose ...")
             if any(seg is not None and seg.detour for seg in approach[1:]):
                 q_seed = mover.segment("approach_pre", pre_grasp, mover.duration(
-                    h["lift_z"] - h["pre_grasp_z"]), q_seed, report, wait=False)
+                    abs(h["lift_z"] - h["pre_grasp_z"])), q_seed, report, wait=False)
+                if viewer_closed():
+                    break
                 q_seed = mover.segment("approach_grasp", grasp, mover.duration(
-                    h["pre_grasp_z"] - h["grasp_z"]), q_seed, report, wait=False)
+                    abs(h["pre_grasp_z"] - h["grasp_z"])), q_seed, report, wait=False)
             else:
                 # pre_grasp lies on the straight line down to grasp: one motion, no stop.
-                q_seed = mover.move(grasp, mover.duration(h["lift_z"] - h["grasp_z"]), q_seed,
+                q_seed = mover.move(grasp, mover.duration(abs(h["lift_z"] - h["grasp_z"])), q_seed,
                                     wait=False)
         # Close as soon as the lagging arm reaches the grasp height, not after a fixed settle.
         # The PD lag is mostly along the descent (<= 0.2 mm sideways when this fires on all five
@@ -139,11 +145,15 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 
         print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
         gap = _close_until_contact(robot, "cube", task.grasp_gap_m)
+        if viewer_closed():
+            break
         print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")
 
         q_seed = mover.segment(
             "抬起", np.array([cube_xy[0], cube_xy[1], h["lift_z"]]),
-            mover.duration(h["lift_z"] - h["grasp_z"]), q_seed, report)
+            mover.duration(abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
+        if viewer_closed():
+            break
         cube_lift_z = float(robot.data.body(cube_id).xpos[2])
         cube_lifted = cube_lift_z - scene_table_z(robot.model) > task.cube_half_m + 0.05
         q_seed = mover.segment("运送", above_target, mover.duration(
@@ -153,16 +163,24 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 
         print("  Descend and release ...")
         q_seed = mover.segment("放置", place, mover.duration(
-            h["lift_z"] - h["grasp_z"]), q_seed, report)
+            abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
+        if viewer_closed():
+            break
         robot.open_gripper(wait=True)
         robot.settle(1.0)
+        if viewer_closed():
+            break
 
         print("  Retreat and return home ...")
         q_seed = mover.segment("return_up", above_target, mover.duration(
-            h["lift_z"] - h["grasp_z"]), q_seed, report)
-        mover.segment("return_home", home, mover.duration(
+            abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
+        if viewer_closed():
+            break
+        q_seed = mover.segment("return_home", home, mover.duration(
             float(np.linalg.norm(home - above_target))), q_seed, report)
         robot.settle(0.5)
+        if viewer_closed():
+            break
 
         cube_final = robot.data.body(cube_id).xpos.copy()
         tcp_final, _ = robot.get_tcp_pose()

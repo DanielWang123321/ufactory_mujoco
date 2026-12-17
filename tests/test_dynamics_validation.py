@@ -193,7 +193,9 @@ class DynamicsCollisionTest(unittest.TestCase):
         self.assertFalse(checker.in_collision(start))
         self.assertFalse(checker.in_collision(goal))
         segments = (validation.MotionSegment("cross_disk", goal, 1.5),)
-        with patch.object(mujoco, "mj_step", side_effect=AssertionError("must not step physics")):
+        with patch.object(mujoco, "mj_step", side_effect=AssertionError("must not step physics")), \
+                patch.object(mujoco, "mj_step1", side_effect=AssertionError("must not step physics")), \
+                patch.object(mujoco, "mj_step2", side_effect=AssertionError("must not step physics")):
             report = validation.preflight_motion(checker, start, segments)
         self.assertFalse(report["success"])
         self.assertTrue(checker.in_collision(report["failed_q"]))

@@ -67,16 +67,26 @@ class TorqueOverloadSummary:
 
 
 def _signed_utilization(value: float, low: float, high: float) -> float:
-    """Return signed limit utilization ratio (>= 0 for normal symmetric ranges)."""
+    """Return limit utilization ratio (<= 1 inside [low, high], > 1 when exceeded)."""
     if not (math.isfinite(value) and math.isfinite(low) and math.isfinite(high)):
         raise ValueError(
             f"Non-finite torque utilization inputs: value={value!r}, low={low!r}, high={high!r}"
         )
-    if value > 0.0:
-        return value / high if high > 0.0 else float("inf")
-    if value < 0.0:
-        return value / low if low < 0.0 else float("inf")
-    return 0.0
+    if low >= high:
+        raise ValueError(f"Invalid torque limits: low={low!r} >= high={high!r}")
+    if low < 0.0 < high:
+        if value > 0.0:
+            return value / high
+        if value < 0.0:
+            return value / low
+        return 0.0
+    if low == 0.0:
+        return value / high if value >= 0.0 else 1.0 + abs(value) / high
+    if high == 0.0:
+        return abs(value) / abs(low) if value <= 0.0 else 1.0 + value / abs(low)
+    mid = 0.5 * (low + high)
+    half = 0.5 * (high - low)
+    return abs(value - mid) / half
 
 
 class ArmTorqueMonitor:
@@ -253,18 +263,21 @@ class ArmTorqueMonitor:
 
         if self._contiguous == self.min_steps:
             self._overload_episodes += 1
-            if self.mode != "ignore":
-                msg = (
-                    f"Arm joint {step_peak_event.joint_name} torque overload at step {step_peak_event.step} "
-                    f"(t={step_peak_event.sim_time:.4f}s): total={step_peak_event.tau_total:.3f} Nm "
-                    f"(ff={step_peak_event.tau_ff:.3f} + fb={step_peak_event.tau_fb:.3f}) exceeds "
-                    f"[{step_peak_event.limit_low:.3f}, {step_peak_event.limit_high:.3f}] Nm "
-                    f"({step_peak_event.utilization * 100.0:.1f}% limit, excess={step_peak_event.excess:.4g} Nm)."
-                )
-                if self.mode == "warn":
-                    warnings.warn(msg, TorqueOverloadWarning, stacklevel=3)
-                elif self.mode == "raise":
-                    raise TorqueOverloadError(msg, event=step_peak_event)
+
+        should_warn = self.mode == "warn" and self._contiguous == self.min_steps
+        should_raise = self.mode == "raise" and self._contiguous >= self.min_steps
+        if should_warn or should_raise:
+            msg = (
+                f"Arm joint {step_peak_event.joint_name} torque overload at step {step_peak_event.step} "
+                f"(t={step_peak_event.sim_time:.4f}s): total={step_peak_event.tau_total:.3f} Nm "
+                f"(ff={step_peak_event.tau_ff:.3f} + fb={step_peak_event.tau_fb:.3f}) exceeds "
+                f"[{step_peak_event.limit_low:.3f}, {step_peak_event.limit_high:.3f}] Nm "
+                f"({step_peak_event.utilization * 100.0:.1f}% limit, excess={step_peak_event.excess:.4g} Nm)."
+            )
+            if should_warn:
+                warnings.warn(msg, TorqueOverloadWarning, stacklevel=3)
+            else:
+                raise TorqueOverloadError(msg, event=step_peak_event)
 
         return step_peak_event
 

@@ -65,6 +65,7 @@ def resource_reference(*, licenses=False, include_excluded=False):
         "configs": {},
         "config_hashes": {},
         "licenses": {},
+        "excluded_cameras": list(WHEEL_EXCLUDED_CAMERAS),
     }
     for path in sorted(MODELS_ROOT.glob("*/*/*.xml")):
         rel = path.relative_to(MODELS_ROOT).as_posix()
@@ -155,7 +156,8 @@ def check_archive(path, reference):
     for name, baseline in reference["models"].items():
         assert hashlib.sha256(data[f"models/{name}"]).hexdigest() == baseline["sha256"], name
     assert "ufactory_mujoco/py.typed" in files, "Missing PEP 561 marker ufactory_mujoco/py.typed"
-    excluded_prefixes = ("ufactory_mujoco/models/cameras/gemini_305/", "ufactory_mujoco/models/cameras/zed_x_nano/")
+    excluded_cameras = tuple(reference.get("excluded_cameras", ("gemini_305", "zed_x_nano")))
+    excluded_prefixes = tuple(f"ufactory_mujoco/models/cameras/{cam}/" for cam in excluded_cameras)
     for name in files:
         assert not name.startswith(excluded_prefixes), f"Excluded camera asset leaked into archive: {name}"
         parts = Path(name).parts
@@ -231,6 +233,39 @@ def accept(args, summary):
     assert all(importlib.util.find_spec(name) is None for name in optional), "Optional dependency in core env"
     summary.update(python=sys.version, package=str(package), models_root=str(MODELS_ROOT))
     compare_resources(strict_json(args.reference), resource_reference())
+    from ufactory_mujoco import (
+        WHEEL_EXCLUDED_CAMERAS,
+        ModelResourceError,
+        available_models,
+        compose_model,
+        export_model,
+        load_model,
+    )
+
+    installed_models = set(available_models())
+    for cam in WHEEL_EXCLUDED_CAMERAS:
+        assert not (MODELS_ROOT / "cameras" / cam).exists(), f"Excluded camera present in wheel: {cam}"
+        for blocked_name in (cam, f"camera_stand_with_{cam}", f"xarm6_with_gripper_and_{cam}"):
+            assert blocked_name not in installed_models, f"Excluded model in available_models(): {blocked_name}"
+        for fn in (
+            lambda c=cam: load_model(c),
+            lambda c=cam: resolve_model_path(c),
+            lambda c=cam: compose_model(f"xarm6_with_gripper_and_{c}"),
+        ):
+            try:
+                fn()
+            except ModelResourceError:
+                pass
+            else:
+                raise AssertionError(f"Expected ModelResourceError for excluded camera {cam}")
+        export_probe = args.out_dir.resolve() / f"excluded-export-{cam}"
+        assert not export_probe.exists()
+        try:
+            export_model(cam, export_probe)
+        except ModelResourceError:
+            assert not export_probe.exists(), f"export_model left empty directory: {export_probe}"
+        else:
+            raise AssertionError(f"export_model must reject excluded camera {cam}")
     summary["resources"] = "pass"
     from ufactory_mujoco import SimRobot
     with SimRobot() as robot:
@@ -297,9 +332,11 @@ def _run_installed_command_checks(args, summary):
     def run(label, arguments, expected=0, *, overrides=None, no_steps=False, executable="ufactory-mujoco"):
         if no_steps:
             code = (
-                "import runpy; from unittest.mock import patch; "
-                "guard=patch('mujoco.mj_step',side_effect=AssertionError('dry-run stepped physics')); "
-                "guard.start(); runpy.run_module('ufactory_mujoco',run_name='__main__')"
+                "import runpy; from contextlib import ExitStack; from unittest.mock import patch; "
+                "stack = ExitStack(); "
+                "[stack.enter_context(patch(fn, side_effect=AssertionError('dry-run stepped physics'))) "
+                "for fn in ('mujoco.mj_step', 'mujoco.mj_step1', 'mujoco.mj_step2')]; "
+                "runpy.run_module('ufactory_mujoco', run_name='__main__')"
             )
             cmd = [sys.executable, "-I", "-c", code, *arguments]
         else:
@@ -364,6 +401,7 @@ def _run_installed_command_checks(args, summary):
     run("dynamics-report-compare",
         ["dyn-sim/xarm6.jsonl", "dyn-sim/xarm6.jsonl"],
         executable="dynamics-report-compare")
+    run("dynamics-sim-collision-check-help", ["--help"], executable="dynamics-sim-collision-check")
     for task in ("pick-place", "box-pack", "dynamics"):
         run(f"{task}-invalid-robot", [task, "--robot", "invalid", "--headless"], 2)
         run(f"{task}-invalid-models", [task, "--headless", "--report", f"{task}-invalid-models.json"], 1,

@@ -295,6 +295,56 @@ class StartPoseTests(unittest.TestCase):
             with self.subTest(start=start), self.assertRaises(ValueError):
                 SimRobot("xarm6_with_gripper", start=start)
 
+    def test_p2_22_model_isolation_hook_ft_sync_and_move_tcp_guards(self):
+        from ufactory_mujoco import load_model
+
+        # 1) Passed MjModel is deep-copied and never mutated in place by SimRobot options/gripper setup
+        raw = load_model("xarm6_with_gripper")
+        orig_ts = float(raw.opt.timestep)
+        orig_clim = raw.actuator_ctrllimited.copy()
+        orig_fr = raw.actuator_forcerange.copy()
+        with SimRobot(raw, timestep=0.005, low_power_rendering=True) as robot:
+            self.assertIsNot(robot.model, raw)
+            self.assertAlmostEqual(float(raw.opt.timestep), orig_ts)
+            np.testing.assert_array_equal(raw.actuator_ctrllimited, orig_clim)
+            np.testing.assert_allclose(raw.actuator_forcerange, orig_fr)
+            # Non-arm qfrc_applied is preserved across _step()
+            cube_dof = robot._n_arm_dof
+            robot.data.qfrc_applied[cube_dof] = 0.25
+            robot.step()
+            self.assertAlmostEqual(float(robot.data.qfrc_applied[cube_dof]), 0.25)
+
+        # 2) step_hook reads current step's updated ft_sensor_reading rather than 1-step stale reading
+        with SimRobot("xarm6_with_ft_sensor") as ft_bot:
+            mismatches: list[tuple[float, float]] = []
+            seen_times: list[float] = []
+            with ft_bot.step_hook(
+                lambda: seen_times.append(float(ft_bot.ft_sensor_reading.sample_time_s))
+            ):
+                for _ in range(10):
+                    ft_bot.step()
+                    post_t = float(ft_bot.ft_sensor_reading.sample_time_s)
+                    if seen_times[-1] != post_t:
+                        mismatches.append((seen_times[-1], post_t))
+            self.assertEqual(mismatches, [])
+            self.assertGreater(max(seen_times), 0.0)
+
+        # 3) move_tcp validates steps and does not inflate duration with 4*dt minimum
+        with SimRobot("xarm6") as arm_bot:
+            p0, q0 = arm_bot.get_tcp_pose()
+            for bad_steps in (0, -5, True):
+                with self.subTest(steps=bad_steps), self.assertRaises(ValueError):
+                    arm_bot.move_tcp(p0, q0, 0.1, steps=bad_steps)
+            recorded_durs: list[float] = []
+            with patch.object(
+                arm_bot,
+                "move_joints",
+                side_effect=lambda _q, dur, wait=False: recorded_durs.append(dur),
+            ):
+                arm_bot.move_tcp(p0, q0, duration=0.1, wait=False, steps=50)
+            self.assertEqual(len(recorded_durs), 50)
+            self.assertAlmostEqual(recorded_durs[0], 0.002, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

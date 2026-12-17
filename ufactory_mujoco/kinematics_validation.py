@@ -17,7 +17,8 @@ from .calibration import (
     apply_calibration_to_model,
     canonical_robot_key,
     flange_m_quat_to_tcp_mm_rpy,
-    read_tcp_offset,
+    read_tcp_offset_settled,
+    rpy_to_matrix,
     tcp_mm_rpy_to_flange_m_quat,
 )
 from .kinematics import fk_pose, solve_ik
@@ -79,6 +80,13 @@ def default_validation_poses(
     return poses
 
 
+def _rpy_geodesic_diff_deg(rpy_a_rad: np.ndarray, rpy_b_rad: np.ndarray) -> float:
+    """Geodesic SO(3) angle (deg) between two extrinsic-XYZ ``[roll, pitch, yaw]`` (rad) orientations."""
+    rel = rpy_to_matrix(*rpy_a_rad).T @ rpy_to_matrix(*rpy_b_rad)
+    cos_angle = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+    return float(np.degrees(math.acos(cos_angle)))
+
+
 def validate_fk_ik_with_controller(
     arm: Any,
     *,
@@ -86,6 +94,7 @@ def validate_fk_ik_with_controller(
     calibration: KinematicsCalibration | str | Path,
     pos_tol_mm: float = PASS_POS_MM,
     rpy_tol_deg: float = PASS_RPY_DEG,
+    settle_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Compare calibrated MuJoCo FK/IK against controller SDK FK/IK (strictly read-only)."""
     robot_key = canonical_robot_key(robot)
@@ -102,7 +111,7 @@ def validate_fk_ik_with_controller(
     mujoco.mj_setConst(model, eval_data)
     mujoco.mj_forward(model, eval_data)
 
-    tcp_offset = read_tcp_offset(arm)
+    tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
     current_q = read_arm_joint_positions(arm, dof)
     poses = default_validation_poses(robot_key, current_q=current_q)
 
@@ -122,7 +131,7 @@ def validate_fk_ik_with_controller(
         mj_tcp = flange_m_quat_to_tcp_mm_rpy(mj_pos_m, mj_quat, tcp_offset)
 
         pos_err_mm = float(np.linalg.norm(mj_tcp[:3] - sdk_tcp[:3]))
-        rpy_err_deg = float(max(angle_diff_deg(a, b) for a, b in zip(mj_tcp[3:6], sdk_tcp[3:6])))
+        rpy_err_deg = _rpy_geodesic_diff_deg(mj_tcp[3:6], sdk_tcp[3:6])
         fk_ok = bool(pos_err_mm < pos_tol_mm and rpy_err_deg < rpy_tol_deg)
         if not fk_ok:
             failures.append(
@@ -159,13 +168,9 @@ def validate_fk_ik_with_controller(
         ik_sdk_tcp = np.asarray(ik_sdk_raw[:6], dtype=np.float64)
 
         mj_ik_pos_err_mm = float(np.linalg.norm(ik_mj_tcp[:3] - sdk_tcp[:3]))
-        mj_ik_rpy_err_deg = float(
-            max(angle_diff_deg(a, b) for a, b in zip(ik_mj_tcp[3:6], sdk_tcp[3:6]))
-        )
+        mj_ik_rpy_err_deg = _rpy_geodesic_diff_deg(ik_mj_tcp[3:6], sdk_tcp[3:6])
         ik_pos_err_mm = float(np.linalg.norm(ik_sdk_tcp[:3] - sdk_tcp[:3]))
-        ik_rpy_err_deg = float(
-            max(angle_diff_deg(a, b) for a, b in zip(ik_sdk_tcp[3:6], sdk_tcp[3:6]))
-        )
+        ik_rpy_err_deg = _rpy_geodesic_diff_deg(ik_sdk_tcp[3:6], sdk_tcp[3:6])
         # Note: controller get_inverse_kinematics() is intentionally NOT called here because
         # xArm firmware latches warn_code=14 on singular poses (e.g. home J5=0), mutating
         # controller state during a read-only check. Controller get_forward_kinematics(q_ik)

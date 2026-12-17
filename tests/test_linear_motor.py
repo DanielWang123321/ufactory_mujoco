@@ -635,3 +635,66 @@ def test_example_12_cli_and_export_model_roundtrip() -> None:
         exported_sim = RailSimulation(export_dir / "scene.xml")
         assert exported_sim.move_to(200.0, speed_mm_s=500.0)["settled"]
         assert needs_combo_init(RECIPES["xarm6_with_al0700"]) is False
+
+
+def test_p2_23_config_injection_model_isolation_drag_chain_and_reset() -> None:
+    """P2-23: RailConfig physical fields, MjModel isolation, DragChain CAD cache, reset(), and two-phase step."""
+    import copy
+    from ufactory_mujoco import load_model
+
+    for bad_cfg in (
+        {"kp_n_per_m": True},
+        {"timestep_s": False},
+        {"total_mass_kg": 10.0, "carriage_mass_kg": 10.0},
+        {"carriage_mass_kg": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            RailConfig(**bad_cfg)
+
+    raw = load_model("xarm6_with_al0700")
+    raw_before_ts = float(raw.opt.timestep)
+    fixed_id = mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_BODY, "al0700_fixed")
+    carriage_id = mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_BODY, "al0700_carriage")
+    aid = mujoco.mj_name2id(raw, mujoco.mjtObj.mjOBJ_ACTUATOR, "al0700_position")
+    raw_fixed_mass = float(raw.body_mass[fixed_id])
+    raw_kp = float(raw.actuator_gainprm[aid, 0])
+
+    # Double DragChain construction on same deepcopied model must preserve exact CAD baseline.
+    dup = copy.deepcopy(raw)
+    c1 = DragChain(dup)
+    c1.update(350.0)
+    c2 = DragChain(dup)
+    np.testing.assert_allclose(c2.original_cad, c1.original_cad, atol=1e-12)
+
+    cfg = RailConfig(
+        total_mass_kg=25.0,
+        carriage_mass_kg=5.0,
+        kp_n_per_m=30000.0,
+        dampratio=0.8,
+        timestep_s=0.0005,
+        limit_timeconstant_s=0.002,
+    )
+    sim = RailSimulation(raw, config=cfg)
+    # Caller's MjModel is untouched
+    assert float(raw.opt.timestep) == pytest.approx(raw_before_ts)
+    assert float(raw.body_mass[fixed_id]) == pytest.approx(raw_fixed_mass)
+    assert float(raw.actuator_gainprm[aid, 0]) == pytest.approx(raw_kp)
+    # Configured parameters are injected
+    assert float(sim.model.opt.timestep) == pytest.approx(0.0005)
+    assert float(sim.model.body_mass[carriage_id]) == pytest.approx(5.0)
+    assert float(sim.model.body_mass[fixed_id]) == pytest.approx(20.0)
+    assert float(sim.model.actuator_gainprm[aid, 0]) == pytest.approx(30000.0)
+    assert float(sim.model.actuator_biasprm[aid, 1]) == pytest.approx(-30000.0)
+
+    # step() preserves non-arm (rail) qfrc_applied and reset() restores clean initial state
+    sim.rail.set_target_mm(100.0, 500.0)
+    sim.data.qfrc_applied[sim.rail.dof_address] = 3.5
+    sim.step()
+    assert float(sim.data.qfrc_applied[sim.rail.dof_address]) == pytest.approx(3.5)
+    assert sim.torque_overload_summary().steps == 1
+    sim.reset()
+    assert float(sim.data.time) == 0.0
+    assert float(sim.data.qfrc_applied[sim.rail.dof_address]) == 0.0
+    assert sim.torque_overload_summary().steps == 0
+    assert sim.rail.get_position_mm() == pytest.approx(0.0, abs=1e-6)
+    assert sim.rail.target_mm == pytest.approx(0.0, abs=1e-6)

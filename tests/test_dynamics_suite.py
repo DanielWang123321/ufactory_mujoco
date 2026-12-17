@@ -41,6 +41,7 @@ from ufactory_mujoco.dynamics.analysis import (
     build_dynamics_sample,
     build_static_pose_analysis,
     classify_torque_result,
+    compare_torques,
     estimate_pd_residual,
     evaluate_pd_hold_gate,
     parse_strict_static_layers,
@@ -2942,9 +2943,10 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
 
         if stage == "during_homing_read":
             def on_read_homing(_a=arm, _r=reads, _dv=drop_val, **_kw):
-                _r["n"] += 1
-                if _r["n"] == 1:
-                    _a.self_collision_params = None if _dv is None else [_dv, 0, [0] * 6]
+                if _a.is_simulation_robot:
+                    _r["n"] += 1
+                    if _r["n"] == 1:
+                        _a.self_collision_params = None if _dv is None else [_dv, 0, [0] * 6]
                 return (0, [list(cur_q), [0.0] * 6, [0.0] * 6])
 
             arm.get_joint_states.side_effect = on_read_homing
@@ -2952,19 +2954,22 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
         elif stage == "after_homing":
             def on_move_after_home(*_a, angle=None, _arm=arm, _m=moves, _c=cur_q, _dv=drop_val, **_kw):
                 _m["n"] += 1
-                if angle is not None:
+                if angle is not None and _arm.is_simulation_robot:
                     _c[:] = list(angle)
                 if _m["n"] == 1:
                     _arm.self_collision_params = None if _dv is None else [_dv, 0, [0] * 6]
                 return 0
 
             arm.set_servo_angle.side_effect = on_move_after_home
-            arm.get_joint_states.side_effect = lambda _c=cur_q, **_kw: (0, [list(_c), [0.0] * 6, [0.0] * 6])
+            arm.get_joint_states.side_effect = lambda _a=arm, _c=cur_q, **_kw: (
+                0,
+                [list(_c) if _a.is_simulation_robot else [0.0] * 6, [0.0] * 6, [0.0] * 6],
+            )
             extra_args = []
         else:
             def on_move_wp(*_a, angle=None, _arm=arm, _m=moves, _c=cur_q, _dv=drop_val, **_kw):
                 _m["n"] += 1
-                if angle is not None:
+                if angle is not None and _arm.is_simulation_robot:
                     _c[:] = list(angle)
                 # Drop SC after pose 0's 1st axis-sequential waypoint (homing is move 1, wp1 is move 2)
                 if _m["n"] == 2:
@@ -2972,7 +2977,10 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
                 return 0
 
             arm.set_servo_angle.side_effect = on_move_wp
-            arm.get_joint_states.side_effect = lambda _c=cur_q, **_kw: (0, [list(_c), [0.0] * 6, [0.0] * 6])
+            arm.get_joint_states.side_effect = lambda _a=arm, _c=cur_q, **_kw: (
+                0,
+                [list(_c) if _a.is_simulation_robot else [0.0] * 6, [0.0] * 6, [0.0] * 6],
+            )
             extra_args = ["--move-strategy", "axis-sequential"]
 
         _wire_fake_sdk_session(monkeypatch, arm)
@@ -3191,3 +3199,329 @@ def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatc
     s_dok.unlock_controller_sim(app_dok)
     s_dok.configure_for_simulation_collision_check()
     assert s_dok.disable_simulation_robot(simulation_timeout_s=0.0) == []
+
+
+def test_p0_sim_collision_c22_mid_chain_writes_csv_and_preserves_stop(monkeypatch, tmp_path, capsys):
+    import csv
+
+    arm = _make_sim_session_mock_arm()
+    arm.self_collision_params = [False, 0, [0] * 6]
+    moves = {"n": 0}
+
+    def on_move(*_a, **_kw):
+        moves["n"] += 1
+        # Move 1 = home, Move 2 = pose 0 (PASS), Move 3 = pose 1 (C22 self-collision)
+        if moves["n"] == 3:
+            arm.error_code = 22
+            arm.state = 4
+        return 0
+
+    arm.set_servo_angle.side_effect = on_move
+    _wire_fake_sdk_session(monkeypatch, arm)
+
+    csv_path = tmp_path / "c22_mid_chain.csv"
+    capsys.readouterr()
+    rc = dyn_cli.cli_sim_collision_check(
+        [
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+            "--poses", "0,1,2", "--report", str(csv_path),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "SUMMARY: 1/3 poses passed, 2 failed" in out
+    assert "[CLEANUP ERROR]" not in out
+    assert csv_path.is_file()
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 3
+    assert rows[0]["passed"] == "True"
+    assert rows[1]["passed"] == "False" and rows[1]["error_code"] == "22"
+    assert rows[2]["passed"] == "False" and rows[2]["error_code"] == "22"
+    assert "skipped after self-collision" in rows[2]["message"]
+    assert arm.is_simulation_robot is False
+    assert arm.state == 4
+    assert arm.set_servo_angle.call_count == 3
+    stop_idx = max(i for i, c in enumerate(arm.mock_calls) if c[0] == "set_state" and c[1] == (4,))
+    assert [c for c in arm.mock_calls[stop_idx + 1 :] if c[0] in ("motion_enable", "set_state")] == []
+    arm.disconnect.assert_called_once()
+
+
+def test_p0_hardware_pre_motion_error_restores_config_and_snapshot_checks(monkeypatch, tmp_path):
+    from ufactory_mujoco.dynamics.session import (
+        ControllerConfigSnapshot,
+        _capture_controller_snapshot,
+        _read_err_warn,
+    )
+
+    # 1) _read_err_warn fails closed on non-zero SDK return code
+    bad_ew_arm = make_mock_arm_api()
+    bad_ew_arm.get_err_warn_code.return_value = (-1, [0, 0])
+    with pytest.raises(SafetyGateError, match="failed with SDK code"):
+        _read_err_warn(bad_ew_arm)
+
+    # 2) _capture_controller_snapshot drops non-finite fields to None
+    nan_arm = make_mock_arm_api()
+    nan_arm.tcp_load = [float("nan"), [0.0, 0.0, 0.0]]
+    nan_arm.tcp_offset = [0.0, 0.0, float("inf"), 0.0, 0.0, 0.0]
+    nan_arm.gravity_direction = [0.0, float("nan"), -1.0]
+    snap_nan = _capture_controller_snapshot(nan_arm)
+    assert snap_nan.tcp_load is None
+    assert snap_nan.tcp_offset is None
+    assert snap_nan.gravity_direction is None
+
+    # 3) restore_controller_config reports missing snapshot fields instead of returning []
+    arm_none = make_mock_arm_api()
+    s_none = _init_manual_session(arm_none)
+    s_none._config_snapshot = ControllerConfigSnapshot()
+    s_none._modified_dynamics = True
+    s_none._modified_tcp_offset = True
+    errs_none = s_none.restore_controller_config(preserve_stop=False)
+    assert len(errs_none) == 4
+    assert all("unrestored" in e for e in errs_none)
+
+    # 4) Pre-motion error after configure_for_dynamics() restores settings via preserve_stop=False
+    arm_pre = make_mock_arm_api()
+    arm_pre.tcp_load = [0.82, [0.0, 0.0, 48.0]]
+    arm_pre.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
+    arm_pre.gravity_direction = [0.0, 0.0, -1.0]
+    arm_pre.get_report_tau_or_i.return_value = (0, 1)
+    arm_pre.motion_enable.return_value = 0
+    arm_pre.set_mode.return_value = 0
+    arm_pre.set_state.side_effect = lambda s=0, _a=arm_pre: setattr(_a, "state", 2 if int(s) == 0 else int(s)) or 0
+    arm_pre.get_state.side_effect = lambda _a=arm_pre: (0, _a.state)
+    arm_pre.set_tcp_offset.return_value = 0
+    arm_pre.set_gravity_direction.return_value = 0
+    arm_pre.set_tcp_load.return_value = 0
+    arm_pre.set_report_tau_or_i.return_value = 0
+    arm_pre.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
+    _wire_fake_sdk_session(monkeypatch, arm_pre)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    def _boom(*_a, **_kw):
+        raise RuntimeError("pre-motion boom")
+
+    monkeypatch.setattr(dyn_cli, "parse_joint_limits", _boom)
+
+    with pytest.raises(RuntimeError, match="pre-motion boom"):
+        dyn_cli.cli_hardware_check(
+            [
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
+                "--nominal-model", "--clear-tcp-offset", "--clear-tcp-load", "--poses", "0",
+                "--report", str(tmp_path / "pre_motion_err.csv"),
+            ]
+        )
+    arm_pre.set_tcp_offset.assert_any_call([0.0, 0.0, 172.0, 0.0, 0.0, 0.0])
+    arm_pre.set_tcp_load.assert_any_call(0.82, [0.0, 0.0, 48.0])
+    arm_pre.set_report_tau_or_i.assert_any_call(1)
+    arm_pre.disconnect.assert_called_once()
+
+
+def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
+    from ufactory_mujoco.dynamics import ArmDynamics
+
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    fake_session = make_mock_real_session()
+    fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    fake_session.arm.get_report_tau_or_i.return_value = (0, 1)
+
+    q = np.zeros(6)
+    amps = np.full(6, 0.5)
+    torques_nm = np.full(6, 8.0)
+    fake_session.get_joint_states.return_value = (q, np.zeros(6), amps)
+    fake_session.get_joints_torque.return_value = torques_nm
+
+    g_cur = ArmDynamics("xarm6").gravity(q)
+    expected_l2 = float(np.linalg.norm(g_cur - torques_nm))
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+
+    rc = dyn_cli.cli_hardware_check(
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+    )
+    assert rc == 0
+    out1 = capsys.readouterr().out
+    assert "joint_states effort (A)" in out1
+    assert f"L2(ref_G - torque) : {expected_l2:.4f} Nm" in out1
+
+    fake_session.get_joints_torque.return_value = None
+    rc2 = dyn_cli.cli_hardware_check(
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "L2(ref_G - tau)    : unavailable (report_tau_or_i=1 reports Amps" in out2
+
+
+def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path):
+    """P2-7..P2-14: FAIL_BIAS selection, profile L2 defaults, unsettled consistency, PD gate, CLI & session."""
+    # P2-7: status_reason reports failing small-limit wrist joint (J4), not passing large-limit J2
+    lite6 = get_robot_runtime_profile("lite6")
+    lite_sim = _sim_sample(6)
+    lite_sim = SimDynamicsSample(
+        q_actual=lite_sim.q_actual,
+        qvel=lite_sim.qvel,
+        pd_hold_tau=np.zeros(6),
+        actual_dof_force=np.zeros(6),
+        mass_matrix=np.eye(6),
+        settled=True,
+        saturated=False,
+        pos_err=0.0,
+        vel_mag=0.0,
+    )
+    tau_real_bias = np.array([0.0, 0.5, 0.0, 0.35, 0.0, 0.0])  # J2 passes (< abs limit), J4 fails (> 0.1365)
+    sample_bias = build_dynamics_sample(
+        SafePose(name="p", q=np.zeros(6), ee_z_mm=200.0),
+        lite_sim,
+        runtime_profile=lite6,
+        tau_real=tau_real_bias,
+        n_real_samples=5,
+    )
+    assert sample_bias.status == ValidationStatus.FAIL_BIAS
+    summary_bias = torque_summary(sample_bias, runtime_profile=lite6)
+    assert summary_bias["worst_joint"] == "J2"
+    assert summary_bias["status_reason"] == "J4 exceeds torque error limit"
+
+    # P2-8: compare_torques and classify_torque_result use runtime_profile L2 limit when omitted
+    vec_l2_12_3 = np.array([5.5, 5.5, 5.5, 5.5, 5.5, 0.0])  # L2 ~ 12.30 > Lite6 11.94 Nm, < xArm6 28.53 Nm
+    big_abs = np.full(6, 50.0)
+    _, _, l2_lite, ok_lite = compare_torques(
+        np.zeros(6), vec_l2_12_3, runtime_profile=lite6, abs_limits=big_abs, rel_limit=10.0
+    )
+    assert l2_lite > lite6.dynamics.l2_err_limit and not ok_lite
+    st_lite = classify_torque_result(
+        settled=True,
+        saturated=False,
+        tau_real=vec_l2_12_3,
+        abs_err=vec_l2_12_3,
+        rel_err=np.zeros(6),
+        l2_err=l2_lite,
+        runtime_profile=lite6,
+        abs_limits=big_abs,
+    )
+    assert st_lite == ValidationStatus.FAIL_MODEL
+
+    # P2-9: real_settled=False sets sample.settled=False and avoids contradictory settled=True on NOT_SETTLED
+    sample_unsettled = build_dynamics_sample(
+        SafePose(name="p", q=np.zeros(6), ee_z_mm=200.0),
+        _sim_sample(6),
+        runtime_profile=get_robot_runtime_profile("xarm6"),
+        tau_real=np.zeros(6),
+        n_real_samples=5,
+        skip_reason="not settled",
+        real_settled=False,
+    )
+    assert sample_unsettled.status == ValidationStatus.NOT_SETTLED
+    assert sample_unsettled.settled is False
+
+    # P2-10: evaluate_pd_hold_gate blocks bypass if non-saturated joints exceed pos/vel tolerances or all saturated
+    runtime5 = get_robot_runtime_profile("xarm5")
+    target5 = np.deg2rad([90.0, -90.0, -60.0, 160.0, -90.0])
+    q_act_bad_nonsat = target5.copy()
+    q_act_bad_nonsat[3] -= 0.08  # J4 saturated tracking error
+    q_act_bad_nonsat[1] += 0.08  # non-saturated J2 exceeds POS_ERR_TOL (0.05)
+    j4_eff = float(runtime5.arm.effort_limits[3])
+    bad_pos_sample = SimDynamicsSample(
+        q_actual=q_act_bad_nonsat,
+        qvel=np.zeros(5),
+        pd_hold_tau=np.array([0.0, 5.0, -2.0, j4_eff, 0.0]),
+        actual_dof_force=np.zeros(5),
+        mass_matrix=np.eye(5),
+        settled=False,
+        saturated=True,
+        pos_err=0.08,
+        vel_mag=0.0,
+    )
+    ref5 = create_autospec(MujocoRneaReference, instance=True)
+    ref5.gravity.return_value = np.array([0.0, 5.0, -2.0, -0.5, 0.0])
+    assert evaluate_pd_hold_gate(bad_pos_sample, target5, runtime_profile=runtime5, reference=ref5).block_hardware
+
+    q_act_sat_ok = target5.copy()
+    q_act_sat_ok[3] -= 0.08
+    bad_vel_sample = SimDynamicsSample(
+        q_actual=q_act_sat_ok,
+        qvel=np.array([0.2, 0.0, 0.0, 0.0, 0.0]),  # non-saturated J1 moving > VEL_TOL (0.01)
+        pd_hold_tau=np.array([0.0, 5.0, -2.0, j4_eff, 0.0]),
+        actual_dof_force=np.zeros(5),
+        mass_matrix=np.eye(5),
+        settled=False,
+        saturated=True,
+        pos_err=0.08,
+        vel_mag=0.2,
+    )
+    assert evaluate_pd_hold_gate(bad_vel_sample, target5, runtime_profile=runtime5, reference=ref5).block_hardware
+
+    # P2-12: strict-static-layers requires --strict-static, rejects typos; NaN tcp_load fails closed;
+    # PreMotionCheckError(step_index>=2) sets motion_started=True
+    with pytest.raises(ValueError, match="Unknown static layer"):
+        parse_strict_static_layers("l2a,typo_layer")
+    with pytest.raises(ValueError, match="non-empty"):
+        parse_strict_static_layers("   ")
+    with pytest.raises(SystemExit) as exc_layers:
+        dyn_cli.cli_hardware_check(["--robot", "xarm6", "--dry-run", "--strict-static-layers", "l2a"])
+    assert exc_layers.value.code == 2
+
+    bad_load_session = make_mock_real_session()
+    bad_load_session.arm.tcp_load = [float("nan"), [0.0, 0.0, 0.0]]
+    bad_load_session.arm.tcp_offset = [0.0] * 6
+    args_pre = SimpleNamespace(
+        robot="xarm6",
+        clear_tcp_load=True,
+        clear_tcp_offset=True,
+    )
+    assert dyn_cli._validate_hardware_preconditions(bad_load_session, args_pre, [], np.zeros(6)) is False
+
+    # P2-12 step_index >= 2 sets motion_started=True inside _sample_hardware_poses
+    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+    sess_step2 = make_mock_real_session()
+    sess_step2.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    sess_step2.sample_at_hold.side_effect = PreMotionCheckError("way2 drift", step_index=2)
+    pose0 = SafePose(name="0", q=np.zeros(6), ee_z_mm=300.0)
+    monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **_kw: [])
+    motion_started, aborted = dyn_cli._sample_hardware_poses(
+        session=sess_step2,
+        ctx=SimpleNamespace(joint_dynamics=None),
+        safe_poses=[pose0],
+        sim_data={"0": _sim_sample(6)},
+        runtime=get_robot_runtime_profile("xarm6"),
+        reference=None,
+        args=SimpleNamespace(
+            repeats=1,
+            z_min_mm=50.0,
+            move_strategy="axis-sequential",
+            speed=0.3,
+            sample_duration=0.1,
+            sample_poll=0.05,
+            torque_source="estimated",
+        ),
+        joint_lower=np.full(6, -3.14),
+        joint_upper=np.full(6, 3.14),
+        motion_error_cls=RuntimeError,
+        results=[],
+    )
+    assert motion_started is True and aborted is True
+
+    # P2-13: primary_exc still records physical drift in cleanup_errors
+    arm_drift = _make_sim_session_mock_arm()
+    drift_after = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # Start physical at 0, simulate physical jump after sim exits
+    call_cnt = {"n": 0}
+    def get_states_jump(**_kw):
+        call_cnt["n"] += 1
+        if call_cnt["n"] == 1:
+            return (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
+        return (0, [list(drift_after), [0.0] * 6, [0.0] * 6])
+    arm_drift.get_joint_states.side_effect = get_states_jump
+    arm_drift.set_servo_angle.return_value = 11
+    _wire_fake_sdk_session(monkeypatch, arm_drift)
+    with pytest.raises(RobotMotionError) as exc_drift:
+        dyn_cli.cli_sim_collision_check(
+            [
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                "--poses", "0", "--report", str(tmp_path / "drift_exc.csv"),
+            ]
+        )
+    assert any("physical joint drift" in e for e in getattr(exc_drift.value, "cleanup_errors", []))
+
+    # P2-14: _check_config_code rejects None
+    from ufactory_mujoco.dynamics.session import _check_config_code
+    with pytest.raises(RuntimeError, match="failed with code None"):
+        _check_config_code("set_tcp_offset", None)

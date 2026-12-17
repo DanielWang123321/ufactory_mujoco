@@ -357,6 +357,47 @@ class SimRobotExecuteTrajectoryTests(unittest.TestCase):
             p_ft_end, _ = fk_pose(robot.model, robot.eval_data, "ft_sensor_site", q_end_full)
             np.testing.assert_allclose(p_ft_end, p_ft_goal, atol=5e-4)
 
+    def test_p2_15_spline_exact_peaks_dedup_concat_and_cartesian_options(self):
+        # 1) Spline analytical peak check respects knot accelerations & deduplicates repeated waypoints
+        max_vel = 0.8
+        max_acc = 1.5
+        waypoints = np.array([
+            [0.0, 0.0],
+            [0.0, 0.0],  # duplicate adjacent waypoint must not cause artificial loop
+            [0.4, -0.3],
+            [-0.2, 0.5],
+            [0.1, 0.1],
+        ])
+        traj = plan_joint_waypoints(waypoints, max_vel=max_vel, max_acc=max_acc, dt=0.002, method="spline")
+        self.assertLessEqual(float(np.max(np.abs(traj.qd))), max_vel + 1e-6)
+        self.assertLessEqual(float(np.max(np.abs(traj.qdd))), max_acc + 1e-6)
+
+        # Duplicate-only waypoints produce stationary trajectory without overshoot
+        flat = plan_joint_waypoints(np.array([READY, READY, READY]), max_vel=1.0, max_acc=2.0, dt=0.01)
+        np.testing.assert_allclose(flat.q, np.vstack([READY, READY]), atol=1e-12)
+        np.testing.assert_allclose(flat.qd, 0.0, atol=1e-12)
+
+        # 2) JointTrajectory.concat handles single-point + multi-point and explicit gap
+        single = JointTrajectory(np.array([0.0]), np.zeros((1, 2)), np.zeros((1, 2)), np.zeros((1, 2)))
+        multi = JointTrajectory(np.array([0.0, 0.05]), np.ones((2, 2)), np.zeros((2, 2)), np.zeros((2, 2)))
+        c1 = single.concat(multi)
+        self.assertTrue(np.all(np.diff(c1.times) > 0.0))
+        c2 = single.concat(single, gap=0.02)
+        np.testing.assert_allclose(c2.times, [0.0, 0.02])
+        with self.assertRaises(ValueError):
+            single.concat(single)
+
+        # 3) plan_cartesian_line supports max_rot_acc & arm_only=True on gripper model (nq > n_arm)
+        m = mujoco.MjModel.from_xml_path(str(resolve_model_path(XARM6_GRIPPER_SCENE)))
+        d = mujoco.MjData(m)
+        p0, q0 = fk_pose(m, d, "attachment_site", m.qpos0.copy())
+        q1 = _world_compound_rotate(q0, rot_z=0.5, rot_x=0.0)
+        t_fast_acc, ok1 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=10.0, arm_only=True)
+        t_slow_acc, ok2 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=0.5, arm_only=True)
+        self.assertTrue(ok1 and ok2)
+        self.assertEqual(t_fast_acc.n_joints, 6)
+        self.assertGreater(t_slow_acc.duration, t_fast_acc.duration)
+
 
 if __name__ == "__main__":
     unittest.main()

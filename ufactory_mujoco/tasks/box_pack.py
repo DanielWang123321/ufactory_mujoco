@@ -126,23 +126,31 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
         else:
             robot.move_joints(q_home[:n_arm], duration=_wait(task, 3.0))
             q_seed = robot.data.qpos.copy()
+        if viewer_closed():
+            break
         print("  Approach pre-grasp and descend ...")
         q_seed = mover.segment(f"approach_pre{tag}", pre_grasp,
-                               mover.duration(h["lift_z"] - h["pre_grasp_z"]),
+                               mover.duration(abs(h["lift_z"] - h["pre_grasp_z"])),
                                q_seed, report)
+        if viewer_closed():
+            break
         q_seed = mover.segment(f"approach_grasp{tag}", grasp,
-                               mover.duration(h["pre_grasp_z"] - h["grasp_z"]),
+                               mover.duration(abs(h["pre_grasp_z"] - h["grasp_z"])),
                                q_seed, report)
         if viewer_closed():
             break
 
         print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
         gap = _close_until_contact(robot, cube, task.grasp_gap_m)
+        if viewer_closed():
+            break
         print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")
 
         q_seed = mover.segment(f"抬起{tag}", home,
-                               mover.duration(h["lift_z"] - h["grasp_z"]),
+                               mover.duration(abs(h["lift_z"] - h["grasp_z"])),
                                q_seed, report)
+        if viewer_closed():
+            break
         cube_lift_z = float(robot.data.body(cube_id).xpos[2])
         cube_lifted = cube_lift_z > cube_z0 + 0.05
         q_seed = mover.segment(f"运送{tag}", above_box,
@@ -153,20 +161,28 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
 
         print(f"  Release {task.release_above_rim_m * 1000:.0f} mm above the rim ...")
         q_seed = mover.segment(f"释放{tag}", release,
-                               mover.duration(h["lift_z"] - h["release_z"]),
+                               mover.duration(abs(h["lift_z"] - h["release_z"])),
                                q_seed, report)
+        if viewer_closed():
+            break
         released_z = float(robot.data.body(cube_id).xpos[2])
         robot.open_gripper(wait=False)
         rested = _settle_cube(robot, cube, task.settle_timeout_s)
+        if viewer_closed():
+            break
 
         print("  Retreat and return home ...")
         q_seed = mover.segment(f"return_up{tag}", above_box,
-                               mover.duration(h["lift_z"] - h["release_z"]),
+                               mover.duration(abs(h["lift_z"] - h["release_z"])),
                                q_seed, report)
+        if viewer_closed():
+            break
         mover.segment(f"return_home{tag}", home,
                       mover.duration(float(np.linalg.norm(home - above_box))),
                       q_seed, report)
         robot.settle(_wait(task, 0.5))
+        if viewer_closed():
+            break
 
         rest_pos = robot.data.body(cube_id).xpos.copy()
         rest_quat = robot.data.body(cube_id).xquat.copy()

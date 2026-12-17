@@ -994,5 +994,123 @@ class BasePlateTaskTests(unittest.TestCase):
         self.assertNotIn("base_plate", payload)
         self.assertNotIn("table_z_mm", payload)
 
+
+class PickPlaceMultiCycleRegressionTest(unittest.TestCase):
+    def test_pick_place_two_cycles_resets_cube_to_feed_xy(self):
+        from unittest.mock import patch
+
+        from ufactory_mujoco.tasks import _common
+
+        config = load_task_config(preset=("pick_place", "xarm6"))
+        set_cube_xy_calls: list[tuple[float, float]] = []
+        orig_set_cube = _common.set_cube
+
+        def spy_set_cube(robot, joint_name, xy, scene_kind):
+            set_cube_xy_calls.append((float(xy[0]), float(xy[1])))
+            return orig_set_cube(robot, joint_name, xy, scene_kind)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(_common, "set_cube", side_effect=spy_set_cube),
+            SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot,
+        ):
+            cube_id = robot.model.body("cube").id
+            orig_open = robot.open_gripper
+            cycle_start_xy: list[np.ndarray] = []
+
+            def spy_open(*args, **kwargs):
+                # Capture the cube position at start of cycle before grasp (when it resets on cycle > 1).
+                if len(cycle_start_xy) == 0 or (len(set_cube_xy_calls) > len(cycle_start_xy)):
+                    cycle_start_xy.append(robot.data.body(cube_id).xpos[:2].copy())
+                return orig_open(*args, **kwargs)
+
+            robot.open_gripper = spy_open  # type: ignore[method-assign]
+            results = pick_place.run_pick_place(
+                robot, config, cycles=2, report_path=str(Path(tmp) / "pp2.json")
+            )
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(set_cube_xy_calls), 2)
+        for r in results:
+            self.assertTrue(r["cube_lifted"], r)
+            self.assertLess(r["place_error_mm"], 50.0, r)
+        for xy in cycle_start_xy:
+            np.testing.assert_allclose(xy, config.pick_place.cube_xy, atol=2e-3)
+
+
+class P2TaskAndPreflightHardeningTests(unittest.TestCase):
+    def test_p2_28_preflight_catch_negative_duration_viewer_close_and_sim_flag(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from ufactory_mujoco.preflight import preflight_pick_place
+        from ufactory_mujoco.safety import SafetyGateError
+        from ufactory_mujoco.tasks import _common
+
+        config = load_task_config(preset=("pick_place", "xarm6"))
+        with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+            with patch("ufactory_mujoco.preflight.tcp_task_heights", side_effect=RuntimeError("unreachable")):
+                rep = preflight_pick_place(robot, config)
+            self.assertFalse(rep.ok)
+            self.assertTrue(all(p.status == "fail" and p.reason == "ik" for p in rep.phases))
+
+            mover = _common.Mover(robot, "servo_j", 0.2, 0.5, 1.0, 2.0)
+            self.assertEqual(mover.duration(-0.4), mover.duration(0.4))
+            for bad in (float("nan"), float("inf"), True):
+                with self.assertRaises(ValueError):
+                    mover.duration(bad)
+
+        # Mid-cycle viewer close returns empty results without appending incomplete cycle.
+        with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+            checks = {"n": 0}
+
+            def _flips_closed():
+                checks["n"] += 1
+                return checks["n"] < 2
+
+            with (
+                patch.object(type(robot), "has_viewer", new=property(lambda _s: True)),
+                patch.object(type(robot), "viewer_is_running", new=property(lambda _s: _flips_closed())),
+            ):
+                results = pick_place.run_pick_place(robot, config, cycles=1)
+            self.assertEqual(results, [])
+
+        # Unreadable is_simulation_robot (None) fails closed in tasks._common real motion guard.
+        from contextlib import nullcontext
+        from ufactory_mujoco import load_model
+
+        fake_hw_robot = SimpleNamespace(
+            _arm=SimpleNamespace(is_simulation_robot=None),
+            model=load_model("xarm6"),
+            serial_number="SN",
+            calibration=SimpleNamespace(sha256="c" * 64),
+            tool_load=lambda: None,
+        )
+        fake_args = SimpleNamespace(
+            cycles=1, mode="real", ip="192.0.2.1", calibration="cal.yaml",
+            confirm_real=True, vacuum_hardware_version=1,
+        )
+        fake_evidence = SimpleNamespace(passed=True, as_dict=lambda: {})
+        fake_program = SimpleNamespace(
+            stream=np.zeros((2, 6)), dt=0.02, preposition=np.zeros((1, 6)),
+            sha256="p" * 64, as_dict=lambda: {},
+        )
+        with (
+            patch("ufactory_mujoco.tasks._common.XArmRobot", return_value=nullcontext(fake_hw_robot)),
+            patch("ufactory_mujoco.tasks._common.scene_table_z", return_value=0.0),
+            patch("ufactory_mujoco.tasks._common.preflight_pick_place",
+                  return_value=SimpleNamespace(
+                      ok=True, segments={}, phases=[],
+                      as_dict=lambda _m: {"mode": _m, "ok": True, "phases": []},
+                  )),
+            patch("ufactory_mujoco.tasks._common.compile_hardware_program", return_value=fake_program),
+            patch("ufactory_mujoco.tasks._common.check_controller_tcp_offset", return_value={"ok": True}),
+            patch("ufactory_mujoco.tasks._common.run_sdk_simulation", return_value=fake_evidence),
+            patch("ufactory_mujoco.tasks._common.make_checker", return_value=None),
+        ):
+            with self.assertRaisesRegex(SafetyGateError, "refusing real motion"):
+                _common._run_hardware_manipulation("pick-place", fake_args, config)
+
+
 if __name__ == "__main__":
     unittest.main()

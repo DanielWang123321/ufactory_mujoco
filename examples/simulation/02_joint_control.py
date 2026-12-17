@@ -20,8 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import mujoco
 import numpy as np
 
-from ufactory_mujoco import SimRobot
-from ufactory_mujoco import resolve_model_path
+from ufactory_mujoco import ModelResourceError, SimRobot, resolve_model_path
 
 # Presets for joint demo movements: [ready, demo]. Every demo pose stays inside the joint limits
 # and keeps the tools of the arm's combinations above the floor when the move starts from the
@@ -150,15 +149,17 @@ def main() -> None:
     if motion == "dynamics" and args.model != "xarm6":
         ap.error("dynamics motion currently supports the bare xarm6 only; use --motion demo")
 
-    model_path = resolve_model_path(args.model)
-
     try:
+        model_path = resolve_model_path(args.model)
         sim_ctx = SimRobot(
             model_path=model_path,
             viewer=not args.headless,
             viewer_hz=args.sync_hz,
             low_power_rendering=args.render_quality == "fast",
         )
+    except ModelResourceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except ValueError as exc:
         if "AL0700" in str(exc):
             print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)

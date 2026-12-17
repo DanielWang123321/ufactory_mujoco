@@ -93,3 +93,109 @@ def test_excluded_cameras_graceful_degradation(tmp_path: Path, monkeypatch: pyte
             compose_model(f"xarm6_with_gripper_and_{cam}")
         with pytest.raises(ModelResourceError, match="UFACTORY_MUJOCO_MODELS"):
             resolve_model_path(f"xarm6_with_gripper_and_{cam}")
+
+
+def test_export_model_failure_creates_no_empty_dir_and_release_metadata_023(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ufactory_mujoco
+    from ufactory_mujoco import export_model
+
+    filtered_root = _mirror_models_without_excluded(tmp_path / "models")
+    monkeypatch.setattr(robots_mod, "MODELS_ROOT", filtered_root)
+    monkeypatch.setattr(compose_mod, "MODELS_ROOT", filtered_root)
+
+    out_dir = tmp_path / "should_not_exist"
+    with pytest.raises(ModelResourceError, match="UFACTORY_MUJOCO_MODELS"):
+        export_model("gemini_305", out_dir)
+    assert not out_dir.exists()
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "0.2.3"
+    assert ufactory_mujoco.__version__ == "0.2.3"
+    assert "## [0.2.3]" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+
+def test_p2_batch5_cli_examples_and_link_checker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-29/31: ModelResourceError exits 1 cleanly and scripts/check_links.py CLI works."""
+    import os
+    import subprocess
+    import sys
+
+    from ufactory_mujoco.cli import main as cli_main
+
+    filtered_root = _mirror_models_without_excluded(tmp_path / "models")
+    monkeypatch.setattr(robots_mod, "MODELS_ROOT", filtered_root)
+    monkeypatch.setattr(compose_mod, "MODELS_ROOT", filtered_root)
+
+    rc_cli = cli_main(["export-model", "gemini_305", "--out-dir", str(tmp_path / "out_gemini")])
+    assert rc_cli == 1
+    assert "UFACTORY_MUJOCO_MODELS" in capsys.readouterr().err
+
+    env = os.environ | {
+        "UFACTORY_MUJOCO_MODELS": str(filtered_root),
+        "PYTHONPATH": str(ROOT),
+    }
+    for rel in (
+        "examples/simulation/01_load_and_view.py",
+        "examples/simulation/02_joint_control.py",
+        "examples/simulation/04_gripper_control.py",
+        "examples/simulation/11_force_torque_sensor.py",
+        "examples/simulation/12_linear_motor.py",
+    ):
+        res = subprocess.run(
+            [sys.executable, str(ROOT / rel), "--model", "gemini_305", "--headless"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        assert res.returncode == 1, f"{rel}: {res.stderr}"
+        assert "Traceback" not in res.stderr
+        assert "Error:" in res.stderr
+
+    # P2-29: scripts/check_links.py supports --help and returns 0 on tracked Markdown files
+    res_links_help = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check_links.py"), "--help"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_links_help.returncode == 0
+    assert "--check-external" in res_links_help.stdout
+
+    res_links_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check_links.py")],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert res_links_run.returncode == 0, res_links_run.stdout + res_links_run.stderr
+    assert "0 problems" in res_links_run.stdout
+
+
+@pytest.mark.skipif(
+    not (ROOT / "dev" / "asset_tools").is_dir(),
+    reason="dev/asset_tools is gitignored and absent in clean checkouts",
+)
+def test_p2_batch5_dev_asset_tools_symlink_and_deprecation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-30: _mjcf_common.ensure_symlinks no longer shadows imported model_dir helper."""
+    monkeypatch.syspath_prepend(str(ROOT / "dev" / "asset_tools"))
+    import _mjcf_common
+    import mesh_pipeline
+
+    target_dir = tmp_path / "combo_dir"
+    _mjcf_common.ensure_symlinks(target_dir, ("xarm6", "gripper_g2"))
+    assert (target_dir / "assets" / "xarm6").is_symlink()
+    assert (target_dir / "assets" / "gripper_g2").is_symlink()
+
+    rc_fix_g2 = mesh_pipeline.main(["fix-g2"])
+    assert rc_fix_g2 == 2
+    assert "sync_g2_base.py" in capsys.readouterr().err

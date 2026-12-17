@@ -577,3 +577,24 @@ def test_real_xarm6_recording_regression():
         assert jm.rms_rigid_nm is not None and jm.rms_rigid_nm > 2.0
         assert jm.coulomb_to_frictionloss_ratio is not None
         assert 0.8 <= jm.coulomb_to_frictionloss_ratio <= 1.25
+
+
+def test_analyze_motion_current_applies_custom_physical_values_armature():
+    """P2-11: custom physical_values.armature changes rigid-body prediction when dynamics is None or external."""
+    rec = _synthetic_motion_recording("xarm6", lead_ms=0.0)
+    base_phys = jd.DEFAULT_JOINT_DYNAMICS.physical_values("xarm6")
+    heavy_phys = jd.JointDynamicsValues(
+        armature=tuple(a + 0.5 for a in base_phys.armature),
+        damping=base_phys.damping,
+        frictionloss=base_phys.frictionloss,
+    )
+    res_base = analyze_motion_current(rec, "xarm6", physical_values=base_phys)
+    res_heavy = analyze_motion_current(rec, "xarm6", physical_values=heavy_phys)
+    assert res_heavy.joints[1].rms_full_nm is not None and res_base.joints[1].rms_full_nm is not None
+    assert res_heavy.joints[1].rms_full_nm > res_base.joints[1].rms_full_nm + 0.1
+
+    ext_dyn = ArmDynamics("xarm6")
+    orig_armature = ext_dyn.model.dof_armature.copy()
+    res_ext_heavy = analyze_motion_current(rec, "xarm6", dynamics=ext_dyn, physical_values=heavy_phys)
+    np.testing.assert_allclose(ext_dyn.model.dof_armature, orig_armature)
+    assert res_ext_heavy.joints[1].rms_full_nm == pytest.approx(res_heavy.joints[1].rms_full_nm, abs=1e-6)

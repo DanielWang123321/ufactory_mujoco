@@ -351,9 +351,19 @@ def status_reason(
     if status == ValidationStatus.INSUFFICIENT_DATA:
         return "insufficient SDK torque data"
     rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
-    worst = max((row for row in rows if row["abs_err_nm"] is not None), key=lambda row: row["abs_err_nm"], default=None)
-    joint = worst["joint"] if worst else "unknown joint"
     if status == ValidationStatus.FAIL_BIAS:
+        finite_rows = [row for row in rows if row["abs_err_nm"] is not None]
+        fail_rows = [row for row in finite_rows if row.get("joint_status") == "FAIL"]
+        candidates = fail_rows or finite_rows
+
+        def _bias_worst_key(row: dict[str, Any]) -> tuple[float, float]:
+            err = float(row["abs_err_nm"])
+            lim = row.get("abs_limit_nm")
+            ratio = err / float(lim) if (lim is not None and float(lim) > 0.0) else err
+            return (ratio, err)
+
+        worst = max(candidates, key=_bias_worst_key, default=None)
+        joint = worst["joint"] if worst else "unknown joint"
         return f"{joint} exceeds torque error limit"
     if status == ValidationStatus.FAIL_MODEL:
         return "torque error exceeds model limits"

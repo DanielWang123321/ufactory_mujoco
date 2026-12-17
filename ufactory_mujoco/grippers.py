@@ -7,6 +7,7 @@ for Gripper G2, Bio Gripper G2, and Robotiq 2F-85 / 2F-140.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import mujoco
 import numpy as np
@@ -38,7 +39,7 @@ from .robotiq import (
     robotiq_sim_drive_to_gap_m,
 )
 
-_CONTACT_DIST_M = 1e-4
+_CONTACT_DIST_M = 0.0
 
 # xArm / UF850 vacuum gripper TGPIO outputs (suction, release) per hardware version:
 # 1 = plug-in, 2 = contact (ufactory_genesis 0.3.11, validated on xArm 5 with version 1).
@@ -106,6 +107,7 @@ _JAWS = (
         "lite6_gripper",
         "uflite_finger1",
         "uflite_finger2",
+        # Nominal datasheet stroke 20..38 mm (XML collision pads measure ~22.5..40.3 mm).
         open_gap_m=0.038,
         closed_gap_m=0.020,
         drive_range_rad=(0.0089, 0.0),
@@ -357,16 +359,26 @@ def bodies_in_contact(
     body_b: str,
     *,
     max_dist: float = _CONTACT_DIST_M,
+    min_normal_force_n: float = 0.0,
 ) -> bool:
-    """True when a contact pair joins the two bodies and is not separated."""
+    """True when an active contact pair joins ``body_a`` and ``body_b`` with compressive force."""
+    if isinstance(max_dist, bool) or not math.isfinite(max_dist):
+        raise ValueError(f"max_dist must be finite, got {max_dist!r}")
+    if isinstance(min_normal_force_n, bool) or not math.isfinite(min_normal_force_n) or min_normal_force_n < 0.0:
+        raise ValueError(f"min_normal_force_n must be finite and >= 0, got {min_normal_force_n!r}")
     id_a = _body_id(model, body_a)
     id_b = _body_id(model, body_b)
+    wrench = np.zeros(6, dtype=float)
     for i in range(data.ncon):
         contact = data.contact[i]
         if contact.dist > max_dist:
             continue
         pair = {int(model.geom_bodyid[contact.geom1]), int(model.geom_bodyid[contact.geom2])}
-        if pair == {id_a, id_b}:
+        if pair != {id_a, id_b}:
+            continue
+        wrench.fill(0.0)
+        mujoco.mj_contactForce(model, data, i, wrench)
+        if float(wrench[0]) > float(min_normal_force_n):
             return True
     return False
 

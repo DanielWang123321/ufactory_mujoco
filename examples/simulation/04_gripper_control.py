@@ -38,8 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import mujoco
 import numpy as np
 
-from ufactory_mujoco import SimRobot
-from ufactory_mujoco import resolve_model_path
+from ufactory_mujoco import ModelResourceError, SimRobot, resolve_model_path
 
 
 def _positive_int(value: str) -> int:
@@ -103,10 +102,12 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    model_path = resolve_model_path(args.model)
-
     try:
+        model_path = resolve_model_path(args.model)
         sim_ctx = SimRobot(model_path, viewer=not args.headless)
+    except ModelResourceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except ValueError as exc:
         if "AL0700" in str(exc):
             print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)

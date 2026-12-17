@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 from contextlib import nullcontext
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
 import time
+import weakref
 
 import mujoco
 import numpy as np
@@ -99,6 +101,53 @@ class RailConfig:
             raise ValueError("limit_timeconstant_s must be at least twice timestep_s")
 
 
+def _apply_rail_config_to_model(model: mujoco.MjModel, config: RailConfig) -> None:
+    """Inject physical ``RailConfig`` fields onto ``model`` before constructing ``MjData``."""
+    fixed_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "al0700_fixed")
+    carriage_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "al0700_carriage")
+    joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, AL0700_SLIDE_JOINT)
+    actuator_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, AL0700_ACTUATOR)
+    if fixed_id < 0 or carriage_id < 0 or joint_id < 0 or actuator_id < 0:
+        raise ValueError("Model is missing AL0700 fixed/carriage bodies or slide actuator")
+
+    model.opt.timestep = config.timestep_s
+    model.jnt_solref[joint_id, 0] = config.limit_timeconstant_s
+
+    orig_fixed = float(model.body_mass[fixed_id])
+    orig_carriage = float(model.body_mass[carriage_id])
+    orig_total = orig_fixed + orig_carriage
+    if orig_fixed <= 0.0 or orig_carriage <= 0.0 or orig_total <= 0.0:
+        raise ValueError("Invalid AL0700 body mass in compiled model")
+
+    if config.carriage_mass_kg is not None:
+        target_carriage = config.carriage_mass_kg
+        target_fixed = config.total_mass_kg - target_carriage
+    else:
+        scale = config.total_mass_kg / orig_total
+        target_fixed = orig_fixed * scale
+        target_carriage = orig_carriage * scale
+
+    model.body_mass[fixed_id] = target_fixed
+    model.body_inertia[fixed_id] *= target_fixed / orig_fixed
+    model.body_mass[carriage_id] = target_carriage
+    model.body_inertia[carriage_id] *= target_carriage / orig_carriage
+
+    # Refresh dof_invweight0 with a scratch MjData so dampratio maps cleanly after mass changes.
+    mujoco.mj_setConst(model, mujoco.MjData(model))
+
+    dof = int(model.jnt_dofadr[joint_id])
+    gear = float(model.actuator_gear[actuator_id, 0]) or 1.0
+    inv_w = float(model.dof_invweight0[dof])
+    if inv_w <= 0.0:
+        raise ValueError(f"Invalid dof_invweight0 for {AL0700_SLIDE_JOINT}: {inv_w}")
+    kp = config.kp_n_per_m
+    eff_mass = 1.0 / (inv_w * gear * gear)
+    kv = config.dampratio * 2.0 * math.sqrt(kp * eff_mass)
+    model.actuator_gainprm[actuator_id, 0] = kp
+    model.actuator_biasprm[actuator_id, 1] = -kp
+    model.actuator_biasprm[actuator_id, 2] = -kv
+
+
 def to_world(vertices: np.ndarray) -> np.ndarray:
     """Transform AL0700 CAD coordinates into MuJoCo world coordinates (metres)."""
     return np.asarray(vertices, dtype=float) @ AL0700_ROTATION.T + AL0700_ORIGIN
@@ -140,9 +189,13 @@ class RailController:
             raise ValueError("Model has no valid AL0700 slide/position actuator mapping")
         self.qpos_address = int(model.jnt_qposadr[self.joint_id])
         self.dof_address = int(model.jnt_dofadr[self.joint_id])
+        self.reset()
+
+    def reset(self) -> None:
+        """Reset trajectory state to hold the current rail position."""
         self.target_mm = self.get_position_mm()
         self._start_m = self.target_mm / 1000.0
-        self._start_time = float(data.time)
+        self._start_time = float(self.data.time)
         self.duration_s = 0.0
 
     def get_position_mm(self) -> float:
@@ -201,6 +254,9 @@ class RailController:
         self.data.ctrl[self.actuator_id] = self._start_m + (self.target_mm / 1000.0 - self._start_m) * smooth
 
 
+_DRAG_CHAIN_BASE_CAD: weakref.WeakKeyDictionary[mujoco.MjModel, np.ndarray] = weakref.WeakKeyDictionary()
+
+
 class DragChain:
     """Deform the visual-only AL0700 drag-chain mesh in its compiler-centred frame without drift."""
 
@@ -216,9 +272,14 @@ class DragChain:
         mujoco.mju_quat2Mat(rotation, model.mesh_quat[self.mesh_id])
         self.rotation = rotation.reshape(3, 3)
         self.offset = model.mesh_pos[self.mesh_id].copy()
-        compiled = model.mesh_vert[self.vertex_slice].astype(float).copy()
-        world = compiled @ self.rotation.T + self.offset
-        self.original_cad = (world - AL0700_ORIGIN) @ AL0700_ROTATION
+        cached_cad = _DRAG_CHAIN_BASE_CAD.get(model)
+        if cached_cad is None:
+            compiled = model.mesh_vert[self.vertex_slice].astype(float).copy()
+            world = compiled @ self.rotation.T + self.offset
+            cached_cad = (world - AL0700_ORIGIN) @ AL0700_ROTATION
+            cached_cad.setflags(write=False)
+            _DRAG_CHAIN_BASE_CAD[model] = cached_cad
+        self.original_cad = cached_cad.copy()
         self.geom_ids = np.flatnonzero(model.geom_dataid == self.mesh_id)
         if any(model.geom_contype[g] or model.geom_conaffinity[g] for g in self.geom_ids):
             raise ValueError("Drag-chain mesh must be visual only")
@@ -303,10 +364,16 @@ class RailSimulation:
         else:
             target: str | Path | mujoco.MjSpec | mujoco.MjModel = "al0700" if model is None else model
             self.name = _infer_model_name(target)
+            orig_cached = _DRAG_CHAIN_BASE_CAD.get(target) if isinstance(target, mujoco.MjModel) else None
+            if isinstance(target, mujoco.MjModel):
+                target = copy.deepcopy(target)
             self.model = load_model(target, scene=True, joint_dynamics=joint_dynamics)
+            if orig_cached is not None and self.model not in _DRAG_CHAIN_BASE_CAD:
+                _DRAG_CHAIN_BASE_CAD[self.model] = orig_cached
 
         if not has_linear_motor(self.model):
             raise ValueError(f"Model {self.name!r} does not contain the AL0700 linear motor")
+        _apply_rail_config_to_model(self.model, self.config)
 
         self.data = mujoco.MjData(self.model)
         key = initial_keyframe(self.model)
@@ -375,6 +442,22 @@ class RailSimulation:
         """Reset accumulated torque overload statistics and episode state."""
         self._torque_monitor.reset()
 
+    def reset(self) -> None:
+        """Reset physics state, rail trajectory, drag-chain visuals, torque monitor, and F/T sensor."""
+        key = initial_keyframe(self.model)
+        if key >= 0:
+            mujoco.mj_resetDataKeyframe(self.model, self.data, key)
+        else:
+            mujoco.mj_resetData(self.model, self.data)
+        self.data.qfrc_applied[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        self.rail.reset()
+        self.chain.update(self.rail.get_position_mm())
+        self._torque_monitor.reset()
+        if self.ft_sensor is not None:
+            self.ft_sensor.reset()
+            self._ft_reading = self._read_ft_sensor()
+
     def set_arm_target_rad(self, joint: str, value: float) -> None:
         """Set one arm actuator target independently of the rail (radians)."""
         if joint not in self.arm_actuators:
@@ -429,17 +512,27 @@ class RailSimulation:
     def step(self) -> None:
         """Update the rail command and step physics by one timestep.
 
-        As in ``SimRobot``, the arm joints get the model's bias force (gravity and
-        Coriolis) as feedforward, so arm targets hold without PD droop.
+        As in ``SimRobot``, the arm joints get current-step bias-force feedforward
+        computed between ``mj_step1`` and ``mj_step2`` so targets hold without droop.
         """
         self.rail.update()
         dofs = self._arm_dofs
-        self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
+        rk4 = int(self.model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
         try:
-            mujoco.mj_step(self.model, self.data)
+            if rk4:
+                mujoco.mj_forward(self.model, self.data)
+                if dofs.size:
+                    self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
+                mujoco.mj_step(self.model, self.data)
+            else:
+                mujoco.mj_step1(self.model, self.data)
+                if dofs.size:
+                    self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
+                mujoco.mj_step2(self.model, self.data)
             self._torque_monitor.check_step(self.data)
         finally:
-            self.data.qfrc_applied[dofs] = 0.0
+            if dofs.size:
+                self.data.qfrc_applied[dofs] = 0.0
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):

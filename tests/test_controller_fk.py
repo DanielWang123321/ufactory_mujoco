@@ -10,7 +10,14 @@ import numpy as np
 import pytest
 
 from ufactory_mujoco import load_kinematics_calibration
-from ufactory_mujoco.calibration import apply_calibration_to_model, export_kinematics_calibration, rpy_to_matrix
+from ufactory_mujoco.calibration import (
+    apply_calibration_to_model,
+    export_kinematics_calibration,
+    matrix_to_rpy,
+    quat_wxyz_to_rpy,
+    rpy_to_matrix,
+    rpy_to_quat_wxyz,
+)
 from ufactory_mujoco.controller_fk import (
     CalibrationIdentificationError,
     axis_angle_matrix,
@@ -22,6 +29,7 @@ from ufactory_mujoco.controller_fk import (
     matrix_rpy,
     pose_mm_rad_to_matrix,
     rotation_angle,
+    rotation_vector,
     sweep_angles,
 )
 from ufactory_mujoco.kinematics import fk_pose
@@ -217,3 +225,81 @@ def test_export_refuses_world_offset_and_unknown_models_without_fk_queries(tmp_p
 def test_register8_source_must_be_requested_explicitly():
     with pytest.raises(ValueError, match="source"):
         export_kinematics_calibration("192.0.2.1", "unused", source="bogus")
+
+
+def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
+    for roll, pitch, yaw in (
+        (1.2, math.pi * 0.5, -0.5),
+        (-0.7, -math.pi * 0.5, 0.9),
+        (0.3, math.pi * 0.5 - 1e-12, 1.1),
+    ):
+        rot = rpy_to_matrix(roll, pitch, yaw)
+        np.testing.assert_allclose(rpy_to_matrix(*matrix_to_rpy(rot)), rot, atol=1e-8)
+        quat = rpy_to_quat_wxyz(roll, pitch, yaw)
+        np.testing.assert_allclose(rpy_to_matrix(*quat_wxyz_to_rpy(quat)), rot, atol=1e-8)
+
+    np.testing.assert_allclose(rotation_vector(np.eye(3)), np.zeros(3), atol=1e-15)
+    for raw_axis in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, -2.0, 3.0]):
+        axis = np.asarray(raw_axis, dtype=float)
+        axis /= np.linalg.norm(axis)
+        rot = axis_angle_matrix(axis, math.pi)
+        assert rotation_angle(np.eye(3), rot) == pytest.approx(math.pi, abs=1e-12)
+        rv = rotation_vector(rot)
+        norm = float(np.linalg.norm(rv))
+        assert norm == pytest.approx(math.pi, abs=1e-12)
+        np.testing.assert_allclose(axis_angle_matrix(rv / norm, norm), rot, atol=1e-12)
+
+
+def test_p2_20_calibration_fetch_reconstructs_fragments_and_setconst_preserves_qpos(monkeypatch, tmp_path):
+    from unittest.mock import patch
+    from ufactory_mujoco.calibration import fetch_kinematics_bytes
+
+    # Fragmented TCP payload totaling 179 bytes (MBAP length = 173 -> 6 + 173 = 179)
+    full_payload = b"\x00\x01\x00\x02\x00\xad\x08\x00\x01" + b"\x00" * 170
+    chunks = [full_payload[:3], full_payload[3:40], full_payload[40:]]
+
+    class _FakeSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def settimeout(self, _t):
+            pass
+
+        def connect(self, _addr):
+            pass
+
+        def sendall(self, _b):
+            pass
+
+        def recv(self, n):
+            chunk = chunks.pop(0) if chunks else b""
+            assert len(chunk) <= n
+            return chunk
+
+    with patch("ufactory_mujoco.calibration.socket.socket", return_value=_FakeSock()):
+        received = fetch_kinematics_bytes("192.0.2.1", timeout=2.0)
+    assert received == full_payload
+
+    # export_kinematics_calibration(..., source="fk", timeout=...) forwards settle_timeout_s when given
+    with patch("ufactory_mujoco.controller_fk.export_controller_fk_calibration", return_value=0) as exp_spy:
+        assert export_kinematics_calibration("192.0.2.1", tmp_path, source="fk", timeout=0.75) == 0
+        assert exp_spy.call_args.kwargs["settle_timeout_s"] == 0.75
+        assert export_kinematics_calibration("192.0.2.1", tmp_path, source="fk") == 0
+        assert "settle_timeout_s" not in exp_spy.call_args.kwargs
+
+    # apply_calibration_to_model refreshes model constants without overwriting caller data.qpos
+    calib_file = Path(__file__).resolve().parent.parent / "calibrations" / "xarm6_kinematics_L56A01.yaml"
+    calib = load_kinematics_calibration(calib_file, robot="xarm6", serial_number="XI130505L56A01")
+    model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+    data = mujoco.MjData(model)
+    custom_q = np.array([0.2, -0.3, -0.4, 0.1, 0.5, -0.2])
+    data.qpos[:] = custom_q
+    mujoco.mj_forward(model, data)
+    with patch("ufactory_mujoco.calibration.mujoco.mj_setConst", wraps=mujoco.mj_setConst) as const_spy:
+        apply_calibration_to_model(model, calib, data)
+        assert const_spy.call_count == 1
+        assert const_spy.call_args.args[1] is not data
+    np.testing.assert_allclose(data.qpos, custom_q, atol=1e-12)

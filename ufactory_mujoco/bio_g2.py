@@ -250,6 +250,7 @@ class BioGripperG2Controller:
             self._paused_by_zero_speed = False
             self.resume()
 
+        q_meas, _, _, _ = self.adapter.state()
         new_limit = drive_limit_n(force)
         old_direction = gap_to_q(self.position_mm) - self.reference_q_m
         new_direction = q - self.reference_q_m
@@ -257,11 +258,15 @@ class BioGripperG2Controller:
             old_direction * new_direction < 0
             or new_direction * self.integral_n < 0
             or (new_direction == 0 and old_direction * self.integral_n > 0)
+            or (q - q_meas) * (self.reference_q_m - q_meas) < 0
         )
         if self.paused:
             self._clear_integral_on_resume = bool(reversal)
         elif reversal:
             self.integral_n = 0.0
+            self.reference_q_m = q_meas
+            self.servo_reference_q_m = q_meas
+            self.reference_velocity_m_s = 0.0
         self.position_mm = float(position_mm)
         self.speed_mm_s = float(speed)
         self.speed_percent = float(pct)
@@ -289,7 +294,11 @@ class BioGripperG2Controller:
     def resume(self) -> None:
         self._paused_by_zero_speed = False
         if self._clear_integral_on_resume:
+            q_meas, _, _, _ = self.adapter.state()
             self.integral_n = 0.0
+            self.reference_q_m = q_meas
+            self.servo_reference_q_m = q_meas
+            self.reference_velocity_m_s = 0.0
             self._clear_integral_on_resume = False
         self.paused = False
 

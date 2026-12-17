@@ -5,6 +5,7 @@ optional gripper control.
 
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+import copy
 import math
 import time
 from pathlib import Path
@@ -74,7 +75,8 @@ class SimRobot(RobotInterface):
 
     Arm position servos, an optional gripper (calibrated G2 servo when present), IK helpers
     and an optional passive viewer. ``model_path`` is a model name, MJCF path, ``MjSpec`` or
-    ``MjModel`` (used as is) and defaults to the bundled xArm6 scene.
+    ``MjModel`` (deep-copied when passed in-memory so runtime tweaks never mutate caller state),
+    and defaults to the bundled xArm6 scene.
 
     The arm starts at rest from the model's initial keyframe (``init`` when present, else
     ``home``, the all-zero joints; see ``compose.initial_keyframe``). ``start`` overrides it with
@@ -95,7 +97,8 @@ class SimRobot(RobotInterface):
                  overload_min_steps: int = 1):
         if not np.isfinite(viewer_hz) or viewer_hz <= 0:
             raise ValueError("viewer_hz must be finite and positive")
-        self.model = load_model(model_path, joint_dynamics=joint_dynamics)
+        loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
+        self.model = copy.deepcopy(loaded_model) if isinstance(model_path, mujoco.MjModel) else loaded_model
         arm = arm_for_model_name(model_name(self.model))
         injected = joint_dynamics is not None and not isinstance(model_path, mujoco.MjModel)
         #: JSON-ready record of the injected joint dynamics, None when the MJCF values are used
@@ -399,44 +402,50 @@ class SimRobot(RobotInterface):
         return output
 
     def _step(self) -> None:
-        """One physics step with gravity-compensation feedforward (like real
+        """One physics step with current-step gravity-compensation feedforward (like real
         xArm position mode, which has model-based compensation built in)."""
-        self.data.qfrc_applied[:self._n_arm_dof] = self.data.qfrc_bias[:self._n_arm_dof]
-        if (
-            self._g2_controller is not None
-            and self._gripper_actuator_id is not None
-            and self._g2_driver_qpos_adr is not None
-            and self._g2_driver_dof_adr is not None
-        ):
-            self._g2_last_output = self._apply_4bar_controller(
-                self._g2_controller,
-                self._g2_driver_qpos_adr,
-                self._g2_driver_dof_adr,
-                measured_g2_pad_gap_mm(self.model, self.data),
-            )
-        elif (
-            self._robotiq_controller is not None
-            and self._gripper_actuator_id is not None
-            and self._robotiq_driver_qpos_adr is not None
-            and self._robotiq_driver_dof_adr is not None
-            and self._gripper_spec is not None
-        ):
-            self._robotiq_last_output = self._apply_4bar_controller(
-                self._robotiq_controller,
-                self._robotiq_driver_qpos_adr,
-                self._robotiq_driver_dof_adr,
-                measured_robotiq_pad_gap_mm(self.model, self.data, self._gripper_spec.name),
-            )
-        elif self._bio_g2_controller is not None:
-            dt = float(self.model.opt.timestep)
-            self._bio_g2_last_output = self._bio_g2_controller.apply(dt)
+        rk4 = int(self.model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
+        if rk4:
+            mujoco.mj_forward(self.model, self.data)
+        else:
+            mujoco.mj_step1(self.model, self.data)
         try:
-            mujoco.mj_step(self.model, self.data)
+            self.data.qfrc_applied[: self._n_arm_dof] = self.data.qfrc_bias[: self._n_arm_dof]
+            if (
+                self._g2_controller is not None
+                and self._gripper_actuator_id is not None
+                and self._g2_driver_qpos_adr is not None
+                and self._g2_driver_dof_adr is not None
+            ):
+                self._g2_last_output = self._apply_4bar_controller(
+                    self._g2_controller,
+                    self._g2_driver_qpos_adr,
+                    self._g2_driver_dof_adr,
+                    measured_g2_pad_gap_mm(self.model, self.data),
+                )
+            elif (
+                self._robotiq_controller is not None
+                and self._gripper_actuator_id is not None
+                and self._robotiq_driver_qpos_adr is not None
+                and self._robotiq_driver_dof_adr is not None
+                and self._gripper_spec is not None
+            ):
+                self._robotiq_last_output = self._apply_4bar_controller(
+                    self._robotiq_controller,
+                    self._robotiq_driver_qpos_adr,
+                    self._robotiq_driver_dof_adr,
+                    measured_robotiq_pad_gap_mm(self.model, self.data, self._gripper_spec.name),
+                )
+            elif self._bio_g2_controller is not None:
+                dt = float(self.model.opt.timestep)
+                self._bio_g2_last_output = self._bio_g2_controller.apply(dt)
+            if rk4:
+                mujoco.mj_step(self.model, self.data)
+            else:
+                mujoco.mj_step2(self.model, self.data)
             self._torque_monitor.check_step(self.data)
         finally:
-            self.data.qfrc_applied[:] = 0.0
-        for hook in tuple(self._step_hooks):
-            hook()
+            self.data.qfrc_applied[: self._n_arm_dof] = 0.0
         if self._ft_sensor is not None:
             last_time = self._ft_sensor._last_time
             needs_reset = (
@@ -445,6 +454,8 @@ class SimRobot(RobotInterface):
                 and abs(self.data.time - last_time) > 1e-9
             )
             self._update_ft_sensor(reset=needs_reset)
+        for hook in tuple(self._step_hooks):
+            hook()
         # real-time sync: sleep until wall-clock catches up with sim time
         if self._viewer is not None:
             wall_elapsed = time.monotonic() - self._wall_start
@@ -512,6 +523,8 @@ class SimRobot(RobotInterface):
         times = np.minimum(np.arange(1, n_steps + 1) * self.model.opt.timestep, duration)
         traj = _quintic(times, q0, q_goal, duration)
         for q in traj:
+            if self._viewer is not None and not self._viewer.is_running():
+                return
             self.data.ctrl[:self.n_arm] = q
             self._step()
             if self._viewer is not None and not self._viewer.is_running():
@@ -524,6 +537,8 @@ class SimRobot(RobotInterface):
         """Move along a straight Cartesian path with shortest-path rotation."""
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("duration must be finite and positive")
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
+            raise ValueError(f"steps must be a positive integer, got {steps!r}")
         pos = np.asarray(pos, dtype=float)
         if pos.shape != (3,) or not np.all(np.isfinite(pos)):
             raise ValueError(f"pos must be a finite 3-element vector, got {pos.shape}")
@@ -537,8 +552,10 @@ class SimRobot(RobotInterface):
                                          waypoints, quat_traj, q_start)
         if not ok:
             raise RuntimeError(f"IK did not converge for target pos={pos} quat={quat}")
-        seg = max(duration / steps, 4 * self.model.opt.timestep)
+        seg = duration / steps
         for q in q_traj:
+            if self._viewer is not None and not self._viewer.is_running():
+                return
             # IK returns full qpos; extract arm portion for move_joints
             self.move_joints(q[:self.n_arm], seg, wait=False)
         if wait:
@@ -865,7 +882,8 @@ class SimRobot(RobotInterface):
             self._g2_controller.command(gap_f * 1000.0, speed_percent=spd, force_percent=frc)
             limit = float(self._g2_controller.torque_limit_nm[0])
             self.model.actuator_forcerange[self._gripper_actuator_id] = (-limit, limit)
-            self.data.ctrl[self._gripper_actuator_id] = gripper_g2_gap_m_to_sim_drive(gap_f)
+            if spd > 0.0:
+                self.data.ctrl[self._gripper_actuator_id] = gripper_g2_gap_m_to_sim_drive(gap_f)
             return
         if self._robotiq_controller is not None and self._gripper_actuator_id is not None:
             spd, frc = self._resolve_gripper_speed_force(
@@ -877,7 +895,8 @@ class SimRobot(RobotInterface):
             self._robotiq_controller.command(gap_f * 1000.0, speed_percent=spd, force_percent=frc)
             limit = float(self._robotiq_controller.torque_limit_nm[0])
             self.model.actuator_forcerange[self._gripper_actuator_id] = (-limit, limit)
-            self.data.ctrl[self._gripper_actuator_id] = robotiq_gap_m_to_sim_drive(spec.name, gap_f)
+            if spd > 0.0:
+                self.data.ctrl[self._gripper_actuator_id] = robotiq_gap_m_to_sim_drive(spec.name, gap_f)
             return
         if self._bio_g2_controller is not None:
             spd, frc = self._resolve_gripper_speed_force(

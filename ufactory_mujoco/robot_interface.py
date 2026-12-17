@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .kinematics import fk_pose, solve_ik
-from .trajectory import DEFAULT_MAX_ROT_VEL, JointTrajectory, plan_cartesian_line, plan_ptp_quintic
+from .trajectory import (
+    DEFAULT_MAX_ROT_ACC,
+    DEFAULT_MAX_ROT_VEL,
+    JointTrajectory,
+    plan_cartesian_line,
+    plan_ptp_quintic,
+)
 
 if TYPE_CHECKING:
     from .ft_sensor import SensorReading
@@ -224,7 +230,8 @@ class RobotInterface(ABC):
     def plan_cartesian_trajectory(self, pos: np.ndarray, quat: np.ndarray | None = None,
                                   max_lin_vel: float = 0.20, max_lin_acc: float = 1.0,
                                   site_name: str | None = None, *,
-                                  max_rot_vel: float = DEFAULT_MAX_ROT_VEL) -> tuple[JointTrajectory, bool]:
+                                  max_rot_vel: float = DEFAULT_MAX_ROT_VEL,
+                                  max_rot_acc: float = DEFAULT_MAX_ROT_ACC) -> tuple[JointTrajectory, bool]:
         """Plan an arm-joint straight Cartesian line from the current site pose; returns ``(trajectory, ok)``."""
         site = site_name if site_name is not None else self._tcp_site_name()
         if site_name is None:
@@ -234,7 +241,8 @@ class RobotInterface(ABC):
             p0, quat0 = fk_pose(self.model, self.eval_data, site, self.data.qpos.copy())
         traj_full, ok = plan_cartesian_line(
             p0, quat0, pos, quat, self.model, site_name=site,
-            max_lin_vel=max_lin_vel, max_lin_acc=max_lin_acc, max_rot_vel=max_rot_vel,
+            max_lin_vel=max_lin_vel, max_lin_acc=max_lin_acc,
+            max_rot_vel=max_rot_vel, max_rot_acc=max_rot_acc,
             q_init=self.data.qpos.copy(), dt=self.model.opt.timestep,
             eval_data=self.eval_data,
         )

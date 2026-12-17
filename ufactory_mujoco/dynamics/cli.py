@@ -8,6 +8,7 @@ import csv
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -75,6 +76,7 @@ from .profiles import (
     validate_dynamics_move_speed,
 )
 from .rt30000 import RT30000Client, RT30000Recording
+from .session import read_controller_settings
 from ..calibration import (
     KinematicsCalibration,
     export_kinematics_calibration,
@@ -660,18 +662,38 @@ def _run_hold_current_only(
         else:
             print(f"ft_raw (F/T)       : {format_torque_row(ft_reading.raw)}")
             print(f"ft_ext (F/T)       : {format_torque_row(ft_reading.ext)}")
+    settings = read_controller_settings(session.arm)
+    report_tau_or_i = settings.report_tau_or_i
     q, qvel, tau = session.get_joint_states()
     tau_direct = session.get_joints_torque()
     print(f"\nCurrent q          : {format_torque_row(q)}")
     print(f"Current dq         : {format_torque_row(qvel)}")
-    print(f"joint_states effort: {format_torque_row(tau)}")
+    if report_tau_or_i == 1:
+        print(f"joint_states effort (A) : {format_torque_row(tau)}")
+    elif report_tau_or_i == 0:
+        print(f"joint_states effort (Nm): {format_torque_row(tau)}")
+    else:
+        print(f"joint_states effort     : {format_torque_row(tau)}")
     if tau_direct is not None:
-        print(f"get_joints_torque  : {format_torque_row(tau_direct)}")
+        print(f"get_joints_torque (Nm)  : {format_torque_row(tau_direct)}")
     g_cur = None
     if reference is not None:
         g_cur = reference.gravity(q)
         print(f"ref_G(current q)   : {format_torque_row(g_cur)}")
-        print(f"L2(ref_G - tau)    : {float(np.linalg.norm(g_cur - tau)):.4f} Nm")
+        if report_tau_or_i == 0:
+            print(f"L2(ref_G - tau)    : {float(np.linalg.norm(g_cur - tau)):.4f} Nm")
+        elif tau_direct is not None:
+            print(f"L2(ref_G - torque) : {float(np.linalg.norm(g_cur - tau_direct)):.4f} Nm")
+        elif report_tau_or_i == 1:
+            print(
+                "L2(ref_G - tau)    : unavailable (report_tau_or_i=1 reports Amps, "
+                "get_joints_torque() unavailable)"
+            )
+        else:
+            print(
+                "L2(ref_G - tau)    : unavailable (report_tau_or_i unknown, "
+                "get_joints_torque() unavailable)"
+            )
     if torque_source == TORQUE_SOURCE_CURRENT:
         current = session.read_joint_currents()
         if current is None:
@@ -711,12 +733,23 @@ def _validate_hardware_preconditions(
         )
         return False
     raw_load = getattr(session.arm, "tcp_load", None)
-    load_kg = 0.0
+    load_kg: float | None = None
     if isinstance(raw_load, (list, tuple)) and len(raw_load) >= 1:
-        try:
-            load_kg = float(raw_load[0])
-        except (TypeError, ValueError):
-            load_kg = 0.0
+        mass_raw = raw_load[0]
+        if not isinstance(mass_raw, (bool, np.bool_)):
+            try:
+                cand = float(mass_raw)
+            except (TypeError, ValueError):
+                cand = float("nan")
+            if math.isfinite(cand) and cand >= 0.0:
+                load_kg = cand
+    if load_kg is None:
+        session.print_config()
+        print(
+            f"\n[FAIL] Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
+            "bare-arm hardware check refuses to move."
+        )
+        return False
     if load_kg > 0.05 and not args.clear_tcp_load:
         session.print_config()
         print(
@@ -845,6 +878,8 @@ def _sample_hardware_poses(
                 )
                 motion_started = True
             except PreMotionCheckError as exc:
+                if getattr(exc, "step_index", None) is not None and int(exc.step_index) >= 2:
+                    motion_started = True
                 print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; pre-motion check failed: {exc}")
                 results.append(
                     _skipped_dynamics_sample(
@@ -923,11 +958,10 @@ def _sample_hardware_poses(
                 reference=reference,
                 skip_reason="" if real.settled else "not settled",
                 friction_band=friction_band,
+                real_settled=real.settled,
             )
             for key, value in current_fields.items():
                 setattr(sample, key, value)
-            if not real.settled and sample.status == ValidationStatus.INSUFFICIENT_DATA:
-                sample.status = ValidationStatus.NOT_SETTLED
             if current_fields:
                 summary = torque_summary(sample, runtime_profile=runtime)
                 use = summary.get("max_band_use")
@@ -1042,7 +1076,7 @@ def _finalize_hardware_session(
     finally:
         try:
             _stop_rt()
-            preserve_stop = bool(finalize_interrupted or not completed_without_interrupt)
+            preserve_stop = bool(finalize_interrupted or (motion_started and not completed_without_interrupt))
             restore_fn = getattr(session, "restore_controller_config", None)
             if callable(restore_fn):
                 try:
@@ -1059,6 +1093,20 @@ def _finalize_hardware_session(
             except Exception as exc:
                 print(f"[WARN] disconnect failed: {exc}")
     return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
+
+
+def _resolve_strict_static_layers(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> frozenset[str]:
+    if args.strict_static_layers is not None and not args.strict_static:
+        parser.error("--strict-static-layers requires --strict-static")
+    if not args.strict_static:
+        return frozenset()
+    try:
+        return parse_strict_static_layers(args.strict_static_layers)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def _parse_hardware_check_args(
@@ -1138,7 +1186,7 @@ def _parse_hardware_check_args(
         parser.error("--repeats must be >= 1")
 
     runtime = get_robot_runtime_profile(args.robot)
-    strict_layers = parse_strict_static_layers(args.strict_static_layers) if args.strict_static else frozenset()
+    strict_layers = _resolve_strict_static_layers(parser, args)
     if args.z_min_mm is None:
         args.z_min_mm = runtime.dynamics.default_z_min_mm
     if args.speed is None:
@@ -1561,7 +1609,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     runtime = get_robot_runtime_profile(args.robot)
-    strict_layers = parse_strict_static_layers(args.strict_static_layers) if args.strict_static else frozenset()
+    strict_layers = _resolve_strict_static_layers(parser, args)
     if args.z_min_mm is None:
         args.z_min_mm = runtime.dynamics.default_z_min_mm
 
@@ -1696,11 +1744,12 @@ def run_sim_collision_chain(
     from .session import RobotMotionError
 
     results: list[SimCollisionResult] = []
-    for name, q in poses:
+    for idx, (name, q) in enumerate(poses):
         print(f"\n--- [{name}] ---")
+        c22_triggered = False
         try:
             session.move_to(q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
-            error_code = int(session.arm.error_code)
+            error_code = int(getattr(session.arm, "error_code", 0) or 0)
             if error_code == 22:
                 results.append(
                     SimCollisionResult(
@@ -1711,9 +1760,10 @@ def run_sim_collision_chain(
                     )
                 )
                 print("  FAIL: self-collision error_code=22")
-                continue
-            results.append(SimCollisionResult(pose_name=name, passed=True))
-            print("  PASS")
+                c22_triggered = True
+            else:
+                results.append(SimCollisionResult(pose_name=name, passed=True))
+                print("  PASS")
         except SafetyGateError:
             raise
         except RobotMotionError as exc:
@@ -1728,6 +1778,8 @@ def run_sim_collision_chain(
                 )
             )
             print(f"  FAIL: {exc}")
+            if int(getattr(session.arm, "error_code", 0) or 0) == 22:
+                c22_triggered = True
         except RuntimeError as exc:
             raw_err = int(getattr(session.arm, "error_code", 0) or 0)
             results.append(
@@ -1739,6 +1791,22 @@ def run_sim_collision_chain(
                 )
             )
             print(f"  FAIL: {exc}")
+            if raw_err == 22:
+                c22_triggered = True
+
+        if c22_triggered:
+            for rem_name, _ in poses[idx + 1 :]:
+                results.append(
+                    SimCollisionResult(
+                        pose_name=rem_name,
+                        passed=False,
+                        error_code=22,
+                        message=f"skipped after self-collision (error_code=22) at pose {name}",
+                    )
+                )
+                print(f"\n--- [{rem_name}] ---")
+                print(f"  SKIP: skipped after self-collision (error_code=22) at pose {name}")
+            break
     return results
 
 
@@ -1839,12 +1907,13 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     sc_requested = False
     q_physical_before: np.ndarray | None = None
     try:
-        sim_approval, q_physical_before = authorize_controller_sim(
+        sim_approval, _ = authorize_controller_sim(
             session.arm,
             robot=runtime.model.key,
             confirm_controller_sim=bool(args.confirm_controller_sim),
         )
         session.unlock_controller_sim(sim_approval)
+        q_physical_before, _, _ = session.get_joint_states()
         settings_before = read_controller_settings(session.arm)
         session.configure_for_simulation_collision_check()
         session.print_config()
@@ -1893,6 +1962,10 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
                 try:
                     q_physical_after, _, _ = session.get_joint_states()
                     physical_drift = float(np.max(np.abs(q_physical_after - q_physical_before)))
+                    if not np.isfinite(physical_drift) or physical_drift > 1e-3:
+                        cleanup_errors.append(
+                            f"physical joint drift {physical_drift:.6f} rad exceeds 0.001000 rad limit"
+                        )
                 except Exception as exc:
                     cleanup_errors.append(f"failed to verify post-sim physical joints: {exc}")
         except Exception as exc:

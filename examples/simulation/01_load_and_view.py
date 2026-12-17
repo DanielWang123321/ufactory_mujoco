@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from ufactory_mujoco import load_model, resolve_model_path
+from ufactory_mujoco import ModelResourceError, load_model, resolve_model_path
 from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.viewer import launch
 
@@ -45,8 +45,12 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    model_path = resolve_model_path(args.model)
-    model = load_model(model_path)  # arm joints get the default compensated joint dynamics
+    try:
+        model_path = resolve_model_path(args.model)
+        model = load_model(model_path)  # arm joints get the default compensated joint dynamics
+    except ModelResourceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     data = mujoco.MjData(model)
     if args.pose is None:
         key = initial_keyframe(model)

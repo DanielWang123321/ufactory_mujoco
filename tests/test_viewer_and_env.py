@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco.viewer import PassiveViewer, _prepare_viewer, configure_backend
 
@@ -152,6 +152,21 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(close_calls, [True])
         robot.close()
         self.assertEqual(close_calls, [True])
+
+    def test_prepare_viewer_x11_hint_is_case_insensitive(self):
+        mock_glfw = SimpleNamespace(
+            PLATFORM=1,
+            PLATFORM_X11=2,
+            platform_supported=lambda _p: True,
+            init_hint=MagicMock(),
+            init=lambda: 1,
+            get_error=lambda: (0, b""),
+        )
+        with patch.dict(os.environ, {"PYGLFW_LIBRARY_VARIANT": "X11"}, clear=False):
+            with patch.dict(sys.modules, {"glfw": mock_glfw, "mujoco.viewer": SimpleNamespace()}):
+                with patch("ufactory_mujoco.viewer.sys.platform", "linux"):
+                    _prepare_viewer()
+        mock_glfw.init_hint.assert_called_once_with(mock_glfw.PLATFORM, mock_glfw.PLATFORM_X11)
 
 if __name__ == "__main__":
     unittest.main()

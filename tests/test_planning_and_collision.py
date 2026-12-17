@@ -364,5 +364,85 @@ class AvoidanceExecutionTests(unittest.TestCase):
             metrics = avoidance.run_avoidance(robot, checker, seed=1)
         self.assertTrue(metrics["success"], metrics)
 
+
+class P1PlanningAndCollisionTests(unittest.TestCase):
+    def test_unlimited_arm_joint_limits_and_planning(self):
+        xml = """<mujoco>
+          <worldbody>
+            <body pos="0 0 0.5">
+              <joint name="j1" type="hinge" axis="0 0 1" limited="false"/>
+              <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+              <body pos="0.2 0 0">
+                <joint name="j2" type="hinge" axis="0 0 1" limited="false"/>
+                <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+              </body>
+            </body>
+          </worldbody>
+          <actuator>
+            <position name="a1" joint="j1"/>
+            <position name="a2" joint="j2"/>
+          </actuator>
+        </mujoco>"""
+        model = mujoco.MjModel.from_xml_string(xml)
+        n_arm, lo, hi = arm_joint_limits(model)
+        self.assertEqual(n_arm, 2)
+        self.assertTrue(np.all(np.isneginf(lo)))
+        self.assertTrue(np.all(np.isposinf(hi)))
+        checker = CollisionChecker(xml)
+        path = plan_collision_free([0.0, 0.0], [1.2, -0.8], checker=checker, seed=0)
+        np.testing.assert_allclose(path[0], [0.0, 0.0])
+        np.testing.assert_allclose(path[-1], [1.2, -0.8])
+
+    def test_safety_margin_exceeding_query_margin_is_rejected(self):
+        checker = CollisionChecker(PLANAR_XML, safety_margin=0.0, query_margin=0.05)
+        for bad_margin in (-1e-4, 0.06, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                checker.in_collision(NEAR_MISS, safety_margin=bad_margin)
+            with self.assertRaises(ValueError):
+                plan_collision_free(NEAR_MISS, [0.5, 0.5], checker=checker, safety_margin=bad_margin)
+            with self.assertRaises(ValueError):
+                shortcut_path(checker, [NEAR_MISS, [0.5, 0.5]], safety_margin=bad_margin)
+
+    def test_intra_gripper_filter_and_initial_keyframe_non_arm_sync(self):
+        for model_name in ("xarm6_with_gripper", "xarm6_with_robotiq_2f_85", "xarm6_with_robotiq_2f_140"):
+            with self.subTest(model=model_name):
+                default_checker = CollisionChecker(model_name, ignore_pairs=[("link_base", "world")])
+                strict_checker = CollisionChecker(
+                    model_name, ignore_pairs=[("link_base", "world")], ignore_intra_gripper=False
+                )
+                ready = default_checker.data.qpos[:default_checker.n_arm_qpos].copy()
+                self.assertFalse(default_checker.in_collision(ready, safety_margin=0.02))
+                self.assertTrue(strict_checker.in_collision(ready, safety_margin=0.02))
+
+        from ufactory_mujoco.compose import initial_keyframe
+        from ufactory_mujoco.config import load_task_config
+
+        cfg = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": "bio_gripper_g2"})
+        spec = cfg.scene_spec()
+        checker = CollisionChecker(spec)
+        kid = initial_keyframe(checker.model)
+        self.assertGreaterEqual(kid, 0)
+        # Bio G2 non-arm fingers follow initial_keyframe open state, while cube keeps qpos0.
+        cube_jnt = mujoco.mj_name2id(checker.model, mujoco.mjtObj.mjOBJ_JOINT, "cube")
+        cube_adr = int(checker.model.jnt_qposadr[cube_jnt])
+        np.testing.assert_allclose(
+            checker.data.qpos[cube_adr:cube_adr + 7],
+            checker.model.qpos0[cube_adr:cube_adr + 7],
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(checker.data.qpos[6:8], checker.model.key_qpos[kid, 6:8], atol=1e-12)
+        new_tail = checker.data.qpos[checker.n_arm_qpos:].copy()
+        new_tail[0] = 0.01
+        checker.set_non_arm_qpos(new_tail)
+        self.assertAlmostEqual(float(checker.data.qpos[checker.n_arm_qpos]), 0.01, places=12)
+        with self.assertRaises(ValueError):
+            checker.set_non_arm_qpos([0.0])
+
+    def test_shortcut_path_rejects_invalid_check_res(self):
+        checker = CollisionChecker(PLANAR_XML)
+        for bad_res in (0.0, -0.05, float("nan"), float("inf"), True):
+            with self.subTest(check_res=bad_res), self.assertRaises(ValueError):
+                shortcut_path(checker, [[-1.0, 0.0], [1.0, 0.0]], check_res=bad_res)
+
 if __name__ == "__main__":
     unittest.main()

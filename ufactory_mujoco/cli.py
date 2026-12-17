@@ -21,7 +21,7 @@ _ALL_COMMANDS = (*_TASK_COMMANDS, "export-model")
 def _export_model_cli(argv: list[str]) -> int:
     from .compose import COMPOSED_MODELS, available_models, export_model
     from .joint_dynamics import PROFILES, JointDynamicsError, arm_for_model_name, selection_from_args
-    from .robots import ARMS
+    from .robots import ARMS, ModelResourceError
 
     parser = argparse.ArgumentParser(
         prog="ufactory-mujoco export-model",
@@ -68,6 +68,12 @@ def _export_model_cli(argv: list[str]) -> int:
             print(f"{name:42s} [{tag}]")
         return 0
 
+    has_custom = any((
+        args.arm, args.base_plate, args.ft_sensor, args.gripper,
+        args.camera, args.camera_stand, args.linear_motor,
+    ))
+    if args.model is not None and has_custom:
+        parser.error("specify either a MODEL name or custom composition flags, not both")
     if args.model is None and args.arm is None and not args.camera_stand and not args.linear_motor:
         parser.error(
             "specify a MODEL name, --list, or custom composition flags (--arm / --camera-stand / --linear-motor)"
@@ -93,6 +99,9 @@ def _export_model_cli(argv: list[str]) -> int:
             copy_meshes=args.copy_meshes,
             joint_dynamics=joint_dynamics,
         )
+    except ModelResourceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     except (ValueError, FileNotFoundError, JointDynamicsError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

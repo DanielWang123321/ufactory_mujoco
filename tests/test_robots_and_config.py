@@ -294,5 +294,51 @@ class ComposeAndExportTests(unittest.TestCase):
             m3 = mujoco.MjModel.from_xml_path(str(out_rail / "scene.xml"))
             self.assertGreaterEqual(mujoco.mj_name2id(m3, mujoco.mjtObj.mjOBJ_JOINT, "al0700_slide"), 0)
 
+    def test_p2_18_and_p2_19_config_and_compose_validation(self):
+        from ufactory_mujoco import compose_spec, export_model
+        from ufactory_mujoco.cli import main as cli_main
+        from ufactory_mujoco.compose import task_scene_spec
+        from ufactory_mujoco.config import ConfigError, load_task_config
+
+        # P2-18: box_pack invalid half-extents / rim<=floor & non-string gripper wrap as ConfigError
+        for field, val in (
+            ("box_inner_half_xy", [0.0, 0.05]),
+            ("box_inner_half_xy", [-0.02, 0.05]),
+            ("box_rim_z_m", 0.005),
+        ):
+            with self.subTest(field=field, val=val), self.assertRaises(ConfigError):
+                load_task_config(overrides={"box_pack": {field: val}})
+        with self.assertRaises(ConfigError):
+            load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": ["bad"]})
+
+        # P2-19: reject mixing name + components, arm + camera_stand without camera; allow standalone camera_stand
+        with self.assertRaisesRegex(ValueError, "not both"):
+            compose_spec("xarm6", camera="d435")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "not both"):
+                export_model("xarm6", tmp, gripper="gripper_g2")
+        with self.assertRaises(SystemExit) as cli_mix_exc:
+            cli_main(["export-model", "xarm6", "--camera", "d435"])
+        self.assertEqual(cli_mix_exc.exception.code, 2)
+        with self.assertRaisesRegex(ValueError, "requires specifying camera"):
+            compose_spec(arm="xarm6", camera_stand=True)
+        stand_model = compose_spec(camera_stand=True).compile()
+        self.assertGreaterEqual(stand_model.nbody, 1)
+        for bad_kwargs in (
+            dict(arm="xarm6", gripper=""),
+            dict(camera_stand=True, camera=""),
+            dict(arm="d435"),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                compose_spec(**bad_kwargs)
+
+        # P2-19: _task_xml cache works with unhashable params containing numpy arrays / mappings
+        import copy
+        cfg = load_task_config(preset=("pick_place", "xarm6"))
+        unhashable_params = copy.deepcopy(cfg.pick_place)
+        object.__setattr__(unhashable_params, "cube_xy", list(cfg.pick_place.cube_xy))  # type: ignore[misc]
+        spec_t = task_scene_spec("xarm6", "pick_place", unhashable_params)
+        self.assertIn("pick_place", spec_t.modelname)
+
 if __name__ == "__main__":
     unittest.main()

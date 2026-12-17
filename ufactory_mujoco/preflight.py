@@ -353,7 +353,11 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
     calib = getattr(robot, "calibration", None)
     if calib is not None:
         apply_calibration_to_model(checker.model, calib, checker.data)
-    heights, q_home_full = tcp_task_heights(robot, task)
+    try:
+        heights, q_home_full = tcp_task_heights(robot, task)
+    except RuntimeError:
+        ordered = [PhaseResult(name, "fail", "ik") for name in PHASES]
+        return PreflightReport(False, ordered, {})
     q_home = np.asarray(q_home_full[:robot.n_arm], dtype=float)
     q_now = np.asarray(robot.get_joint_positions(), dtype=float)
 

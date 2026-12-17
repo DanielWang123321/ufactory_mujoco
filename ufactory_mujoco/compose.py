@@ -8,6 +8,7 @@ in-memory loads, exported files and cached paths all come from that XML.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 
 import contextlib
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from typing import Any
 import warnings
 
@@ -400,12 +402,16 @@ def _to_xml(spec: mujoco.MjSpec) -> str:
 
 def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, gripper=None, camera=None,
                 camera_stand=False, linear_motor=False) -> tuple[str, Recipe]:
+    has_components = any((arm is not None, base_plate, ft_sensor, gripper is not None,
+                          camera is not None, camera_stand, linear_motor))
     if name is not None:
+        if has_components:
+            raise ValueError("Specify either a model name or custom composition arguments, not both")
         recipe = RECIPES.get(name)
         if recipe is None:
             raise ValueError(f"Unknown model or recipe: {name!r}")
         return name, recipe
-    if not (arm or camera_stand or base_plate or ft_sensor or gripper or camera or linear_motor):
+    if not has_components:
         raise ValueError("Specify either a model name or at least one component")
     if linear_motor and base_plate:
         raise ValueError("linear_motor and base_plate cannot be combined")
@@ -417,6 +423,8 @@ def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, g
             )
     elif arm not in ARMS:
         raise ValueError(f"Unknown arm {arm!r}; expected one of {tuple(ARMS)}")
+    if arm is not None and camera_stand and camera is None:
+        raise ValueError("camera_stand=True with arm requires specifying camera")
     if linear_motor and arm not in robots.RAIL_ARMS:
         raise ValueError(f"{arm!r} does not support linear_motor; expected one of {robots.RAIL_ARMS}")
     if camera is not None and camera not in robots.CAMERAS:
@@ -450,14 +458,28 @@ def _static_xml(name: str, scene: bool, root: Path) -> str:
     return _to_xml(_load(model_dir(name, root) / ("scene.xml" if scene else f"{name}.xml")))
 
 
+def _is_component_set(value: Any) -> bool:
+    return bool(value) if isinstance(value, bool) else (value is not None)
+
+
 def _xml(name: str | None, scene: bool, models_root: Path | None, **components) -> str:
     root = _resolve_root(models_root)
+    has_components = any(_is_component_set(v) for v in components.values())
+    if name is not None and has_components:
+        raise ValueError("Specify either a model name or custom composition arguments, not both")
     static = name if name is not None and name not in RECIPES else None
     if static is None and name is None:
-        if components.get("arm") and not any(v for k, v in components.items() if k != "arm"):
-            static = components["arm"]
-        elif components.get("linear_motor") and not any(v for k, v in components.items() if k != "linear_motor"):
+        arm = components.get("arm")
+        if arm in ARMS and not any(_is_component_set(v) for k, v in components.items() if k != "arm"):
+            static = arm
+        elif components.get("linear_motor") and not any(
+            _is_component_set(v) for k, v in components.items() if k != "linear_motor"
+        ):
             static = "al0700"
+        elif components.get("camera_stand") and not any(
+            _is_component_set(v) for k, v in components.items() if k != "camera_stand"
+        ):
+            static = "camera_stand"
     if static is not None:
         static_dir = model_dir(static, root)
         if (static_dir / f"{static}.xml").is_file() and (static_dir / "scene.xml").is_file():
@@ -505,6 +527,27 @@ def compose_model(
     return model
 
 
+_TASK_XML_CACHE: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+_TASK_XML_LOCK = threading.RLock()
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool, bytes, type(None))):
+        return value
+    if dataclasses.is_dataclass(value):
+        return (type(value).__qualname__, tuple((f.name, _freeze_value(getattr(value, f.name)))
+                for f in dataclasses.fields(value)))
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze_value(v)) for k, v in value.items()))
+    if isinstance(value, np.ndarray):
+        return (value.shape, value.dtype.str, tuple(value.reshape(-1).tolist()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(_freeze_value(item) for item in value))
+    return value
+
+
 def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None,
                     gripper: str | None = None, base_plate: bool = False) -> mujoco.MjSpec:
     """Pick-place or box-pack scene of ``robot`` with props placed from task ``params``.
@@ -513,7 +556,7 @@ def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None
     the arm on its base plate: the arm base stays at the origin, and the floor and the props sit
     one plate thickness lower.
     """
-    root = Path(models_root) if models_root is not None else MODELS_ROOT
+    root = _resolve_root(models_root)
     return mujoco.MjSpec.from_string(
         _task_xml(robot, task, params, root, gripper or robots.TASK_GRIPPERS[robot], base_plate))
 
@@ -526,7 +569,7 @@ def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None
     custom layout never overwrites the preset scene another config may still load. A scene on
     the base plate ends in ``_base_plate.xml``.
     """
-    root = Path(models_root) if models_root is not None else MODELS_ROOT
+    root = _resolve_root(models_root)
     gripper = gripper or robots.TASK_GRIPPERS[robot]
     name = robots.combo_name(robot, gripper)
     stem = f"scene_{task}" if tag is None else f"scene_{task}_{tag}"
@@ -538,8 +581,7 @@ def task_scene_path(robot: str, task: str, params: Any, models_root: Path | None
 _TASK_NOSLIP_ITERATIONS = 3
 
 
-@functools.lru_cache(maxsize=32)
-def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
+def _build_task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
     name = robots.combo_name(robot, gripper)
     recipe = RECIPES[name]
     if base_plate:
@@ -559,6 +601,29 @@ def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base
     _apply_keys(spec, keys, prop_qpos)
     spec.option.noslip_iterations = _TASK_NOSLIP_ITERATIONS
     return _to_xml(spec)
+
+
+def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
+    try:
+        frozen = _freeze_value(params)
+        hash(frozen)
+    except TypeError:
+        frozen = None
+    if frozen is None:
+        return _build_task_xml(robot, task, params, root, gripper, base_plate)
+    cache_key = (robot, task, frozen, root, gripper, base_plate)
+    with _TASK_XML_LOCK:
+        cached = _TASK_XML_CACHE.get(cache_key)
+        if cached is not None:
+            _TASK_XML_CACHE.move_to_end(cache_key)
+            return cached
+    xml = _build_task_xml(robot, task, params, root, gripper, base_plate)
+    with _TASK_XML_LOCK:
+        _TASK_XML_CACHE[cache_key] = xml
+        _TASK_XML_CACHE.move_to_end(cache_key)
+        if len(_TASK_XML_CACHE) > 32:
+            _TASK_XML_CACHE.popitem(last=False)
+    return xml
 
 
 _CUBE_RGBA = ((0.9, 0.1, 0.1, 1), (0.1, 0.8, 0.2, 1), (0.2, 0.4, 0.9, 1))
@@ -643,9 +708,26 @@ def _atomic_write(path: Path, text: str) -> None:
     if path.is_file() and path.read_text(encoding="utf-8") == text:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _cache_dir(root: Path) -> Path:
@@ -656,7 +738,7 @@ def _cache_dir(root: Path) -> Path:
 
 def cached_xml_path(name: str, xml: str, filename: str, root: Path | None = None) -> Path:
     """Write ``xml`` to the per-installation cache (same name overwrites) and return its path."""
-    path = _cache_dir(Path(root) if root is not None else MODELS_ROOT) / name / filename
+    path = _cache_dir(_resolve_root(root)) / name / filename
     _atomic_write(path, xml)
     return path
 
@@ -734,21 +816,22 @@ def select_arm_scene(robot: str, gripper: str | None, scene: str) -> tuple[Path 
         raise ConfigError(f"unknown scene {scene!r}")
     if gripper is not None and gripper not in ARMS[robot].grippers:
         raise ConfigError(f"{robot} does not support gripper {gripper}")
+    root = _resolve_root(None)
     if scene == "obstacles":
         if robot != "xarm6" or gripper is not None:
             raise ConfigError(f"scene {scene!r} is only available for the bare xarm6")
-        return _require_file(model_dir("xarm6") / "scene_obstacles.xml"), None
+        return _require_file(model_dir("xarm6", root) / "scene_obstacles.xml"), None
     if scene in robots.TASK_SCENES:
         if gripper is None or (scene, gripper) not in robots.TASK_GRIPPER_MODES:
             raise ConfigError(f"scene {scene!r} has no task scene for {robot} + {gripper}")
-        _require_parts(robot, gripper)
+        _require_parts(robot, gripper, root)
         return None, robots.combo_name(robot, gripper)
     if gripper is None:
-        return _require_file(model_dir(robot) / "scene.xml"), None
+        return _require_file(model_dir(robot, root) / "scene.xml"), None
     name = robots.combo_name(robot, gripper)
     if name not in RECIPES:
         raise ConfigError(f"{robot} + {gripper} MJCF is not built yet")
-    _require_parts(robot, gripper)
+    _require_parts(robot, gripper, root)
     return None, name
 
 
@@ -758,7 +841,8 @@ def _require_file(path: Path) -> Path:
     return path
 
 
-def _require_parts(robot: str, gripper: str | None) -> None:
+def _require_parts(robot: str, gripper: str | None, root: Path | None = None) -> None:
+    resolved = _resolve_root(root)
     recipe = RECIPES[robots.combo_name(robot, gripper)] if gripper else None
     parts = [robot]
     if recipe:
@@ -767,7 +851,7 @@ def _require_parts(robot: str, gripper: str | None) -> None:
             if p:
                 parts.append(p)
     for part in parts:
-        part_dir = model_dir(part)
+        part_dir = model_dir(part, resolved)
         _require_file(part_dir / "scene.xml")
         _require_file(part_dir / f"{part}.xml")
 
@@ -796,12 +880,15 @@ def export_model(
     components = dict(arm=arm, base_plate=base_plate, ft_sensor=ft_sensor, gripper=gripper,
                       camera=camera, camera_stand=camera_stand, linear_motor=linear_motor)
     out = Path(out_dir).resolve()
-    out.mkdir(parents=True, exist_ok=True)
     root = _resolve_root(models_root).resolve()
     scene_path = out / "scene.xml"
+    specs: list[tuple[bool, mujoco.MjSpec]] = []
     for scene in (False, True):
         spec = mujoco.MjSpec.from_string(_xml(name, scene, models_root, **components))
         inject_joint_dynamics_into_spec(spec, joint_dynamics)
+        specs.append((scene, spec))
+    out.mkdir(parents=True, exist_ok=True)
+    for scene, spec in specs:
         if copy_meshes:
             for mesh in spec.meshes:
                 source = Path(mesh.file)

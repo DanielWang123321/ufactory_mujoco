@@ -363,3 +363,32 @@ def test_nonfinite_torques_raise_and_do_not_count_as_recovery() -> None:
         mon_multi.check_step(data, tau_ff=ff_over)
         assert mon_multi.summary().overload_episodes == 1
         assert len([w for w in caught if issubclass(w.category, TorqueOverloadWarning)]) == 1
+
+
+def test_raise_mode_continues_raising_and_asymmetric_utilization() -> None:
+    """P2-1: raise mode keeps raising on continued overload; non-zero-crossing ranges stay finite."""
+    from ufactory_mujoco.torque_monitor import _signed_utilization
+
+    # Strictly positive range [10, 20] -> centered midpoint utilization, finite when below 10
+    assert _signed_utilization(15.0, 10.0, 20.0) == pytest.approx(0.0)
+    assert _signed_utilization(10.0, 10.0, 20.0) == pytest.approx(1.0)
+    assert _signed_utilization(20.0, 10.0, 20.0) == pytest.approx(1.0)
+    assert _signed_utilization(5.0, 10.0, 20.0) == pytest.approx(2.0)
+    assert _signed_utilization(0.0, 10.0, 20.0) == pytest.approx(3.0)
+
+    # Zero-bounded range [0, 20] -> 0 maps to 0.0, negative overload is finite > 1.0
+    assert _signed_utilization(0.0, 0.0, 20.0) == pytest.approx(0.0)
+    assert _signed_utilization(10.0, 0.0, 20.0) == pytest.approx(0.5)
+    assert _signed_utilization(-10.0, 0.0, 20.0) == pytest.approx(1.5)
+    assert _signed_utilization(5.0, -20.0, 0.0) == pytest.approx(1.25)
+
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    model.actuator_forcerange[1] = [-1.0, 1.0]
+    data = mujoco.MjData(model)
+    mon = ArmTorqueMonitor(model, [1], mode="raise", min_steps=1)
+    for step_idx in range(3):
+        with pytest.raises(TorqueOverloadError) as exc_info:
+            mon.check_step(data, tau_ff=np.array([3.0]))
+        assert exc_info.value.event.step == step_idx
+    assert mon.summary().overload_steps == 3
+    assert mon.summary().overload_episodes == 1

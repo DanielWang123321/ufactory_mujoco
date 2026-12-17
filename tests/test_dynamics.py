@@ -361,5 +361,52 @@ class CombinedDynamicsTest(unittest.TestCase):
                         dyn.feedforward_traj(np.vstack([q, q_nan]), 0.01)
 
 
+class Al0700AndFreeBodyDynamicsTest(unittest.TestCase):
+    def test_al0700_composite_arm_indices(self):
+        from ufactory_mujoco import resolve_model_path
+
+        dyn = ArmDynamics(resolve_model_path("xarm6_with_al0700", scene=False))
+        self.assertEqual(dyn.robot, "xarm6")
+        self.assertEqual(dyn.n_arm, 6)
+        self.assertEqual(dyn.nv, 7)
+
+        q_arm = np.array([0.1, -0.5, -0.9, 0.4, 0.3, -0.2])
+        M_arm = dyn.mass_matrix(q_arm)
+        M_full = dyn.mass_matrix(np.r_[0.2, q_arm], full=True)
+        self.assertEqual(M_arm.shape, (6, 6))
+        np.testing.assert_allclose(M_arm, dyn.mass_matrix(np.r_[0.0, q_arm], full=True)[1:, 1:], atol=1e-12)
+        self.assertEqual(M_full.shape, (7, 7))
+
+        center, band = dyn.expected_torque(q_arm, np.zeros(6), np.zeros(6), source="current")
+        self.assertEqual(center.shape, (6,))
+        self.assertEqual(band.shape, (6,))
+
+        qdd_rail = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        with self.assertRaisesRegex(ValueError, "full=True"):
+            dyn.inverse_dynamics(np.r_[0.0, q_arm], np.zeros(7), qdd_rail)
+        self.assertEqual(dyn.inverse_dynamics(np.r_[0.0, q_arm], np.zeros(7), qdd_rail, full=True).shape, (7,))
+
+    def test_free_body_model_and_feedforward_two_step_and_nq_ne_nv(self):
+        from ufactory_mujoco.config import load_task_config
+
+        spec = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": "vacuum_gripper"}).scene_spec()
+        dyn = ArmDynamics(spec)
+        self.assertEqual(dyn.n_arm, 6)
+        self.assertGreater(dyn.model.nq, dyn.nv)
+
+        q0 = dyn.model.qpos0.copy()
+        dq_full = np.zeros(dyn.model.nq)
+        dq_full[:6] = 0.02
+        traj2_full = np.vstack([q0, q0 + dq_full])
+        tau2_arm = dyn.feedforward_traj(traj2_full[:, :6], 0.02)
+        tau2_full = dyn.feedforward_traj(traj2_full, 0.02)
+        self.assertEqual(tau2_full.shape, (2, 6))
+        np.testing.assert_allclose(tau2_full, tau2_arm, atol=1e-12)
+
+        traj4_full = np.tile(q0, (4, 1))
+        traj4_full[:, :6] += np.linspace(0.0, 0.05, 4)[:, None]
+        self.assertEqual(dyn.feedforward_traj(traj4_full, 0.02).shape, (4, 6))
+
+
 if __name__ == "__main__":
     unittest.main()

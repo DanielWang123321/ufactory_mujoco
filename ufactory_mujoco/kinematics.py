@@ -88,6 +88,8 @@ def solve_joint_velocity(model: mujoco.MjModel, data: mujoco.MjData, site_name: 
     if not np.isfinite(damping) or damping < 0:
         raise ValueError("damping must be finite and non-negative")
     J = pose_jacobian(model, data, site_name, q)
+    if damping == 0.0:
+        return np.linalg.lstsq(J, twist, rcond=None)[0]
     JJt = J @ J.T + (damping ** 2) * np.eye(6)
     return J.T @ np.linalg.solve(JJt, twist)
 
@@ -142,23 +144,34 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
     rotation residual up to ``max(rot_tol, underactuated_rot_tol)``.
     """
     site_id = model.site(site_name).id
-    q = data.qpos.copy() if q_init is None else q_init.astype(float).copy()
-    tol_vec = np.array([pos_tol] * 3 + ([rot_tol] * 3 if target_quat is not None else []))
+    target_pos_arr = np.asarray(target_pos, dtype=float).reshape(3)
+    target_quat_arr = None if target_quat is None else np.asarray(target_quat, dtype=float).reshape(4)
+    q = data.qpos.copy() if q_init is None else np.array(q_init, dtype=float, copy=True)
+    tol_vec = np.array([pos_tol] * 3 + ([rot_tol] * 3 if target_quat_arr is not None else []))
 
     jacp = np.zeros((3, model.nv))
     jacr = np.zeros((3, model.nv))
 
     jnt_types = model.jnt_type
-    clamp_mask = (jnt_types == int(mujoco.mjtJoint.mjJNT_HINGE)) | (
-        jnt_types == int(mujoco.mjtJoint.mjJNT_SLIDE)
-    )
+    clamp_mask = (
+        (jnt_types == int(mujoco.mjtJoint.mjJNT_HINGE))
+        | (jnt_types == int(mujoco.mjtJoint.mjJNT_SLIDE))
+    ) & (model.jnt_limited != 0)
     clamp_adrs = model.jnt_qposadr[clamp_mask]
     clamp_lo = model.jnt_range[clamp_mask, 0]
     clamp_hi = model.jnt_range[clamp_mask, 1]
     has_clamp = clamp_adrs.size > 0
+    chain_dofs = _site_chain_dof_indices(model, site_id)
+    nullspace_ref_arr: np.ndarray | None = None
+    if nullspace_ref is not None:
+        nullspace_ref_arr = np.asarray(nullspace_ref, dtype=float).reshape(-1)
+        if nullspace_ref_arr.shape != (model.nq,):
+            raise ValueError(f"nullspace_ref must have shape ({model.nq},), got {nullspace_ref_arr.shape}")
+        dq_ref = np.zeros(model.nv, dtype=float)
+        ref_bias = np.zeros(model.nv, dtype=float)
     quat = np.empty(4)
     quat_trial = np.empty(4)
-    eye_m = (damping ** 2) * np.eye(6 if target_quat is not None else 3)
+    eye_m = (damping ** 2) * np.eye(6 if target_quat_arr is not None else 3)
 
     def _clamp_hinge_slide(qvec: np.ndarray) -> None:
         if has_clamp:
@@ -169,27 +182,30 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
         data.qpos[:] = q
         mujoco.mj_kinematics(model, data)
 
-        pos_err = target_pos - data.site_xpos[site_id]
+        pos_err = target_pos_arr - data.site_xpos[site_id]
         err = pos_err
-        if target_quat is not None:
+        if target_quat_arr is not None:
             mujoco.mju_mat2Quat(quat, data.site_xmat[site_id])
-            rot_err = quat_error(quat, target_quat)
+            rot_err = quat_error(quat, target_quat_arr)
             err = np.concatenate([pos_err, rot_err])
             if np.all(np.abs(err) < tol_vec):
                 break
-        elif np.linalg.norm(pos_err) < pos_tol:
+        elif np.all(np.abs(pos_err) < pos_tol):
             break
         err_scaled = err / tol_vec
 
         mujoco.mj_comPos(model, data)
         mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
-        J = jacp if target_quat is None else np.vstack([jacp, jacr])
+        J = jacp if target_quat_arr is None else np.vstack([jacp, jacr])
         JJt = J @ J.T + eye_m
         dq = J.T @ np.linalg.solve(JJt, err)
 
-        # nullspace bias towards a reference posture
-        if nullspace_ref is not None:
-            dq += (np.eye(model.nv) - J.T @ np.linalg.solve(JJt, J)) @ (nullspace_ref - q) * 0.05
+        # nullspace bias towards a reference posture (projected in tangent space on the chain DOFs)
+        if nullspace_ref_arr is not None:
+            mujoco.mj_differentiatePos(model, dq_ref, 1.0, q, nullspace_ref_arr)
+            ref_bias[:] = 0.0
+            ref_bias[chain_dofs] = dq_ref[chain_dofs]
+            dq += (np.eye(model.nv) - J.T @ np.linalg.solve(JJt, J)) @ ref_bias * 0.05
 
         def _violation(scaled_err: np.ndarray) -> float:
             return float(np.sum(np.maximum(np.abs(scaled_err) - 1.0, 0.0)))
@@ -202,10 +218,10 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
             _clamp_hinge_slide(q_trial)
             data.qpos[:] = q_trial
             mujoco.mj_kinematics(model, data)
-            pos_trial = target_pos - data.site_xpos[site_id]
-            if target_quat is not None:
+            pos_trial = target_pos_arr - data.site_xpos[site_id]
+            if target_quat_arr is not None:
                 mujoco.mju_mat2Quat(quat_trial, data.site_xmat[site_id])
-                err_trial = np.concatenate([pos_trial, quat_error(quat_trial, target_quat)])
+                err_trial = np.concatenate([pos_trial, quat_error(quat_trial, target_quat_arr)])
             else:
                 err_trial = pos_trial
             if _violation(err_trial / tol_vec) < v_cur:
@@ -220,17 +236,16 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
     data.qpos[:] = q
     mujoco.mj_kinematics(model, data)
     mujoco.mj_comPos(model, data)
-    pos_err_vec = target_pos - data.site_xpos[site_id]
+    pos_err_vec = target_pos_arr - data.site_xpos[site_id]
     converged = bool(np.all(np.abs(pos_err_vec) < pos_tol))  # per-component, like the loop
-    if target_quat is not None:
+    if target_quat_arr is not None:
         mujoco.mju_mat2Quat(quat, data.site_xmat[site_id])
-        rot_err_vec = quat_error(quat, target_quat)
+        rot_err_vec = quat_error(quat, target_quat_arr)
         converged = converged and bool(np.all(np.abs(rot_err_vec) < rot_tol))
         if not converged:
-            dof_idx = _site_chain_dof_indices(model, site_id)
-            if dof_idx.size == 5:
+            if chain_dofs.size == 5:
                 q_pp, converged = _position_priority_ik(
-                    model, data, site_id, target_pos, target_quat, q, dof_idx, pos_tol=pos_tol,
+                    model, data, site_id, target_pos_arr, target_quat_arr, q, chain_dofs, pos_tol=pos_tol,
                     rot_tol=max(rot_tol, underactuated_rot_tol), max_iter=max_iter, clamp=_clamp_hinge_slide)
                 if converged:
                     q = q_pp
@@ -313,7 +328,7 @@ def solve_ik_trajectory(model: mujoco.MjModel, data: mujoco.MjData, site_name: s
     """Sequential IK along Cartesian waypoints. Returns (q_traj (N,nq), all_converged)."""
     qs = np.empty((len(waypoints_pos), model.nq))
     ok = True
-    q = q_start.astype(float).copy()
+    q = np.array(q_start, dtype=float, copy=True)
     quat_arr = None if quat is None else np.asarray(quat, dtype=float)
     if quat_arr is not None and quat_arr.ndim == 1:
         quat_arr = np.broadcast_to(quat_arr, (len(waypoints_pos), 4))

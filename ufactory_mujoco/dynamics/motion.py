@@ -10,11 +10,13 @@ from scipy.signal import butter, filtfilt
 
 from .arm import ArmDynamics
 from .rt30000 import RT30000Recording
+from ..compose import load_model
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
     TORQUE_SOURCE_ESTIMATED,
     JointDynamicsSelection,
     JointDynamicsValues,
+    apply_joint_dynamics,
     canonical_arm_key,
     kt_output,
 )
@@ -174,12 +176,26 @@ def analyze_motion_current(
     """Compare measured ``kt_output * current`` against rigid, +damping, and full current models."""
     robot_key = canonical_arm_key(robot)
     selection = joint_dynamics or DEFAULT_JOINT_DYNAMICS
-    dyn = dynamics if dynamics is not None else ArmDynamics(robot_key, joint_dynamics=selection)
+    if dynamics is not None:
+        dyn = dynamics
+    elif physical_values is not None:
+        clean_model = load_model(robot_key, joint_dynamics=None)
+        apply_joint_dynamics(clean_model, robot_key, physical_values)
+        dyn = ArmDynamics(clean_model, joint_dynamics=None)
+    else:
+        dyn = ArmDynamics(robot_key, joint_dynamics=selection)
     dof = dyn.n_arm
     phys = physical_values if physical_values is not None else selection.physical_values(robot_key)
     kt = np.asarray(kt_output(robot_key), dtype=np.float64)[:dof]
     damp = np.asarray(phys.damping[:dof], dtype=np.float64)
     fric = np.asarray(phys.frictionloss[:dof], dtype=np.float64)
+    delta_armature: np.ndarray | None = None
+    if dynamics is not None and physical_values is not None:
+        phys_arm = np.asarray(physical_values.armature[:dof], dtype=np.float64)
+        model_arm = np.asarray(dyn.model.dof_armature[dyn._arm_dof_idx], dtype=np.float64)
+        diff = phys_arm - model_arm
+        if np.any(diff != 0.0):
+            delta_armature = diff
 
     n_total = len(recording)
     if n_total == 0:
@@ -261,6 +277,8 @@ def analyze_motion_current(
     rigid = np.empty((idx.size, dof), dtype=np.float64)
     for k, i in enumerate(idx):
         rigid[k], _ = dyn.expected_torque(q[i], qd[i], qdd[i], source=TORQUE_SOURCE_ESTIMATED)
+    if delta_armature is not None:
+        rigid = rigid + qdd[idx] * delta_armature[None, :]
     vel = qd[idx]
     damped = rigid + vel * damp[None, :]
     full = damped + np.sign(vel) * fric[None, :]

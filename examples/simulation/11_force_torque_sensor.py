@@ -27,8 +27,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import mujoco
 import numpy as np
 
-from ufactory_mujoco import SimRobot, XArmRobot, apply_ft_sensor_wrench, clear_ft_sensor_wrench
-from ufactory_mujoco import resolve_model_path
+from ufactory_mujoco import (
+    ModelResourceError,
+    SimRobot,
+    XArmRobot,
+    apply_ft_sensor_wrench,
+    clear_ft_sensor_wrench,
+    resolve_model_path,
+)
 
 
 def _positive_float(value: str) -> float:
@@ -56,10 +62,12 @@ def _run_simulation(args: argparse.Namespace) -> int:
     if not np.isfinite(force).all() or not np.isfinite(torque).all():
         raise SystemExit("--force and --torque must be finite")
 
-    model_path = resolve_model_path(args.model)
-
     try:
+        model_path = resolve_model_path(args.model)
         sim_ctx = SimRobot(model_path, viewer=not args.headless)
+    except ModelResourceError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         if "AL0700" in str(exc):
             print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)

@@ -306,8 +306,8 @@ class FakeXArmAPI:
     # After this many status reads with the object held, it slips out (fingers close, gOBJ 3).
     robotiq_drop_after_reads: int | None = None
 
-    def robotiq_get_status(self, number_of_registers=3):
-        self.calls.append(("robotiq_get_status", (int(number_of_registers),)))
+    def robotiq_get_status(self, number_of_registers=3, **kwargs):
+        self.calls.append(("robotiq_get_status", (int(number_of_registers), tuple(sorted(kwargs.items())))))
         fault = self.robotiq_faults.pop(0) if self.robotiq_faults else 0
         obj = getattr(self, "_robotiq_obj", 3)
         if obj == 2 and self.robotiq_drop_after_reads is not None:
@@ -349,8 +349,13 @@ class FakeXArmAPI:
         self.calls.append(("set_bio_gripper_enable", (bool(enable),)))
         return 0
 
-    def get_bio_gripper_g2_position(self):
-        self.calls.append(("get_bio_gripper_g2_position", ()))
+    def set_baud_checkset_enable(self, enable: bool):
+        self._baud_checkset = bool(enable)
+        self.calls.append(("set_baud_checkset_enable", (bool(enable),)))
+        return 0
+
+    def get_bio_gripper_g2_position(self, **kwargs):
+        self.calls.append(("get_bio_gripper_g2_position", tuple(sorted(kwargs.items()))))
         return 0, getattr(self, "_bio_pos_mm", 150.0)
 
     def set_bio_gripper_g2_position(self, pos, speed=2000, force=50, wait=True, **kwargs):
@@ -647,6 +652,37 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         self.assertLess(report["max_ik_pos_error_mm"], 1.0)
         self.assertEqual(fake.motion_calls, [])
 
+    def test_fk_ik_validation_settles_tcp_offset_and_uses_geodesic_rpy(self):
+        from ufactory_mujoco.kinematics_validation import _rpy_geodesic_diff_deg
+
+        # Equivalent extrinsic XYZ branches at pitch=+pi/2 gimbal lock must have zero geodesic error.
+        self.assertLess(
+            _rpy_geodesic_diff_deg(np.array([1.2, np.pi * 0.5, -0.5]), np.array([1.7, np.pi * 0.5, 0.0])),
+            1e-9,
+        )
+
+        # Transient all-zero tcp_offset on initial connect waits for settled offset instead of failing FK.
+        settled_fake = FakeXArmAPI()
+        readings = iter([[0.0] * 6, [0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]])
+        orig_type = type(settled_fake)
+
+        class _SettlingFake(orig_type):  # type: ignore[misc,valid-type]
+            @property
+            def tcp_offset(self):
+                return next(readings, [0.0, 0.0, 172.0, 0.0, 0.0, 0.0])
+
+            @tcp_offset.setter
+            def tcp_offset(self, value):
+                self._settled_val = value
+
+        flaky = _SettlingFake()
+        with patch("ufactory_mujoco.calibration.time.sleep", return_value=None):
+            report = validate_fk_ik_with_controller(
+                flaky, robot="xarm6", calibration=CALIB_PATH, settle_timeout_s=1.0
+            )
+        self.assertTrue(report["passed"], report["failures"])
+        np.testing.assert_allclose(report["tcp_offset_mm_rad"], [0.0, 0.0, 172.0, 0.0, 0.0, 0.0])
+
     def test_sdk_simulation_replays_stream_restores_mode_and_checks_zero_physical_drift(self):
         fake = FakeXArmAPI()
         physical_before = fake.physical_q[:6].copy()
@@ -928,11 +964,42 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertAlmostEqual(payload["measured_grasp_gap_m"], 0.022, places=3)
             self.assertFalse(payload["object_grasped_inferred"])
             gripper_calls = [c for c in fake.calls if c[0] == "set_gripper_position"]
-            # Open (850) -> Close (~222.6) -> Open (850)
+            # Open (850) -> Close (~209 nonlinear 4-bar pulse for 22 mm) -> Open (850)
             self.assertGreaterEqual(len(gripper_calls), 3)
             self.assertAlmostEqual(gripper_calls[0][1][0], 850.0, places=1)
             self.assertLess(gripper_calls[1][1][0], 300.0)
             self.assertAlmostEqual(gripper_calls[-1][1][0], 850.0, places=1)
+
+    def test_gripper_g2_nonlinear_pulse_roundtrip_without_speed_arg(self):
+        from ufactory_mujoco.g2 import sdk_position_counts
+        from ufactory_mujoco.grippers import gap_to_position, position_to_gap
+
+        fake = FakeXArmAPI()
+        approval = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=False,
+            approval=approval,
+            arm_api=fake,
+        ) as robot:
+            spec = robot._gripper_spec
+            assert spec is not None
+            for gap_mm in (0.0, 22.0, 42.0, 60.0, 84.0):
+                pos = gap_to_position(spec, gap_mm / 1000.0)
+                robot.set_gripper(pos)
+                sent_pulse = fake.calls[-1][1][0]
+                self.assertAlmostEqual(sent_pulse, float(sdk_position_counts(gap_mm)), places=6)
+                read_gap_mm = position_to_gap(spec, robot.get_gripper_position()) * 1000.0
+                self.assertLess(abs(read_gap_mm - gap_mm), 0.15)
+            # Endpoint sensor overshoot/undershoot pulses must clamp cleanly without ValueError.
+            fake.gripper_pos = 852.0
+            self.assertAlmostEqual(robot.get_gripper_position(), 0.0, places=6)
+            fake.gripper_pos = -2.0
+            self.assertAlmostEqual(robot.get_gripper_position(), 1.0, places=6)
 
     @pytest.mark.slow
     def test_hardware_dynamics_validation_checks_measured_q_now_and_gripper_guard(self):
@@ -2037,6 +2104,389 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 cycles=1,
                 step_dt_s=0.0,
             )
+
+
+def test_p0_assert_controller_healthy_ready_interrupt_and_sdk_sim_external_stop():
+    from ufactory_mujoco.safety import assert_controller_healthy
+
+    # 1) assert_controller_healthy fails closed on non-zero/malformed get_err_warn_code()
+    for bad_res in ((-1, [0, 0]), (0, [0]), None, ("0", [0, 0])):
+        fake_ew = FakeXArmAPI()
+        fake_ew.error_code = 0
+        fake_ew.warn_code = 0
+        fake_ew.get_err_warn_code = lambda _r=bad_res: _r  # type: ignore[method-assign]
+        with pytest.raises(SafetyGateError, match="get_err_warn_code"):
+            assert_controller_healthy(fake_ew)
+
+    # 2) verify_ready_state calls set_state(4) on KeyboardInterrupt during wait sleep
+    fake_irq = FakeXArmAPI()
+    with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.05), patch(
+        "ufactory_mujoco.safety.time.sleep", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            verify_ready_state(fake_irq, label="ctrl-c-ready")
+    assert ("set_state", (4,)) in fake_irq.calls
+
+    # 3) run_sdk_simulation refuses to re-enable if external STOP arrives before cleanup
+    checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
+    shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
+    fake_stop = FakeXArmAPI()
+    orig_servo_j = fake_stop.set_servo_angle_j
+    last_n = {"n": 0}
+
+    def stop_on_last(angles, **kwargs):
+        last_n["n"] += 1
+        rc = orig_servo_j(angles, **kwargs)
+        if last_n["n"] == len(shadow) - 1:
+            fake_stop.state = 4
+        return rc
+
+    fake_stop.set_servo_angle_j = stop_on_last  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
+        with pytest.raises(SafetyGateError, match="STOP state"):
+            run_sdk_simulation(
+                fake_stop,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                shadow_joint_stream_rad=shadow,
+                checker=checker,
+                preflight_ok=True,
+                cycles=1,
+                step_dt_s=0.0,
+            )
+    assert fake_stop.is_simulation_robot is False
+    sim_off_idx = fake_stop.calls.index(("set_simulation_robot", (False,)))
+    assert not any(c[0] in ("set_state", "motion_enable") for c in fake_stop.calls[sim_off_idx:])
+
+    # 4) check_controller_tcp_offset writes None (not NaN) when tcp_load is unreadable/NaN
+    fake_load = FakeXArmAPI()
+    fake_load.tcp_load = [float("nan"), [0.0, 0.0, 0.0]]
+    res = check_controller_tcp_offset(
+        fake_load,
+        tool="gripper_g2",
+        mode="sdk-sim",
+        expected_load=(0.82, [0.0, 0.0, 48.0]),
+        settle_timeout_s=0.0,
+    )
+    assert res["controller_tcp_load_kg"] is None
+    assert res["controller_tcp_load_com_mm"] is None
+    assert res["tcp_load_matches"] is False
+    json.dumps(res, allow_nan=False)
+
+
+def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
+    # 1) ProgramSegment with detour NaN rotation serializes as None cleanly
+    seg = hardware.ProgramSegment(
+        name="detour",
+        kind="joint",
+        start=0,
+        stop=1,
+        fingers="open",
+        line_start_m=(0.0, 0.0, 0.2),
+        line_end_m=(0.1, 0.0, 0.2),
+        max_line_dev_m=0.01,
+        max_rot_err_rad=math.nan,
+    )
+    seg_dict = seg.as_dict()
+    assert seg_dict["max_rot_err_rad"] is None
+    json.dumps(seg_dict, allow_nan=False)
+
+    # 2) compile_hardware_program checks preposition joint-limit margin and finger-open collision
+    fake = FakeXArmAPI()
+    fake.tcp_offset = [0.0, 0.0, 173.8, 0.0, 0.0, 0.0]
+    fake.tcp_load = [1.035, [0.0, 0.0, 52.3]]
+    fake.physical_q[:6] = HardwareStreamTests.START_Q6
+    config = load_pick_place("xarm6", "robotiq_2f_85", None, None)
+    robot = XArmRobot(
+        robot="xarm6",
+        gripper="robotiq_2f_85",
+        scene=config.scene,
+        model_path=config.scene_spec(),
+        calibration=CALIB_PATH,
+        read_only=True,
+        arm_api=fake,
+    )
+    report = preflight_pick_place(robot, config)
+    assert report.ok
+    checker = make_checker(config.scene_spec())
+
+    bad_limit_report = copy.deepcopy(report)
+    bad_limit_report.segments["approach_deploy"].waypoints[0, 0] = checker.q_lo[0] + 0.005
+    with pytest.raises(SafetyGateError, match="preposition comes within"):
+        hardware.compile_hardware_program(robot, bad_limit_report, config.pick_place, checker)
+
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        overlay = Path(tmp) / "low_pre.yaml"
+        overlay.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
+        low_cfg = load_pick_place("xarm6", "robotiq_2f_85", None, str(overlay))
+        low_robot = XArmRobot(
+            robot="xarm6",
+            gripper="robotiq_2f_85",
+            scene=low_cfg.scene,
+            model_path=low_cfg.scene_spec(),
+            calibration=CALIB_PATH,
+            read_only=True,
+            arm_api=fake,
+        )
+        low_rep = preflight_pick_place(low_robot, low_cfg)
+        assert low_rep.ok
+        low_rep.segments["approach_deploy"].waypoints[0, :6] = low_rep.segments["approach_grasp"].waypoints[-1, :6]
+        with pytest.raises(SafetyGateError, match="preposition start collides while opening fingers"):
+            hardware.compile_hardware_program(
+                low_robot, low_rep, low_cfg.pick_place, make_checker(low_cfg.scene_spec())
+            )
+
+    # 3) execute_hardware_program preserves primary exception & partial record when shutdown_suction raises
+    class _FakeVacuumRobot:
+        gripper_kind = "vacuum"
+
+        def enter_position_mode(self):
+            pass
+
+        def set_suction(self, _on):
+            raise SafetyGateError("primary suction failure")
+
+        def stop(self):
+            pass
+
+        def shutdown_suction(self):
+            raise RuntimeError("tgpio shutdown failed")
+
+    prog = hardware.HardwareProgram(
+        dt=0.02,
+        preposition=np.zeros((1, 6)),
+        stream=np.zeros((2, 6)),
+        segments=(),
+        actions=(),
+        min_distance_m=0.1,
+        min_floor_clearance_m=0.1,
+        finger_states_checked=False,
+        sha256="0" * 64,
+    )
+    with pytest.raises(SafetyGateError, match="primary suction failure") as exc_info:
+        hardware.execute_hardware_program(_FakeVacuumRobot(), prog, grasp_gap_m=0.0)
+    assert exc_info.value.hardware_record["suction_shutdown_error"] == "tgpio shutdown failed"
+    assert exc_info.value.hardware_feedback.shape == (2, 6)
+
+
+def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
+    """P2-2..P2-6: mode timeout, stop latching, measured stream start, check_baud, fail-closed close & hash."""
+    # P2-2: _prepare_mode timeout triggers stop() + SafetyGateError without caching mode
+    fake_mode_fail = FakeXArmAPI()
+    approval_mode = authorize_real_motion(
+        fake_mode_fail, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    fake_mode_fail.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
+    with XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=approval_mode, arm_api=fake_mode_fail
+    ) as r_mode:
+        with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+            with patch(
+                "ufactory_mujoco.xarm_robot.time.monotonic",
+                side_effect=[0.0, 0.0, 0.6],
+            ):
+                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                    r_mode.set_joint_positions(r_mode.get_joint_positions() + 0.01)
+        assert r_mode._motion_prepared_mode is None
+        assert r_mode._stopped_mid_session is True
+        with pytest.raises(SafetyGateError, match="entered STOP"):
+            r_mode.move_joints(np.zeros(6), duration=1.0)
+
+    # P2-3: non-zero return in set_joint_positions / move_joints routes via self.stop() and latches STOP
+    for action_name in ("set_joint_positions", "move_joints"):
+        fake_stop = FakeXArmAPI()
+        appr_stop = authorize_real_motion(
+            fake_stop, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_stop, arm_api=fake_stop
+        ) as r_stop:
+            q0 = r_stop.get_joint_positions()
+            if action_name == "set_joint_positions":
+                fake_stop.set_servo_angle_j = lambda *a, **kw: 9  # type: ignore[method-assign]
+                with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+                    r_stop.set_joint_positions(q0 + 0.01)
+            else:
+                fake_stop.set_servo_angle = lambda *a, **kw: 9  # type: ignore[method-assign]
+                with pytest.raises(SafetyGateError, match="set_servo_angle failed"):
+                    r_stop.move_joints(q0 + 0.01, duration=1.0)
+            assert r_stop._stopped_mid_session is True
+            assert r_stop._motion_prepared_mode is None
+            assert fake_stop.state == 4
+
+    # P2-4: move_tcp syncs qpos, stream checks measured joints, execute_trajectory hits endpoint & mode 0
+    fake_exec = FakeXArmAPI()
+    appr_exec = authorize_real_motion(
+        fake_exec, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_exec, arm_api=fake_exec
+    ) as r_exec:
+        # Stale target vs different encoder angle (is_real=True) must trigger stream start error
+        q_target = np.zeros(6)
+        q_encoder = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        def _split_servo_angle(is_radian: bool = True, is_real: bool = False):
+            del is_radian
+            return 0, (q_encoder if is_real else q_target).tolist()
+
+        orig_get_angle = fake_exec.get_servo_angle
+        fake_exec.get_servo_angle = _split_servo_angle  # type: ignore[method-assign]
+        with pytest.raises(SafetyGateError, match="start error"):
+            r_exec.stream_joint_positions(np.vstack([q_target, q_target]), dt=0.02)
+        fake_exec.get_servo_angle = orig_get_angle  # type: ignore[method-assign]
+
+        # move_tcp calls _sync_qpos() before solving IK (not stale data.qpos)
+        fake_exec.physical_q[:6] = np.array([0.1, -0.5, -0.4, 0.0, 0.9, 0.0])
+        r_exec.data.qpos[:6] = np.full(6, 2.5)
+        with patch.object(r_exec, "_sync_qpos", wraps=r_exec._sync_qpos) as sync_spy:
+            p_cur, q_cur_rot = fk_pose(r_exec.model, r_exec.eval_data, r_exec._site, fake_exec.physical_q[:6])
+            r_exec.move_tcp(p_cur, q_cur_rot, duration=0.5, wait=True)
+            assert sync_spy.call_count >= 1
+
+        # execute_trajectory hits final sample even when total_duration is not a multiple of dt & returns to mode 0
+        q_start = r_exec.get_joint_positions()
+        q_end = q_start + np.array([0.03, 0.0, 0.0, 0.0, 0.0, 0.0])
+        traj = JointTrajectory(
+            times=np.array([0.0, 0.015, 0.030, 0.045]),
+            q=np.linspace(q_start, q_end, 4),
+            qd=np.zeros((4, 6)),
+            qdd=np.zeros((4, 6)),
+        )
+        with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+            r_exec.execute_trajectory(traj, wait=False)
+        np.testing.assert_allclose(r_exec.get_joint_positions(), q_end, atol=1e-9)
+        assert fake_exec.mode == 0
+
+    # P2-5: read_only=True passes check_baud=False for Robotiq & Bio G2 (+ set_baud_checkset_enable(False));
+    # close() stops controller if get_state() fails.
+    fake_rq = FakeXArmAPI()
+    with XArmRobot(
+        robot="xarm6", gripper="robotiq_2f_85", calibration=CALIB_PATH, read_only=True, arm_api=fake_rq
+    ) as rq_ro:
+        _ = rq_ro.get_gripper_position()
+        _ = rq_ro.gripper_status()
+        rq_calls = [c for c in fake_rq.calls if c[0] == "robotiq_get_status"]
+        assert rq_calls and all(("check_baud", False) in c[1][1] for c in rq_calls)
+
+    fake_bio = FakeXArmAPI()
+    with XArmRobot(
+        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=True, arm_api=fake_bio
+    ) as bio_ro:
+        _ = bio_ro.get_gripper_position()
+        assert ("set_baud_checkset_enable", (False,)) in fake_bio.calls
+        assert ("get_bio_gripper_g2_position", (("check_baud", False),)) in fake_bio.calls
+        baud_calls = [c[1][0] for c in fake_bio.calls if c[0] == "set_baud_checkset_enable"]
+        assert baud_calls == [False, True]
+        assert fake_bio._baud_checkset is True
+
+    # Restores baud checkset even when get_bio_gripper_g2_position raises
+    fake_bio_err = FakeXArmAPI()
+    fake_bio_err.get_bio_gripper_g2_position = lambda **_kw: (_ for _ in ()).throw(RuntimeError("io err"))  # type: ignore[method-assign]
+    with XArmRobot(
+        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=True, arm_api=fake_bio_err
+    ) as bio_err_ro:
+        with pytest.raises(RuntimeError, match="io err"):
+            bio_err_ro.get_gripper_position()
+        baud_err_calls = [c[1][0] for c in fake_bio_err.calls if c[0] == "set_baud_checkset_enable"]
+        assert baud_err_calls == [False, True]
+        assert fake_bio_err._baud_checkset is True
+
+    # Does not touch baud checkset if already disabled beforehand
+    fake_bio_off = FakeXArmAPI()
+    fake_bio_off._baud_checkset = False
+    with XArmRobot(
+        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=True, arm_api=fake_bio_off
+    ) as bio_off_ro:
+        _ = bio_off_ro.get_gripper_position()
+        assert not any(c[0] == "set_baud_checkset_enable" for c in fake_bio_off.calls)
+        assert fake_bio_off._baud_checkset is False
+
+    # _prepare_mode stays fail-closed when arm.mode drops to None during polling
+    fake_mode_none = FakeXArmAPI()
+    approval_mode_none = authorize_real_motion(
+        fake_mode_none, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+
+    def _drop_mode_to_none(mode: int = 0):
+        fake_mode_none.calls.append(("set_mode", (int(mode),)))
+        fake_mode_none.mode = None  # type: ignore[assignment]
+        return 0
+
+    fake_mode_none.set_mode = _drop_mode_to_none  # type: ignore[method-assign]
+    with XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=approval_mode_none, arm_api=fake_mode_none
+    ) as r_mode_none:
+        with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+            with patch(
+                "ufactory_mujoco.xarm_robot.time.monotonic",
+                side_effect=[0.0, 0.0, 0.6],
+            ):
+                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                    r_mode_none.set_joint_positions(r_mode_none.get_joint_positions() + 0.01)
+        assert r_mode_none._motion_prepared_mode is None
+        assert r_mode_none._stopped_mid_session is True
+        assert fake_mode_none.state == 4
+
+    fake_close = FakeXArmAPI()
+    appr_close = authorize_real_motion(
+        fake_close, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    r_close = XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_close, arm_api=fake_close
+    )
+    fake_close.state = 2
+    fake_close.get_state = lambda: (_ for _ in ()).throw(RuntimeError("state lost"))  # type: ignore[method-assign]
+    r_close.close()
+    assert ("set_state", (4,)) in fake_close.calls
+    assert fake_close.state == 4
+
+    # P2-6: authorize_real_motion rejects omitted/blank config_sha256 or program_sha256 when sdk_evidence is present
+    fake_auth = FakeXArmAPI()
+    calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
+    valid_ev = SdkSimEvidence(
+        schema_version=2,
+        passed=True,
+        robot="xarm6",
+        serial_number=SN,
+        calibration_sha256=calib_obj.sha256,
+        config_sha256="cfg_ok",
+        program_sha256="prog_ok",
+        shadow_stream_sha256="s_sha",
+        firmware_stream_sha256="f_sha",
+        samples=2,
+        max_joint_error_rad=0.0,
+        max_ee_error_m=0.0,
+        min_distance_m=0.1,
+        physical_joint_drift_rad=0.0,
+        created_at_unix_s=0.0,
+    )
+    with pytest.raises(SafetyGateError, match="non-empty config_sha256"):
+        authorize_real_motion(
+            fake_auth,
+            robot="xarm6",
+            calibration=CALIB_PATH,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            program_sha256="prog_ok",
+            sdk_evidence=valid_ev,
+            require_sdk_evidence=True,
+        )
+    with pytest.raises(SafetyGateError, match="non-empty program_sha256"):
+        authorize_real_motion(
+            fake_auth,
+            robot="xarm6",
+            calibration=CALIB_PATH,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256="cfg_ok",
+            program_sha256="   ",
+            sdk_evidence=valid_ev,
+            require_sdk_evidence=True,
+        )
+
 
 
 if __name__ == "__main__":

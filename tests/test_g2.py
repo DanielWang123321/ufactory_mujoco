@@ -814,5 +814,48 @@ def test_mujoco_closed_loop_force_control_monotonicity():
     assert forces_measured[0] > 15.0
     assert forces_measured[2] > 55.0
 
+
+def test_g2_pause_cancel_and_reset_restores_nonzero_speed(model):
+    # Pause followed immediately by nonzero-speed open before update() must clear _pause_pending.
+    c = G2Controller(model, initial_position_mm=42.0)
+    q = float(model.linkage.drive_for_gap_m(0.042))
+    c.command(0.0, 50.0, 80.0)
+    for _ in range(10):
+        c.update(q, 0.0, 0.02)
+    c.command(0.0, 0.0, 80.0)
+    c.command(84.0, 50.0, 80.0)
+    opened = c.update(q, 0.0, 0.02)
+    assert float(opened.integral_torque_nm[0]) <= 0.0
+    assert float(opened.reference_gap_mm[0]) > 42.0
+
+    # Reversing and immediately pausing before update() rebases old_q_ref to measured gap first.
+    c2 = G2Controller(model, initial_position_mm=20.0)
+    c2.command(0.0, 50.0, 80.0)
+    for _ in range(2):
+        c2.update(q, 0.0, 0.02)
+    c2.command(84.0, 50.0, 80.0)
+    c2.command(84.0, 0.0, 80.0)
+    paused = c2.update(q, 0.0, 0.02)
+    assert abs(float(paused.integral_torque_nm[0])) < 1e-9
+
+    # reset() after speed=0 pause must restore a non-zero speed_percent so the gripper can move.
+    c2.reset(position_mm=40.0, target_mm=80.0)
+    assert float(c2.speed_percent[0]) > 0.0
+    after_reset = c2.update(float(model.linkage.drive_for_gap_m(0.040)), 0.0, 0.02)
+    assert float(after_reset.reference_gap_mm[0]) > 40.0
+
+
+def test_p2_26_g2_helpers_reject_bool_and_non_finite():
+    from ufactory_mujoco.g2 import clamp_gripper_g2_gap_m, gripper_g2_sim_drive_to_gap_m, sdk_position_mm
+
+    for bad in (True, False, float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            clamp_gripper_g2_gap_m(bad)
+        with pytest.raises(ValueError):
+            gripper_g2_sim_drive_to_gap_m(bad)
+        with pytest.raises(ValueError):
+            sdk_position_mm(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

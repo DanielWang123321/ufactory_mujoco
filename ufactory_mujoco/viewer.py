@@ -37,7 +37,7 @@ def _prepare_viewer():
     import mujoco.viewer
 
     if (sys.platform.startswith("linux")
-            and os.environ.get("PYGLFW_LIBRARY_VARIANT") == "x11"
+            and os.environ.get("PYGLFW_LIBRARY_VARIANT", "").lower() == "x11"
             and glfw.platform_supported(glfw.PLATFORM_X11)):
         glfw.init_hint(glfw.PLATFORM, glfw.PLATFORM_X11)
     # Check on the caller thread: upstream launch_passive otherwise waits

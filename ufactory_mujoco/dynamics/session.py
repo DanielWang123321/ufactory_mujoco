@@ -29,6 +29,7 @@ from ..safety import (
     assert_controller_in_simulation_mode,
     parse_get_state_response,
     prepare_arm_for_motion,
+    read_err_warn_code,
     read_simulation_robot_flag,
 )
 
@@ -47,9 +48,7 @@ DEFAULT_MAX_START_DRIFT_RAD: float = math.radians(1.0)
 
 
 def _check_config_code(label: str, code: Any) -> None:
-    """Raise when a controller configuration command is rejected."""
-    if code is None:
-        return
+    """Raise when a controller configuration command is rejected or returns non-integer/None."""
     parsed = _strict_int(code)
     if parsed is None or parsed != 0:
         raise RuntimeError(f"{label} failed with code {code}")
@@ -146,14 +145,7 @@ def format_arm_status(arm: Any) -> str:
 
 
 def _read_err_warn(arm: Any) -> tuple[int, int]:
-    err_code = int(getattr(arm, "error_code", 0) or 0)
-    warn_code = int(getattr(arm, "warn_code", 0) or 0)
-    ew_getter = getattr(arm, "get_err_warn_code", None)
-    if callable(ew_getter):
-        res = ew_getter()
-        if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-            err_code, warn_code = int(res[1][0]), int(res[1][1])
-    return err_code, warn_code
+    return read_err_warn_code(arm)
 
 
 @dataclass(frozen=True)
@@ -514,7 +506,10 @@ def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
         and len(raw_load[1]) >= 3
     ):
         try:
-            tcp_load = (float(raw_load[0]), [float(x) for x in raw_load[1][:3]])
+            weight = float(raw_load[0])
+            com = [float(x) for x in raw_load[1][:3]]
+            if math.isfinite(weight) and all(math.isfinite(v) for v in com):
+                tcp_load = (weight, com)
         except (TypeError, ValueError):
             tcp_load = None
 
@@ -522,7 +517,9 @@ def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
     raw_offset = getattr(arm, "tcp_offset", None)
     if isinstance(raw_offset, (list, tuple)) and len(raw_offset) >= 6:
         try:
-            tcp_offset = [float(x) for x in raw_offset[:6]]
+            vals = [float(x) for x in raw_offset[:6]]
+            if all(math.isfinite(v) for v in vals):
+                tcp_offset = vals
         except (TypeError, ValueError):
             tcp_offset = None
 
@@ -530,7 +527,9 @@ def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
     raw_grav = getattr(arm, "gravity_direction", None)
     if isinstance(raw_grav, (list, tuple)) and len(raw_grav) >= 3:
         try:
-            gravity_direction = [float(x) for x in raw_grav[:3]]
+            vals = [float(x) for x in raw_grav[:3]]
+            if all(math.isfinite(v) for v in vals):
+                gravity_direction = vals
         except (TypeError, ValueError):
             gravity_direction = None
 
@@ -592,6 +591,7 @@ class RealRobotSession:
     _sim_collision_active: bool = False
     _sim_collision_sim_requested: bool = False
     _sim_collision_sc_requested: bool = False
+    _sim_collision_c22_stopped: bool = False
 
     def __init__(
         self,
@@ -630,6 +630,7 @@ class RealRobotSession:
         self._sim_collision_active = False
         self._sim_collision_sim_requested = False
         self._sim_collision_sc_requested = False
+        self._sim_collision_c22_stopped = False
         self.arm = XArmAPI(ip, is_radian=is_radian)
         time.sleep(0.5)
         if not self.arm.connected:
@@ -783,6 +784,7 @@ class RealRobotSession:
         self._sim_collision_active = False
         self._sim_collision_sim_requested = False
         self._sim_collision_sc_requested = False
+        self._sim_collision_c22_stopped = False
 
         before = read_controller_settings(self.arm)
         if before.simulation_robot is None:
@@ -832,12 +834,18 @@ class RealRobotSession:
         entry_problems: list[str] = []
         session_stopped = bool(getattr(self, "_stopped", False))
         stop_by_session = bool(getattr(self, "_stop_requested_by_session", False))
+        c22_stopped = bool(getattr(self, "_sim_collision_c22_stopped", False))
+        live_err = _strict_int(getattr(arm, "error_code", 0))
+        expected_c22_stop = bool(
+            getattr(self, "_sim_collision_active", False)
+            and (c22_stopped or live_err == 22)
+        )
         live_blocked, state_reason = _inspect_controller_stop_state(arm)
         was_stopped_before_cleanup = session_stopped or live_blocked
         if live_blocked:
             if state_reason == "controller is in STOP state (4)":
                 self._stopped = True
-                if not stop_by_session:
+                if not stop_by_session and not expected_c22_stop:
                     entry_problems.append(
                         "controller entered STOP state (4) before cleanup; keeping STOP and skipping ready restore"
                     )
@@ -845,7 +853,7 @@ class RealRobotSession:
                 entry_problems.append(
                     f"controller state invalid before cleanup ({state_reason}); keeping STOP and skipping ready restore"
                 )
-        elif session_stopped and not stop_by_session:
+        elif session_stopped and not stop_by_session and not expected_c22_stop:
             entry_problems.append(
                 "controller entered STOP state (4) earlier in session; keeping STOP and skipping ready restore"
             )
@@ -888,6 +896,8 @@ class RealRobotSession:
         if before.self_collision_detection is None:
             problems.append("self_collision_detection initial value is unreadable; skipping self-collision restore")
 
+        do_leave_sim = False
+        did_ready_wait = False
         if started:
             require_sim = bool(
                 getattr(self, "_sim_collision_sim_requested", False)
@@ -942,14 +952,19 @@ class RealRobotSession:
             ):
                 try:
                     self.ensure_ready(MODE_POSITION, allow_stop=True)
+                    did_ready_wait = True
                 except Exception as exc:
                     problems.append(f"post-sim ready restore failed: {exc}")
             self._sim_collision_active = False
             self._sim_collision_sim_requested = False
             self._sim_collision_sc_requested = False
+            self._sim_collision_c22_stopped = False
 
         deadline = time.monotonic() + (max(0.0, settle_timeout_s) if started else 0.0)
         changes = controller_settings_changes(before, read_controller_settings(arm))
+        if started and do_leave_sim and settle_timeout_s > 0.0 and not did_ready_wait and not changes:
+            time.sleep(min(0.2, float(settle_timeout_s)))
+            changes = controller_settings_changes(before, read_controller_settings(arm))
         while changes and time.monotonic() < deadline:
             time.sleep(SETTLE_POLL_S)
             changes = controller_settings_changes(before, read_controller_settings(arm))
@@ -1005,24 +1020,33 @@ class RealRobotSession:
         def _try_restore(label: str, fn) -> None:
             try:
                 code = fn()
-                if code is not None and int(code) != 0:
+                parsed = _strict_int(code)
+                if parsed is None or parsed != 0:
                     errors.append(f"{label} returned {code}")
             except Exception as exc:
                 errors.append(f"{label} raised {exc}")
 
-        if mod_sc and snap.self_collision_detection is not None:
-            _try_restore(
-                f"set_self_collision_detection({snap.self_collision_detection})",
-                lambda: arm.set_self_collision_detection(snap.self_collision_detection),
-            )
-        if mod_off and snap.tcp_offset is not None:
-            _try_restore("restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset)))
-            try:
-                self.ensure_ready(MODE_POSITION)
-            except Exception as exc:
-                errors.append(f"ensure_ready after set_tcp_offset failed: {exc}")
+        if mod_sc:
+            if snap.self_collision_detection is None:
+                errors.append("unrestored self_collision_detection (original=unreadable)")
+            else:
+                _try_restore(
+                    f"set_self_collision_detection({snap.self_collision_detection})",
+                    lambda: arm.set_self_collision_detection(snap.self_collision_detection),
+                )
+        if mod_off:
+            if snap.tcp_offset is None:
+                errors.append("unrestored tcp_offset (original=unreadable)")
+            else:
+                _try_restore("restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset)))
+                try:
+                    self.ensure_ready(MODE_POSITION)
+                except Exception as exc:
+                    errors.append(f"ensure_ready after set_tcp_offset failed: {exc}")
         if mod_dyn:
-            if snap.gravity_direction is not None:
+            if snap.gravity_direction is None:
+                errors.append("unrestored gravity_direction (original=unreadable)")
+            else:
                 _try_restore(
                     "restore set_gravity_direction",
                     lambda: arm.set_gravity_direction(list(snap.gravity_direction)),
@@ -1031,14 +1055,18 @@ class RealRobotSession:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
                     errors.append(f"ensure_ready after set_gravity_direction failed: {exc}")
-            if snap.tcp_load is not None:
+            if snap.tcp_load is None:
+                errors.append("unrestored tcp_load (original=unreadable)")
+            else:
                 weight, com = snap.tcp_load
                 _try_restore("restore set_tcp_load", lambda: arm.set_tcp_load(weight, list(com)))
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
                     errors.append(f"ensure_ready after set_tcp_load failed: {exc}")
-            if snap.report_tau_or_i is not None:
+            if snap.report_tau_or_i is None:
+                errors.append("unrestored report_tau_or_i (original=unreadable)")
+            else:
                 _try_restore(
                     f"restore set_report_tau_or_i({snap.report_tau_or_i})",
                     lambda: arm.set_report_tau_or_i(snap.report_tau_or_i),
@@ -1401,20 +1429,31 @@ class RealRobotSession:
                 if stopped_or_invalid:
                     if state_reason == "controller is in STOP state (4)":
                         self._stopped = True
-                    # Preserve normal self-collision error_code=22 reporting on the final waypoint
-                    # of a sim-collision check so run_sim_collision_chain() records error_code=22
-                    # as pose FAIL instead of masking it as an unexpected STOP exception.
+                    # Preserve normal self-collision error_code=22 reporting in sim-collision check
+                    # so run_sim_collision_chain() records error_code=22 and writes the CSV report
+                    # instead of crashing on an unexpected STOP exception.
                     raw_err = _strict_int(getattr(self.arm, "error_code", 0))
-                    if not (
+                    if (
                         bool(getattr(self, "_sim_collision_active", False))
-                        and i == len(waypoints)
                         and raw_err == 22
                         and state_reason == "controller is in STOP state (4)"
                     ):
-                        raise SafetyGateError(
-                            f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
-                            f"{state_reason} ({format_arm_status(self.arm)})"
+                        self._sim_collision_c22_stopped = True
+                        if i == len(waypoints):
+                            continue
+                        raise RobotMotionError(
+                            f"self-collision (error_code=22) at waypoint {i}/{len(waypoints)} "
+                            f"({format_arm_status(self.arm)})",
+                            code=22,
+                            waypoint_index=i,
+                            waypoint_count=len(waypoints),
+                            target_q=target,
+                            waypoint_q=waypoint,
                         )
+                    raise SafetyGateError(
+                        f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
+                        f"{state_reason} ({format_arm_status(self.arm)})"
+                    )
         return 0
 
     def sample_at_hold(

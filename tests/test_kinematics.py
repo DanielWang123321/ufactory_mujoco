@@ -273,5 +273,97 @@ class UnderactuatedIkTests(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(q - q_nominal))), 0.05)
 
 
+class NullspaceAndLimitRegressionTests(unittest.TestCase):
+    def test_nullspace_ref_handles_free_body_and_ignores_gripper(self):
+        from ufactory_mujoco.config import load_task_config
+
+        spec = load_task_config(preset=("pick_place", "xarm7")).scene_spec()
+        model = spec.compile()
+        data = mujoco.MjData(model)
+        key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "ready")
+        mujoco.mj_resetDataKeyframe(model, data, key_id)
+        mujoco.mj_forward(model, data)
+        q_base = data.qpos.copy()
+        self.assertNotEqual(model.nq, model.nv)
+
+        target_pos, target_quat = fk_pose(model, data, "attachment_site", q_base)
+        q_init = q_base.copy()
+        q_init[2] += 0.25
+        nullspace_ref = q_base.copy()
+        nullspace_ref[2] += 0.25
+        nullspace_ref[7:] = q_base[7:] + 0.15  # perturb gripper + free cube entries in ref
+
+        q_sol, ok = solve_ik(
+            model, data, "attachment_site", target_pos, target_quat,
+            q_init=q_init, nullspace_ref=nullspace_ref,
+        )
+        self.assertTrue(ok)
+        np.testing.assert_allclose(q_sol[7:], q_init[7:], atol=1e-12)
+        pos_sol, _ = fk_pose(model, data, "attachment_site", q_sol)
+        np.testing.assert_allclose(pos_sol, target_pos, atol=1e-4)
+
+    def test_unlimited_hinge_joint_not_clamped_to_zero(self):
+        xml = """<mujoco>
+          <worldbody>
+            <body pos="0 0 0.5">
+              <joint name="j1" type="hinge" axis="0 1 0" limited="false"/>
+              <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+              <body pos="0.3 0 0">
+                <joint name="j2" type="hinge" axis="0 1 0" limited="false"/>
+                <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+                <site name="ee" pos="0.3 0 0"/>
+              </body>
+            </body>
+          </worldbody>
+        </mujoco>"""
+        model = mujoco.MjModel.from_xml_string(xml)
+        data = mujoco.MjData(model)
+        target_q = np.array([0.55, -0.75])
+        target_pos, _ = fk_pose(model, data, "ee", target_q)
+        q_sol, ok = solve_ik(model, data, "ee", target_pos, None, q_init=np.array([0.1, -0.1]))
+        self.assertTrue(ok)
+        self.assertGreater(float(np.max(np.abs(q_sol))), 0.2)
+        pos_sol, _ = fk_pose(model, data, "ee", q_sol)
+        np.testing.assert_allclose(pos_sol, target_pos, atol=1e-4)
+
+    def test_p2_16_list_inputs_linf_pos_ik_and_zero_damping_5dof(self):
+        # Python list inputs work for solve_ik and solve_ik_trajectory
+        model5 = mujoco.MjModel.from_xml_path(str(model_dir("xarm5") / "xarm5.xml"))
+        data5 = mujoco.MjData(model5)
+        q_seed = [0.1, -0.5, -0.8, 0.4, 0.2]
+        pos0, _ = fk_pose(model5, data5, "attachment_site", q_seed)
+        q_sol, ok = solve_ik(
+            model5, data5, "attachment_site", (pos0 + np.array([0.005, 0.0, 0.0])).tolist(),
+            None, q_init=q_seed, pos_tol=1e-4,
+        )
+        self.assertTrue(ok)
+        pos_reached, _ = fk_pose(model5, data5, "attachment_site", q_sol)
+        self.assertLess(float(np.max(np.abs(pos_reached - (pos0 + [0.005, 0.0, 0.0])))), 1e-4)
+
+        from ufactory_mujoco.kinematics import solve_ik_trajectory
+        q_traj, ok_t = solve_ik_trajectory(
+            model5, data5, "attachment_site", [pos0.tolist(), (pos0 + [0.0, 0.01, 0.0]).tolist()],
+            None, q_seed,
+        )
+        self.assertTrue(ok_t)
+        self.assertEqual(q_traj.shape, (2, 5))
+
+        # solve_joint_velocity with damping=0.0 works on underactuated 5-DOF & singular configs via lstsq
+        qd0 = solve_joint_velocity(model5, data5, "attachment_site", [0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                   [0.0] * 5, damping=0.0)
+        self.assertTrue(np.all(np.isfinite(qd0)))
+        self.assertEqual(qd0.shape, (5,))
+
+        # Pos-only L-inf stop matches pos_tol even when L2 > pos_tol and Linf < pos_tol
+        with patch("ufactory_mujoco.kinematics.mujoco.mj_jacSite",
+                   side_effect=AssertionError("Linf converged pos-only IK must exit before Jacobian")):
+            q_exact_seed, ok_exact = solve_ik(
+                model5, data5, "attachment_site", (pos0 + np.array([7e-5, 7e-5, 7e-5])).tolist(),
+                None, q_init=q_seed, pos_tol=1e-4,
+            )
+            self.assertTrue(ok_exact)
+            np.testing.assert_allclose(q_exact_seed, q_seed)
+
+
 if __name__ == "__main__":
     unittest.main()

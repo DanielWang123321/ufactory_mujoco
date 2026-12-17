@@ -398,17 +398,13 @@ def rpy_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
 def quat_wxyz_to_rpy(quat: Sequence[float]) -> np.ndarray:
     """Convert quaternion ``[w, x, y, z]`` to extrinsic XYZ roll-pitch-yaw (rad)."""
     q = np.asarray(quat, dtype=np.float64).reshape(4)
-    q = q / np.linalg.norm(q)
-    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
-    sinr_cosp = 2.0 * (w * x + y * z)
-    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
-    roll = math.atan2(sinr_cosp, cosr_cosp)
-    sinp = 2.0 * (w * y - z * x)
-    pitch = math.copysign(math.pi * 0.5, sinp) if abs(sinp) >= 1.0 else math.asin(sinp)
-    siny_cosp = 2.0 * (w * z + x * y)
-    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
-    yaw = math.atan2(siny_cosp, cosy_cosp)
-    return np.array([roll, pitch, yaw], dtype=np.float64)
+    norm = float(np.linalg.norm(q))
+    if norm <= 0.0:
+        raise ValueError("quaternion must be non-zero")
+    q = q / norm
+    mat = np.empty(9, dtype=np.float64)
+    mujoco.mju_quat2Mat(mat, q)
+    return matrix_to_rpy(mat.reshape(3, 3))
 
 
 def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -424,10 +420,17 @@ def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
 
 
 def matrix_to_rpy(rot: np.ndarray) -> np.ndarray:
-    """Extract roll-pitch-yaw (rad) from a 3x3 rotation matrix."""
-    quat = np.empty(4, dtype=np.float64)
-    mujoco.mju_mat2Quat(quat, np.asarray(rot, dtype=np.float64).reshape(9))
-    return quat_wxyz_to_rpy(quat)
+    """Extract extrinsic XYZ roll-pitch-yaw (rad) from a 3x3 rotation matrix, exact at gimbal lock."""
+    r = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    cos_pitch = math.hypot(float(r[0, 0]), float(r[1, 0]))
+    pitch = math.atan2(-float(r[2, 0]), cos_pitch)
+    if cos_pitch > 1e-9:
+        roll = math.atan2(float(r[2, 1]), float(r[2, 2]))
+        yaw = math.atan2(float(r[1, 0]), float(r[0, 0]))
+        return np.array([roll, pitch, yaw], dtype=np.float64)
+    # pitch = +-pi/2: only roll - yaw (or roll + yaw) is defined; take yaw = 0.
+    roll = math.atan2(-float(r[1, 2]), float(r[1, 1]))
+    return np.array([roll, pitch, 0.0], dtype=np.float64)
 
 
 def _pose_to_se3(pose_mm_rad: Sequence[float]) -> np.ndarray:
@@ -512,6 +515,7 @@ def apply_calibration_to_model(
         model.body_quat[body_id] = rpy_to_quat_wxyz(
             params["roll"], params["pitch"], params["yaw"]
         )
+    mujoco.mj_setConst(model, mujoco.MjData(model))
     target_data = data if data is not None else mujoco.MjData(model)
     mujoco.mj_forward(model, target_data)
 
@@ -542,11 +546,32 @@ def robot_name_from_firmware(dof: int, robot_type: int) -> str:
 
 def fetch_kinematics_bytes(robot_ip: str, timeout: float = 10.0) -> bytes:
     """Read 179-byte factory kinematics register block from TCP port 502."""
+    deadline = time.monotonic() + max(float(timeout), 0.0)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect((robot_ip, 502))
         sock.sendall(bytes([0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0x08]))
-        return sock.recv(179)
+        buf = bytearray()
+        expected: int | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            sock.settimeout(remaining)
+            target_len = 179 if expected is None else expected
+            to_read = target_len - len(buf)
+            if to_read <= 0:
+                break
+            chunk = sock.recv(to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if expected is None and len(buf) >= 6:
+                mbap_len = 6 + int.from_bytes(buf[4:6], "big")
+                expected = min(179, max(6, mbap_len))
+            if expected is not None and len(buf) >= expected:
+                break
+        return bytes(buf)
 
 
 def decode_kinematics_payload(recv_data: bytes, *, serial_number: str) -> tuple[str, dict[str, Any]]:
@@ -612,7 +637,7 @@ def export_kinematics_calibration(
     *,
     suffix: str | None = None,
     force: bool = False,
-    timeout: float = 10.0,
+    timeout: float | None = None,
     source: str = "fk",
 ) -> int:
     """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
@@ -624,9 +649,11 @@ def export_kinematics_calibration(
     if source == "fk":
         from .controller_fk import export_controller_fk_calibration
 
-        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force)
+        fk_kwargs = {"settle_timeout_s": timeout} if timeout is not None else {}
+        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force, **fk_kwargs)
     if source != "register8":
         raise ValueError(f"source must be 'fk' or 'register8', got {source!r}")
+    eff_timeout = 10.0 if timeout is None else timeout
     try:
         sn = fetch_robot_sn_from_ip(robot_ip)
     except Exception as exc:
@@ -638,7 +665,7 @@ def export_kinematics_calibration(
     print(f"kinematics_suffix: {resolved_suffix}")
 
     try:
-        recv_data = fetch_kinematics_bytes(robot_ip, timeout=timeout)
+        recv_data = fetch_kinematics_bytes(robot_ip, timeout=eff_timeout)
     except OSError as exc:
         print(f"[Failed] cannot read kinematics from {robot_ip}:502: {exc}", file=sys.stderr)
         return 1

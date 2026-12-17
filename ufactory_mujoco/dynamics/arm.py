@@ -41,6 +41,7 @@ import numpy as np
 
 from ..compose import compose_spec, load_model
 from ..grippers import GRIPPER_ACTUATOR_NAMES
+from ..robots import ARMS
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
     TORQUE_SOURCE_CURRENT,
@@ -106,15 +107,86 @@ def _attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com, si
     return spec.compile()
 
 
-def _detect_arm_nv(model: mujoco.MjModel) -> int:
-    """Number of arm DOFs: DOFs before the gripper actuator's joint targets."""
+def _detect_arm_indices(model: mujoco.MjModel, robot: str | None) -> tuple[np.ndarray, np.ndarray]:
+    """Identify qpos and dof indices of the arm joints, excluding rails, grippers and free objects."""
+    single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
+    if robot is not None and robot in ARMS:
+        expected_dof = ARMS[robot].dof
+        named_jids = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}")
+            for i in range(expected_dof)
+        ]
+        if all(jid >= 0 and int(model.jnt_type[jid]) in single_dof for jid in named_jids):
+            return (
+                np.array([int(model.jnt_qposadr[j]) for j in named_jids], dtype=int),
+                np.array([int(model.jnt_dofadr[j]) for j in named_jids], dtype=int),
+            )
+
+    gripper_jids: set[int] = set()
+    first_gripper_act: int | None = None
     for i in range(model.nu):
         if model.actuator(i).name in GRIPPER_ACTUATOR_NAMES:
-            dofs = [model.jnt_dofadr[model.actuator_trnid[j, 0]] + 1
-                    for j in range(i)
-                    if model.actuator_trntype[j] == mujoco.mjtTrn.mjTRN_JOINT]
-            return max(dofs) if dofs else model.nv
-    return model.nv
+            if first_gripper_act is None:
+                first_gripper_act = i
+            if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+                gripper_jids.add(int(model.actuator_trnid[i, 0]))
+
+    named_jids = []
+    idx = 1
+    while True:
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
+        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
+            break
+        named_jids.append(jid)
+        idx += 1
+    if named_jids:
+        return (
+            np.array([int(model.jnt_qposadr[j]) for j in named_jids], dtype=int),
+            np.array([int(model.jnt_dofadr[j]) for j in named_jids], dtype=int),
+        )
+
+    act_limit = first_gripper_act if first_gripper_act is not None else model.nu
+    act_jids: list[int] = []
+    seen_jids: set[int] = set()
+    for i in range(act_limit):
+        if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+            jid = int(model.actuator_trnid[i, 0])
+            if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
+                seen_jids.add(jid)
+                act_jids.append(jid)
+    if act_jids:
+        act_jids.sort(key=lambda j: int(model.jnt_dofadr[j]))
+        return (
+            np.array([int(model.jnt_qposadr[j]) for j in act_jids], dtype=int),
+            np.array([int(model.jnt_dofadr[j]) for j in act_jids], dtype=int),
+        )
+
+    return np.arange(model.nq, dtype=int), np.arange(model.nv, dtype=int)
+
+
+def _trajectory_dq_nv(model: mujoco.MjModel, q: np.ndarray, dt: float, order: int) -> np.ndarray:
+    """Finite-difference tangent velocity ``qd`` of shape ``(N, nv)`` for ``(N, nq)`` configurations."""
+    n_steps = q.shape[0]
+    qd = np.zeros((n_steps, model.nv), dtype=float)
+    if n_steps == 2:
+        mujoco.mj_differentiatePos(model, qd[0], dt, q[0], q[1])
+        qd[1] = qd[0]
+        return qd
+    for i in range(1, n_steps - 1):
+        mujoco.mj_differentiatePos(model, qd[i], 2.0 * dt, q[i - 1], q[i + 1])
+    if order == 1:
+        mujoco.mj_differentiatePos(model, qd[0], dt, q[0], q[1])
+        mujoco.mj_differentiatePos(model, qd[-1], dt, q[-2], q[-1])
+        return qd
+    d1 = np.empty(model.nv, dtype=float)
+    d2 = np.empty(model.nv, dtype=float)
+    mujoco.mj_differentiatePos(model, d1, dt, q[0], q[1])
+    mujoco.mj_differentiatePos(model, d2, 2.0 * dt, q[0], q[2])
+    qd[0] = 2.0 * d1 - d2
+    mujoco.mj_differentiatePos(model, d1, dt, q[-2], q[-1])
+    mujoco.mj_differentiatePos(model, d2, 2.0 * dt, q[-3], q[-1])
+    qd[-1] = 2.0 * d1 - d2
+    return qd
 
 
 class ArmDynamics:
@@ -135,39 +207,66 @@ class ArmDynamics:
             self.model = load_model(model, joint_dynamics=joint_dynamics)
         self.data = mujoco.MjData(self.model)
         self.nv = self.model.nv
-        self.n_arm = _detect_arm_nv(self.model)
         #: package arm key from the model name (None for unknown models)
         self.robot = arm_for_model_name(model_name(self.model))
+        self._arm_qpos_idx, self._arm_dof_idx = _detect_arm_indices(self.model, self.robot)
+        self._arm_dof_ix = np.ix_(self._arm_dof_idx, self._arm_dof_idx)
+        arm_mask = np.zeros(self.nv, dtype=bool)
+        arm_mask[self._arm_dof_idx] = True
+        self._non_arm_dof_mask = ~arm_mask
+        self.n_arm = int(self._arm_dof_idx.size)
+        # Keep non-arm 1-DOF joints zero-padded (matches gripper docs/tests), while free/ball joints
+        # keep valid unit-quaternion configurations from qpos0.
+        self._qpos_pad_base = np.zeros(self.model.nq, dtype=float)
+        for j in range(self.model.njnt):
+            jtype = int(self.model.jnt_type[j])
+            adr = int(self.model.jnt_qposadr[j])
+            if jtype == int(mujoco.mjtJoint.mjJNT_FREE):
+                self._qpos_pad_base[adr:adr + 7] = self.model.qpos0[adr:adr + 7]
+            elif jtype == int(mujoco.mjtJoint.mjJNT_BALL):
+                self._qpos_pad_base[adr:adr + 4] = self.model.qpos0[adr:adr + 4]
         #: the selection applied to the arm joints, None when the model's own values are used
         injected = joint_dynamics is not None and not isinstance(model, mujoco.MjModel) and self.robot is not None
         self.joint_dynamics = joint_dynamics if injected else None
 
     # -- internal state helpers ---------------------------------------------
-    def _full(self, v: np.ndarray, n: int) -> np.ndarray:
-        """Pad an arm-only vector to full length (gripper DOFs zero)."""
+    def _validate_vector(self, v: np.ndarray, full_len: int) -> np.ndarray:
         v = np.asarray(v, dtype=float)
         if v.ndim != 1:
             raise ValueError("expected a one-dimensional joint vector")
         if not np.all(np.isfinite(v)):
             raise ValueError("joint vector must contain only finite values")
-        if v.size == n:
+        if v.size not in (full_len, self.n_arm):
+            raise ValueError(f"expected {full_len} (full) or {self.n_arm} (arm) elements, got {v.shape[0]}")
+        return v
+
+    def _full_qpos(self, q) -> np.ndarray:
+        """Pad an arm-only position vector to full ``nq``."""
+        v = self._validate_vector(q, self.model.nq)
+        if v.size == self.model.nq:
             return v
-        if v.size == self.n_arm:
-            out = np.zeros(n)
-            out[:self.n_arm] = v
-            return out
-        raise ValueError(f"expected {n} (full) or {self.n_arm} (arm) elements, got {v.shape[0]}")
+        out = self._qpos_pad_base.copy()
+        out[self._arm_qpos_idx] = v
+        return out
+
+    def _full_dof(self, v) -> np.ndarray:
+        """Pad an arm-only velocity/acceleration/torque vector to full ``nv`` (non-arm DOFs zero)."""
+        arr = self._validate_vector(v, self.nv)
+        if arr.size == self.nv:
+            return arr
+        out = np.zeros(self.nv, dtype=float)
+        out[self._arm_dof_idx] = arr
+        return out
 
     def _set(self, q, qd=None, qdd=None) -> None:
-        self.data.qpos[:] = self._full(q, self.model.nq)
-        self.data.qvel[:] = self._full(qd, self.nv) if qd is not None else 0.0
-        self.data.qacc[:] = self._full(qdd, self.nv) if qdd is not None else 0.0
+        self.data.qpos[:] = self._full_qpos(q)
+        self.data.qvel[:] = self._full_dof(qd) if qd is not None else 0.0
+        self.data.qacc[:] = self._full_dof(qdd) if qdd is not None else 0.0
         self.data.qfrc_applied[:] = 0.0
         self.data.ctrl[:] = 0.0
 
-    @staticmethod
-    def _slice(out: np.ndarray, n_arm: int, full: bool) -> np.ndarray:
-        return out if full else out[:n_arm]
+    def _slice(self, out: np.ndarray, full: bool) -> np.ndarray:
+        return out if full else out[self._arm_dof_idx]
 
     # -- dynamics terms -------------------------------------------------------
     def mass_matrix(self, q, full: bool = False) -> np.ndarray:
@@ -182,8 +281,7 @@ class ArmDynamics:
         mujoco.mj_crb(self.model, self.data)
         M = np.zeros((self.nv, self.nv))
         mujoco.mj_fullM(self.model, self.data, M)
-        n = self.nv if full else self.n_arm
-        return M[:n, :n]
+        return M if full else M[self._arm_dof_ix]
 
     def _bias(self, q, qd) -> np.ndarray:
         """qfrc_bias = C(q,qd)qd + g(q) (passive forces excluded)."""
@@ -193,13 +291,12 @@ class ArmDynamics:
 
     def gravity(self, q, full: bool = False) -> np.ndarray:
         """Gravity term g(q): bias force at zero velocity."""
-        return self._slice(self._bias(q, np.zeros(self.nv)), self.n_arm, full)
+        return self._slice(self._bias(q, np.zeros(self.nv)), full)
 
     def coriolis(self, q, qd, full: bool = False) -> np.ndarray:
         """Velocity-product term C(q,qd)qd = qfrc_bias - g(q)."""
-        qd = self._full(qd, self.nv)
-        return self._slice(self._bias(q, qd) - self._bias(q, np.zeros(self.nv)),
-                           self.n_arm, full)
+        qd_full = self._full_dof(qd)
+        return self._slice(self._bias(q, qd_full) - self._bias(q, np.zeros(self.nv)), full)
 
     # -- inverse / forward dynamics -------------------------------------------
     def _passive(self, q, qd) -> np.ndarray:
@@ -214,16 +311,17 @@ class ArmDynamics:
         i.e. the torque the motors must generate; viscous damping assists
         (passive is subtracted). Dry friction (frictionloss) is excluded —
         xArms compensate friction in firmware, and excluding it keeps
-        forward_dynamics the exact inverse. Nonzero gripper acceleration
-        requires full=True so the necessary gripper torques are returned."""
-        qdd = self._full(qdd, self.nv)
-        if not full and np.any(qdd[self.n_arm:] != 0):
-            raise ValueError("nonzero gripper acceleration requires full=True")
+        forward_dynamics the exact inverse. Nonzero non-arm acceleration
+        requires full=True so the necessary actuator torques are returned."""
+        qdd_full = self._full_dof(qdd)
+        if not full and np.any(qdd_full[self._non_arm_dof_mask] != 0):
+            raise ValueError("nonzero non-arm acceleration requires full=True")
         M = self.mass_matrix(q, full=True)
-        bias = self._bias(q, self._full(qd, self.nv))
-        passive = self._passive(q, self._full(qd, self.nv))
-        tau = M @ qdd + bias - passive
-        return self._slice(tau, self.n_arm, full)
+        qd_full = self._full_dof(qd)
+        bias = self._bias(q, qd_full)
+        passive = self._passive(q, qd_full)
+        tau = M @ qdd_full + bias - passive
+        return self._slice(tau, full)
 
     def expected_torque(self, q, qd, qdd, *, source: str = TORQUE_SOURCE_ESTIMATED,
                         values: JointDynamicsValues | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -234,47 +332,47 @@ class ArmDynamics:
         ``source="current"`` (motor current times ``joint_dynamics.kt_output``): additionally
         damping * qd and frictionloss * sign(qd) on moving joints, and a +-frictionloss band on
         joints at standstill. ``values`` defaults to the ``raw`` profile, with the per-unit
-        calibration this model was built with. The gripper is held at zero acceleration.
+        calibration this model was built with. Non-arm joints are held at zero acceleration.
         """
-        qdd_full = self._full(qdd, self.nv)
-        if np.any(qdd_full[self.n_arm:] != 0):
-            raise ValueError("expected_torque holds the gripper at zero acceleration")
-        qd_full = self._full(qd, self.nv)
+        qdd_full = self._full_dof(qdd)
+        if np.any(qdd_full[self._non_arm_dof_mask] != 0):
+            raise ValueError("expected_torque holds non-arm joints at zero acceleration")
+        qd_full = self._full_dof(qd)
         M = self.mass_matrix(q, full=True)
-        rigid = (M @ qdd_full + self._bias(q, qd_full))[: self.n_arm]
+        rigid = (M @ qdd_full + self._bias(q, qd_full))[self._arm_dof_idx]
         if source == TORQUE_SOURCE_CURRENT and values is None:
             if self.robot is None:
                 raise ValueError("unknown arm model: pass values= for the current torque source")
             values = (self.joint_dynamics or DEFAULT_JOINT_DYNAMICS).physical_values(self.robot)
-        return measured_torque_model(rigid, qd_full[: self.n_arm], source=source, values=values)
+        return measured_torque_model(rigid, qd_full[self._arm_dof_idx], source=source, values=values)
 
     def forward_dynamics(self, q, qd, tau, full: bool = False) -> np.ndarray:
         """Solve M qdd = tau - bias + passive.
 
-        Arm-only tau holds gripper acceleration at zero and solves M_aa.
+        Arm-only tau holds non-arm acceleration at zero and solves M_aa.
         Full tau solves the whole rigid-body system without constraint forces.
         full controls the returned dimensions, not which system is solved.
         """
-        tau = np.asarray(tau, dtype=float)
-        self._full(tau, self.nv)  # validate shape before evaluating the model
+        tau_arr = self._validate_vector(tau, self.nv)
         M = self.mass_matrix(q, full=True)
-        bias = self._bias(q, self._full(qd, self.nv))
-        passive = self._passive(q, self._full(qd, self.nv))
-        if tau.size == self.nv:
-            qdd = np.linalg.solve(M, tau - bias + passive)
+        qd_full = self._full_dof(qd)
+        bias = self._bias(q, qd_full)
+        passive = self._passive(q, qd_full)
+        if tau_arr.size == self.nv:
+            qdd = np.linalg.solve(M, tau_arr - bias + passive)
         else:
             qdd = np.zeros(self.nv)
-            n = self.n_arm
-            qdd[:n] = np.linalg.solve(M[:n, :n], tau - bias[:n] + passive[:n])
-        return self._slice(qdd, self.n_arm, full)
+            idx = self._arm_dof_idx
+            qdd[idx] = np.linalg.solve(M[self._arm_dof_ix], tau_arr - bias[idx] + passive[idx])
+        return self._slice(qdd, full)
 
     def feedforward_traj(self, q_traj, dt: float, full: bool = False) -> np.ndarray:
         """Inverse-dynamics torques along a joint trajectory.
 
         q_traj: (N, n_arm) or (N, nq) positions; velocities/accelerations are
-        obtained by second-order central differences. Constant columns have
-        exactly zero derivatives. Moving grippers with nonzero acceleration
-        require full=True. Returns (N, n_arm), or (N, nv) when full=True.
+        obtained by central differences (second-order for N >= 3, first-order for N == 2).
+        Constant columns have zero derivatives. Moving non-arm joints with nonzero
+        acceleration require full=True. Returns (N, n_arm), or (N, nv) when full=True.
         """
         dt = float(dt)
         if not np.isfinite(dt) or dt <= 0.0:
@@ -286,10 +384,17 @@ class ArmDynamics:
             )
         if not np.all(np.isfinite(q)):
             raise ValueError("q_traj must contain only finite values")
-        qd = np.gradient(q, dt, axis=0, edge_order=2)
-        qdd = np.gradient(qd, dt, axis=0, edge_order=2)
-        stationary = np.all(q == q[0], axis=0)
-        qd[:, stationary] = qdd[:, stationary] = 0.0
+        order = 2 if q.shape[0] >= 3 else 1
+        if q.shape[1] == self.model.nq and self.model.nq != self.nv:
+            qd = _trajectory_dq_nv(self.model, q, dt, order)
+            qdd = np.gradient(qd, dt, axis=0, edge_order=order)
+            still = np.all(qd == 0.0, axis=0)
+            qdd[:, still] = 0.0
+        else:
+            qd = np.gradient(q, dt, axis=0, edge_order=order)
+            qdd = np.gradient(qd, dt, axis=0, edge_order=order)
+            stationary = np.all(q == q[0], axis=0)
+            qd[:, stationary] = qdd[:, stationary] = 0.0
         tau = np.empty((len(q), self.nv if full else self.n_arm))
         for i in range(len(q)):
             tau[i] = self.inverse_dynamics(q[i], qd[i], qdd[i], full=full)

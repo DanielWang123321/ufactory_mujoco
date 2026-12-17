@@ -19,7 +19,10 @@ import mujoco
 import numpy as np
 from scipy.interpolate import CubicSpline
 
+from .grippers import GRIPPER_ACTUATOR_NAMES
+from .joint_dynamics import arm_for_model_name, model_name
 from .kinematics import solve_ik_trajectory
+from .robots import ARMS
 
 _EPS = 1e-12
 
@@ -29,6 +32,7 @@ DEFAULT_MAX_JOINT_ACC = 4.0      # ~230 deg/s^2
 DEFAULT_MAX_LIN_VEL = 0.20       # 200 mm/s
 DEFAULT_MAX_LIN_ACC = 1.0        # 1000 mm/s^2
 DEFAULT_MAX_ROT_VEL = 1.57       # ~90 deg/s
+DEFAULT_MAX_ROT_ACC = 4.0        # ~230 deg/s^2
 
 
 @dataclass
@@ -103,11 +107,26 @@ class JointTrajectory:
             qdd_val[j] = np.interp(t_clamped, self.times, self.qdd[:, j])
         return q_val, qd_val, qdd_val
 
-    def concat(self, other: JointTrajectory) -> JointTrajectory:
+    def concat(self, other: JointTrajectory, *, gap: float | None = None) -> JointTrajectory:
         """Concatenate another trajectory sequentially."""
         if self.n_joints != other.n_joints:
             raise ValueError(f"Joint count mismatch: {self.n_joints} vs {other.n_joints}")
-        t_offset = self.times[-1] + self.dt
+        if gap is not None:
+            if isinstance(gap, (bool, np.bool_)):
+                raise ValueError(f"gap must be finite and positive, got {gap!r}")
+            step_gap = _validate_dt(gap)
+        else:
+            step_gap = 0.0
+            for tr in (self, other):
+                if tr.n_steps > 1:
+                    diffs = np.diff(tr.times)
+                    pos_diffs = diffs[diffs > _EPS]
+                    if pos_diffs.size > 0:
+                        step_gap = float(tr.dt if tr.dt > _EPS else pos_diffs[0])
+                        break
+            if step_gap <= _EPS:
+                raise ValueError("Cannot concatenate two single-point trajectories without positive gap")
+        t_offset = self.times[-1] + step_gap
         other_times = other.times - other.times[0] + t_offset
         return JointTrajectory(
             times=np.concatenate([self.times, other_times]),
@@ -324,6 +343,60 @@ def plan_ptp_lspb(
     return JointTrajectory(times=t, q=q, qd=qd, qdd=qdd)
 
 
+def _spline_peak_ratios(
+    cs: CubicSpline,
+    knot_times: np.ndarray,
+    v_lim: np.ndarray,
+    a_lim: np.ndarray,
+) -> tuple[float, float]:
+    """Exact global peak |qd|/v_lim and |qdd|/a_lim across all spline knots and interior extrema."""
+    c0, c1, c2 = cs.c[0], cs.c[1], cs.c[2]
+    h = np.diff(knot_times)[:, None]
+
+    # Cubic spline acceleration is piecewise linear, so extrema must occur at interval endpoints.
+    acc_left = np.abs(2.0 * c1)
+    acc_right = np.abs(6.0 * c0 * h + 2.0 * c1)
+    a_max = np.maximum(np.max(acc_left, axis=0), np.max(acc_right, axis=0))
+    a_ratio = float(np.max(a_max / a_lim))
+
+    # Velocity is piecewise quadratic: check knots plus interior roots where qdd(s) = 0.
+    v_max = np.max(np.abs(cs(knot_times, 1)), axis=0)
+    nonzero = np.abs(c0) > 1e-15
+    safe_c0 = np.where(nonzero, c0, 1.0)
+    s_star = np.where(nonzero, -c1 / (3.0 * safe_c0), -1.0)
+    interior = nonzero & (s_star > 0.0) & (s_star < h)
+    if np.any(interior):
+        qd_star = np.abs(3.0 * c0 * (s_star ** 2) + 2.0 * c1 * s_star + c2)
+        v_interior = np.max(np.where(interior, qd_star, 0.0), axis=0)
+        v_max = np.maximum(v_max, v_interior)
+    v_ratio = float(np.max(v_max / v_lim))
+    return v_ratio, a_ratio
+
+
+def _arm_qpos_columns(model: mujoco.MjModel) -> np.ndarray:
+    """Return arm joint qpos column indices for arbitrary MuJoCo models."""
+    arm_key = arm_for_model_name(model_name(model))
+    if arm_key is not None and arm_key in ARMS:
+        expected_dof = ARMS[arm_key].dof
+        jids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}") for i in range(expected_dof)]
+        if all(jid >= 0 for jid in jids):
+            return np.array([int(model.jnt_qposadr[j]) for j in jids], dtype=int)
+    single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
+    cols: list[int] = []
+    seen: set[int] = set()
+    for i in range(model.nu):
+        if model.actuator(i).name in GRIPPER_ACTUATOR_NAMES:
+            break
+        if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+            jid = int(model.actuator_trnid[i, 0])
+            if int(model.jnt_type[jid]) in single_dof and jid not in seen:
+                seen.add(jid)
+                cols.append(int(model.jnt_qposadr[jid]))
+    if cols:
+        return np.array(sorted(cols), dtype=int)
+    return np.arange(model.nq, dtype=int)
+
+
 def plan_joint_waypoints(
     waypoints: np.ndarray,
     max_vel: float | np.ndarray = DEFAULT_MAX_JOINT_VEL,
@@ -363,10 +436,24 @@ def plan_joint_waypoints(
     if method != "spline":
         raise ValueError(f"Unknown planning method: {method}")
 
-    # Estimate chord durations between adjacent waypoints
-    delta_w = np.abs(np.diff(w, axis=0))
-    seg_durations = np.empty(m_points - 1, dtype=np.float64)
-    for k in range(m_points - 1):
+    # Drop consecutive duplicate waypoints so C2 spline never injects artificial overshoot loops.
+    dedup: list[np.ndarray] = [w[0]]
+    for i in range(1, m_points):
+        if float(np.max(np.abs(w[i] - dedup[-1]))) > _EPS:
+            dedup.append(w[i])
+    if len(dedup) == 1:
+        t = np.array([0.0, dt], dtype=np.float64)
+        q = np.vstack([dedup[0], dedup[0]])
+        zeros = np.zeros_like(q)
+        return JointTrajectory(times=t, q=q, qd=zeros, qdd=zeros)
+
+    w_sp = np.asarray(dedup, dtype=np.float64)
+    m_sp = w_sp.shape[0]
+
+    # Estimate chord durations between distinct adjacent waypoints
+    delta_w = np.abs(np.diff(w_sp, axis=0))
+    seg_durations = np.empty(m_sp - 1, dtype=np.float64)
+    for k in range(m_sp - 1):
         t_v = np.max(delta_w[k] / v_lim)
         t_a = np.max(np.sqrt(delta_w[k] / a_lim))
         seg_durations[k] = max(t_v, t_a, 0.1)
@@ -374,15 +461,10 @@ def plan_joint_waypoints(
     knot_times = np.concatenate([[0.0], np.cumsum(seg_durations)])
 
     # Clamped cubic spline with zero velocity at start and end
-    cs = CubicSpline(knot_times, w, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints))))
+    cs = CubicSpline(knot_times, w_sp, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints))))
 
-    # Sample densely to check velocity and acceleration limits
-    test_t = np.linspace(0.0, knot_times[-1], max(100, int(knot_times[-1] / dt)))
-    test_qd = cs(test_t, 1)
-    test_qdd = cs(test_t, 2)
-
-    v_ratio = np.max(np.abs(test_qd) / v_lim[None, :])
-    a_ratio = np.max(np.abs(test_qdd) / a_lim[None, :])
+    # Check exact analytical peak velocity and acceleration across knots & interior extrema
+    v_ratio, a_ratio = _spline_peak_ratios(cs, knot_times, v_lim, a_lim)
     scale = max(1.0, v_ratio, math.sqrt(a_ratio))
 
     # Scale knot times to satisfy all limits and align with discrete dt
@@ -394,7 +476,7 @@ def plan_joint_waypoints(
         knot_times = knot_times * (final_time / total_dur)
 
     cs_scaled = CubicSpline(
-        knot_times, w, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints)))
+        knot_times, w_sp, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints)))
     )
 
     t = np.linspace(0.0, final_time, n_steps + 1)
@@ -425,9 +507,13 @@ def plan_cartesian_line(
     *,
     ik_pos_tol: float = 2e-4,
     ik_rot_tol: float = 1e-3,
+    max_rot_acc: float = DEFAULT_MAX_ROT_ACC,
+    arm_only: bool = False,
 ) -> tuple[JointTrajectory, bool]:
     """Plan a Cartesian straight-line trajectory with SLERP orientation and IK.
 
+    By default returns full ``model.nq`` joint columns suitable for ``fk_pose``; pass
+    ``arm_only=True`` to slice to the arm joint columns for direct robot execution.
     ``ik_pos_tol`` (m) and ``ik_rot_tol`` (rad) bound the per-sample IK residual; a hardware
     joint stream uses tighter values than the defaults so the residual does not show up as jitter.
     Returns (JointTrajectory, ik_converged_and_continuous).
@@ -436,6 +522,7 @@ def plan_cartesian_line(
     max_lin_vel = _validate_positive_scalar(max_lin_vel, "max_lin_vel")
     max_lin_acc = _validate_positive_scalar(max_lin_acc, "max_lin_acc")
     max_rot_vel = _validate_positive_scalar(max_rot_vel, "max_rot_vel")
+    max_rot_acc = _validate_positive_scalar(max_rot_acc, "max_rot_acc")
 
     p0 = np.asarray(p0, dtype=np.float64).reshape(3)
     p1 = np.asarray(p1, dtype=np.float64).reshape(3)
@@ -459,8 +546,9 @@ def plan_cartesian_line(
     # Time parameterization for Cartesian motion
     t_lin_v = 1.875 * lin_dist / max_lin_vel
     t_lin_a = math.sqrt(5.7735 * lin_dist / max_lin_acc)
-    t_rot = 1.875 * rot_dist / max_rot_vel
-    dur = max(t_lin_v, t_lin_a, t_rot, dt)
+    t_rot_v = 1.875 * rot_dist / max_rot_vel
+    t_rot_a = math.sqrt(5.7735 * rot_dist / max_rot_acc)
+    dur = max(t_lin_v, t_lin_a, t_rot_v, t_rot_a, dt)
 
     n_steps = max(1, int(math.ceil(dur / dt)))
     actual_dur = n_steps * dt
@@ -499,6 +587,10 @@ def plan_cartesian_line(
         adrs = model.jnt_qposadr[hinge_slide]
         if adrs.size > 0 and float(np.max(np.abs(np.diff(q_traj[:, adrs], axis=0)))) > 0.5:
             ok = False
+
+    if arm_only:
+        arm_cols = _arm_qpos_columns(model)
+        q_traj = q_traj[:, arm_cols]
 
     # Differentiate joint path to compute qd and qdd
     qd = np.gradient(q_traj, dt, axis=0)

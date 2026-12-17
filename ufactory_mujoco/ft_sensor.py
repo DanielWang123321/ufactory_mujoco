@@ -190,6 +190,8 @@ class AI1500Reader:
         self._sample_time: float | None = None
         self._overrange: np.ndarray | None = None
         self._overload: np.ndarray | None = None
+        self._pending_overrange = np.zeros(6, dtype=bool)
+        self._pending_overload = np.zeros(6, dtype=bool)
         self.reset()
 
     @staticmethod
@@ -260,6 +262,8 @@ class AI1500Reader:
         self._sample_time = None
         self._overrange = None
         self._overload = None
+        self._pending_overrange = np.zeros(6, dtype=bool)
+        self._pending_overload = np.zeros(6, dtype=bool)
 
     def update(self) -> SensorReading:
         """Refresh the MuJoCo sensor and return instantaneous and held readings."""
@@ -288,11 +292,15 @@ class AI1500Reader:
         if self._ext_noise_std is not None:
             ext = ext + self._rng.normal(0.0, self._ext_noise_std)
 
+        self._pending_overrange |= np.abs(raw) > RANGE
+        self._pending_overload |= np.abs(raw) >= OVERLOAD
         if sample_due:
             self._sampled = raw.astype(np.float32).astype(np.float64)
             self._sample_time = now
-            self._overrange = np.abs(raw) > RANGE
-            self._overload = np.abs(raw) >= OVERLOAD
+            self._overrange = self._pending_overrange.copy()
+            self._overload = self._pending_overload.copy()
+            self._pending_overrange.fill(False)
+            self._pending_overload.fill(False)
         assert self._sampled is not None
         assert self._sample_time is not None
         assert self._overrange is not None
@@ -402,8 +410,8 @@ def read_hardware_ft_sensor(arm: Any) -> SensorReading:
         raw=raw,
         sampled=sampled,
         sample_time_s=float(time.monotonic()),
-        overrange=np.abs(ext) > RANGE,
-        overload=np.abs(ext) >= OVERLOAD,
+        overrange=np.abs(raw) > RANGE,
+        overload=np.abs(raw) >= OVERLOAD,
         ext=ext,
         source="hardware",
     )

@@ -38,6 +38,7 @@ from ..safety import (
     authorize_real_motion,
     check_controller_tcp_offset,
     enforce_single_cycle,
+    read_simulation_robot_flag,
     run_sdk_simulation,
 )
 from ..trajectory import JointTrajectory, plan_joint_waypoints
@@ -128,7 +129,12 @@ class Mover:
 
     def duration(self, dist: float) -> float:
         """Trapezoidal segment time for distance ``dist`` under the Cartesian limits."""
-        return dist / self.max_lin_vel + self.max_lin_vel / self.max_lin_acc + 0.1
+        if isinstance(dist, bool):
+            raise ValueError(f"dist must be finite, got {dist!r}")
+        dist_f = abs(float(dist))
+        if not math.isfinite(dist_f):
+            raise ValueError(f"dist must be finite, got {dist!r}")
+        return dist_f / self.max_lin_vel + self.max_lin_vel / self.max_lin_acc + 0.1
 
     def move(self, pos: np.ndarray, duration: float, q_seed: np.ndarray, *,
              wait: bool = True) -> np.ndarray:
@@ -315,8 +321,12 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             print(payload["error"], file=sys.stderr)
             payload.update(ok=False, success=False, completed=False)
             return 1, payload
-        if bool(getattr(robot._arm, "is_simulation_robot", False)):
-            raise SafetyGateError("controller still reports simulation mode after sdk-sim; refusing real motion")
+        if read_simulation_robot_flag(robot._arm) is not False:
+            raise SafetyGateError(
+                f"controller simulation mode unreadable or still active before real motion "
+                f"(is_simulation_robot={getattr(robot._arm, 'is_simulation_robot', None)!r}); "
+                "refusing real motion"
+            )
         q_live = robot.get_joint_positions()
         live_drift = float(np.max(np.abs(q_live - program.preposition[0])))
         if live_drift > 0.02:

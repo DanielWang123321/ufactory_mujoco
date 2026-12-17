@@ -653,5 +653,71 @@ def test_robotiq_04_example_headless_smoke():
         assert caught.value.code == 2
 
 
+@pytest.mark.parametrize("variant", ["robotiq_2f_85", "robotiq_2f_140"])
+def test_robotiq_pause_cancel_reset_and_batch_reverse_pause(variant):
+    rmodel = RobotiqModel.load(variant)
+    spec = rmodel.spec
+    mid = spec.open_gap_mm * 0.5
+    q = float(rmodel.linkage.drive_for_gap_m(mid / 1000.0))
+
+    c = RobotiqController(rmodel, initial_position_mm=mid)
+    c.command(0.0, 50.0, 80.0)
+    for _ in range(10):
+        c.update(q, 0.0, 0.02)
+    c.command(0.0, 0.0, 80.0)
+    c.command(spec.open_gap_mm, 50.0, 80.0)
+    opened = c.update(q, 0.0, 0.02)
+    assert float(opened.integral_torque_nm[0]) <= 0.0
+    assert float(opened.reference_gap_mm[0]) > mid
+
+    c.command(0.0, 0.0, 80.0)
+    c.reset(position_mm=mid, target_mm=spec.open_gap_mm)
+    assert float(c.speed_percent[0]) > 0.0
+    after_reset = c.update(q, 0.0, 0.02)
+    assert float(after_reset.reference_gap_mm[0]) > mid
+
+    # Batch (num_envs=2): reverse then pause before update() computes preload from rebased measured gap.
+    batch = RobotiqController(rmodel, num_envs=2, initial_position_mm=mid * 0.5)
+    batch.command(0.0, 50.0, 80.0)
+    for _ in range(2):
+        batch.update([q, q], [0.0, 0.0], 0.02)
+    batch.command(spec.open_gap_mm, 50.0, 80.0)
+    batch.command(spec.open_gap_mm, 0.0, 80.0)
+    out = batch.update([q, q], [0.0, 0.0], 0.02)
+    np.testing.assert_allclose(out.integral_torque_nm, 0.0, atol=1e-9)
+
+
+def test_p2_26_robotiq_validation_zero_speed_and_torque_utilization():
+    """P2-26: Robotiq scalar helpers reject bool/non-finite, 0% speed -> 0 mm/s, torque_utilization alias."""
+    from ufactory_mujoco.robotiq import ROBOTIQ_2F_85_SPEC, RobotiqModel, robotiq_percent_to_register
+
+    spec = ROBOTIQ_2F_85_SPEC
+    assert spec.speed_percent_to_mm_s(0.0) == 0.0
+    assert spec.speed_percent_to_mm_s(-5.0) == 0.0
+
+    for bad in (True, False, float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            spec.clamp_gap_m(bad)
+        with pytest.raises(ValueError):
+            spec.sim_drive_to_gap_m(bad)
+        with pytest.raises(ValueError):
+            spec.register_to_gap_m(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            spec.speed_percent_to_mm_s(bad)
+        with pytest.raises(ValueError):
+            spec.force_percent_to_n(bad)
+        with pytest.raises(ValueError):
+            robotiq_percent_to_register(bad)
+
+    rmodel = RobotiqModel.load("robotiq_2f_85")
+    high = rmodel.curve.lookup(spec.speed_max_mm_s, 100.0)
+    t_lim = rmodel.torque_limit_nm(high)
+    assert rmodel.torque_utilization(t_lim) == pytest.approx(1.0)
+    assert rmodel.motor_torque_estimate_nm(t_lim) == pytest.approx(rmodel.torque_utilization(t_lim))
+    for bad in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            rmodel.torque_utilization(bad)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

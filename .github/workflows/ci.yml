@@ -33,10 +33,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Ruff
+      - name: Ruff and Markdown link checks
         run: |
           python -m pip install ruff==0.17.1
           ruff check .
+          python scripts/check_links.py
 
   test:
     name: test (py${{ matrix.python-version }}, mujoco 4)
@@ -137,6 +138,7 @@ jobs:
           path: |
             scripts/accept_installed.py
             build/ci/reference.json
+            requirements-lock.txt
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,12 +166,12 @@ jobs:
         with:
           name: installed-acceptance
           path: acceptance
-      - name: Install wheel and check dependency consistency
+      - name: Install wheel (locked deps) and check dependency consistency
         run: |
           mkdir -p reports
           python -m pip install --upgrade pip
-          pip install distributions/*.whl 2>&1 | tee reports/install.log
-          # The wheel resolves MuJoCo from its declared range; record what a fresh install gets.
+          pip install -c acceptance/requirements-lock.txt distributions/*.whl 2>&1 | tee reports/install.log
+          # Validate MuJoCo range against the locked install for deterministic dynamics checks.
           python -c "import mujoco; v = tuple(int(x) for x in mujoco.__version__.split('.')[:2]); print('MuJoCo', mujoco.__version__); assert (4, 0) <= v < (5, 0), v" 2>&1 | tee reports/mujoco-version.log
           pip check 2>&1 | tee reports/pip-check.log
       - name: Validate installed resources and five-arm tasks
@@ -177,6 +179,14 @@ jobs:
           mkdir -p empty
           cd empty
           env -u PYTHONPATH python -I ../acceptance/scripts/accept_installed.py --reference ../acceptance/build/ci/reference.json --out-dir ../reports 2>&1 | tee ../reports/acceptance.log
+      - name: Unconstrained wheel smoke check
+        run: |
+          python -m venv /tmp/unconstrained-venv
+          /tmp/unconstrained-venv/bin/python -m pip install -q --upgrade pip
+          /tmp/unconstrained-venv/bin/pip install -q distributions/*.whl
+          /tmp/unconstrained-venv/bin/python -c "import mujoco; v = tuple(int(x) for x in mujoco.__version__.split('.')[:2]); assert (4, 0) <= v < (5, 0), v"
+          /tmp/unconstrained-venv/bin/ufactory-mujoco --help >/dev/null
+          /tmp/unconstrained-venv/bin/python -c "from ufactory_mujoco import load_model; m = load_model('xarm6'); assert m.nq == 6"
       - name: Upload installed acceptance logs and JSON
         if: always()
         uses: actions/upload-artifact@v4
