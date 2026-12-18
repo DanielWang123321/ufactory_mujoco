@@ -145,6 +145,32 @@ class StreamStats:
         }
 
 
+def _parse_tgpio_code(raw: Any) -> int | None:
+    """Parse ``tgpio_set_digital`` return value (``list[int]`` or scalar int) without raising."""
+    if isinstance(raw, (list, tuple)):
+        return _strict_int(raw[0]) if raw else None
+    return _strict_int(raw)
+
+
+def _suction_outputs_released(getter: Any, suction_pin: int, release_pin: int) -> bool:
+    """Return True when TGPIO output telemetry confirms suction=0 and release=1."""
+    if not callable(getter):
+        return False
+    try:
+        res = getter()
+    except Exception:
+        return False
+    if not isinstance(res, tuple) or len(res) != 2:
+        return False
+    code, outputs = res
+    if _strict_int(code) != 0 or outputs is None:
+        return False
+    values = list(outputs)
+    if len(values) <= max(suction_pin, release_pin):
+        return False
+    return _strict_int(values[suction_pin]) == 0 and _strict_int(values[release_pin]) == 1
+
+
 def _sdk_code(result: Any) -> int:
     """Strict SDK return code of ``code`` or ``(code, value)`` (rejects bools, floats, None)."""
     raw = result[0] if isinstance(result, (tuple, list)) else result
@@ -448,13 +474,23 @@ class XArmRobot(RobotInterface):
         ):
             self._has_prepared_motion = True
             return
-        prepare_arm_for_motion(
-            self._arm,
-            mode=mode,
-            dof=self.n_arm,
-            label=f"set_mode({mode})/set_state(0)",
-            allow_initial_stop=not already_prepared,
-        )
+        try:
+            prepare_arm_for_motion(
+                self._arm,
+                mode=mode,
+                dof=self.n_arm,
+                label=f"set_mode({mode})/set_state(0)",
+                allow_initial_stop=not already_prepared,
+            )
+        except BaseException as exc:
+            if (
+                getattr(exc, "_prepare_motion_stopped", False)
+                or "STOP state (4)" in str(exc)
+                or "controller stopped" in str(exc)
+            ):
+                self._stopped_mid_session = True
+                self._motion_prepared_mode = None
+            raise
         if actual_mode_raw is not _MISSING:
             deadline = time.monotonic() + 0.5
             reported_int = _strict_int(getattr(self._arm, "mode", None))
@@ -1219,26 +1255,38 @@ class XArmRobot(RobotInterface):
             return 0
         suction_pin, release_pin = self._vacuum_pins
         getter = getattr(self._arm, "get_tgpio_output_digital", None)
-        if callable(getter):
-            code, outputs = getter()
-            values = list(outputs) if _strict_int(code) == 0 and outputs is not None else []
-            if len(values) > release_pin and (int(values[suction_pin]), int(values[release_pin])) == (0, 1):
-                self._suction_on = False
-                return 0
-        state = getattr(self._arm, "state", None)
-        if (
-            isinstance(state, int)
-            and not isinstance(state, bool)
-            and state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING, REPORT_STATE_DECEL_STOP)
-        ):
+        if _suction_outputs_released(getter, suction_pin, release_pin):
+            self._suction_on = False
+            return 0
+        state: int | None = None
+        state_getter = getattr(self._arm, "get_state", None)
+        if callable(state_getter):
+            try:
+                st_code, st_val = parse_get_state_response(
+                    state_getter(), label="shutdown_suction get_state()"
+                )
+                if st_code == 0:
+                    state = st_val
+            except Exception:
+                state = None
+        if state is None:
+            state = _strict_int(getattr(self._arm, "state", None))
+        if state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING, REPORT_STATE_DECEL_STOP):
             # set_vacuum_gripper waits until the arm leaves the paused state; write the outputs directly
             # (the SDK numbers TGPIO outputs from 1).
             tgpio_set = getattr(getattr(getattr(self._arm, "_arm", None), "arm_cmd", None), "tgpio_set_digital", None)
             if not callable(tgpio_set):
                 return -1
-            c1 = _strict_int(tgpio_set(suction_pin + 1, 0, sync=True))
-            c2 = _strict_int(tgpio_set(release_pin + 1, 1, sync=True))
+            c1 = _parse_tgpio_code(tgpio_set(suction_pin + 1, 0, sync=True))
+            c2 = _parse_tgpio_code(tgpio_set(release_pin + 1, 1, sync=True))
             code = -1 if (c1 is None or c2 is None) else (c2 or c1)
+            if (
+                code in (1, 2)
+                and c1 in (0, 1, 2)
+                and c2 in (0, 1, 2)
+                and _suction_outputs_released(getter, suction_pin, release_pin)
+            ):
+                code = 0
         else:
             parsed = _strict_int(
                 self._arm.set_vacuum_gripper(False, wait=False, hardware_version=self._vacuum_hardware_version)

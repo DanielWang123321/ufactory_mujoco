@@ -1427,6 +1427,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
         val = float(np.asarray(q)[0])
         if val == 0.2:
             arm.error_code = 22
+            arm.get_err_warn_code.return_value = (0, [22, 0])
             raise RobotMotionError(
                 "collision", code=22, waypoint_index=1, waypoint_count=1, target_q=q, waypoint_q=q
             )
@@ -2128,14 +2129,31 @@ def test_cli_sim_collision_check_preserves_cleanup_errors_and_ctrl_c(monkeypatch
 def _make_sim_session_mock_arm():
     arm = make_mock_arm_api()
     arm.get_report_tau_or_i.return_value = (0, 0)
+    arm.get_err_warn_code.side_effect = lambda _a=arm: (0, [_a.error_code, _a.warn_code])
     arm.motion_enable.return_value = 0
     arm.set_mode.return_value = 0
     arm.set_state.side_effect = lambda s=0, _a=arm: setattr(_a, "state", 2 if int(s) == 0 else int(s)) or 0
     arm.get_state.side_effect = lambda _a=arm: (0, _a.state)
-    arm.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
-    arm.set_simulation_robot.side_effect = (
-        lambda on_off=False, _a=arm: setattr(_a, "is_simulation_robot", bool(on_off)) or 0
-    )
+    physical_q = [0.0] * 7
+    virtual_q = [0.0] * 7
+    arm._physical_q = physical_q
+    arm._virtual_q = virtual_q
+    arm.get_joint_states.side_effect = lambda *_a, _pq=physical_q, **_kw: (0, [list(_pq), [0.0] * 7, [0.0] * 7])
+
+    def _get_servo_angle(servo_id=None, is_radian=True, is_real=False, _a=arm, _pq=physical_q, _vq=virtual_q):
+        del servo_id, is_radian
+        q = _pq if (is_real or not _a.is_simulation_robot) else _vq
+        return (0, list(q))
+
+    arm.get_servo_angle.side_effect = _get_servo_angle
+
+    def _set_sim(on_off=False, _a=arm, _pq=physical_q, _vq=virtual_q):
+        _a.is_simulation_robot = bool(on_off)
+        if on_off:
+            _vq[:] = list(_pq)
+        return 0
+
+    arm.set_simulation_robot.side_effect = _set_sim
     arm.set_self_collision_detection.side_effect = (
         lambda val, _a=arm: setattr(_a, "self_collision_params", [bool(val), 0, [0] * 6]) or 0
     )
@@ -2153,15 +2171,18 @@ def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
         arm.set_mode.return_value = 0
         arm.set_state.return_value = 0
         arm.set_servo_angle.return_value = 0
+        arm.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
         reads = {"n": 0}
 
-        def read_joints(_a=arm, _bf=bad_flag, _r=reads, **_kw):
-            _r["n"] += 1
-            if _r["n"] == 2:
-                _a.is_simulation_robot = _bf
-            return (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
+        def read_virtual(servo_id=None, is_radian=True, is_real=False, _a=arm, _bf=bad_flag, _r=reads):
+            del servo_id, is_radian
+            if not is_real:
+                _r["n"] += 1
+                if _r["n"] == 2:
+                    _a.is_simulation_robot = _bf
+            return (0, [0.0] * 6)
 
-        arm.get_joint_states.side_effect = read_joints
+        arm.get_servo_angle.side_effect = read_virtual
         session = object.__new__(RealRobotSession)
         session.arm = arm
         session.dof = 6
@@ -2185,19 +2206,22 @@ def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
         arm3.motion_enable.return_value = 0
         arm3.set_mode.return_value = 0
         arm3.set_state.return_value = 0
+        arm3.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
         cur = [0.0] * 6
         arm3.set_servo_angle.side_effect = (
             lambda angle=None, _c=cur, **_kw: _c.__setitem__(slice(None), list(angle)) or 0
         )
         w2_reads = {"n": 0}
 
-        def read_joints_wp2(_a=arm3, _bf=bad_flag, _r=w2_reads, _c=cur, **_kw):
-            _r["n"] += 1
-            if _r["n"] == 3:
-                _a.is_simulation_robot = _bf
-            return (0, [list(_c), [0.0] * 6, [0.0] * 6])
+        def read_joints_wp2(servo_id=None, is_radian=True, is_real=False, _a=arm3, _bf=bad_flag, _r=w2_reads, _c=cur):
+            del servo_id, is_radian
+            if not is_real:
+                _r["n"] += 1
+                if _r["n"] == 3:
+                    _a.is_simulation_robot = _bf
+            return (0, [0.0] * 6 if is_real else list(_c))
 
-        arm3.get_joint_states.side_effect = read_joints_wp2
+        arm3.get_servo_angle.side_effect = read_joints_wp2
         session3 = object.__new__(RealRobotSession)
         session3.arm = arm3
         session3.dof = 6
@@ -2936,15 +2960,18 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
         moves = {"n": 0}
         cur_q = [0.0] * 6
 
+        arm.get_joint_states.side_effect = None
+        arm.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
         if stage == "during_homing_read":
-            def on_read_homing(_a=arm, _r=reads, _dv=drop_val, **_kw):
-                if _a.is_simulation_robot:
+            def on_read_homing(servo_id=None, is_radian=True, is_real=False, _a=arm, _r=reads, _dv=drop_val, _c=cur_q):
+                del servo_id, is_radian
+                if _a.is_simulation_robot and not is_real:
                     _r["n"] += 1
                     if _r["n"] == 1:
                         _a.self_collision_params = None if _dv is None else [_dv, 0, [0] * 6]
-                return (0, [list(cur_q), [0.0] * 6, [0.0] * 6])
+                return (0, [0.0] * 6 if is_real else list(_c))
 
-            arm.get_joint_states.side_effect = on_read_homing
+            arm.get_servo_angle.side_effect = on_read_homing
             extra_args: list[str] = []
         elif stage == "after_homing":
             def on_move_after_home(*_a, angle=None, _arm=arm, _m=moves, _c=cur_q, _dv=drop_val, **_kw):
@@ -2956,9 +2983,9 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
                 return 0
 
             arm.set_servo_angle.side_effect = on_move_after_home
-            arm.get_joint_states.side_effect = lambda _a=arm, _c=cur_q, **_kw: (
+            arm.get_servo_angle.side_effect = lambda servo_id=None, is_radian=True, is_real=False, _a=arm, _c=cur_q: (
                 0,
-                [list(_c) if _a.is_simulation_robot else [0.0] * 6, [0.0] * 6, [0.0] * 6],
+                [0.0] * 6 if (is_real or not _a.is_simulation_robot) else list(_c),
             )
             extra_args = []
         else:
@@ -2972,9 +2999,9 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
                 return 0
 
             arm.set_servo_angle.side_effect = on_move_wp
-            arm.get_joint_states.side_effect = lambda _a=arm, _c=cur_q, **_kw: (
+            arm.get_servo_angle.side_effect = lambda servo_id=None, is_radian=True, is_real=False, _a=arm, _c=cur_q: (
                 0,
-                [list(_c) if _a.is_simulation_robot else [0.0] * 6, [0.0] * 6, [0.0] * 6],
+                [0.0] * 6 if (is_real or not _a.is_simulation_robot) else list(_c),
             )
             extra_args = ["--move-strategy", "axis-sequential"]
 
@@ -3893,3 +3920,323 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_con
     arm_moving.set_tcp_load.assert_not_called()
     arm_moving.set_report_tau_or_i.assert_not_called()
     arm_moving.set_state.assert_not_called()
+
+
+def test_h01_sim_collision_axis_sequential_and_return_to_physical_pose(monkeypatch, tmp_path):
+    """H01: controller sim reads virtual servo angles (not stationary physical encoders)."""
+    arm = _make_sim_session_mock_arm()
+    arm2 = _make_sim_session_mock_arm()
+
+    def _track_virtual(*_a, angle=None, _arm=arm, **_kw):
+        if angle is not None:
+            target = _arm._virtual_q if _arm.is_simulation_robot else _arm._physical_q
+            target[: len(angle)] = list(angle)
+        return 0
+
+    arm.set_servo_angle.side_effect = _track_virtual
+    with monkeypatch.context() as mp:
+        _wire_fake_sdk_session(mp, arm)
+        csv_path = tmp_path / "h01_axis_seq.csv"
+        rc = dyn_cli.cli_sim_collision_check(
+            [
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                "--poses", "0,1", "--move-strategy", "axis-sequential",
+                "--report", str(csv_path),
+            ]
+        )
+    assert rc == 0
+    assert csv_path.is_file()
+    configs = dict(dynamics_default_configs("xarm6"))
+    q0 = np.asarray(configs["0"], dtype=np.float64)
+    q1 = np.asarray(configs["1"], dtype=np.float64)
+    sent_angles = [np.asarray(c.kwargs["angle"], dtype=np.float64) for c in arm.set_servo_angle.call_args_list]
+    assert len(sent_angles) == 12
+    # First waypoint of pose 1 must keep pose 0's J2..J6 instead of reverting to stationary physical [0]*6.
+    np.testing.assert_allclose(sent_angles[6], [q1[0], q0[1], q0[2], q0[3], q0[4], q0[5]])
+    np.testing.assert_allclose(arm._physical_q, [0.0] * 7)
+
+    # Moving virtual arm away from physical pose and then back to physical pose must NOT skip as a no-op.
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    arm2.self_collision_params = [True, 0, [0] * 6]
+    live_err2 = {"err": 0}
+    arm2.get_err_warn_code.side_effect = lambda: (0, [live_err2["err"], 0])
+    s2 = _init_manual_session(arm2)
+    sim_app2, _ = authorize_controller_sim(
+        arm2, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+    s2.unlock_controller_sim(sim_app2)
+    arm2.is_simulation_robot = True
+    s2._sim_collision_active = True
+    s2._sim_collision_sim_requested = True
+
+    moves2 = {"n": 0}
+
+    def on_move_back(*_a, angle=None, **_kw):
+        moves2["n"] += 1
+        if angle is not None:
+            arm2._virtual_q[: len(angle)] = list(angle)
+        if moves2["n"] == 2:
+            live_err2["err"] = 22
+            arm2.state = 4
+            return 1
+        return 0
+
+    arm2.set_servo_angle.side_effect = on_move_back
+    chain = dyn_cli.run_sim_collision_chain(
+        s2,
+        [
+            ("away", np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0])),
+            ("back_to_physical", np.zeros(6)),
+            ("after_collision", np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0])),
+        ],
+        speed_rad_s=0.5,
+        move_strategy="axis-sequential",
+    )
+    assert moves2["n"] == 2
+    assert [r.passed for r in chain] == [True, False, False]
+    assert chain[1].error_code == 22
+    assert chain[2].error_code == 22
+    assert "skipped after self-collision" in chain[2].message
+
+
+def test_h02_sim_collision_sdk_c22_error_codes_delayed_attr_and_pre_homing(monkeypatch, tmp_path, capsys):
+    """H02: live get_err_warn_code resolves C22 even when SDK returns 1/-9 and arm.error_code lags."""
+    import csv
+
+    ret_arms = {sdk_ret: _make_sim_session_mock_arm() for sdk_ret in (1, -9)}
+    arm_lag = _make_sim_session_mock_arm()
+    arm_non_c22 = _make_sim_session_mock_arm()
+    home_arms = {rv: _make_sim_session_mock_arm() for rv in (1, 0)}
+
+    # 1) Pose collision returning APIState.HAS_ERROR=1 or EMERGENCY_STOP=-9 with lagging arm.error_code=0
+    for sdk_ret, arm in ret_arms.items():
+        live_err = {"err": 0}
+        arm.get_err_warn_code.side_effect = lambda _le=live_err: (0, [_le["err"], 0])
+        moves = {"n": 0}
+
+        def on_move(*_a, angle=None, _arm=arm, _m=moves, _le=live_err, _ret=sdk_ret, **_kw):
+            _m["n"] += 1
+            if angle is not None and _arm.is_simulation_robot:
+                _arm._virtual_q[: len(angle)] = list(angle)
+            if _m["n"] == 3:
+                _le["err"] = 22
+                _arm.error_code = 0  # async port 30002 report cache not yet updated
+                _arm.state = 4
+                return _ret
+            return 0
+
+        arm.set_servo_angle.side_effect = on_move
+        with monkeypatch.context() as mp:
+            _wire_fake_sdk_session(mp, arm)
+            csv_path = tmp_path / f"h02_ret_{sdk_ret}.csv"
+            capsys.readouterr()
+            rc = dyn_cli.cli_sim_collision_check(
+                [
+                    "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                    "--poses", "0,1,2", "--report", str(csv_path),
+                ]
+            )
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "[CLEANUP ERROR]" not in out
+        assert csv_path.is_file()
+        with csv_path.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert [r["pose"] for r in rows] == ["0", "1", "2"]
+        assert rows[0]["passed"] == "True"
+        assert rows[1]["passed"] == "False" and rows[1]["error_code"] == "22"
+        assert rows[2]["passed"] == "False" and rows[2]["error_code"] == "22"
+        assert "skipped after self-collision" in rows[2]["message"]
+        assert arm.state == 4
+        assert arm.is_simulation_robot is False
+        stop_idx = max(i for i, c in enumerate(arm.mock_calls) if c[0] == "set_state" and c[1] == (4,))
+        assert [c for c in arm.mock_calls[stop_idx + 1 :] if c[0] in ("motion_enable", "set_state")] == []
+
+    # 2) Direct return=0 + STOP(4) with lagging arm.error_code=0 while get_err_warn_code reports 22
+    live_err_lag = {"err": 0}
+    arm_lag.get_err_warn_code.side_effect = lambda: (0, [live_err_lag["err"], 0])
+    moves_lag = {"n": 0}
+
+    def on_move_lag(*_a, angle=None, **_kw):
+        moves_lag["n"] += 1
+        if angle is not None:
+            arm_lag._virtual_q[: len(angle)] = list(angle)
+        if moves_lag["n"] == 2:
+            live_err_lag["err"] = 22
+            arm_lag.error_code = 0
+            arm_lag.state = 4
+        return 0
+
+    arm_lag.set_servo_angle.side_effect = on_move_lag
+    with monkeypatch.context() as mp:
+        _wire_fake_sdk_session(mp, arm_lag)
+        csv_lag = tmp_path / "h02_lag.csv"
+        capsys.readouterr()
+        rc_lag = dyn_cli.cli_sim_collision_check(
+            [
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                "--poses", "0,1", "--report", str(csv_lag),
+            ]
+        )
+    assert rc_lag == 1
+    assert "[CLEANUP ERROR]" not in capsys.readouterr().out
+    with csv_lag.open("r", encoding="utf-8", newline="") as fh:
+        rows_lag = list(csv.DictReader(fh))
+    assert rows_lag[0]["error_code"] == "22"
+    assert rows_lag[1]["error_code"] == "22"
+    assert "skipped after self-collision" in rows_lag[1]["message"]
+
+    # 3) Non-C22 RobotMotionError aborts chain cleanly and writes partial CSV
+    live_non_c22 = {"err": 0}
+    arm_non_c22.get_err_warn_code.side_effect = lambda: (0, [live_non_c22["err"], 0])
+    moves_non = {"n": 0}
+
+    def on_move_non_c22(*_a, angle=None, **_kw):
+        moves_non["n"] += 1
+        if angle is not None:
+            arm_non_c22._virtual_q[: len(angle)] = list(angle)
+        if moves_non["n"] == 3:
+            live_non_c22["err"] = 19
+            arm_non_c22.state = 4
+            return 1
+        return 0
+
+    arm_non_c22.set_servo_angle.side_effect = on_move_non_c22
+    with monkeypatch.context() as mp:
+        _wire_fake_sdk_session(mp, arm_non_c22)
+        csv_non = tmp_path / "h02_non_c22.csv"
+        rc_non = dyn_cli.cli_sim_collision_check(
+            [
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                "--poses", "0,1,2", "--report", str(csv_non),
+            ]
+        )
+    assert rc_non == 1
+    with csv_non.open("r", encoding="utf-8", newline="") as fh:
+        rows_non = list(csv.DictReader(fh))
+    assert [r["pose"] for r in rows_non] == ["0", "1"]
+    assert rows_non[0]["passed"] == "True"
+    assert rows_non[1]["passed"] == "False" and rows_non[1]["error_code"] == "19"
+
+    # 4) Pre-homing C22 (both sdk_ret=1 and return=0+STOP) writes __home__ + skipped poses CSV without crashing
+    for case_idx, (ret_val, arm_home) in enumerate(home_arms.items()):
+        arm_home._physical_q[:6] = [0.2, 0.0, 0.0, 0.0, 0.0, 0.0]
+        live_home = {"err": 0}
+        arm_home.get_err_warn_code.side_effect = lambda _lh=live_home: (0, [_lh["err"], 0])
+
+        def on_home_c22(*_a, _ah=arm_home, _lh=live_home, _rv=ret_val, **_kw):
+            _lh["err"] = 22
+            _ah.error_code = 0
+            _ah.state = 4
+            return _rv
+
+        arm_home.set_servo_angle.side_effect = on_home_c22
+        with monkeypatch.context() as mp:
+            _wire_fake_sdk_session(mp, arm_home)
+            csv_home = tmp_path / f"h02_prehome_{case_idx}.csv"
+            capsys.readouterr()
+            rc_home = dyn_cli.cli_sim_collision_check(
+                [
+                    "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                    "--poses", "0,1", "--report", str(csv_home),
+                ]
+            )
+        assert rc_home == 1
+        assert "[CLEANUP ERROR]" not in capsys.readouterr().out
+        with csv_home.open("r", encoding="utf-8", newline="") as fh:
+            rows_home = list(csv.DictReader(fh))
+        assert [r["pose"] for r in rows_home] == ["__home__", "0", "1"]
+        assert all(r["passed"] == "False" and r["error_code"] == "22" for r in rows_home)
+        assert "pre-homing" in rows_home[1]["message"]
+        assert arm_home.state == 4
+        assert arm_home.is_simulation_robot is False
+        stop_idx_h = max(i for i, c in enumerate(arm_home.mock_calls) if c[0] == "set_state" and c[1] == (4,))
+        assert [c for c in arm_home.mock_calls[stop_idx_h + 1 :] if c[0] in ("motion_enable", "set_state")] == []
+
+
+def test_h04_session_latches_stop_on_initial_enable_window_and_aborts_restore(monkeypatch):
+    """H04: initial enable-window STOP latches _stopped; restore aborts without clearing STOP via gravity/load."""
+    from ufactory_mujoco.dynamics.session import ControllerConfigSnapshot
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    # A1) Initial ensure_ready() failing during 0.5s ready settle window latches _stopped=True
+    arm_win = make_mock_arm_api()
+    arm_win.state = 4
+    arm_win.motion_enable.return_value = 0
+    arm_win.set_mode.return_value = 0
+    arm_win.set_state.side_effect = lambda s=0: setattr(arm_win, "state", 4) or 0
+    arm_win.get_state.side_effect = lambda: (0, arm_win.state)
+    s_win = _init_manual_session(arm_win)
+    s_win.unlock_motion(authorize_dynamics_hardware_check(arm_win, robot="xarm6", confirm_real=True))
+    with pytest.raises(SafetyGateError, match="did not enter ready state"):
+        s_win.ensure_ready()
+    assert s_win._stopped is True
+    arm_win.set_state.reset_mock()
+    arm_win.motion_enable.reset_mock()
+    with pytest.raises(SafetyGateError, match="STOP state"):
+        s_win.ensure_ready()
+    arm_win.set_state.assert_not_called()
+    arm_win.motion_enable.assert_not_called()
+
+    # A2) Initial ensure_ready() failing in set_mode() stops controller and latches _stopped=True
+    arm_mode = make_mock_arm_api()
+    arm_mode.state = 4
+    arm_mode.motion_enable.return_value = 0
+    arm_mode.set_mode.return_value = -1
+    arm_mode.set_state.side_effect = lambda s=0: setattr(arm_mode, "state", int(s)) or 0
+    arm_mode.get_state.side_effect = lambda: (0, arm_mode.state)
+    s_mode = _init_manual_session(arm_mode)
+    s_mode.unlock_motion(authorize_dynamics_hardware_check(arm_mode, robot="xarm6", confirm_real=True))
+    with pytest.raises(SafetyGateError, match="set_mode\\(0\\) failed"):
+        s_mode.ensure_ready()
+    assert s_mode._stopped is True
+    arm_mode.set_state.reset_mock()
+    with pytest.raises(SafetyGateError, match="STOP state"):
+        s_mode.ensure_ready()
+    arm_mode.set_state.assert_not_called()
+
+    # B) restore_controller_config() stops immediately if ensure_ready fails after set_tcp_offset
+    arm_res = make_mock_arm_api()
+    arm_res.state = 2
+    arm_res.motion_enable.return_value = 0
+    arm_res.set_mode.return_value = 0
+    arm_res.set_tcp_offset.return_value = 0
+    arm_res.set_gravity_direction.side_effect = lambda *_a, **_kw: setattr(arm_res, "state", 5) or 0
+    arm_res.set_tcp_load.return_value = 0
+    arm_res.set_report_tau_or_i.return_value = 0
+    set_state_calls: list[int] = []
+
+    def _res_set_state(s=0):
+        set_state_calls.append(int(s))
+        arm_res.state = 4  # firmware enters STOP when trying to re-ready after set_tcp_offset
+        return 0
+
+    arm_res.set_state.side_effect = _res_set_state
+    arm_res.get_state.side_effect = lambda: (0, arm_res.state)
+
+    s_res = _init_manual_session(arm_res)
+    s_res.unlock_motion(authorize_dynamics_hardware_check(arm_res, robot="xarm6", confirm_real=True))
+    s_res._config_snapshot = ControllerConfigSnapshot(
+        tcp_load=(0.82, [0.0, 0.0, 48.0]),
+        tcp_offset=[0.0, 0.0, 172.0, 0.0, 0.0, 0.0],
+        gravity_direction=[0.0, 0.0, -1.0],
+        report_tau_or_i=1,
+    )
+    s_res._modified_tcp_offset = True
+    s_res._modified_dynamics = True
+    errs = s_res.restore_controller_config(preserve_stop=False)
+    assert s_res._stopped is True
+    assert s_res._modified_dynamics is True
+    assert any("ensure_ready after set_tcp_offset failed" in e for e in errs)
+    assert any("aborted remaining controller config restore" in e for e in errs)
+    assert any("unrestored gravity_direction" in e for e in errs)
+    assert any("unrestored tcp_load" in e for e in errs)
+    assert any("unrestored report_tau_or_i" in e for e in errs)
+    arm_res.set_gravity_direction.assert_not_called()
+    arm_res.set_tcp_load.assert_not_called()
+    arm_res.set_report_tau_or_i.assert_not_called()
+    assert set_state_calls[-1] == 4
+    assert 0 not in set_state_calls[set_state_calls.index(4) :]

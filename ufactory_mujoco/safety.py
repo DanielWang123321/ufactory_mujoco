@@ -642,12 +642,16 @@ def prepare_arm_for_motion(
                     pass
                 raise
         return state
-    except BaseException:
+    except BaseException as exc:
         if not stopped:
             try:
                 arm.set_state(REPORT_STATE_STOPPING)
             except Exception:
                 pass
+        try:
+            setattr(exc, "_prepare_motion_stopped", True)
+        except Exception:
+            pass
         raise
 
 

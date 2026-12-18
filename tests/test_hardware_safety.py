@@ -161,16 +161,15 @@ class FakeXArmAPI:
         return 0, self.state
 
     def get_servo_angle(self, is_radian: bool = True, is_real: bool = False):
-        del is_radian, is_real  # target and encoder angles agree on this fake
+        del is_radian
         self.calls.append(("get_servo_angle", ()))
-        q = self.virtual_q if self.is_simulation_robot else self.physical_q
+        q = self.physical_q if (is_real or not self.is_simulation_robot) else self.virtual_q
         return 0, q.tolist()
 
     def get_joint_states(self, is_radian: bool = True, num: int = 3):
         del is_radian, num
         self.calls.append(("get_joint_states", ()))
-        q = self.virtual_q if self.is_simulation_robot else self.physical_q
-        return 0, (q.tolist(), [0.0] * 7, self.tau.tolist())
+        return 0, (self.physical_q.tolist(), [0.0] * 7, self.tau.tolist())
 
     def get_joints_torque(self):
         self.calls.append(("get_joints_torque", ()))
@@ -804,45 +803,55 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         self.assertIn(("set_state", (4,)), fake2.calls)
 
     def test_prepare_mode_verifies_ready_state_via_get_state(self):
-        fake = FakeXArmAPI()
-        approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        # Pre-check accepts initial state=4/5; post-enable staying in state=4 or 5 fails closed and latches STOP
+        for bad_post_state in (4, REPORT_STATE_DECEL_STOP):
+            fake = FakeXArmAPI()
+            approval = authorize_real_motion(
+                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            )
+            with XArmRobot(
+                robot="xarm6",
+                gripper="gripper_g2",
+                calibration=CALIB_PATH,
+                read_only=False,
+                approval=approval,
+                arm_api=fake,
+            ) as robot:
+                fake.calls.clear()
+                fake.state = bad_post_state
+                fake.set_state = lambda state=0, _f=fake, _bs=bad_post_state: (  # type: ignore[method-assign]
+                    _f.calls.append(("set_state", (int(state),))),
+                    setattr(_f, "state", _bs),
+                ) and 0
+                with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+                    with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
+                        robot.enter_position_mode()
+                self.assertEqual(fake.calls[-1], ("set_state", (4,)))
+                self.assertTrue(robot._stopped_mid_session)
+
+        # state=5 is also treated as NOT ready by _check_stream_health and _prepare_mode cache hit
+        fake5 = FakeXArmAPI()
+        approval5 = authorize_real_motion(
+            fake5, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
-            arm_api=fake,
-        ) as robot:
-            fake.calls.clear()
-            # Pre-check accepts initial state=4/5; post-enable staying in state=4 or 5 fails closed with STOP(4)
-            for bad_post_state in (4, REPORT_STATE_DECEL_STOP):
-                fake.calls.clear()
-                fake._motion_prepared_mode_reset = True  # local marker unused
-                robot._motion_prepared_mode = None
-                fake.state = bad_post_state
-                fake.set_state = lambda state=0, _bs=bad_post_state: (  # type: ignore[method-assign]
-                    fake.calls.append(("set_state", (int(state),))),
-                    setattr(fake, "state", _bs),
-                ) and 0
-                with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-                    with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
-                        robot.enter_position_mode()
-                self.assertEqual(fake.calls[-1], ("set_state", (4,)))
-
-            # state=5 is also treated as NOT ready by _check_stream_health and _prepare_mode cache hit
-            robot._motion_prepared_mode = 0
-            fake.state = REPORT_STATE_DECEL_STOP
-            fake.set_state = FakeXArmAPI.set_state.__get__(fake, FakeXArmAPI)  # type: ignore[method-assign]
-            with self.assertRaisesRegex(SafetyGateError, "entered state 5"):
-                robot._check_stream_health(1)
-            fake.calls.clear()
+            approval=approval5,
+            arm_api=fake5,
+        ) as robot5:
             with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-                robot.enter_position_mode()
-            self.assertIn(("set_state", (0,)), fake.calls)
-            self.assertEqual(fake.state, 2)
+                robot5.enter_position_mode()
+            fake5.state = REPORT_STATE_DECEL_STOP
+            with self.assertRaisesRegex(SafetyGateError, "entered state 5"):
+                robot5._check_stream_health(1)
+            fake5.calls.clear()
+            with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+                robot5.enter_position_mode()
+            self.assertIn(("set_state", (0,)), fake5.calls)
+            self.assertEqual(fake5.state, 2)
 
     def test_prepare_arm_for_motion_settle_skip_redundant_enable_and_legacy_sdk_tcp_guard(self):
         # verify_ready_state sleeps READY_SETTLE_S (0.5 s) by default before querying get_state() == (0, 2)
@@ -1482,7 +1491,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
                 tgpio.append((pin, value, sync))
                 fake.tgpio_outputs = list(fake.tgpio_outputs)
                 fake.tgpio_outputs[pin - 1] = value  # the SDK numbers outputs from 1
-                return 0
+                return [0]
 
         fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
         approval = authorize_real_motion(
@@ -1500,6 +1509,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
                 robot.set_suction(True)
                 fake.state = state_val  # paused / decel_stop: set_vacuum_gripper would block
                 self.assertEqual(robot.shutdown_suction(), 0)
+                self.assertFalse(robot._suction_on)
                 self.assertEqual(tgpio, [(1, 0, True), (2, 1, True)])
         with self.assertRaises(ValueError):
             XArmRobot(robot="xarm6", gripper="vacuum_gripper", read_only=True, arm_api=FakeXArmAPI(),
@@ -3328,4 +3338,156 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
+    """H03: shutdown_suction parses list[int] codes, queries live get_state(), and fails closed in tasks."""
+    fake = FakeXArmAPI()
+    tgpio: list[tuple[int, int, bool]] = []
+    tgpio_ret: dict[str, object] = {"val": [0]}
+    live_state = {"val": 2}
+    mutate_outputs = {"on": True}
+
+    class _Cmd:
+        @staticmethod
+        def tgpio_set_digital(pin, value, sync=True):
+            tgpio.append((pin, value, sync))
+            if mutate_outputs["on"]:
+                fake.tgpio_outputs = list(fake.tgpio_outputs)
+                fake.tgpio_outputs[pin - 1] = value
+            return tgpio_ret["val"]
+
+    fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
+    fake.get_state = lambda: (0, live_state["val"])  # type: ignore[method-assign]
+    approval = authorize_real_motion(
+        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True, arm_api=fake
+    ) as robot:
+        robot.unlock_motion(approval)
+        robot.set_suction(True)
+
+        # Cached fake.state stays 2 while live get_state() reports PAUSED(3) -> uses direct TGPIO
+        fake.state = 2
+        live_state["val"] = 3
+        tgpio_ret["val"] = [0]
+        mutate_outputs["on"] = True
+        pre_vac_calls = len([c for c in fake.calls if c[0] == "set_vacuum_gripper"])
+        assert robot.shutdown_suction() == 0
+        assert robot._suction_on is False
+        assert tgpio == [(1, 0, True), (2, 1, True)]
+        assert len([c for c in fake.calls if c[0] == "set_vacuum_gripper"]) == pre_vac_calls
+
+        # Error/None return from tgpio_set_digital stays non-zero and does NOT clear _suction_on
+        for bad_ret, expected_rc in (([3], 3), (None, -1), ([], -1)):
+            tgpio.clear()
+            live_state["val"] = 2
+            robot._suction_on = None
+            robot.set_suction(True)
+            live_state["val"] = 4
+            mutate_outputs["on"] = False
+            tgpio_ret["val"] = bad_ret
+            assert robot.shutdown_suction() == expected_rc
+            assert robot._suction_on is True
+
+        # ERR_CODE(1) header with outputs actually released confirms release -> 0; unreleased -> 1
+        tgpio.clear()
+        live_state["val"] = 2
+        robot._suction_on = None
+        robot.set_suction(True)
+        live_state["val"] = 4
+        tgpio_ret["val"] = [1]
+        mutate_outputs["on"] = True
+        assert robot.shutdown_suction() == 0
+        assert robot._suction_on is False
+
+        live_state["val"] = 2
+        robot._suction_on = None
+        robot.set_suction(True)
+        live_state["val"] = 4
+        mutate_outputs["on"] = False
+        assert robot.shutdown_suction() == 1
+        assert robot._suction_on is True
+
+    # execute_hardware_program rejects non-zero shutdown_suction() when no primary exception occurred
+    prog = hardware.HardwareProgram(
+        dt=0.02,
+        preposition=np.zeros((1, 6)),
+        stream=np.zeros((2, 6)),
+        segments=(),
+        actions=(),
+        min_distance_m=0.1,
+        min_floor_clearance_m=0.1,
+        finger_states_checked=False,
+        sha256="0" * 64,
+    )
+
+    class _FakeVacuumFail:
+        gripper_kind = "vacuum"
+        raise_primary = False
+
+        def enter_position_mode(self):
+            pass
+
+        def set_suction(self, _on):
+            if self.raise_primary:
+                raise SafetyGateError("primary failure")
+
+        def get_joint_positions(self):
+            return np.zeros(6)
+
+        def stream_joint_positions(self, stream, dt, clock=None):
+            del dt, clock
+            return type(
+                "Stats",
+                (),
+                {"feedback": stream[1:], "as_dict": lambda s: {}},
+            )()
+
+        def stop(self):
+            pass
+
+        def shutdown_suction(self):
+            return -1
+
+    with pytest.raises(SafetyGateError, match="shutdown_suction\\(\\) failed"):
+        hardware.execute_hardware_program(_FakeVacuumFail(), prog, grasp_gap_m=0.0)
+
+    bot_primary = _FakeVacuumFail()
+    bot_primary.raise_primary = True
+    with pytest.raises(SafetyGateError, match="primary failure") as exc_info:
+        hardware.execute_hardware_program(bot_primary, prog, grasp_gap_m=0.0)
+    assert "shutdown_suction() failed" in exc_info.value.hardware_record["suction_shutdown_error"]
+
+
+def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
+    """H04: initial _prepare_mode STOP/timeout failure latches _stopped_mid_session and blocks retry."""
+    fake = FakeXArmAPI()
+    fake.state = 4
+    approval = authorize_real_motion(
+        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    fake.set_state = lambda state=0: (  # type: ignore[method-assign]
+        fake.calls.append(("set_state", (int(state),))),
+        setattr(fake, "state", 4),
+    ) and 0
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=False,
+        approval=approval,
+        arm_api=fake,
+    ) as robot:
+        assert not robot._has_prepared_motion
+        with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
+            with pytest.raises(SafetyGateError, match="did not enter ready state"):
+                robot.enter_position_mode()
+        assert robot._stopped_mid_session is True
+        assert robot._motion_prepared_mode is None
+        fake.calls.clear()
+        with pytest.raises(SafetyGateError, match="entered STOP"):
+            robot.enter_position_mode()
+        assert not any(c == ("set_state", (0,)) for c in fake.calls)
 

@@ -52,6 +52,7 @@ from ..safety import (
     assert_controller_in_simulation_mode,
     parse_get_state_response,
     prepare_arm_for_motion,
+    read_arm_joint_positions,
     read_err_warn_code,
     read_simulation_robot_flag,
 )
@@ -134,6 +135,15 @@ def format_arm_status(arm: Any) -> str:
 
 def _read_err_warn(arm: Any) -> tuple[int, int]:
     return read_err_warn_code(arm)
+
+
+def _read_live_error_code(arm: Any) -> int | None:
+    """Query live controller error code without relying on stale async report attributes."""
+    try:
+        err_code, _ = read_err_warn_code(arm)
+    except Exception:
+        return None
+    return err_code
 
 
 def _sdk_fk_z_mm(arm: Any, angles: list[float]) -> tuple[float | None, str | None, int | None]:
@@ -429,14 +439,23 @@ class RealRobotSession:
                 self._stopped = True
             raise SafetyGateError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
         selected_mode = mode if mode is not None else self._motion_mode
-        prepare_arm_for_motion(
-            arm,
-            mode=selected_mode,
-            dof=getattr(self, "dof", None),
-            label=f"set_mode({selected_mode})/set_state(0)",
-            allow_initial_stop=allow_stop,
-            require_simulation=effective_require_sim,
-        )
+        try:
+            prepare_arm_for_motion(
+                arm,
+                mode=selected_mode,
+                dof=getattr(self, "dof", None),
+                label=f"set_mode({selected_mode})/set_state(0)",
+                allow_initial_stop=allow_stop,
+                require_simulation=effective_require_sim,
+            )
+        except BaseException as exc:
+            if (
+                getattr(exc, "_prepare_motion_stopped", False)
+                or "STOP state (4)" in str(exc)
+                or "controller stopped" in str(exc)
+            ):
+                self._stopped = True
+            raise
         self._ready_established = True
 
     def ensure_ready(
@@ -544,9 +563,12 @@ class RealRobotSession:
         session_stopped = bool(getattr(self, "_stopped", False))
         stop_by_session = bool(getattr(self, "_stop_requested_by_session", False))
         c22_stopped = bool(getattr(self, "_sim_collision_c22_stopped", False))
-        live_err = _strict_int(getattr(arm, "error_code", 0))
+        sim_collision_active = bool(getattr(self, "_sim_collision_active", False))
+        live_err = _read_live_error_code(arm) if (sim_collision_active and not c22_stopped) else None
+        if live_err is None:
+            live_err = _strict_int(getattr(arm, "error_code", 0))
         expected_c22_stop = bool(
-            getattr(self, "_sim_collision_active", False)
+            sim_collision_active
             and (c22_stopped or live_err == 22)
         )
         live_blocked, state_reason = _inspect_controller_stop_state(arm)
@@ -761,6 +783,19 @@ class RealRobotSession:
             except Exception as exc:
                 errors.append(f"{label} raised {exc}")
 
+        grav_desc = "unreadable" if snap.gravity_direction is None else repr(list(snap.gravity_direction))
+        load_desc = "unreadable" if snap.tcp_load is None else repr(snap.tcp_load)
+        tau_desc = "unreadable" if snap.report_tau_or_i is None else repr(snap.report_tau_or_i)
+
+        def _abort_after_ready_failure(step_label: str, exc: Exception, remaining_items: list[str]) -> list[str]:
+            self._stopped = True
+            errors.append(f"ensure_ready after {step_label} failed: {exc}")
+            errors.append(
+                f"aborted remaining controller config restore to preserve STOP state ({format_arm_status(arm)})"
+            )
+            errors.extend(remaining_items)
+            return errors
+
         if mod_off:
             if snap.tcp_offset is None:
                 errors.append("unrestored tcp_offset (original=unreadable)")
@@ -769,7 +804,17 @@ class RealRobotSession:
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
-                    errors.append(f"ensure_ready after set_tcp_offset failed: {exc}")
+                    remaining: list[str] = []
+                    if mod_dyn:
+                        remaining.extend(
+                            [
+                                f"unrestored gravity_direction (original={grav_desc})",
+                                f"unrestored tcp_load (original={load_desc})",
+                                f"unrestored report_tau_or_i (original={tau_desc})",
+                            ]
+                        )
+                    return _abort_after_ready_failure("set_tcp_offset", exc, remaining)
+            self._modified_tcp_offset = False
         if mod_dyn:
             if snap.gravity_direction is None:
                 errors.append("unrestored gravity_direction (original=unreadable)")
@@ -781,7 +826,14 @@ class RealRobotSession:
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
-                    errors.append(f"ensure_ready after set_gravity_direction failed: {exc}")
+                    return _abort_after_ready_failure(
+                        "set_gravity_direction",
+                        exc,
+                        [
+                            f"unrestored tcp_load (original={load_desc})",
+                            f"unrestored report_tau_or_i (original={tau_desc})",
+                        ],
+                    )
             if snap.tcp_load is None:
                 errors.append("unrestored tcp_load (original=unreadable)")
             else:
@@ -790,7 +842,11 @@ class RealRobotSession:
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
-                    errors.append(f"ensure_ready after set_tcp_load failed: {exc}")
+                    return _abort_after_ready_failure(
+                        "set_tcp_load",
+                        exc,
+                        [f"unrestored report_tau_or_i (original={tau_desc})"],
+                    )
             if snap.report_tau_or_i is None:
                 errors.append("unrestored report_tau_or_i (original=unreadable)")
             else:
@@ -798,8 +854,7 @@ class RealRobotSession:
                     f"restore set_report_tau_or_i({snap.report_tau_or_i})",
                     lambda: arm.set_report_tau_or_i(snap.report_tau_or_i),
                 )
-        self._modified_dynamics = False
-        self._modified_tcp_offset = False
+            self._modified_dynamics = False
         return errors
 
     def disable_simulation_robot(
@@ -1023,6 +1078,19 @@ class RealRobotSession:
             current_std=current_std,
         )
 
+    def _is_virtual_motion(self) -> bool:
+        return bool(
+            ((not self.motion_unlocked) and self.simulation_unlocked)
+            or getattr(self, "_sim_collision_active", False)
+        )
+
+    def _read_motion_q(self, *, use_virtual: bool, label: str) -> np.ndarray:
+        if use_virtual:
+            q_raw = read_arm_joint_positions(self.arm, self.dof)
+        else:
+            q_raw, _, _ = self.get_joint_states()
+        return _validate_joint_vector(q_raw, dof=self.dof, exact_length=True, label=label)
+
     def move_to(
         self,
         q: Sequence[float] | npt.NDArray[Any],
@@ -1047,14 +1115,9 @@ class RealRobotSession:
             target = _validate_joint_vector(q, dof=self.dof, exact_length=True, label="target joint command")
         except RuntimeError as exc:
             raise PreMotionCheckError(str(exc)) from exc
+        use_virtual = self._is_virtual_motion()
         try:
-            q_start_raw, _, _ = self.get_joint_states()
-            q_start = _validate_joint_vector(
-                q_start_raw,
-                dof=self.dof,
-                exact_length=True,
-                label="secondary joint feedback",
-            )
+            q_start = self._read_motion_q(use_virtual=use_virtual, label="secondary joint feedback")
         except Exception as exc:
             raise PreMotionCheckError(f"secondary joint feedback invalid before motion: {exc}") from exc
         expected: np.ndarray | None = None
@@ -1090,11 +1153,8 @@ class RealRobotSession:
             self.ensure_ready(MODE_POSITION, require_simulation=sim_only)
             self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-ready")
             try:
-                q_live_raw, _, _ = self.get_joint_states()
-                q_live = _validate_joint_vector(
-                    q_live_raw,
-                    dof=self.dof,
-                    exact_length=True,
+                q_live = self._read_motion_q(
+                    use_virtual=use_virtual,
                     label=f"post-ready joint feedback (waypoint {i}/{len(waypoints)})",
                 )
             except Exception as exc:
@@ -1141,10 +1201,28 @@ class RealRobotSession:
             if parsed_code is None or parsed_code != 0:
                 self.stop()
                 try:
-                    q_now, _, _ = self.get_joint_states()
+                    q_now = self._read_motion_q(
+                        use_virtual=use_virtual,
+                        label=f"post-failure joint feedback (waypoint {i}/{len(waypoints)})",
+                    )
                 except Exception:
                     q_now = None
                 actual = "unknown" if q_now is None else list(np.asarray(q_now, dtype=np.float64))
+                sim_collision_active = bool(getattr(self, "_sim_collision_active", False))
+                live_err = _read_live_error_code(self.arm) if sim_collision_active else None
+                if sim_collision_active and live_err == 22:
+                    self._sim_collision_c22_stopped = True
+                    raise RobotMotionError(
+                        f"self-collision (error_code=22, sdk_code={code}) at waypoint {i}/{len(waypoints)} "
+                        f"move_strategy={move_strategy} target_q={target.tolist()} "
+                        f"waypoint_q={waypoint.tolist()} actual_q={actual} {format_arm_status(self.arm)}",
+                        code=22,
+                        waypoint_index=i,
+                        waypoint_count=len(waypoints),
+                        target_q=target,
+                        waypoint_q=waypoint,
+                        actual_q=q_now,
+                    )
                 raise RobotMotionError(
                     f"set_servo_angle failed code={code} waypoint {i}/{len(waypoints)} "
                     f"move_strategy={move_strategy} target_q={target.tolist()} "
@@ -1169,10 +1247,13 @@ class RealRobotSession:
                     # Preserve normal self-collision error_code=22 reporting in sim-collision check
                     # so run_sim_collision_chain() records error_code=22 and writes the CSV report
                     # instead of crashing on an unexpected STOP exception.
-                    raw_err = _strict_int(getattr(self.arm, "error_code", 0))
+                    sim_collision_active = bool(getattr(self, "_sim_collision_active", False))
+                    live_err = _read_live_error_code(self.arm) if sim_collision_active else None
+                    if live_err is None:
+                        live_err = _strict_int(getattr(self.arm, "error_code", 0))
                     if (
-                        bool(getattr(self, "_sim_collision_active", False))
-                        and raw_err == 22
+                        sim_collision_active
+                        and live_err == 22
                         and state_reason == "controller is in STOP state (4)"
                     ):
                         self._sim_collision_c22_stopped = True

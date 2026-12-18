@@ -698,3 +698,53 @@ def test_p2_23_config_injection_model_isolation_drag_chain_and_reset() -> None:
     assert sim.torque_overload_summary().steps == 0
     assert sim.rail.get_position_mm() == pytest.approx(0.0, abs=1e-6)
     assert sim.rail.target_mm == pytest.approx(0.0, abs=1e-6)
+
+
+def test_h05_rail_ft_sensor_preserves_actuator_force_and_supports_gravity_tared_zero() -> None:
+    """H05: _read_ft_sensor restores step actuator_force, and zero_ft_sensor applies arm gravity feedforward."""
+    # 1) Critical 8 mm step saturation (160.0 N) must not be overwritten by post-step mj_forward (~148.6 N).
+    sim_sat = RailSimulation(arm="xarm6", gripper="gripper_g2", ft_sensor=True)
+    aid = sim_sat.rail.actuator_id
+    sim_sat.rail.update = lambda: None  # type: ignore[method-assign]
+    sim_sat.data.ctrl[aid] = 0.008
+    sim_sat.step()
+    assert abs(float(sim_sat.data.actuator_force[aid])) == pytest.approx(160.0, abs=1e-6)
+
+    # 2) move_to_rail_position detects sustained saturation equally when AI1500 is mounted.
+    sim_move = RailSimulation(arm="xarm6", gripper="gripper_g2", ft_sensor=True)
+    orig_step = sim_move.step
+    step_counter = {"n": 0}
+
+    def resisted_step() -> None:
+        step_counter["n"] += 1
+        if 1500 <= step_counter["n"] <= 1650:
+            sim_move.data.qfrc_applied[sim_move.rail.dof_address] = -162.0
+        else:
+            sim_move.data.qfrc_applied[sim_move.rail.dof_address] = 0.0
+        try:
+            orig_step()
+        finally:
+            sim_move.data.qfrc_applied[sim_move.rail.dof_address] = 0.0
+
+    sim_move.step = resisted_step  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="force-saturated"):
+        move_to_rail_position(sim_move, 350.0, 500.0)
+
+    # 3) zero_ft_sensor() applies arm gravity feedforward so ext stays near zero immediately and after stepping.
+    sim_ft = RailSimulation(arm="xarm6", gripper="gripper_g2", ft_sensor=True)
+    tared = sim_ft.zero_ft_sensor()
+    assert np.linalg.norm(tared.ext) < 1e-3
+    assert np.linalg.norm(sim_ft.get_ft_sensor_reading().ext) < 1e-3
+    assert sim_ft.ft_sensor is not None and np.linalg.norm(sim_ft.ft_sensor._zero_offset) < 0.02
+    for _ in range(10):
+        sim_ft.step()
+    assert np.linalg.norm(sim_ft.get_ft_sensor_reading().ext) < 0.02
+
+    # reset_ft_sensor() refreshes cached reading, and models without AI1500 fail clearly.
+    refreshed = sim_ft.reset_ft_sensor()
+    assert refreshed == sim_ft.get_ft_sensor_reading()
+    sim_plain = RailSimulation("al0700")
+    with pytest.raises(ValueError, match="AI1500"):
+        sim_plain.zero_ft_sensor()
+    with pytest.raises(ValueError, match="AI1500"):
+        sim_plain.reset_ft_sensor()

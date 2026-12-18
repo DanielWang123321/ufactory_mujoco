@@ -112,6 +112,7 @@ from ..safety import (
     SafetyGateError,
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
+    read_err_warn_code,
     resolve_xarm_ip,
 )
 
@@ -1315,6 +1316,15 @@ class SimCollisionResult:
     message: str = ""
 
 
+def _read_sim_collision_error_code(arm: Any) -> int | None:
+    """Query live controller error code without relying on stale async report attributes."""
+    try:
+        err_code, _ = read_err_warn_code(arm)
+    except Exception:
+        return None
+    return err_code
+
+
 def run_sim_collision_chain(
     session,
     poses: Sequence[tuple[str, np.ndarray]],
@@ -1329,15 +1339,16 @@ def run_sim_collision_chain(
     for idx, (name, q) in enumerate(poses):
         print(f"\n--- [{name}] ---")
         c22_triggered = False
+        abort_chain = False
         try:
             session.move_to(q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
-            error_code = int(getattr(session.arm, "error_code", 0) or 0)
-            if error_code == 22:
+            live_err = _read_sim_collision_error_code(session.arm)
+            if live_err == 22:
                 results.append(
                     SimCollisionResult(
                         pose_name=name,
                         passed=False,
-                        error_code=error_code,
+                        error_code=22,
                         message="self-collision (error_code=22) after move",
                     )
                 )
@@ -1349,7 +1360,14 @@ def run_sim_collision_chain(
         except SafetyGateError:
             raise
         except RobotMotionError as exc:
-            error_code = int(exc.code)
+            live_err = _read_sim_collision_error_code(session.arm)
+            if live_err == 22:
+                error_code: int | None = 22
+                c22_triggered = True
+            else:
+                error_code = live_err if (live_err is not None and live_err != 0) else int(exc.code)
+                if (getattr(session, "_stopped", False) is True) or (live_err not in (None, 0)):
+                    abort_chain = True
             results.append(
                 SimCollisionResult(
                     pose_name=name,
@@ -1360,21 +1378,22 @@ def run_sim_collision_chain(
                 )
             )
             print(f"  FAIL: {exc}")
-            if int(getattr(session.arm, "error_code", 0) or 0) == 22:
-                c22_triggered = True
         except RuntimeError as exc:
-            raw_err = int(getattr(session.arm, "error_code", 0) or 0)
+            live_err = _read_sim_collision_error_code(session.arm)
+            error_code = live_err if (live_err is not None and live_err != 0) else None
             results.append(
                 SimCollisionResult(
                     pose_name=name,
                     passed=False,
-                    error_code=raw_err if raw_err != 0 else None,
+                    error_code=error_code,
                     message=str(exc),
                 )
             )
             print(f"  FAIL: {exc}")
-            if raw_err == 22:
+            if live_err == 22:
                 c22_triggered = True
+            elif (getattr(session, "_stopped", False) is True) or (live_err not in (None, 0)):
+                abort_chain = True
 
         if c22_triggered:
             for rem_name, _ in poses[idx + 1 :]:
@@ -1388,6 +1407,8 @@ def run_sim_collision_chain(
                 )
                 print(f"\n--- [{rem_name}] ---")
                 print(f"  SKIP: skipped after self-collision (error_code=22) at pose {name}")
+            break
+        if abort_chain:
             break
     return results
 
@@ -1410,7 +1431,13 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
 
 
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
-    from .session import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RealRobotSession, read_controller_settings
+    from .session import (
+        MOVE_STRATEGIES,
+        MOVE_STRATEGY_DIRECT,
+        RealRobotSession,
+        RobotMotionError,
+        read_controller_settings,
+    )
 
     parser = argparse.ArgumentParser(
         description="xArm controller simulation-mode chained self-collision check for dynamics poses",
@@ -1501,18 +1528,62 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         session.configure_for_simulation_collision_check()
         session.print_config()
         print("\n--- Moving virtual arm to home ---")
-        session.move_to(
-            runtime.arm.home_qpos,
-            speed_rad_s=args.speed,
-            wait=True,
-            move_strategy=args.move_strategy,
-        )
-        results = run_sim_collision_chain(
-            session,
-            configs,
-            speed_rad_s=args.speed,
-            move_strategy=args.move_strategy,
-        )
+        pre_homing_c22 = False
+        try:
+            session.move_to(
+                runtime.arm.home_qpos,
+                speed_rad_s=args.speed,
+                wait=True,
+                move_strategy=args.move_strategy,
+            )
+        except RobotMotionError as exc:
+            live_err = _read_sim_collision_error_code(session.arm)
+            if live_err == 22 or int(exc.code) == 22:
+                pre_homing_c22 = True
+                results.append(
+                    SimCollisionResult(
+                        pose_name="__home__",
+                        passed=False,
+                        error_code=22,
+                        waypoint_index=exc.waypoint_index,
+                        message=str(exc),
+                    )
+                )
+                print(f"  FAIL: {exc}")
+            else:
+                raise
+        else:
+            if _read_sim_collision_error_code(session.arm) == 22:
+                pre_homing_c22 = True
+                results.append(
+                    SimCollisionResult(
+                        pose_name="__home__",
+                        passed=False,
+                        error_code=22,
+                        message="self-collision (error_code=22) during pre-homing",
+                    )
+                )
+                print("  FAIL: self-collision error_code=22 during pre-homing")
+
+        if pre_homing_c22:
+            for rem_name, _ in configs:
+                results.append(
+                    SimCollisionResult(
+                        pose_name=rem_name,
+                        passed=False,
+                        error_code=22,
+                        message="skipped after self-collision (error_code=22) during pre-homing",
+                    )
+                )
+                print(f"\n--- [{rem_name}] ---")
+                print("  SKIP: skipped after self-collision (error_code=22) during pre-homing")
+        else:
+            results = run_sim_collision_chain(
+                session,
+                configs,
+                speed_rad_s=args.speed,
+                move_strategy=args.move_strategy,
+            )
         sim_completed = True
     except KeyboardInterrupt:
         interrupted = True

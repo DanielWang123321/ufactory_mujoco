@@ -24,7 +24,7 @@ from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker
 from ..robotiq import ROBOTIQ_ADAPTERS, robotiq_gap_m_to_sim_drive
-from ..safety import SafetyGateError, stream_sha256
+from ..safety import SafetyGateError, _strict_int, stream_sha256
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
 
 HARDWARE_EXECUTOR = "servo_j"   # TCP lines through IK, streamed as joint positions
@@ -590,7 +590,12 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
     finally:
         if vacuum:
             try:
-                robot.shutdown_suction()
+                shutdown_code = robot.shutdown_suction()
+                parsed_shutdown = _strict_int(shutdown_code)
+                if parsed_shutdown is None or parsed_shutdown != 0:
+                    raise SafetyGateError(
+                        f"shutdown_suction() failed with SDK code {shutdown_code!r}"
+                    )
             except Exception as shutdown_exc:
                 record["suction_shutdown_error"] = str(shutdown_exc)
                 if primary_exc is None:

@@ -494,21 +494,44 @@ class RailSimulation:
             raise ValueError("Model has no AI1500 force/torque sensor")
         return self._ft_reading
 
-    def _read_ft_sensor(self) -> SensorReading:
-        """Read the F/T sensor with the same arm feedforward that ``step`` applies.
+    def _update_ft_sensor(self, *, reset: bool = False, zero: bool = False) -> SensorReading:
+        """Update, reset, or tare the F/T sensor with the same arm feedforward that ``step`` applies.
 
         The reader re-runs ``mj_forward``; without the feedforward the arm would be
-        evaluated as accelerating under gravity instead of holding its pose.
+        evaluated as accelerating under gravity instead of holding its pose, and without
+        restoring ``data.actuator_force`` the post-integration ``mj_forward`` would overwrite
+        the step's peak/saturated actuator force.
         """
-        assert self.ft_sensor is not None
+        if self.ft_sensor is None:
+            raise ValueError("Model has no AI1500 force/torque sensor")
         dofs = self._arm_dofs
+        saved_actuator_force = self.data.actuator_force.copy()
         if dofs.size:
             mujoco.mj_forward(self.model, self.data)
             self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
         try:
-            return self.ft_sensor.update()
+            if zero:
+                self.ft_sensor.zero()
+            if reset:
+                self.ft_sensor.reset()
+            reading = self.ft_sensor.update()
         finally:
-            self.data.qfrc_applied[dofs] = 0.0
+            if dofs.size:
+                self.data.qfrc_applied[dofs] = 0.0
+            self.data.actuator_force[:] = saved_actuator_force
+        self._ft_reading = reading
+        return reading
+
+    def _read_ft_sensor(self) -> SensorReading:
+        return self._update_ft_sensor()
+
+    def reset_ft_sensor(self) -> SensorReading:
+        """Reset the 200 Hz sample schedule and take an immediate gravity-compensated reading."""
+        return self._update_ft_sensor(reset=True)
+
+    def zero_ft_sensor(self) -> SensorReading:
+        """Tare the F/T sensor with arm gravity feedforward so ``ext`` reads zero."""
+        return self._update_ft_sensor(reset=True, zero=True)
 
     def step(self) -> None:
         """Update the rail command and step physics by one timestep.
