@@ -68,9 +68,15 @@ from ufactory_mujoco.safety import (
     verify_ready_state,
 )
 
+from _helpers import (
+    SYNTHETIC_LITE6_SN,
+    SYNTHETIC_XARM6_SN,
+    synthetic_calibration_path,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
-CALIB_PATH = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
-SN = "XI130505L56A01"
+SN = SYNTHETIC_XARM6_SN
+CALIB_PATH = synthetic_calibration_path("xarm6", serial_number=SN)
 
 
 def _instant_tcp_offset_settled(arm, **_kw):
@@ -2800,8 +2806,8 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     fake_l6 = FakeXArmAPI()
     fake_l6.axis = 6
     fake_l6.device_type = 9
-    fake_l6.get_robot_sn = lambda: (0, "LI100609241B56")  # type: ignore[method-assign]
-    l6_calib = ROOT / "calibrations" / "lite6_kinematics_241B56.yaml"
+    fake_l6.get_robot_sn = lambda: (0, SYNTHETIC_LITE6_SN)  # type: ignore[method-assign]
+    l6_calib = synthetic_calibration_path("lite6", serial_number=SYNTHETIC_LITE6_SN)
     appr_l6 = authorize_real_motion(
         fake_l6, robot="lite6", calibration=l6_calib, preflight_ok=True, confirm_real=True, cycles=1
     )
@@ -2903,7 +2909,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     monkeypatch.undo()
 
     # 2. Pure evaluate_sdk_sim_replay evaluates extra_failures and passes clean replays
-    calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number="XI130505L56A01")
+    calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
     checker = CollisionChecker("xarm6")
     apply_calibration_to_model(checker.model, calib, checker.data)
     fk_data = mujoco.MjData(checker.model)
@@ -2921,7 +2927,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         site_name="attachment_site",
         dof=6,
         calib=calib,
-        serial_number="XI130505L56A01",
+        serial_number=SN,
         physical_drift=0.0,
         config_sha256=cfg_sha,
         program_sha256=prog_sha,
@@ -2938,7 +2944,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         site_name="attachment_site",
         dof=6,
         calib=calib,
-        serial_number="XI130505L56A01",
+        serial_number=SN,
         physical_drift=0.0,
         config_sha256=cfg_sha,
         program_sha256=prog_sha,
@@ -2956,7 +2962,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         site_name="attachment_site",
         dof=6,
         calib=calib,
-        serial_number="XI130505L56A01",
+        serial_number=SN,
         physical_drift=float("nan"),
         config_sha256=cfg_sha,
         program_sha256=prog_sha,
@@ -3490,4 +3496,141 @@ def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
         with pytest.raises(SafetyGateError, match="entered STOP"):
             robot.enter_position_mode()
         assert not any(c == ("set_state", (0,)) for c in fake.calls)
+
+
+def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, capsys) -> None:
+    """kinematics-check and dynamics real-read-only support --no-calibration; sdk-sim/real refuse it."""
+    from ufactory_mujoco import kinematics_validation
+    from ufactory_mujoco.tasks import dynamics as tasks_dyn
+
+    # 1. validate_fk_ik_with_controller(calibration=None) passes on nominal controller (older SN)
+    nominal_fake = FakeXArmAPI(sn="XI130300TEST01")
+    nominal_fake._model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+    nominal_fake._data = mujoco.MjData(nominal_fake._model)
+    capsys.readouterr()
+    rep_nominal = validate_fk_ik_with_controller(nominal_fake, robot="xarm6", calibration=None)
+    err_nominal = capsys.readouterr().err
+    assert rep_nominal["passed"] is True, rep_nominal["failures"]
+    assert rep_nominal["calibration_sha256"] is None
+    assert rep_nominal["calibration_mode"] == "default"
+    assert nominal_fake.motion_calls == []
+    assert "[WARN]" not in err_nominal
+
+    # 2. Factory-calibrated SN warns on stderr and catches >1 mm mismatch against uncalibrated model
+    calibrated_fake = FakeXArmAPI(sn=SN)
+    capsys.readouterr()
+    rep_warn = validate_fk_ik_with_controller(calibrated_fake, robot="xarm6", calibration=None)
+    err_warn = capsys.readouterr().err
+    assert "[WARN]" in err_warn
+    assert rep_warn["calibration_sha256"] is None
+    assert rep_warn["calibration_mode"] == "default"
+    assert rep_warn["passed"] is False
+    assert rep_warn["max_fk_pos_error_mm"] > 1.0
+
+    # 3. kinematics_validation.main() supports --no-calibration and --nominal-model, rejects conflicts
+    def _connect_nominal(_ip):
+        nominal_fake.connected = True
+        return nominal_fake
+
+    monkeypatch.setattr(kinematics_validation, "_connect_xarm_sdk", _connect_nominal)
+    assert kinematics_validation.main(["--robot", "xarm6", "--ip", "192.0.2.1", "--no-calibration"]) == 0
+    assert kinematics_validation.main(["--robot", "xarm6", "--ip", "192.0.2.1", "--nominal-model"]) == 0
+
+    capsys.readouterr()
+    assert (
+        kinematics_validation.main(
+            [
+                "--robot",
+                "xarm6",
+                "--ip",
+                "192.0.2.1",
+                "--calibration",
+                str(CALIB_PATH),
+                "--no-calibration",
+            ]
+        )
+        == 2
+    )
+    assert "mutually exclusive" in capsys.readouterr().err
+
+    capsys.readouterr()
+    assert kinematics_validation.main(["--robot", "xarm6", "--ip", "192.0.2.1"]) == 2
+    assert "--no-calibration" in capsys.readouterr().err
+
+    # 4. tasks.dynamics supports --no-calibration/--nominal-model in real-read-only and refuses elsewhere
+    def _connect_calibrated(_ip):
+        calibrated_fake.connected = True
+        return calibrated_fake
+
+    monkeypatch.setattr("ufactory_mujoco.xarm_robot._connect_xarm_sdk", _connect_calibrated)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    ro_report = tmp_path / "dyn_ro_nocalib.json"
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_ro:
+        tasks_dyn.main(
+            [
+                "--robot",
+                "xarm6",
+                "--mode",
+                "real-read-only",
+                "--ip",
+                "192.0.2.1",
+                "--no-calibration",
+                "--report",
+                str(ro_report),
+            ]
+        )
+    assert exc_ro.value.code == 0
+    assert "[WARN]" in capsys.readouterr().err
+    ro_payload = json.loads(ro_report.read_text(encoding="utf-8"))
+    assert ro_payload["calibration_sha256"] is None
+    assert ro_payload["calibration_mode"] == "default"
+    assert ro_payload["success"] is True
+
+    with pytest.raises(SystemExit) as exc_alias:
+        tasks_dyn.main(
+            [
+                "--robot",
+                "xarm6",
+                "--mode",
+                "real-read-only",
+                "--ip",
+                "192.0.2.1",
+                "--nominal-model",
+            ]
+        )
+    assert exc_alias.value.code == 0
+
+    for bad_argv in (
+        ["--robot", "xarm6", "--mode", "sdk-sim", "--ip", "192.0.2.1", "--no-calibration"],
+        ["--robot", "xarm6", "--mode", "real", "--ip", "192.0.2.1", "--confirm-real", "--no-calibration"],
+        ["--robot", "xarm6", "--mode", "sim", "--no-calibration"],
+        [
+            "--robot",
+            "xarm6",
+            "--mode",
+            "real-read-only",
+            "--ip",
+            "192.0.2.1",
+            "--calibration",
+            str(CALIB_PATH),
+            "--no-calibration",
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc_bad:
+            tasks_dyn.main(bad_argv)
+        assert exc_bad.value.code == 2
+
+    rep_sdk_sim = tasks_dyn.run_hardware_dynamics_validation(
+        "xarm6", mode="sdk-sim", ip="192.0.2.1", no_calibration=True
+    )
+    assert rep_sdk_sim["success"] is False
+    assert any("--calibration" in f for f in rep_sdk_sim["failures"])
+
+    rep_conflict = tasks_dyn.run_hardware_dynamics_validation(
+        "xarm6", mode="real-read-only", ip="192.0.2.1", calibration=CALIB_PATH, no_calibration=True
+    )
+    assert rep_conflict["success"] is False
+    assert any("mutually exclusive" in f for f in rep_conflict["failures"])
 

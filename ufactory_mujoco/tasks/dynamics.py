@@ -19,7 +19,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from ufactory_mujoco.calibration import apply_calibration_to_model
+from ufactory_mujoco.calibration import apply_calibration_to_model, has_per_unit_kinematics_calibration
 from ufactory_mujoco.dynamics import ArmDynamics, MAX_DYNAMICS_MOVE_SPEED_RAD_S
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
 from ufactory_mujoco.planning import CollisionChecker
@@ -575,6 +575,7 @@ def run_hardware_dynamics_validation(
     mode: str,
     ip: str | None = None,
     calibration: str | Path | None = None,
+    no_calibration: bool = False,
     confirm_real: bool = False,
     gripper: str | None = None,
 ) -> dict:
@@ -595,7 +596,19 @@ def run_hardware_dynamics_validation(
             raise SafetyGateError(f"hardware dynamics mode={mode!r} requires a single robot key, got {robot!r}")
         if not resolved_ip:
             raise SafetyGateError(f"dynamics mode={mode!r} requires --ip or XARM_IP")
-        if not calibration:
+        if calibration and no_calibration:
+            raise SafetyGateError("--calibration and --no-calibration/--nominal-model are mutually exclusive")
+        if no_calibration and mode != "real-read-only":
+            raise SafetyGateError(
+                f"dynamics mode={mode!r} requires --calibration YAML "
+                "(--no-calibration is only allowed in real-read-only mode)"
+            )
+        if not calibration and not no_calibration:
+            if mode == "real-read-only":
+                raise SafetyGateError(
+                    "dynamics mode='real-read-only' requires --calibration YAML "
+                    "(or pass --no-calibration to use the standard default model)"
+                )
             raise SafetyGateError(f"dynamics mode={mode!r} requires --calibration YAML")
         if mode == "real" and not confirm_real:
             raise SafetyGateError("real motion requires explicit confirmation (--confirm-real); refusing to move")
@@ -610,11 +623,18 @@ def run_hardware_dynamics_validation(
             gripper=gripper,
             scene="scene",
             model_path=scene_spec(),
-            calibration=calibration,
+            calibration=None if no_calibration else calibration,
             read_only=True,
             max_joint_speed_rad_s=MAX_DYNAMICS_MOVE_SPEED_RAD_S,
         ) as hw_robot:
             calib = hw_robot.calibration
+            if calib is None and has_per_unit_kinematics_calibration(hw_robot.serial_number, robot):
+                print(
+                    f"[WARN] SN {hw_robot.serial_number} usually has factory kinematics compensation; "
+                    "running real-read-only dynamics with the standard uncalibrated model "
+                    "(expect ~2-4 mm kinematic offset).",
+                    file=sys.stderr,
+                )
             state = hw_robot.read_state()
             q_now, _qd_now, tau_real = hw_robot.get_joint_states()
             load_raw = state["tcp_load"]
@@ -657,12 +677,14 @@ def run_hardware_dynamics_validation(
                 dyn = ArmDynamics(scene_spec())
             else:
                 dyn = ArmDynamics(model_path, payload=(mass_kg, com_m))
-            apply_calibration_to_model(dyn.model, calib, dyn.data)
+            if calib is not None:
+                apply_calibration_to_model(dyn.model, calib, dyn.data)
             tau_gravity = dyn.gravity(q_now)
             delta_nm = tau_real - tau_gravity
 
             checker = make_checker(scene_spec())
-            apply_calibration_to_model(checker.model, calib, checker.data)
+            if calib is not None:
+                apply_calibration_to_model(checker.model, calib, checker.data)
             ready, target = (np.asarray(p, dtype=float) for p in PRESETS[robot])
             segments = motion_segments(ready, target)
             start_q = np.asarray(q_now, dtype=float).copy()
@@ -670,7 +692,8 @@ def run_hardware_dynamics_validation(
 
             report.update(
                 serial_number=hw_robot.serial_number,
-                calibration_sha256=calib.sha256,
+                calibration_sha256=None if calib is None else calib.sha256,
+                calibration_mode="default" if calib is None else "calibrated",
                 tcp_load=tcp_load_info,
                 ft_sensor_enabled=ft_enabled,
                 static_observation={
@@ -803,9 +826,22 @@ def main(argv=None) -> None:
                         help="execution mode: sim (default), real-read-only, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
     parser.add_argument("--calibration", type=Path, help="robot-bound kinematic calibration YAML")
+    parser.add_argument(
+        "--no-calibration",
+        "--nominal-model",
+        dest="no_calibration",
+        action="store_true",
+        help="skip per-unit calibration YAML in --mode real-read-only (use standard uncalibrated MJCF model)",
+    )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
     args = parser.parse_args(argv)
+    if args.no_calibration and args.mode != "real-read-only":
+        parser.error(
+            "--no-calibration is only supported in --mode real-read-only (sdk-sim and real require --calibration)"
+        )
+    if args.calibration is not None and args.no_calibration:
+        parser.error("--calibration and --no-calibration/--nominal-model are mutually exclusive")
     if args.mode == "sim" and args.gripper is not None:
         parser.error("--gripper is only supported in hardware modes (--mode real-read-only, sdk-sim, real)")
     if args.mode != "sim" and args.robot == "all":
@@ -816,6 +852,7 @@ def main(argv=None) -> None:
             mode=args.mode,
             ip=args.ip,
             calibration=args.calibration,
+            no_calibration=args.no_calibration,
             confirm_real=args.confirm_real,
             gripper=args.gripper,
         )

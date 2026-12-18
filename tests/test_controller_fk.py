@@ -34,6 +34,7 @@ from ufactory_mujoco.controller_fk import (
 )
 from ufactory_mujoco.kinematics import fk_pose
 from ufactory_mujoco.robots import model_dir
+from _helpers import SYNTHETIC_XARM6_SN, write_synthetic_calibration_yaml
 
 ROBOTS = ("xarm5", "xarm6", "xarm7", "uf850", "lite6")
 
@@ -294,8 +295,8 @@ def test_p2_20_calibration_fetch_reconstructs_fragments_and_setconst_preserves_q
         assert "settle_timeout_s" not in exp_spy.call_args.kwargs
 
     # apply_calibration_to_model refreshes model constants without overwriting caller data.qpos
-    calib_file = Path(__file__).resolve().parent.parent / "calibrations" / "xarm6_kinematics_L56A01.yaml"
-    calib = load_kinematics_calibration(calib_file, robot="xarm6", serial_number="XI130505L56A01")
+    calib_file = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    calib = load_kinematics_calibration(calib_file, robot="xarm6", serial_number=SYNTHETIC_XARM6_SN)
     model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
     data = mujoco.MjData(model)
     custom_q = np.array([0.2, -0.3, -0.4, 0.1, 0.5, -0.2])

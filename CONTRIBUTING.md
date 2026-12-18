@@ -65,7 +65,7 @@ Commits that are not pushed do not need this acceptance.
 ## Project Structure
 
 ```text
-calibrations/              Per-unit kinematic calibration YAML (serial-bound, SHA-256 fingerprinted)
+calibrations/              Local gitignored output dir for per-unit kinematic calibration YAMLs (created by export-calibration)
 ufactory_mujoco/
   models/                  Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`,
                            `accessories/`) with their meshes, and `robots/xarm6/scene_obstacles.xml`

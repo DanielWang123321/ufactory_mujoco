@@ -86,7 +86,14 @@ from ufactory_mujoco.safety import (
     authorize_dynamics_hardware_check,
     authorize_real_motion,
 )
-from _helpers import body_inertia_tensor, make_mock_arm_api, make_mock_real_session
+from _helpers import (
+    SYNTHETIC_XARM6_SN,
+    body_inertia_tensor,
+    make_mock_arm_api,
+    make_mock_real_session,
+    synthetic_calibration_path,
+    write_synthetic_calibration_yaml,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
@@ -646,7 +653,7 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
         session.move_to(np.zeros(6), speed_rad_s=0.1)
 
     # Task-scoped MotionApproval cannot unlock RealRobotSession
-    calib_path = Path(__file__).resolve().parents[1] / "calibrations" / "xarm6_kinematics_L56A01.yaml"
+    calib_path = synthetic_calibration_path("xarm6", serial_number=arm.get_robot_sn()[1])
     task_approval = authorize_real_motion(
         arm, robot="xarm6", calibration=calib_path, preflight_ok=True, confirm_real=True, cycles=1
     )
@@ -805,7 +812,7 @@ def test_xarm_robot_caps_joint_speed_when_configured():
     from ufactory_mujoco.safety import authorize_real_motion
     from ufactory_mujoco.xarm_robot import XArmRobot
 
-    calib_path = Path(__file__).resolve().parents[1] / "calibrations" / "xarm6_kinematics_L56A01.yaml"
+    calib_path = synthetic_calibration_path("xarm6", serial_number=SYNTHETIC_XARM6_SN)
     arm = make_mock_arm_api()
     arm.connected = True
     arm.error_code = 0
@@ -814,7 +821,7 @@ def test_xarm_robot_caps_joint_speed_when_configured():
     arm.axis = 6
     arm.get_err_warn_code.return_value = (0, [0, 0])
     arm.get_state.return_value = (0, 2)
-    arm.get_robot_sn.return_value = (0, "XI130505L56A01")
+    arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
     arm.get_servo_angle.return_value = (0, [0.0] * 7)
     arm.motion_enable.return_value = 0
     arm.set_mode.return_value = 0
@@ -1257,8 +1264,8 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
 
 
 def test_cli_hardware_check_authorizes_before_controller_writes(monkeypatch, tmp_path):
-    calib_path = Path(__file__).resolve().parents[1] / "calibrations" / "xarm6_kinematics_L56A01.yaml"
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    calib_path = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: SYNTHETIC_XARM6_SN)
 
     # Prepare both autospec sessions before monkeypatching RealRobotSession
     bad_session = make_mock_real_session()
@@ -3620,7 +3627,7 @@ def test_h1_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
     assert hw_arm.state == 2
 
 
-def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys):
+def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys, tmp_path):
     import importlib.util
 
     root = Path(__file__).resolve().parents[1]
@@ -3646,7 +3653,7 @@ def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys):
         [
             "--robot", "xarm5",
             "--ip", "192.0.2.1",
-            "--calibration", str(root / "calibrations" / "xarm5_kinematics_D43A02.yaml"),
+            "--calibration", str(tmp_path / "xarm5_kinematics_TEST05.yaml"),
             "--confirm-real",
         ]
     )
@@ -4240,3 +4247,40 @@ def test_h04_session_latches_stop_on_initial_enable_window_and_aborts_restore(mo
     arm_res.set_report_tau_or_i.assert_not_called()
     assert set_state_calls[-1] == 4
     assert 0 not in set_state_calls[set_state_calls.index(4) :]
+
+
+def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp_path):
+    """dynamics-hardware-check and dynamics-sim-check accept --no-calibration and reject conflicts."""
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+    fake_session = make_mock_real_session()
+    fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    fake_session.arm.get_report_tau_or_i.return_value = (0, 0)
+    fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    fake_session.get_joints_torque.return_value = np.zeros(6)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+
+    rc_hw = dyn_cli.cli_hardware_check(
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--no-calibration", "--poses", "0"]
+    )
+    assert rc_hw == 0
+
+    rc_sim = dyn_cli.cli_sim_check(
+        ["--robot", "xarm6", "--no-calibration", "--random-count", "0"]
+    )
+    assert rc_sim == 0
+
+    calib_yaml = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    for bad_flag in ("--no-calibration", "--nominal-model"):
+        for conflict_args in (["--kinematics-yaml", str(calib_yaml)], ["--kinematics-suffix", "TEST06"]):
+            with pytest.raises(SystemExit) as exc_hw:
+                dyn_cli.cli_hardware_check(
+                    [
+                        "--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only",
+                        bad_flag, *conflict_args, "--poses", "0",
+                    ]
+                )
+            assert exc_hw.value.code == 2
+
+            with pytest.raises(SystemExit) as exc_sim:
+                dyn_cli.cli_sim_check(["--robot", "xarm6", bad_flag, *conflict_args, "--random-count", "0"])
+            assert exc_sim.value.code == 2

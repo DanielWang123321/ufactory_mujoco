@@ -117,7 +117,7 @@ from ..safety import (
 )
 
 DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
-# Per-unit calibrations committed at the repository root (source checkouts only).
+# Local per-unit calibrations at the repository root (source checkouts only, gitignored).
 REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[2] / "calibrations"
 DEFAULT_KINEMATICS_SUFFIX_ENV = "XARM_KINEMATICS_SUFFIX"
 
@@ -227,7 +227,7 @@ def _validate_sn_calibration(
         return
     raise ValueError(
         f"SN {sn} (model code {code}) has no factory kinematics compensation; "
-        "pass --nominal-model or --force-kinematics"
+        "pass --no-calibration (alias --nominal-model) or --force-kinematics"
     )
 
 
@@ -1190,6 +1190,10 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     _add_shared_model_args(parser)
     parser.add_argument("--random-count", type=int, default=100)
     args = parser.parse_args(argv)
+    if args.nominal_model and (args.kinematics_yaml or args.kinematics_suffix):
+        parser.error(
+            "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
+        )
 
     runtime = get_robot_runtime_profile(args.robot)
     strict_layers = _resolve_strict_static_layers(parser, args)

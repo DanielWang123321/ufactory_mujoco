@@ -65,13 +65,13 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 真机
 
-真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出的标定文件（只读的 `11_force_torque_sensor.py --ip` 例外，标定文件可选）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号；运行时按 `--calibration` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
+真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出到本地 `calibrations/`（已 `.gitignore` 忽略）的标定文件（只读的 `11_force_torque_sensor.py --ip` 标定可选；只读 `kinematics-check` 与 `08_dynamics.py --mode real-read-only` 可传 `--no-calibration` 改用标准未标定模型）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号；运行时按 `--calibration` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。`sdk-sim` 与 `real` 任务运行（`05`、`10`、`08`）仍必须提供 `--calibration`，且标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
 
 ```bash
 # 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml
 ufactory-mujoco export-calibration 192.168.1.60 --output-dir calibrations
 
-# 2. 只读检查：机械臂不动
+# 2. 只读检查：机械臂不动（也可传 --no-calibration 使用标准未标定模型）
 ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
 python examples/simulation/08_dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
 python examples/simulation/11_force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor   # 标定可选
@@ -85,7 +85,7 @@ dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require
 ```
 
 - `--mode real` 只运行一个周期，并且要同时满足三个条件才会启动：传入 `--confirm-real`、控制器没有报错、从实测关节角出发的预检通过。`05` 与 `10` 还会驱动夹爪开合。
-- 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号）用 `--nominal-model` 运行这些检查。
+- 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号）用 `--no-calibration`（兼容 `--nominal-model`）运行这些检查。
 - 装有工具时，给 `08` 传 `--gripper <名称>`，让预检把工具考虑进去。
 
 ## 视窗操作

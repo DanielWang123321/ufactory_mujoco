@@ -57,11 +57,12 @@ def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
         help="Use kinematics YAML even when SN rules out factory compensation",
     )
     parser.add_argument(
+        "--no-calibration",
         "--nominal-model",
         "--nominal-urdf",
         dest="nominal_model",
         action="store_true",
-        help="Use nominal MJCF only (skip per-unit kinematics YAML)",
+        help="Skip per-unit kinematics YAML and use the standard uncalibrated MJCF model",
     )
     parser.add_argument("--z-min-mm", type=float, default=None, help="Minimum EE z (mm)")
     parser.add_argument(
@@ -193,6 +194,10 @@ def _parse_hardware_check_args(
         help="Optional .npz output path for the raw port-30000 stream (--torque-source current hardware runs only)",
     )
     args = parser.parse_args(argv)
+    if args.nominal_model and (args.kinematics_yaml or args.kinematics_suffix):
+        parser.error(
+            "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
+        )
 
     if args.dry_run and args.hold_current_only:
         parser.error("--dry-run cannot be combined with --hold-current-only")

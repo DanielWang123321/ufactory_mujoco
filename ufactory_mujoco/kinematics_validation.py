@@ -13,10 +13,13 @@ import mujoco
 import numpy as np
 
 from .calibration import (
+    CalibrationError,
     KinematicsCalibration,
     apply_calibration_to_model,
     canonical_robot_key,
     flange_m_quat_to_tcp_mm_rpy,
+    get_robot_sn,
+    has_per_unit_kinematics_calibration,
     read_tcp_offset_settled,
     rpy_to_matrix,
     tcp_mm_rpy_to_flange_m_quat,
@@ -25,8 +28,10 @@ from .kinematics import fk_pose, solve_ik
 from .robots import ARMS, model_dir
 from .safety import (
     SafetyGateError,
+    assert_controller_healthy,
     read_measured_arm_joint_positions,
     resolve_xarm_ip,
+    verify_controller_robot,
     verify_hardware_identity_and_calibration,
 )
 from .xarm_robot import _connect_xarm_sdk
@@ -91,24 +96,45 @@ def validate_fk_ik_with_controller(
     arm: Any,
     *,
     robot: str = "xarm6",
-    calibration: KinematicsCalibration | str | Path,
+    calibration: KinematicsCalibration | str | Path | None = None,
     pos_tol_mm: float = PASS_POS_MM,
     rpy_tol_deg: float = PASS_RPY_DEG,
     settle_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
-    """Compare calibrated MuJoCo FK/IK against controller SDK FK/IK (strictly read-only)."""
+    """Compare calibrated (or standard default) MuJoCo FK/IK against controller SDK FK/IK (read-only)."""
     robot_key = canonical_robot_key(robot)
-    sn, calib = verify_hardware_identity_and_calibration(
-        arm, robot=robot_key, calibration_path=calibration
-    )
+    calib: KinematicsCalibration | None
+    if calibration is not None:
+        sn, calib = verify_hardware_identity_and_calibration(
+            arm, robot=robot_key, calibration_path=calibration
+        )
+    else:
+        assert_controller_healthy(arm)
+        try:
+            sn = get_robot_sn(arm)
+        except CalibrationError as exc:
+            raise SafetyGateError(str(exc)) from exc
+        verify_controller_robot(arm, robot_key)
+        calib = None
+        if has_per_unit_kinematics_calibration(sn, robot_key):
+            print(
+                f"[WARN] SN {sn} usually has factory kinematics compensation; checking against the "
+                "standard uncalibrated model (expect ~2-4 mm FK/IK difference). "
+                "Run: ufactory-mujoco export-calibration <IP> --output-dir calibrations",
+                file=sys.stderr,
+            )
+
     dof = ARMS[robot_key].dof
     site_name = ARMS[robot_key].tcp_site
     xml_path = model_dir(robot_key) / f"{robot_key}.xml"
     model = mujoco.MjModel.from_xml_path(str(xml_path))
     data = mujoco.MjData(model)
     eval_data = mujoco.MjData(model)
-    apply_calibration_to_model(model, calib, data)
-    mujoco.mj_setConst(model, eval_data)
+    if calib is not None:
+        apply_calibration_to_model(model, calib, data)
+        mujoco.mj_setConst(model, eval_data)
+    else:
+        mujoco.mj_forward(model, data)
     mujoco.mj_forward(model, eval_data)
 
     tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
@@ -213,7 +239,8 @@ def validate_fk_ik_with_controller(
         "completed": True,
         "robot": robot_key,
         "serial_number": sn,
-        "calibration_sha256": calib.sha256,
+        "calibration_sha256": None if calib is None else calib.sha256,
+        "calibration_mode": "default" if calib is None else "calibrated",
         "tcp_offset_mm_rad": tcp_offset.tolist(),
         "thresholds": {
             "pos_tol_mm": pos_tol_mm,
@@ -238,6 +265,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--robot", choices=tuple(ARMS), default="xarm6")
     parser.add_argument("--ip", default=None, help="controller IPv4 address (or XARM_IP)")
     parser.add_argument("--calibration", type=Path, help="robot-bound calibration YAML")
+    parser.add_argument(
+        "--no-calibration",
+        "--nominal-model",
+        dest="no_calibration",
+        action="store_true",
+        help="skip per-unit calibration YAML and check against the standard uncalibrated MJCF model",
+    )
     parser.add_argument("--report", type=Path, help="output JSON report path")
     args = parser.parse_args(argv)
     args.ip = resolve_xarm_ip(args.ip)
@@ -245,15 +279,26 @@ def main(argv: list[str] | None = None) -> int:
     if not args.ip:
         print("Error: --ip or XARM_IP is required", file=sys.stderr)
         return 2
-    if args.calibration is None:
-        print("Error: --calibration is required", file=sys.stderr)
+    if args.calibration is not None and args.no_calibration:
+        print(
+            "Error: --calibration and --no-calibration/--nominal-model are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
+    if args.calibration is None and not args.no_calibration:
+        print(
+            "Error: --calibration is required (or pass --no-calibration to check the standard default model)",
+            file=sys.stderr,
+        )
         return 2
 
     arm = None
     try:
         arm = _connect_xarm_sdk(args.ip)
         report = validate_fk_ik_with_controller(
-            arm, robot=args.robot, calibration=args.calibration
+            arm,
+            robot=args.robot,
+            calibration=None if args.no_calibration else args.calibration,
         )
         for fk_row, ik_row in zip(report["fk"], report["ik"]):
             print(

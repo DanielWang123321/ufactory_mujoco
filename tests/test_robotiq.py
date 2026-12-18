@@ -6,7 +6,6 @@ from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import importlib
 import io
-from pathlib import Path
 import sys
 from unittest.mock import patch
 
@@ -47,13 +46,12 @@ from ufactory_mujoco.robotiq import (
 )
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
 from ufactory_mujoco.safety import SafetyGateError, authorize_real_motion
-from _helpers import read_binary_stl
+from _helpers import SYNTHETIC_XARM6_SN, read_binary_stl, synthetic_calibration_path
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
-ROOT = Path(__file__).resolve().parent.parent
-CALIB_PATH = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
-SN = "XI130505L56A01"
+SN = SYNTHETIC_XARM6_SN
+CALIB_PATH = synthetic_calibration_path("xarm6", serial_number=SN)
 
 
 class _StubXArmAPI:
@@ -506,31 +504,30 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
             with pytest.raises(SafetyGateError, match="read-only"):
                 robot.set_gripper(0.5)
             assert stub.robotiq_commands == []
-            if CALIB_PATH.is_file():
-                rw_stub = _StubXArmAPI()
-                robot_rw = XArmRobot(
+            rw_stub = _StubXArmAPI()
+            robot_rw = XArmRobot(
+                robot="xarm6",
+                gripper=variant,
+                calibration=CALIB_PATH,
+                read_only=True,
+                arm_api=rw_stub,
+            )
+            try:
+                approval = authorize_real_motion(
+                    robot_rw._arm,
                     robot="xarm6",
-                    gripper=variant,
                     calibration=CALIB_PATH,
-                    read_only=True,
-                    arm_api=rw_stub,
+                    preflight_ok=True,
+                    confirm_real=True,
                 )
-                try:
-                    approval = authorize_real_motion(
-                        robot_rw._arm,
-                        robot="xarm6",
-                        calibration=CALIB_PATH,
-                        preflight_ok=True,
-                        confirm_real=True,
-                    )
-                    robot_rw.unlock_motion(approval)
-                    robot_rw.set_gripper(1.0)
-                    robot_rw.set_gripper(0.0)
-                    assert [cmd[0] for cmd in rw_stub.robotiq_commands] == [255, 0]
-                    assert all(cmd[1]["wait"] is True and cmd[1]["auto_enable"] is False
-                               for cmd in rw_stub.robotiq_commands)
-                finally:
-                    robot_rw.close()
+                robot_rw.unlock_motion(approval)
+                robot_rw.set_gripper(1.0)
+                robot_rw.set_gripper(0.0)
+                assert [cmd[0] for cmd in rw_stub.robotiq_commands] == [255, 0]
+                assert all(cmd[1]["wait"] is True and cmd[1]["auto_enable"] is False
+                           for cmd in rw_stub.robotiq_commands)
+            finally:
+                robot_rw.close()
         finally:
             robot.close()
 

@@ -568,7 +568,7 @@ def decode_kinematics_payload(recv_data: bytes, *, serial_number: str) -> tuple[
             if axis in ("x", "y", "z") and abs(value) > 2.0:
                 raise DegenerateCalibrationError(
                     f"port-502 returned degenerate kinematics ({joint_name}.{axis}={value:.4f} m exceeds ±2.0 m); "
-                    "use --nominal-model"
+                    "use --no-calibration (alias --nominal-model)"
                 )
             joint_param[axis] = value
         joints[joint_name] = joint_param
