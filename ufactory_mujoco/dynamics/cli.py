@@ -515,11 +515,21 @@ def _sample_hardware_poses(
     joint_upper: np.ndarray,
     motion_error_cls: type[BaseException],
     results: list[DynamicsSample],
+    state_out: dict[str, bool] | None = None,
 ) -> tuple[bool, bool]:
     from .session import PreMotionCheckError, read_session_q_for_path
 
     motion_started = False
     hardware_abort = False
+    motion_uncertain = False
+
+    def _sync_state() -> None:
+        if state_out is not None:
+            state_out["motion_started"] = motion_started
+            state_out["hardware_abort"] = hardware_abort
+            state_out["motion_uncertain"] = motion_uncertain
+
+    _sync_state()
     for pose in safe_poses:
         if hardware_abort:
             break
@@ -539,6 +549,7 @@ def _sample_hardware_poses(
                     )
                 )
                 hardware_abort = True
+                _sync_state()
                 break
 
             unsafe = _hardware_path_reasons_by_waypoint(
@@ -560,6 +571,7 @@ def _sample_hardware_poses(
                 )
                 if not motion_started:
                     hardware_abort = True
+                    _sync_state()
                     break
                 continue
 
@@ -582,6 +594,7 @@ def _sample_hardware_poses(
                 )
                 if not motion_started:
                     hardware_abort = True
+                    _sync_state()
                     break
                 continue
 
@@ -603,6 +616,7 @@ def _sample_hardware_poses(
                     expected_start_q=q_now,
                 )
                 motion_started = True
+                _sync_state()
             except PreMotionCheckError as exc:
                 if getattr(exc, "step_index", None) is not None and int(exc.step_index) >= 2:
                     motion_started = True
@@ -617,9 +631,15 @@ def _sample_hardware_poses(
                     )
                 )
                 hardware_abort = True
+                _sync_state()
                 break
             except (motion_error_cls, RuntimeError) as exc:
                 motion_started = True
+                motion_uncertain = True
+                hardware_abort = True
+                _sync_state()
+                if getattr(session, "_stopped", False) is not True:
+                    session.stop()
                 print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; motion failed: {exc}")
                 results.append(
                     _skipped_dynamics_sample(
@@ -630,8 +650,15 @@ def _sample_hardware_poses(
                         notes=[str(exc)],
                     )
                 )
-                hardware_abort = True
                 break
+            except BaseException:
+                motion_started = True
+                motion_uncertain = True
+                hardware_abort = True
+                _sync_state()
+                if getattr(session, "_stopped", False) is not True:
+                    session.stop()
+                raise
 
             ref_g = reference.gravity(real.q) if reference is not None else None
             tau_measured = real.tau
@@ -715,8 +742,9 @@ def _finalize_hardware_session(
     joint_upper: np.ndarray | None,
     rt_stream: Any | None = None,
     interrupted: bool = False,
+    motion_uncertain: bool = False,
 ) -> tuple[RT30000Recording | None, str | None, bool, bool]:
-    from .session import read_session_q_for_path
+    from .session import PreMotionCheckError, read_session_q_for_path
 
     rt_recording: RT30000Recording | None = None
     rt_error: str | None = None
@@ -785,11 +813,22 @@ def _finalize_hardware_session(
                                 move_strategy=args.move_strategy,
                                 expected_start_q=q_end_now,
                             )
+                        except PreMotionCheckError as exc:
+                            home_return_unsafe = True
+                            if getattr(session, "_motion_outcome_uncertain", False) is True:
+                                motion_uncertain = True
+                                if getattr(session, "_stopped", False) is not True:
+                                    session.stop()
+                            print(f"\n[FAIL] return_home failed: {exc}")
                         except Exception as exc:
                             home_return_unsafe = True
+                            motion_uncertain = True
+                            if getattr(session, "_stopped", False) is not True:
+                                session.stop()
                             print(f"\n[FAIL] return_home failed: {exc}")
-            elif motion_started and not completed_without_interrupt:
-                session.stop()
+            elif motion_uncertain or (motion_started and not completed_without_interrupt):
+                if getattr(session, "_stopped", False) is not True:
+                    session.stop()
         except KeyboardInterrupt:
             finalize_interrupted = True
             print("\n[ABORT] Interrupted by user (Ctrl-C) during return_home; stopping controller immediately")
@@ -802,7 +841,12 @@ def _finalize_hardware_session(
     finally:
         try:
             _stop_rt()
-            preserve_stop = bool(finalize_interrupted or (motion_started and not completed_without_interrupt))
+            preserve_stop = bool(
+                finalize_interrupted
+                or motion_uncertain
+                or (motion_started and not completed_without_interrupt)
+                or (getattr(session, "_motion_outcome_uncertain", False) is True)
+            )
             restore_fn = getattr(session, "restore_controller_config", None)
             if callable(restore_fn):
                 try:
@@ -948,6 +992,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     hardware_abort = False
     completed_without_interrupt = False
     interrupted = False
+    sample_state = {"motion_started": False, "hardware_abort": False, "motion_uncertain": False}
     joint_lower: np.ndarray | None = None
     joint_upper: np.ndarray | None = None
     results: list[DynamicsSample] = []
@@ -1063,6 +1108,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 joint_upper=joint_upper,
                 motion_error_cls=RobotMotionError,
                 results=results,
+                state_out=sample_state,
             )
             completed_without_interrupt = True
     except KeyboardInterrupt:
@@ -1078,13 +1124,20 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             args=args,
             ctx=ctx,
             runtime=runtime,
-            motion_started=motion_started,
+            motion_started=bool(motion_started or sample_state["motion_started"]),
             completed_without_interrupt=completed_without_interrupt,
-            hardware_abort=hardware_abort,
+            hardware_abort=bool(hardware_abort or sample_state["hardware_abort"]),
             joint_lower=joint_lower,
             joint_upper=joint_upper,
             rt_stream=rt_stream,
             interrupted=interrupted,
+            motion_uncertain=bool(
+                sample_state["motion_uncertain"]
+                or (
+                    session is not None
+                    and getattr(session, "_motion_outcome_uncertain", False) is True
+                )
+            ),
         )
         interrupted = interrupted or finalize_interrupted
 

@@ -62,6 +62,7 @@ class MotionApproval:
     cycles: int
     issued_at_unix_s: float
     scope: str
+    sdk_verified: bool
 
     def __init__(
         self,
@@ -74,6 +75,7 @@ class MotionApproval:
         cycles: int,
         issued_at_unix_s: float,
         scope: str = "task",
+        sdk_verified: bool = False,
         _issuer: object = None,
     ) -> None:
         if _issuer is not _ISSUER:
@@ -86,6 +88,7 @@ class MotionApproval:
         object.__setattr__(self, "cycles", int(cycles))
         object.__setattr__(self, "issued_at_unix_s", float(issued_at_unix_s))
         object.__setattr__(self, "scope", str(scope))
+        object.__setattr__(self, "sdk_verified", bool(sdk_verified))
 
 
 @dataclass(frozen=True, init=False)
@@ -725,6 +728,7 @@ def authorize_real_motion(
             raise SafetyGateError("sdk-sim evidence config_sha256 mismatch; real motion is forbidden")
         if sdk_evidence.program_sha256 != program_sha256:
             raise SafetyGateError("sdk-sim evidence program_sha256 mismatch; real motion is forbidden")
+        assert_controller_healthy(arm, reject_stop=True)
     if not confirm_real:
         raise SafetyGateError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
@@ -742,6 +746,7 @@ def authorize_real_motion(
         cycles=cycles,
         issued_at_unix_s=time.time(),
         scope="task",
+        sdk_verified=(sdk_evidence is not None),
         _issuer=_ISSUER,
     )
 
@@ -893,7 +898,7 @@ def read_measured_arm_joint_positions(arm: Any, dof: int) -> np.ndarray:
 def _wait_for_servo_ready(arm: Any, timeout_s: float = 2.0, *, require_simulation: bool = False) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        assert_controller_healthy(arm)
+        assert_controller_healthy(arm, reject_stop=True)
         if require_simulation:
             assert_controller_in_simulation_mode(arm, action="wait for servo ready")
         code, state = parse_get_state_response(arm.get_state(), label="servo-ready get_state()")
@@ -999,6 +1004,7 @@ def run_sdk_simulation(
             mode=0,
             dof=dof,
             label="sdk-sim preposition",
+            allow_initial_stop=False,
             require_simulation=True,
         )
         assert_controller_in_simulation_mode(arm, action="sdk-sim virtual preposition")
@@ -1024,6 +1030,7 @@ def run_sdk_simulation(
             mode=1,
             dof=dof,
             label="sdk-sim servo",
+            allow_initial_stop=False,
             require_simulation=True,
         )
         _wait_for_servo_ready(arm, require_simulation=True)
@@ -1045,6 +1052,8 @@ def run_sdk_simulation(
             if parsed_code is None or parsed_code != 0:
                 arm.set_state(REPORT_STATE_STOPPING)
                 raise SafetyGateError(f"sdk-sim set_servo_angle_j failed with SDK code {code}")
+            if _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING:
+                raise SafetyGateError("controller entered STOP state (4) during sdk-sim replay")
             if step_dt_s > 0.0:
                 time.sleep(step_dt_s)
             firmware_rows.append(read_arm_joint_positions(arm, dof))
@@ -1055,13 +1064,26 @@ def run_sdk_simulation(
     finally:
         if simulation_entered:
             cleanup_errors: list[str] = []
+            cleanup_entry_exc: BaseException | None = None
             # Check controller STOP/invalid-state and simulation flag BEFORE sending set_state(4).
             if completed_normally:
-                if read_simulation_robot_flag(arm) is not True:
+                try:
+                    sim_on_entry = read_simulation_robot_flag(arm)
+                except Exception as exc:
+                    cleanup_entry_exc = cleanup_entry_exc or exc
                     cleanup_errors.append(
-                        "controller lost simulation mode before cleanup "
-                        f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r})"
+                        f"reading simulation flag before cleanup raised {type(exc).__name__}: {exc}"
                     )
+                else:
+                    if sim_on_entry is not True:
+                        try:
+                            raw_sim = getattr(arm, "is_simulation_robot", None)
+                        except Exception as exc:
+                            raw_sim = f"<error: {type(exc).__name__}: {exc}>"
+                        cleanup_errors.append(
+                            "controller lost simulation mode before cleanup "
+                            f"(is_simulation_robot={raw_sim!r})"
+                        )
                 state_getter = getattr(arm, "get_state", None)
                 if callable(state_getter):
                     try:
@@ -1070,6 +1092,11 @@ def run_sdk_simulation(
                         )
                     except SafetyGateError as exc:
                         cleanup_errors.append(f"controller state invalid before cleanup ({exc})")
+                    except Exception as exc:
+                        cleanup_entry_exc = cleanup_entry_exc or exc
+                        cleanup_errors.append(
+                            f"get_state() before cleanup raised {type(exc).__name__}: {exc}"
+                        )
                     else:
                         if st_code != 0:
                             cleanup_errors.append(
@@ -1081,14 +1108,21 @@ def run_sdk_simulation(
                                 "keeping STOP and skipping ready restore"
                             )
                 else:
-                    st_val = _strict_int(getattr(arm, "state", None))
-                    if st_val is None:
-                        cleanup_errors.append("controller state unreadable before cleanup")
-                    elif st_val == REPORT_STATE_STOPPING:
+                    try:
+                        st_val = _strict_int(getattr(arm, "state", None))
+                    except Exception as exc:
+                        cleanup_entry_exc = cleanup_entry_exc or exc
                         cleanup_errors.append(
-                            "controller entered STOP state (4) before cleanup; "
-                            "keeping STOP and skipping ready restore"
+                            f"reading controller state before cleanup raised {type(exc).__name__}: {exc}"
                         )
+                    else:
+                        if st_val is None:
+                            cleanup_errors.append("controller state unreadable before cleanup")
+                        elif st_val == REPORT_STATE_STOPPING:
+                            cleanup_errors.append(
+                                "controller entered STOP state (4) before cleanup; "
+                                "keeping STOP and skipping ready restore"
+                            )
             # Flush any queued virtual motion commands before leaving simulation mode.
             try:
                 stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
@@ -1103,12 +1137,37 @@ def run_sdk_simulation(
             except Exception as exc:
                 cleanup_errors.append(f"set_simulation_robot(False) raised {exc}")
             deadline = time.monotonic() + 2.0
-            while read_simulation_robot_flag(arm) is not False and time.monotonic() < deadline:
+            sim_after: bool | None = None
+            sim_read_exc: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    sim_after = read_simulation_robot_flag(arm)
+                    sim_read_exc = None
+                except Exception as exc:
+                    sim_after = None
+                    sim_read_exc = exc
+                if sim_after is False:
+                    break
                 time.sleep(0.05)
-            if read_simulation_robot_flag(arm) is not False:
+            try:
+                sim_after = read_simulation_robot_flag(arm)
+                sim_read_exc = None
+            except Exception as exc:
+                sim_after = None
+                sim_read_exc = exc
+            if sim_read_exc is not None:
+                cleanup_entry_exc = cleanup_entry_exc or sim_read_exc
+                cleanup_errors.append(
+                    f"reading simulation flag after cleanup raised {type(sim_read_exc).__name__}: {sim_read_exc}"
+                )
+            elif sim_after is not False:
+                try:
+                    raw_sim_after = getattr(arm, "is_simulation_robot", None)
+                except Exception as exc:
+                    raw_sim_after = f"<error: {type(exc).__name__}: {exc}>"
                 cleanup_errors.append(
                     "controller simulation mode not confirmed False "
-                    f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r})"
+                    f"(is_simulation_robot={raw_sim_after!r})"
                 )
             if completed_normally and not cleanup_errors:
                 try:
@@ -1119,6 +1178,8 @@ def run_sdk_simulation(
                 msg = "sdk-sim cleanup failed: " + "; ".join(cleanup_errors)
                 if primary_exc is not None:
                     raise SafetyGateError(f"{primary_exc} | {msg}") from primary_exc
+                if cleanup_entry_exc is not None:
+                    raise SafetyGateError(msg) from cleanup_entry_exc
                 raise SafetyGateError(msg)
 
     # Give controller report stream a brief moment to refresh real encoder values
@@ -1280,6 +1341,7 @@ def prepare_verified_real_motion(
             f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r}); "
             "refusing real motion"
         )
+    assert_controller_healthy(arm, reject_stop=True)
     try:
         live_positions = np.asarray(live_q() if callable(live_q) else live_q, dtype=np.float64)
         expected_positions = np.asarray(expected_start_q, dtype=np.float64)

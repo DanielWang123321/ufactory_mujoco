@@ -44,6 +44,7 @@ from ..calibration import CalibrationError, canonical_robot_key, read_tcp_offset
 from ..safety import (
     ControllerSimApproval,
     MotionApproval,
+    REPORT_STATE_IN_MOTION,
     REPORT_STATE_STOPPING,
     SafetyGateError,
     _strict_int,
@@ -270,6 +271,7 @@ class RealRobotSession:
 
     _stopped: bool = False
     _stop_requested_by_session: bool = False
+    _motion_outcome_uncertain: bool = False
     _ready_established: bool = False
     _modified_dynamics: bool = False
     _modified_tcp_offset: bool = False
@@ -303,6 +305,7 @@ class RealRobotSession:
         self._config_snapshot: ControllerConfigSnapshot | None = None
         self._stopped = False
         self._stop_requested_by_session = False
+        self._motion_outcome_uncertain = False
         self._ready_established = False
         self._modified_dynamics = False
         self._modified_tcp_offset = False
@@ -688,7 +691,9 @@ class RealRobotSession:
         errors: list[str] = []
         arm = self.arm
         unrestored = _describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=mod_off)
-        if preserve_stop or bool(getattr(self, "_stopped", False)):
+        if preserve_stop or bool(getattr(self, "_stopped", False)) or (
+            getattr(self, "_motion_outcome_uncertain", False) is True
+        ):
             errors.append(
                 f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
             )
@@ -719,6 +724,31 @@ class RealRobotSession:
                     "skipped controller config restore because controller state is unreadable/invalid "
                     f"({state_reason}; {format_arm_status(arm)})"
                 )
+            errors.extend(unrestored)
+            return errors
+        state_getter = getattr(arm, "get_state", None)
+        live_state: int | None = None
+        if callable(state_getter):
+            try:
+                st_code, st_val = parse_get_state_response(state_getter(), label="restore get_state()")
+                if st_code == 0:
+                    live_state = st_val
+            except Exception:
+                live_state = None
+        else:
+            live_state = _strict_int(getattr(arm, "state", None))
+        if live_state is None:
+            errors.append(
+                f"skipped controller config restore because controller state is unreadable/invalid "
+                f"({format_arm_status(arm)})"
+            )
+            errors.extend(unrestored)
+            return errors
+        if live_state == REPORT_STATE_IN_MOTION:
+            errors.append(
+                f"skipped controller config restore because controller is still in motion (state=1) "
+                f"({format_arm_status(arm)})"
+            )
             errors.extend(unrestored)
             return errors
 
@@ -1094,15 +1124,22 @@ class RealRobotSession:
                 f"speed={checked_speed:.4f} rad/s "
                 f"q=[{', '.join(f'{v:.4f}' for v in waypoint)}]"
             )
-            code = self.arm.set_servo_angle(
-                angle=waypoint.tolist(),
-                speed=checked_speed,
-                mvtime=0,
-                wait=wait,
-                is_radian=True,
-                radius=None,
-            )
-            if code != 0:
+            self._motion_outcome_uncertain = True
+            try:
+                code = self.arm.set_servo_angle(
+                    angle=waypoint.tolist(),
+                    speed=checked_speed,
+                    mvtime=0,
+                    wait=wait,
+                    is_radian=True,
+                    radius=None,
+                )
+            except BaseException:
+                self.stop()
+                raise
+            parsed_code = _strict_int(code)
+            if parsed_code is None or parsed_code != 0:
+                self.stop()
                 try:
                     q_now, _, _ = self.get_joint_states()
                 except Exception:
@@ -1112,14 +1149,18 @@ class RealRobotSession:
                     f"set_servo_angle failed code={code} waypoint {i}/{len(waypoints)} "
                     f"move_strategy={move_strategy} target_q={target.tolist()} "
                     f"waypoint_q={waypoint.tolist()} actual_q={actual} {format_arm_status(self.arm)}",
-                    code=code,
+                    code=parsed_code if parsed_code is not None else -1,
                     waypoint_index=i,
                     waypoint_count=len(waypoints),
                     target_q=target,
                     waypoint_q=waypoint,
                     actual_q=q_now,
                 )
-            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-move")
+            try:
+                self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-move")
+            except BaseException:
+                self.stop()
+                raise
             if wait:
                 stopped_or_invalid, state_reason = _inspect_controller_stop_state(self.arm)
                 if stopped_or_invalid:
@@ -1146,10 +1187,14 @@ class RealRobotSession:
                             target_q=target,
                             waypoint_q=waypoint,
                         )
+                    if state_reason != "controller is in STOP state (4)":
+                        self.stop()
                     raise SafetyGateError(
                         f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
                         f"{state_reason} ({format_arm_status(self.arm)})"
                     )
+        if wait:
+            self._motion_outcome_uncertain = False
         return 0
 
     def sample_at_hold(

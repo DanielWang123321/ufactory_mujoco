@@ -230,6 +230,22 @@ class XArmRobot(RobotInterface):
                 except CalibrationError as exc:
                     raise SafetyGateError(str(exc)) from exc
 
+            # Treat an already-ready controller at connect time as active session state so
+            # a subsequent STOP (4) is rejected as a mid-session interrupt rather than initial state.
+            init_state: int | None = None
+            state_getter = getattr(self._arm, "get_state", None)
+            if callable(state_getter):
+                try:
+                    st_code, st_val = parse_get_state_response(state_getter(), label="init get_state()")
+                    if st_code == 0:
+                        init_state = st_val
+                except Exception:
+                    init_state = None
+            else:
+                init_state = _strict_int(getattr(self._arm, "state", None))
+            if init_state in REPORT_READY_STATES:
+                self._has_prepared_motion = True
+
             self.model = load_model(
                 model_path if model_path is not None else arm_scene_spec(self.robot_key, gripper, scene)
             )
@@ -354,8 +370,21 @@ class XArmRobot(RobotInterface):
             raise SafetyGateError("approval calibration_sha256 does not match loaded calibration")
         if approval.cycles != 1:
             raise SafetyGateError(f"approval cycles must be 1, got {approval.cycles}")
-        assert_controller_healthy(self._arm)
+        if self._stopped_mid_session:
+            raise SafetyGateError(
+                "unlock_motion refused: session entered STOP (state=4); refusing to auto-resume motion"
+            )
+        reject_stop = bool(getattr(approval, "sdk_verified", False) or self._has_prepared_motion)
+        try:
+            assert_controller_healthy(self._arm, reject_stop=reject_stop)
+        except SafetyGateError as exc:
+            if reject_stop and "STOP state (4)" in str(exc):
+                self._stopped_mid_session = True
+                self._motion_prepared_mode = None
+            raise
         self._assert_ft_sensor_model_match()
+        if getattr(approval, "sdk_verified", False):
+            self._has_prepared_motion = True
         self._approval = approval
         self.read_only = False
 
@@ -555,6 +584,13 @@ class XArmRobot(RobotInterface):
             )
         self._prepare_mode(1)
         try:
+            q_ready = _read_measured_joints(self._arm, self.n_arm)
+            ready_delta = float(np.max(np.abs(q_target - q_ready)))
+            if not math.isfinite(ready_delta) or ready_delta > max_step:
+                raise SafetyGateError(
+                    f"set_joint_positions step delta after servo ready {ready_delta:.4f} rad "
+                    f"exceeds servo step cap {max_step:.4f} rad; use move_joints for point-to-point motion"
+                )
             raw_code = self._arm.set_servo_angle_j(
                 angles=q_target.tolist(),
                 speed=0,
@@ -718,11 +754,14 @@ class XArmRobot(RobotInterface):
             )
         if np.any(q < self._q_lo[None, :] - 1e-6) or np.any(q > self._q_hi[None, :] + 1e-6):
             raise ValueError("stream contains joint positions outside arm joint limits")
+        start_tol = float(start_tol_rad)
+        if not math.isfinite(start_tol) or start_tol < 0.0:
+            raise ValueError(f"start_tol_rad must be finite and >= 0, got {start_tol_rad!r}")
         q_now = _read_measured_joints(self._arm, self.n_arm)
         start_err = float(np.max(np.abs(q[0] - q_now)))
-        if start_err > start_tol_rad:
+        if not math.isfinite(start_err) or start_err > start_tol:
             raise SafetyGateError(
-                f"stream start error {start_err:.4f} rad from the measured joints exceeds {start_tol_rad:.4f} rad"
+                f"stream start error {start_err:.4f} rad from the measured joints exceeds {start_tol:.4f} rad"
             )
         clk = clock if clock is not None else _SystemClock()
         n_sent = len(q) - 1
@@ -735,6 +774,13 @@ class XArmRobot(RobotInterface):
         try:
             self._prepare_mode(1)
             _wait_for_servo_ready(self._arm)
+            q_ready = _read_measured_joints(self._arm, self.n_arm)
+            ready_start_err = float(np.max(np.abs(q[0] - q_ready)))
+            if not math.isfinite(ready_start_err) or ready_start_err > start_tol:
+                raise SafetyGateError(
+                    f"stream start error after servo ready {ready_start_err:.4f} rad "
+                    f"from the measured joints exceeds {start_tol:.4f} rad"
+                )
             t_start = clk.now()
             deadline = t_start + dt
             for i in range(n_sent):

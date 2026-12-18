@@ -3721,3 +3721,175 @@ def test_m3_session_settings_and_snapshot_share_low_level_readers():
     assert settings_good.report_tau_or_i is None and snap_good.report_tau_or_i is None
     assert settings_good.self_collision_detection is False and snap_good.self_collision_detection is False
     assert settings_good.simulation_robot is True
+
+
+def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_config(
+    monkeypatch, tmp_path
+):
+    """Issue 3: post-command uncertain failures stop and skip config restore; pre-motion failures still restore."""
+    from ufactory_mujoco.dynamics.session import ControllerConfigSnapshot
+
+    def _make_configured_arm():
+        arm = make_mock_arm_api()
+        arm.tcp_load = [0.82, [0.0, 0.0, 48.0]]
+        arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
+        arm.gravity_direction = [0.0, 0.0, -1.0]
+        arm.self_collision_params = [False, 0, [0] * 6]
+        arm.get_report_tau_or_i.return_value = (0, 1)
+        arm.get_joints_torque.return_value = (0, [0.0] * 7)
+        arm.motion_enable.return_value = 0
+        arm.set_mode.return_value = 0
+        arm.set_tcp_offset.return_value = 0
+        arm.set_gravity_direction.return_value = 0
+        arm.set_tcp_load.return_value = 0
+        arm.set_report_tau_or_i.return_value = 0
+        arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
+        arm.get_joint_states.return_value = (0, [[0.0] * 7, [0.0] * 7, [0.0] * 7])
+        arm.set_state.side_effect = lambda s=0, _a=arm: setattr(_a, "state", 2 if int(s) == 0 else int(s)) or 0
+        arm.get_state.side_effect = lambda _a=arm: (0, _a.state)
+        return arm
+
+    # Pre-create all autospec arms before _wire_fake_sdk_session replaces xarm.wrapper.XArmAPI.
+    mode_arms = {m: _make_configured_arm() for m in ("oserror", "runtimeerror", "ret_neg1")}
+    arm_pre = _make_configured_arm()
+    arm_rh = _make_configured_arm()
+    arm_moving = _make_configured_arm()
+
+    # 1) Sampling failures after issuing set_servo_angle (state=1): OSError, RuntimeError, return -1
+    for mode, arm in mode_arms.items():
+
+        def _fail_servo(*_a, _arm=arm, _m=mode, **_kw):
+            _arm.state = 1
+            if _m == "oserror":
+                raise OSError("socket timeout during set_servo_angle")
+            if _m == "runtimeerror":
+                raise RuntimeError("sdk runtime error during set_servo_angle")
+            return -1
+
+        arm.set_servo_angle.side_effect = _fail_servo
+        _wire_fake_sdk_session(monkeypatch, arm)
+        monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+
+        cli_args = [
+            "--robot", "xarm6",
+            "--ip", "192.0.2.1",
+            "--confirm-real",
+            "--nominal-model",
+            "--clear-tcp-offset",
+            "--clear-tcp-load",
+            "--poses", "0",
+            "--report", str(tmp_path / f"uncertain_{mode}.csv"),
+        ]
+        if mode == "oserror":
+            with pytest.raises(OSError, match="socket timeout"):
+                dyn_cli.cli_hardware_check(cli_args)
+        else:
+            rc = dyn_cli.cli_hardware_check(cli_args)
+            assert rc == 1
+
+        servo_idx = max(i for i, c in enumerate(arm.mock_calls) if c[0] == "set_servo_angle")
+        post_calls = arm.mock_calls[servo_idx + 1 :]
+        assert ("set_state", (4,)) in [(c[0], c[1]) for c in post_calls]
+        stop_idx = max(i for i, c in enumerate(arm.mock_calls) if c[0] == "set_state" and c[1] == (4,))
+        post_stop_names = [c[0] for c in arm.mock_calls[stop_idx + 1 :]]
+        for forbidden in (
+            "set_state",
+            "motion_enable",
+            "set_mode",
+            "set_gravity_direction",
+            "set_tcp_load",
+            "set_tcp_offset",
+            "set_report_tau_or_i",
+        ):
+            assert forbidden not in post_stop_names, f"{mode}: unexpected {forbidden} after STOP"
+        assert arm.state == 4
+        arm.disconnect.assert_called_once()
+
+    # 2) Pre-motion drift (PreMotionCheckError before set_servo_angle) still restores controller config
+    reads_pre = {"n": 0}
+
+    def _pre_drift(**_kw):
+        reads_pre["n"] += 1
+        # Wait-read drift after configure_for_dynamics (before set_servo_angle)
+        if reads_pre["n"] >= 3:
+            return (0, [[0.5, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0] * 6, [0.0] * 6])
+        return (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
+
+    arm_pre.get_joint_states.side_effect = _pre_drift
+    _wire_fake_sdk_session(monkeypatch, arm_pre)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    rc_pre = dyn_cli.cli_hardware_check(
+        [
+            "--robot", "xarm6",
+            "--ip", "192.0.2.1",
+            "--confirm-real",
+            "--nominal-model",
+            "--clear-tcp-offset",
+            "--clear-tcp-load",
+            "--poses", "0",
+            "--report", str(tmp_path / "pre_motion_drift.csv"),
+        ]
+    )
+    assert rc_pre == 1
+    arm_pre.set_servo_angle.assert_not_called()
+    assert not any(c[0] == "set_state" and c[1] == (4,) for c in arm_pre.mock_calls)
+    arm_pre.set_tcp_offset.assert_any_call([0.0, 0.0, 172.0, 0.0, 0.0, 0.0])
+    arm_pre.set_gravity_direction.assert_any_call([0.0, 0.0, -1.0])
+    arm_pre.set_tcp_load.assert_any_call(0.82, [0.0, 0.0, 48.0])
+    arm_pre.set_report_tau_or_i.assert_any_call(1)
+    arm_pre.disconnect.assert_called_once()
+
+    # 3) return_home motion failure stops and skips config restore
+    rh_moves = {"n": 0}
+
+    def _rh_fail(*_a, **_kw):
+        rh_moves["n"] += 1
+        if rh_moves["n"] >= 2:
+            arm_rh.state = 1
+            return -1
+        return 0
+
+    arm_rh.set_servo_angle.side_effect = _rh_fail
+    _wire_fake_sdk_session(monkeypatch, arm_rh)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    rc_rh = dyn_cli.cli_hardware_check(
+        [
+            "--robot", "xarm6",
+            "--ip", "192.0.2.1",
+            "--confirm-real",
+            "--nominal-model",
+            "--clear-tcp-offset",
+            "--clear-tcp-load",
+            "--sample-duration", "0.05",
+            "--poses", "0",
+            "--report", str(tmp_path / "return_home_uncertain.csv"),
+        ]
+    )
+    assert rc_rh == 1
+    stop_rh_idx = max(i for i, c in enumerate(arm_rh.mock_calls) if c[0] == "set_state" and c[1] == (4,))
+    assert not any(
+        c[0] in ("set_state", "set_gravity_direction", "set_tcp_load", "set_tcp_offset", "set_report_tau_or_i")
+        for c in arm_rh.mock_calls[stop_rh_idx + 1 :]
+    )
+    assert arm_rh.state == 4
+    arm_rh.disconnect.assert_called_once()
+
+    # 4) Direct restore_controller_config refuses when controller is still in motion (state=1)
+    arm_moving.state = 1
+    s_moving = _init_manual_session(arm_moving)
+    s_moving._config_snapshot = ControllerConfigSnapshot(
+        tcp_load=(0.82, [0.0, 0.0, 48.0]),
+        tcp_offset=[0.0, 0.0, 172.0, 0.0, 0.0, 0.0],
+        gravity_direction=[0.0, 0.0, -1.0],
+        report_tau_or_i=1,
+    )
+    s_moving._modified_dynamics = True
+    s_moving._modified_tcp_offset = True
+    errs_moving = s_moving.restore_controller_config(preserve_stop=False)
+    assert any("still in motion (state=1)" in e for e in errs_moving)
+    assert any("unrestored tcp_offset" in e for e in errs_moving)
+    arm_moving.set_tcp_offset.assert_not_called()
+    arm_moving.set_gravity_direction.assert_not_called()
+    arm_moving.set_tcp_load.assert_not_called()
+    arm_moving.set_report_tau_or_i.assert_not_called()
+    arm_moving.set_state.assert_not_called()

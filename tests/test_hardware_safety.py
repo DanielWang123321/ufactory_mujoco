@@ -3034,6 +3034,298 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             )
 
 
+def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
+    """Issue 1: external STOP (state=4) after sim entry or at real handoff is refused, never re-enabled."""
+    from ufactory_mujoco.tasks.dynamics import PRESETS, run_hardware_dynamics_validation
+
+    checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
+    q0 = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+    shadow = np.vstack([q0, q0 + 0.005, q0 + 0.01])
+
+    # 1) run_sdk_simulation rejects external STOP injected after entering sim, after preposition, or mid-stream
+    for inject_stage in ("after_enter_sim", "after_preposition", "mid_stream"):
+        fake = FakeXArmAPI()
+        fake.state = 2
+        injected = {"done": False}
+        orig_set_sim = fake.set_simulation_robot
+        orig_set_servo_angle = fake.set_servo_angle
+        orig_set_servo_angle_j = fake.set_servo_angle_j
+
+        def hook_set_sim(on_off: bool, _f=fake, _o=orig_set_sim, _inj=injected, _st=inject_stage):
+            rc = _o(on_off)
+            if _st == "after_enter_sim" and on_off is True and not _inj["done"]:
+                _f.state = 4
+                _inj["done"] = True
+            return rc
+
+        def hook_servo_angle(*a, _f=fake, _o=orig_set_servo_angle, _inj=injected, _st=inject_stage, **kw):
+            rc = _o(*a, **kw)
+            if _st == "after_preposition" and _f.is_simulation_robot and not _inj["done"]:
+                _f.state = 4
+                _inj["done"] = True
+            return rc
+
+        def hook_servo_j(*a, _f=fake, _o=orig_set_servo_angle_j, _inj=injected, _st=inject_stage, **kw):
+            rc = _o(*a, **kw)
+            if _st == "mid_stream" and _f.is_simulation_robot and not _inj["done"]:
+                _f.state = 4
+                _inj["done"] = True
+            return rc
+
+        fake.set_simulation_robot = hook_set_sim  # type: ignore[method-assign]
+        fake.set_servo_angle = hook_servo_angle  # type: ignore[method-assign]
+        fake.set_servo_angle_j = hook_servo_j  # type: ignore[method-assign]
+
+        with (
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
+        ):
+            with pytest.raises(SafetyGateError, match="STOP state"):
+                run_sdk_simulation(
+                    fake,
+                    robot="xarm6",
+                    calibration=CALIB_PATH,
+                    shadow_joint_stream_rad=shadow,
+                    checker=checker,
+                    preflight_ok=True,
+                    cycles=1,
+                    step_dt_s=0.0,
+                )
+        assert injected["done"] is True
+        assert fake.is_simulation_robot is False
+        sim_off_idx = fake.calls.index(("set_simulation_robot", (False,)))
+        assert not any(c[0] in ("set_state", "motion_enable") for c in fake.calls[sim_off_idx:])
+
+    # 2) run_hardware_dynamics_validation(mode="real") with initial state=4 passes when uninterrupted,
+    #    but rejects mid-session STOP at every stage/handoff with 0 non-simulation servo commands.
+    def _run_validation_case(inject_point: str | None) -> tuple[dict, int]:
+        fake_hw = FakeXArmAPI(dof=6)
+        fake_hw.state = 4
+        fake_hw.physical_q[:6] = PRESETS["xarm6"][0]
+        fake_hw.virtual_q = fake_hw.physical_q.copy()
+        non_sim_servo_j = []
+        injected_flag = {"done": False}
+
+        orig_set_sim = fake_hw.set_simulation_robot
+        orig_set_servo_angle = fake_hw.set_servo_angle
+        orig_set_servo_angle_j = fake_hw.set_servo_angle_j
+        orig_run_sdk = run_sdk_simulation
+        orig_unlock = XArmRobot.unlock_motion
+
+        def hook_sim(on_off: bool):
+            rc = orig_set_sim(on_off)
+            if inject_point == "after_enter_sim" and on_off is True and not injected_flag["done"]:
+                fake_hw.state = 4
+                injected_flag["done"] = True
+            return rc
+
+        def hook_prepos(*a, **kw):
+            rc = orig_set_servo_angle(*a, **kw)
+            if inject_point == "after_preposition" and fake_hw.is_simulation_robot and not injected_flag["done"]:
+                fake_hw.state = 4
+                injected_flag["done"] = True
+            return rc
+
+        def hook_servoj(*a, **kw):
+            if not fake_hw.is_simulation_robot:
+                non_sim_servo_j.append(a)
+            return orig_set_servo_angle_j(*a, **kw)
+
+        def hook_run_sdk(*a, **kw):
+            ev = orig_run_sdk(*a, **kw)
+            if inject_point == "before_handoff_approval" and not injected_flag["done"]:
+                fake_hw.state = 4
+                injected_flag["done"] = True
+            return ev
+
+        def hook_unlock(self_robot, approval):
+            orig_unlock(self_robot, approval)
+            if inject_point == "after_unlock_before_stream" and not injected_flag["done"]:
+                fake_hw.state = 4
+                injected_flag["done"] = True
+
+        fake_hw.set_simulation_robot = hook_sim  # type: ignore[method-assign]
+        fake_hw.set_servo_angle = hook_prepos  # type: ignore[method-assign]
+        fake_hw.set_servo_angle_j = hook_servoj  # type: ignore[method-assign]
+
+        with (
+            patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", return_value=fake_hw),
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+            patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
+            patch("ufactory_mujoco.tasks.dynamics.run_sdk_simulation", side_effect=hook_run_sdk),
+            patch.object(XArmRobot, "unlock_motion", hook_unlock),
+        ):
+            rep = run_hardware_dynamics_validation(
+                robot="xarm6",
+                mode="real",
+                ip="192.0.2.1",
+                calibration=CALIB_PATH,
+                confirm_real=True,
+                gripper="gripper_g2",
+            )
+        if inject_point is not None:
+            assert injected_flag["done"] is True
+        return rep, len(non_sim_servo_j)
+
+    rep_ok, n_ok = _run_validation_case(None)
+    assert rep_ok["success"] is True and rep_ok["failures"] == []
+    assert n_ok == 166
+
+    for pt in (
+        "after_enter_sim",
+        "after_preposition",
+        "before_handoff_approval",
+        "after_unlock_before_stream",
+    ):
+        rep_bad, n_bad = _run_validation_case(pt)
+        assert rep_bad["success"] is False, f"{pt} unexpectedly succeeded: {rep_bad}"
+        assert n_bad == 0, f"{pt} issued {n_bad} non-sim servo commands"
+        if pt in ("after_enter_sim", "after_preposition"):
+            assert rep_bad.get("sdk_sim", {}).get("passed") is not True
+
+
+def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_ready():
+    """Issue 2: drift during servo-ready wait is caught before any set_servo_angle_j is sent."""
+    q_base = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+    q_stream = np.vstack([q_base, q_base + np.array([0.001, 0, 0, 0, 0, 0])])
+
+    class _FakeClock:
+        def __init__(self):
+            self.t = 0.0
+
+        def now(self) -> float:
+            return self.t
+
+        def sleep(self, s: float) -> None:
+            self.t += s
+
+    # 1) stream_joint_positions: drift before wait vs drift during _wait_for_servo_ready both fail with 0 servo cmds
+    for when in ("before_wait", "during_wait"):
+        fake = FakeXArmAPI()
+        fake.state = 2
+        fake.physical_q[:6] = q_base
+        approval = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=False,
+            approval=approval,
+            arm_api=fake,
+        ) as robot:
+            if when == "before_wait":
+                fake.physical_q[0] += 0.12
+
+            def hook_wait(_arm, *_a, _f=fake, _w=when, **_kw):
+                if _w == "during_wait":
+                    _f.physical_q[0] += 0.12
+
+            with (
+                patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+                patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+                patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+                patch("ufactory_mujoco.xarm_robot._wait_for_servo_ready", side_effect=hook_wait),
+            ):
+                with pytest.raises(SafetyGateError, match="start error"):
+                    robot.stream_joint_positions(q_stream, dt=0.02, clock=_FakeClock())
+
+        servo_cmds = [c for c in fake.calls if c[0] == "set_servo_angle_j"]
+        assert servo_cmds == []
+        if when == "during_wait":
+            assert fake.state == 4
+
+    # 2) set_joint_positions: drift injected during mode-1 prepare_arm_for_motion is caught before servo_j
+    fake_single = FakeXArmAPI()
+    fake_single.state = 2
+    fake_single.physical_q[:6] = q_base
+    approval_single = authorize_real_motion(
+        fake_single, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=False,
+        approval=approval_single,
+        arm_api=fake_single,
+    ) as robot_single:
+        def hook_prepare(arm, *, mode=0, **_kw):
+            arm.mode = mode
+            arm.state = 2
+            if mode == 1:
+                arm.physical_q[0] += 0.25
+            return 2
+
+        with (
+            patch("ufactory_mujoco.xarm_robot.prepare_arm_for_motion", side_effect=hook_prepare),
+            patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+        ):
+            with pytest.raises(SafetyGateError, match="after servo ready"):
+                robot_single.set_joint_positions(q_base + np.array([0.01, 0, 0, 0, 0, 0]))
+        assert [c for c in fake_single.calls if c[0] == "set_servo_angle_j"] == []
+        assert fake_single.state == 4
+
+
+def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
+    """Issue 4: get_state() OSError at cleanup entry still sends STOP and exits sim without ready restore."""
+    checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
+    q0 = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+    shadow = np.vstack([q0, q0 + np.array([0.002, 0.0, 0.0, 0.0, 0.0, 0.0])])
+
+    fake = FakeXArmAPI()
+    fake.state = 2
+    orig_get_state = fake.get_state
+    orig_servo_j = fake.set_servo_angle_j
+    servo_sent = {"done": False}
+    boom_exc = OSError("simulated get_state transport failure")
+
+    def hook_servo_j(*a, **kw):
+        rc = orig_servo_j(*a, **kw)
+        servo_sent["done"] = True
+        return rc
+
+    def hook_get_state():
+        if servo_sent["done"]:
+            raise boom_exc
+        return orig_get_state()
+
+    fake.set_servo_angle_j = hook_servo_j  # type: ignore[method-assign]
+    fake.get_state = hook_get_state  # type: ignore[method-assign]
+
+    with (
+        patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+        patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+        patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
+    ):
+        with pytest.raises(SafetyGateError, match="simulated get_state transport failure") as exc_info:
+            run_sdk_simulation(
+                fake,
+                robot="xarm6",
+                calibration=CALIB_PATH,
+                shadow_joint_stream_rad=shadow,
+                checker=checker,
+                preflight_ok=True,
+                cycles=1,
+                step_dt_s=0.0,
+            )
+
+    assert exc_info.value.__cause__ is boom_exc
+    assert fake.is_simulation_robot is False
+    assert fake.state == 4
+    last_servo_idx = max(i for i, c in enumerate(fake.calls) if c[0] == "set_servo_angle_j")
+    post_servo_calls = fake.calls[last_servo_idx + 1 :]
+    assert ("set_state", (4,)) in post_servo_calls
+    assert ("set_simulation_robot", (False,)) in post_servo_calls
+    assert post_servo_calls.index(("set_state", (4,))) < post_servo_calls.index(("set_simulation_robot", (False,)))
+    assert not any(c[0] == "motion_enable" for c in post_servo_calls)
+    assert not any(c == ("set_state", (0,)) for c in post_servo_calls)
+
+
 if __name__ == "__main__":
     unittest.main()
 
