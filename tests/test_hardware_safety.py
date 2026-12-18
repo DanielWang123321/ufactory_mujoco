@@ -2808,6 +2808,232 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
         ), new_cmds
 
 
+def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypatch):
+    """M1: unified SDK connector cleanup, pure replay verdict, and real-motion prechecks."""
+    import builtins
+    import mujoco
+    from ufactory_mujoco._sdk import connect_xarm_sdk, open_xarm_sdk
+    from ufactory_mujoco.calibration import apply_calibration_to_model, load_kinematics_calibration
+    from ufactory_mujoco.planning import CollisionChecker
+    from ufactory_mujoco.safety import (
+        evaluate_sdk_sim_replay,
+        prepare_verified_real_motion,
+        stream_sha256,
+    )
+
+    # 1. _sdk.connect_xarm_sdk disconnects disconnected handles and raises configured error
+    disconnected_calls = []
+
+    class _DisconnectedArm:
+        connected = False
+
+        def __init__(self, ip, is_radian=True):
+            self.ip = ip
+            self.is_radian = is_radian
+
+        def connect(self):
+            disconnected_calls.append("connect")
+
+        def disconnect(self):
+            disconnected_calls.append("disconnect")
+
+    with pytest.raises(SafetyGateError, match="cannot connect"):
+        connect_xarm_sdk(
+            "192.0.2.9",
+            arm_factory=_DisconnectedArm,
+            connect_error_cls=SafetyGateError,
+            sleep_fn=lambda _s: None,
+        )
+    assert disconnected_calls == ["connect", "disconnect"]
+
+    boom_calls = []
+
+    class _RaisingConnectArm:
+        connected = False
+
+        def __init__(self, ip, is_radian=True):
+            self.ip = ip
+
+        def connect(self):
+            boom_calls.append("connect")
+            raise RuntimeError("connect boom")
+
+        def disconnect(self):
+            boom_calls.append("disconnect")
+
+    with pytest.raises(RuntimeError, match="connect boom"):
+        connect_xarm_sdk("192.0.2.9", arm_factory=_RaisingConnectArm, sleep_fn=lambda _s: None)
+    assert boom_calls == ["connect", "disconnect"]
+
+    class _ConnectedArm:
+        connected = True
+
+        def __init__(self, ip, is_radian=True):
+            self.ip = ip
+            self.closed = False
+
+        def disconnect(self):
+            self.closed = True
+
+    with open_xarm_sdk("192.0.2.10", arm_factory=_ConnectedArm) as opened:
+        assert opened.connected is True
+    assert opened.closed is True
+
+    # Missing xarm raises caller-requested import_error_cls
+    orig_import = builtins.__import__
+
+    def _no_xarm(name, *args, **kwargs):
+        if name == "xarm" or name.startswith("xarm."):
+            raise ImportError("no xarm")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_xarm)
+    with pytest.raises(SafetyGateError, match="missing sdk"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError, import_error_msg="missing sdk")
+    monkeypatch.undo()
+
+    # 2. Pure evaluate_sdk_sim_replay evaluates extra_failures and passes clean replays
+    calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number="XI130505L56A01")
+    checker = CollisionChecker("xarm6")
+    apply_calibration_to_model(checker.model, calib, checker.data)
+    fk_data = mujoco.MjData(checker.model)
+    safe_q = np.array([0.0, -0.5, -0.4, 0.0, 0.6, 0.0], dtype=np.float64)
+    stream = np.vstack([safe_q, safe_q])
+    cfg_sha = "c" * 64
+    prog_sha = stream_sha256(stream)
+
+    clean_ev = evaluate_sdk_sim_replay(
+        shadow=stream,
+        firmware=stream,
+        checker=checker,
+        fk_model=checker.model,
+        fk_data=fk_data,
+        site_name="attachment_site",
+        dof=6,
+        calib=calib,
+        serial_number="XI130505L56A01",
+        physical_drift=0.0,
+        config_sha256=cfg_sha,
+        program_sha256=prog_sha,
+    )
+    assert clean_ev.passed is True
+    assert clean_ev.failures == ()
+
+    extra_ev = evaluate_sdk_sim_replay(
+        shadow=stream,
+        firmware=stream,
+        checker=checker,
+        fk_model=checker.model,
+        fk_data=fk_data,
+        site_name="attachment_site",
+        dof=6,
+        calib=calib,
+        serial_number="XI130505L56A01",
+        physical_drift=0.0,
+        config_sha256=cfg_sha,
+        program_sha256=prog_sha,
+        extra_failures=("cleanup failed",),
+    )
+    assert extra_ev.passed is False
+    assert "cleanup failed" in extra_ev.failures
+
+    nan_drift_ev = evaluate_sdk_sim_replay(
+        shadow=stream,
+        firmware=stream,
+        checker=checker,
+        fk_model=checker.model,
+        fk_data=fk_data,
+        site_name="attachment_site",
+        dof=6,
+        calib=calib,
+        serial_number="XI130505L56A01",
+        physical_drift=float("nan"),
+        config_sha256=cfg_sha,
+        program_sha256=prog_sha,
+    )
+    assert nan_drift_ev.passed is False
+
+    # 3. prepare_verified_real_motion enforces sim flag, live drift, and hash parity
+    fake_arm = FakeXArmAPI()
+    fake_arm.is_simulation_robot = None
+    with pytest.raises(SafetyGateError, match="unreadable or still active"):
+        prepare_verified_real_motion(
+            fake_arm,
+            robot="xarm6",
+            calibration=calib,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_sha,
+            program_sha256=prog_sha,
+            sdk_evidence=clean_ev,
+            expected_start_q=safe_q,
+            live_q=safe_q,
+        )
+
+    fake_arm.is_simulation_robot = False
+    with pytest.raises(SafetyGateError, match="drifted"):
+        prepare_verified_real_motion(
+            fake_arm,
+            robot="xarm6",
+            calibration=calib,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_sha,
+            program_sha256=prog_sha,
+            sdk_evidence=clean_ev,
+            expected_start_q=safe_q,
+            live_q=safe_q + 0.05,
+        )
+
+    with pytest.raises(SafetyGateError, match="config_sha256 mismatch"):
+        prepare_verified_real_motion(
+            fake_arm,
+            robot="xarm6",
+            calibration=calib,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256="d" * 64,
+            program_sha256=prog_sha,
+            sdk_evidence=clean_ev,
+            expected_start_q=safe_q,
+            live_q=safe_q,
+        )
+
+    token = prepare_verified_real_motion(
+        fake_arm,
+        robot="xarm6",
+        calibration=calib,
+        preflight_ok=True,
+        confirm_real=True,
+        cycles=1,
+        config_sha256=cfg_sha,
+        program_sha256=prog_sha,
+        sdk_evidence=clean_ev,
+        expected_start_q=safe_q,
+        live_q=safe_q,
+    )
+    assert token.robot == "xarm6"
+
+    for bad_live in (np.full(6, np.nan), np.zeros(3)):
+        with pytest.raises(SafetyGateError):
+            prepare_verified_real_motion(
+                fake_arm,
+                robot="xarm6",
+                calibration=calib,
+                preflight_ok=True,
+                confirm_real=True,
+                cycles=1,
+                config_sha256=cfg_sha,
+                program_sha256=prog_sha,
+                sdk_evidence=clean_ev,
+                expected_start_q=safe_q,
+                live_q=bad_live,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
 

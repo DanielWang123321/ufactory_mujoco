@@ -20,6 +20,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from ._sdk import connect_xarm_sdk
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
     MIN_SPEED_RPM as BIO_G2_MIN_SPEED_RPM,
@@ -154,21 +155,17 @@ def _sdk_code(result: Any) -> int:
 
 
 def _connect_xarm_sdk(ip: str) -> Any:
-    try:
-        from xarm.wrapper import XArmAPI
-    except ImportError as exc:
-        raise SafetyGateError(
-            "xArm-Python-SDK ('xarm') is required to connect to a real robot"
-        ) from exc
-    arm = XArmAPI(ip, is_radian=True)
-    if not bool(getattr(arm, "connected", False)):
-        connect_fn = getattr(arm, "connect", None)
-        if callable(connect_fn):
-            connect_fn()
-    if not bool(getattr(arm, "connected", False)):
-        raise SafetyGateError(f"cannot connect to xArm controller at {ip}")
-    time.sleep(0.35)
-    return arm
+    return connect_xarm_sdk(
+        ip,
+        is_radian=True,
+        retry_connect=True,
+        post_check_sleep_s=0.35,
+        sleep_fn=time.sleep,
+        import_error_cls=SafetyGateError,
+        connect_error_cls=SafetyGateError,
+        import_error_msg="xArm-Python-SDK ('xarm') is required to connect to a real robot",
+        connect_error_msg=f"cannot connect to xArm controller at {ip}",
+    )
 
 
 class XArmRobot(RobotInterface):
@@ -898,6 +895,26 @@ class XArmRobot(RobotInterface):
                 return float(np.clip(1.0 - float(pos) / 850.0, 0.0, 1.0))
         return self._commanded_gripper_pos
 
+    def _validate_hardware_speed_force(
+        self,
+        speed_percent: float | None,
+        force_percent: float | None,
+    ) -> tuple[float | None, float | None]:
+        spec = self._gripper_spec
+        spd_checked: float | None = None
+        if speed_percent is not None:
+            spd_checked = checked(speed_percent, 0.0, 100.0, "speed_percent")
+            if spd_checked == 0.0 and not (spec is not None and spec.hardware_supports_zero_speed_pause):
+                gripper_label = spec.name if spec is not None else "gripper"
+                raise ValueError(
+                    f"{gripper_label} hardware backend does not support speed_percent=0 pause semantics"
+                )
+        frc_checked: float | None = None
+        if force_percent is not None:
+            frc_min = spec.force_percent_min if spec is not None else 0.0
+            frc_checked = checked(force_percent, frc_min, 100.0, "force_percent")
+        return spd_checked, frc_checked
+
     def set_gripper(
         self,
         pos: float,
@@ -912,19 +929,11 @@ class XArmRobot(RobotInterface):
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
 
         # Validate speed/force parameters up front before any dedup or SDK write.
-        if speed_percent is not None:
-            spd_checked = checked(speed_percent, 0.0, 100.0, "speed_percent")
-            if spd_checked == 0.0 and not (
-                self._gripper_spec is not None and self._gripper_spec.hardware_supports_zero_speed_pause
-            ):
-                gripper_label = self._gripper_spec.name if self._gripper_spec is not None else "gripper"
-                raise ValueError(
-                    f"{gripper_label} hardware backend does not support speed_percent=0 pause semantics"
-                )
+        spd_checked, frc_checked = self._validate_hardware_speed_force(speed_percent, force_percent)
 
         if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
-            spd = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
-            frc = 50.0 if force_percent is None else checked(force_percent, 0.0, 100.0, "force_percent")
+            spd = 50.0 if spd_checked is None else spd_checked
+            frc = 50.0 if frc_checked is None else frc_checked
             self._prepare_robotiq()
             spec = get_robotiq_spec(self._gripper_spec.name)
             register = spec.gap_m_to_register(position_to_gap(self._gripper_spec, pos_clamped))
@@ -942,8 +951,8 @@ class XArmRobot(RobotInterface):
 
         if self._gripper_spec is not None and self._gripper_spec.name == "bio_gripper_g2":
             gap_cmd_mm = int(round(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0))
-            spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
-            frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
+            spd_pct = 50.0 if spd_checked is None else spd_checked
+            frc_pct = 50.0 if frc_checked is None else frc_checked
             spd_mm = bio_g2_speed_mm_s_from_percent(spd_pct)
             spd_rpm = int(round(np.clip(
                 bio_g2_speed_rpm_from_mm_s(spd_mm), BIO_G2_MIN_SPEED_RPM, BIO_G2_MAX_SPEED_RPM
@@ -1004,8 +1013,6 @@ class XArmRobot(RobotInterface):
             and callable(getattr(self._arm, "open_lite6_gripper", None))
             and callable(getattr(self._arm, "close_lite6_gripper", None))
         ):
-            if force_percent is not None:
-                checked(force_percent, 0.0, 100.0, "force_percent")
             method_name = "open_lite6_gripper" if pos_clamped <= 0.5 else "close_lite6_gripper"
             code = _sdk_code(getattr(self._arm, method_name)(sync=True))
             if code != 0:
@@ -1016,11 +1023,11 @@ class XArmRobot(RobotInterface):
         if (
             self._gripper_spec is not None
             and self._gripper_spec.name == "gripper_g2"
-            and (speed_percent is not None or force_percent is not None)
+            and (spd_checked is not None or frc_checked is not None)
         ):
             gap_mm = float(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0)
-            spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
-            frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
+            spd_pct = 50.0 if spd_checked is None else spd_checked
+            frc_pct = 50.0 if frc_checked is None else frc_checked
             spd_mm = speed_mm_s(spd_pct)
             enable_fn = getattr(self._arm, "set_gripper_enable", None)
             if callable(enable_fn):
@@ -1054,8 +1061,6 @@ class XArmRobot(RobotInterface):
             self._commanded_gripper_pos = pos_clamped
             return
 
-        if force_percent is not None:
-            checked(force_percent, 0.0, 100.0, "force_percent")
         enable_fn = getattr(self._arm, "set_gripper_enable", None)
         if callable(enable_fn):
             code = _sdk_code(enable_fn(True))

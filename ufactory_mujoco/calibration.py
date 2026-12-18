@@ -31,8 +31,9 @@ import mujoco
 import numpy as np
 import yaml
 
-from .config import ConfigError
-from .robots import ARMS, ROBOT_KEY_ALIASES
+from ._rotations import matrix_to_rpy, rpy_to_matrix
+from ._sdk import open_xarm_sdk
+from .robots import ARMS, ConfigError, resolve_robot_alias
 
 _CALIBRATION_ROOT_KEYS = frozenset({"schema_version", "robot_key", "serial_number", "units", "joints"})
 _JOINT_AXIS_KEYS = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
@@ -69,9 +70,8 @@ def canonical_robot_key(raw_key: str) -> str:
     """Map firmware/URDF variant keys (e.g. ``xarm6_1305``) to ``ARMS`` keys."""
     if not isinstance(raw_key, str) or not raw_key.strip():
         raise CalibrationError("calibration robot_key must be a non-empty string")
-    cleaned = raw_key.strip()
-    mapped = ROBOT_KEY_ALIASES.get(cleaned, cleaned)
-    if mapped not in ARMS:
+    mapped = resolve_robot_alias(raw_key, case_insensitive=False)
+    if mapped is None:
         raise CalibrationError(f"unknown calibration robot_key: {raw_key!r}")
     return mapped
 
@@ -407,32 +407,6 @@ def quat_wxyz_to_rpy(quat: Sequence[float]) -> np.ndarray:
     return matrix_to_rpy(mat.reshape(3, 3))
 
 
-def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
-    """Convert roll-pitch-yaw (rad) to a 3x3 rotation matrix ``Rz(yaw) @ Ry(pitch) @ Rx(roll)``."""
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return np.array([
-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-        [-sp, cp * sr, cp * cr],
-    ], dtype=np.float64)
-
-
-def matrix_to_rpy(rot: np.ndarray) -> np.ndarray:
-    """Extract extrinsic XYZ roll-pitch-yaw (rad) from a 3x3 rotation matrix, exact at gimbal lock."""
-    r = np.asarray(rot, dtype=np.float64).reshape(3, 3)
-    cos_pitch = math.hypot(float(r[0, 0]), float(r[1, 0]))
-    pitch = math.atan2(-float(r[2, 0]), cos_pitch)
-    if cos_pitch > 1e-9:
-        roll = math.atan2(float(r[2, 1]), float(r[2, 2]))
-        yaw = math.atan2(float(r[1, 0]), float(r[0, 0]))
-        return np.array([roll, pitch, yaw], dtype=np.float64)
-    # pitch = +-pi/2: only roll - yaw (or roll + yaw) is defined; take yaw = 0.
-    roll = math.atan2(-float(r[1, 2]), float(r[1, 1]))
-    return np.array([roll, pitch, 0.0], dtype=np.float64)
-
-
 def _pose_to_se3(pose_mm_rad: Sequence[float]) -> np.ndarray:
     arr = np.asarray(pose_mm_rad, dtype=np.float64).reshape(6)
     mat = np.eye(4, dtype=np.float64)
@@ -611,24 +585,16 @@ def decode_kinematics_payload(recv_data: bytes, *, serial_number: str) -> tuple[
 
 def fetch_robot_sn_from_ip(robot_ip: str) -> str:
     """Connect transiently via XArmAPI (read-only) and return the robot serial number."""
-    from xarm.wrapper import XArmAPI
-
-    arm = XArmAPI(robot_ip, is_radian=True)
-    try:
-        if not getattr(arm, "connected", False):
-            connect_fn = getattr(arm, "connect", None)
-            if callable(connect_fn):
-                connect_fn()
-        if not getattr(arm, "connected", False):
-            raise ConnectionError(f"cannot connect to {robot_ip}")
+    with open_xarm_sdk(
+        robot_ip,
+        is_radian=True,
+        retry_connect=True,
+        import_error_cls=ImportError,
+        import_error_msg="No module named 'xarm'",
+        connect_error_cls=ConnectionError,
+        connect_error_msg=f"cannot connect to {robot_ip}",
+    ) as arm:
         return get_robot_sn(arm)
-    finally:
-        disconnect_fn = getattr(arm, "disconnect", None)
-        if callable(disconnect_fn):
-            try:
-                disconnect_fn()
-            except Exception:
-                pass
 
 
 def export_kinematics_calibration(

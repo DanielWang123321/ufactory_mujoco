@@ -15,6 +15,7 @@ import mujoco
 import numpy as np
 
 from . import viewer as viewer_mod
+from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
 from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
@@ -516,35 +517,18 @@ class RailSimulation:
         computed between ``mj_step1`` and ``mj_step2`` so targets hold without droop.
         """
         self.rail.update()
-        dofs = self._arm_dofs
-        rk4 = int(self.model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
-        try:
-            if rk4:
-                mujoco.mj_forward(self.model, self.data)
-                if dofs.size:
-                    self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
-                mujoco.mj_step(self.model, self.data)
-            else:
-                mujoco.mj_step1(self.model, self.data)
-                if dofs.size:
-                    self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
-                mujoco.mj_step2(self.model, self.data)
-            self._torque_monitor.check_step(self.data)
-        finally:
-            if dofs.size:
-                self.data.qfrc_applied[dofs] = 0.0
+        step_with_arm_feedforward(
+            self.model,
+            self.data,
+            self._arm_dofs,
+            torque_monitor=self._torque_monitor,
+        )
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
         if self.ft_sensor is not None:
-            last_time = self.ft_sensor._last_time
-            needs_reset = (
-                last_time is not None
-                and abs(self.data.time - last_time - self.model.opt.timestep) > 1e-9
-                and abs(self.data.time - last_time) > 1e-9
-            )
-            if needs_reset:
+            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
                 self.ft_sensor.reset()
             self._ft_reading = self._read_ft_sensor()
 

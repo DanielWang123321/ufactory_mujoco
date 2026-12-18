@@ -235,8 +235,11 @@ def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
     ):
         rot = rpy_to_matrix(roll, pitch, yaw)
         np.testing.assert_allclose(rpy_to_matrix(*matrix_to_rpy(rot)), rot, atol=1e-8)
+        np.testing.assert_allclose(rpy_to_matrix(*matrix_rpy(rot)), rot, atol=1e-8)
+        assert tuple(float(v) for v in matrix_to_rpy(rot)) == matrix_rpy(rot)
         quat = rpy_to_quat_wxyz(roll, pitch, yaw)
         np.testing.assert_allclose(rpy_to_matrix(*quat_wxyz_to_rpy(quat)), rot, atol=1e-8)
+        np.testing.assert_allclose(rpy_to_matrix(*quat_wxyz_to_rpy(-quat)), rot, atol=1e-8)
 
     np.testing.assert_allclose(rotation_vector(np.eye(3)), np.zeros(3), atol=1e-15)
     for raw_axis in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, -2.0, 3.0]):

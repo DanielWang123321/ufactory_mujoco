@@ -34,6 +34,8 @@ import mujoco
 import numpy as np
 import yaml
 
+from ._rotations import axis_angle_matrix, matrix_to_rpy, rotation_angle, rotation_vector, rpy_to_matrix
+from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
     CalibrationError,
     canonical_robot_key,
@@ -42,7 +44,6 @@ from .calibration import (
     kinematics_suffix_from_sn,
     parse_sn_model_code,
     read_tcp_offset_settled,
-    rpy_to_matrix,
 )
 from .robots import ARMS, model_dir
 from .safety import robot_name_for_controller
@@ -123,41 +124,6 @@ def _transform(rotation: np.ndarray | None = None, translation: Sequence[float] 
     return matrix
 
 
-def _skew(vector: np.ndarray) -> np.ndarray:
-    x, y, z = (float(v) for v in vector)
-    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
-
-
-def axis_angle_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Rotation by ``angle`` about the unit vector ``axis`` (Rodrigues)."""
-    k = _skew(np.asarray(axis, dtype=np.float64))
-    return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
-
-
-def rotation_vector(rotation: np.ndarray) -> np.ndarray:
-    """Inverse of ``axis_angle_matrix`` (including pi rotations)."""
-    r = np.asarray(rotation, dtype=np.float64)
-    vee = 0.5 * np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
-    sin_angle = float(np.linalg.norm(vee))
-    cos_angle = (float(np.trace(r)) - 1.0) / 2.0
-    angle = math.atan2(sin_angle, cos_angle)
-    if sin_angle < 1e-12:
-        if cos_angle >= 0.0:
-            return np.zeros(3)
-        sym = 0.5 * (r + r.T) + np.eye(3)
-        col = sym[:, int(np.argmax(np.diag(sym)))]
-        norm = float(np.linalg.norm(col))
-        if norm <= 0.0:
-            return np.array([angle, 0.0, 0.0])
-        return (col / norm) * angle
-    return vee / sin_angle * angle
-
-
-def rotation_angle(a: np.ndarray, b: np.ndarray) -> float:
-    """Angle (rad) of the rotation taking ``a`` to ``b``."""
-    return float(np.linalg.norm(rotation_vector(np.asarray(a).T @ np.asarray(b))))
-
-
 def _vector_angle(a: np.ndarray, b: np.ndarray) -> float:
     return math.atan2(float(np.linalg.norm(np.cross(a, b))), float(np.dot(a, b)))
 
@@ -175,13 +141,8 @@ def _minimal_rotation(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def matrix_rpy(rotation: np.ndarray) -> tuple[float, float, float]:
     """Roll/pitch/yaw of ``rotation`` (R = Rz(yaw) Ry(pitch) Rx(roll)), exact at gimbal lock."""
-    r = np.asarray(rotation, dtype=np.float64)
-    cos_pitch = math.hypot(float(r[0, 0]), float(r[1, 0]))
-    pitch = math.atan2(-float(r[2, 0]), cos_pitch)
-    if cos_pitch > 1e-9:
-        return math.atan2(float(r[2, 1]), float(r[2, 2])), pitch, math.atan2(float(r[1, 0]), float(r[0, 0]))
-    # pitch = +-pi/2: only roll - yaw (or roll + yaw) is defined; take yaw = 0.
-    return math.atan2(-float(r[1, 2]), float(r[1, 1])), pitch, 0.0
+    roll, pitch, yaw = matrix_to_rpy(rotation)
+    return float(roll), float(pitch), float(yaw)
 
 
 def pose_mm_rad_to_matrix(pose: Sequence[float]) -> np.ndarray:
@@ -468,12 +429,17 @@ def export_controller_fk_calibration(
     owns = arm is None
     if owns:
         try:
-            from xarm.wrapper import XArmAPI
+            arm = connect_xarm_sdk(
+                robot_ip,
+                is_radian=True,
+                retry_connect=False,
+                import_error_cls=ImportError,
+                connect_error_cls=ConnectionError,
+                connect_error_msg=f"cannot connect to {robot_ip}: controller is not connected",
+            )
         except ImportError:
             print("[Failed] xArm-Python-SDK ('xarm') is required to read the controller", file=sys.stderr)
             return 1
-        try:
-            arm = XArmAPI(robot_ip, is_radian=True)
         except Exception as exc:
             print(f"[Failed] cannot connect to {robot_ip}: {exc}", file=sys.stderr)
             return 1
@@ -482,10 +448,7 @@ def export_controller_fk_calibration(
                        verification_samples=verification_samples, settle_timeout_s=settle_timeout_s)
     finally:
         if owns:
-            try:
-                arm.disconnect()
-            except Exception:
-                pass
+            disconnect_xarm_sdk(arm)
 
 
 def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, verification_samples: int,

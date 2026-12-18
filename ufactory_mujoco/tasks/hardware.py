@@ -446,6 +446,11 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     min_dist = math.inf
     clearance = math.inf
 
+    def _clearance_at(q_pos: np.ndarray) -> tuple[bool, float]:
+        if hasattr(checker, "_collision_and_distance"):
+            return checker._collision_and_distance(q_pos)
+        return bool(checker.in_collision(q_pos)), float(checker.min_distance(q_pos))
+
     if len(preposition) > 0:
         q_init_pre = preposition[0]
         if states.enabled and jaw:
@@ -462,9 +467,10 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                     clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
 
         states.apply(float(spec.open_gap_m) if jaw else None)
-        if checker.in_collision(q_init_pre):
+        colliding, sample_dist = _clearance_at(q_init_pre)
+        if colliding:
             raise SafetyGateError("hardware program: preposition start collides (open fingers)")
-        min_dist = min(min_dist, float(checker.min_distance(q_init_pre)))
+        min_dist = min(min_dist, sample_dist)
         if tool_geoms:
             clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
         for seg_idx, (qa, qb) in enumerate(zip(preposition[:-1], preposition[1:], strict=True)):
@@ -472,11 +478,12 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
             n_sub = max(int(np.ceil(dist / 0.02)), 1)
             for t in np.linspace(0.0, 1.0, n_sub + 1)[1:]:
                 q_pre = qa + float(t) * (qb - qa)
-                if checker.in_collision(q_pre):
+                colliding, sample_dist = _clearance_at(q_pre)
+                if colliding:
                     raise SafetyGateError(
                         f"hardware program: preposition segment {seg_idx} collides (open fingers)"
                     )
-                min_dist = min(min_dist, float(checker.min_distance(q_pre)))
+                min_dist = min(min_dist, sample_dist)
                 if tool_geoms:
                     clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
 
@@ -487,10 +494,11 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
             states.apply(None)
         for idx in range(seg.start, seg.stop + 1):
             q = stream[idx]
-            if checker.in_collision(q):
+            colliding, sample_dist = _clearance_at(q)
+            if colliding:
                 raise SafetyGateError(
                     f"hardware program: {seg.name!r} sample {idx} collides ({seg.fingers} fingers)")
-            min_dist = min(min_dist, float(checker.min_distance(q)))
+            min_dist = min(min_dist, sample_dist)
             if tool_geoms:
                 clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
     if states.enabled:

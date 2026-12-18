@@ -9,7 +9,6 @@ Aligns with ``XArmAPI(is_radian=True)`` and ``set_servo_angle(..., is_radian=Tru
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 import math
 import time
 from typing import Any
@@ -17,7 +16,30 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ._session_helpers import (
+    DEFAULT_GRAVITY_DIRECTION as DEFAULT_GRAVITY_DIRECTION,
+    MOVE_STRATEGIES as MOVE_STRATEGIES,
+    MOVE_STRATEGY_AXIS_SEQUENTIAL as MOVE_STRATEGY_AXIS_SEQUENTIAL,
+    MOVE_STRATEGY_DIRECT as MOVE_STRATEGY_DIRECT,
+    ControllerConfigSnapshot as ControllerConfigSnapshot,
+    ControllerSettings as ControllerSettings,
+    PreMotionCheckError as PreMotionCheckError,
+    RealRobotSample as RealRobotSample,
+    RobotMotionError as RobotMotionError,
+    _capture_controller_snapshot as _capture_controller_snapshot,
+    _check_config_code as _check_config_code,
+    _describe_unrestored_config as _describe_unrestored_config,
+    _float_tuple as _float_tuple,
+    _strict_bool_flag as _strict_bool_flag,
+    _validate_joint_vector as _validate_joint_vector,
+    build_axis_sequential_waypoints as build_axis_sequential_waypoints,
+    build_motion_waypoints as build_motion_waypoints,
+    controller_settings_changes as controller_settings_changes,
+    read_controller_settings as read_controller_settings,
+    read_self_collision_detection_flag as read_self_collision_detection_flag,
+)
 from .profiles import DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S, validate_dynamics_move_speed
+from .._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from ..calibration import CalibrationError, canonical_robot_key, read_tcp_offset_settled
 from ..safety import (
     ControllerSimApproval,
@@ -35,41 +57,11 @@ from ..safety import (
 
 MODE_POSITION = 0
 
-DEFAULT_GRAVITY_DIRECTION = [0.0, 0.0, -1.0]
-MOVE_STRATEGY_AXIS_SEQUENTIAL = "axis-sequential"
-MOVE_STRATEGY_DIRECT = "direct"
-MOVE_STRATEGIES = (MOVE_STRATEGY_AXIS_SEQUENTIAL, MOVE_STRATEGY_DIRECT)
-
 VEL_TOL_RAD_S = 0.01
 SETTLE_TIMEOUT_S = 5.0
 SETTLE_POLL_S = 0.1
 SIMULATION_SWITCH_TIMEOUT_S = 10.0
 DEFAULT_MAX_START_DRIFT_RAD: float = math.radians(1.0)
-
-
-def _check_config_code(label: str, code: Any) -> None:
-    """Raise when a controller configuration command is rejected or returns non-integer/None."""
-    parsed = _strict_int(code)
-    if parsed is None or parsed != 0:
-        raise RuntimeError(f"{label} failed with code {code}")
-
-
-def _strict_bool_flag(value: Any) -> bool | None:
-    """Return ``bool(value)`` only for explicit bools or integer 0/1 values."""
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    parsed = _strict_int(value)
-    if parsed in (0, 1):
-        return bool(parsed)
-    return None
-
-
-def read_self_collision_detection_flag(arm: Any) -> bool | None:
-    """Read ``arm.self_collision_params[0]`` strictly (bool or 0/1 int); ``None`` when unreadable."""
-    raw_sc = getattr(arm, "self_collision_params", None)
-    if isinstance(raw_sc, (list, tuple)) and len(raw_sc) >= 1:
-        return _strict_bool_flag(raw_sc[0])
-    return None
 
 
 def _assert_self_collision_enabled(arm: Any, *, action: str) -> None:
@@ -141,123 +133,6 @@ def format_arm_status(arm: Any) -> str:
 
 def _read_err_warn(arm: Any) -> tuple[int, int]:
     return read_err_warn_code(arm)
-
-
-@dataclass(frozen=True)
-class ControllerSettings:
-    """Controller tool, dynamics, collision, and simulation settings snapshot for zero-write checks."""
-
-    tcp_offset: tuple[float, ...] | None
-    gravity_direction: tuple[float, ...] | None
-    tcp_load: tuple[float, ...] | None
-    report_tau_or_i: int | None
-    self_collision_detection: bool | None
-    simulation_robot: bool | None
-
-
-def _float_tuple(value: Any) -> tuple[float, ...] | None:
-    if value is None or isinstance(value, (str, bytes)):
-        return None
-    try:
-        arr = np.asarray(value, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError):
-        return None
-    if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
-        return None
-    return tuple(float(v) for v in arr)
-
-
-def read_controller_settings(arm: Any) -> ControllerSettings:
-    """Read controller settings from the SDK report stream and one query without writing anything."""
-    raw_load = getattr(arm, "tcp_load", None)
-    try:
-        flat_load = None if raw_load is None else _float_tuple([raw_load[0], *raw_load[1]])
-    except (TypeError, IndexError):
-        flat_load = None
-
-    report_value: int | None = None
-    getter = getattr(arm, "get_report_tau_or_i", None)
-    if callable(getter):
-        try:
-            report = getter()
-            if (
-                isinstance(report, tuple)
-                and len(report) == 2
-                and isinstance(report[0], (int, np.integer))
-                and not isinstance(report[0], bool)
-                and int(report[0]) == 0
-                and isinstance(report[1], (int, np.integer))
-                and not isinstance(report[1], bool)
-            ):
-                report_value = int(report[1])
-        except Exception:
-            report_value = None
-
-    self_collision = read_self_collision_detection_flag(arm)
-
-    sim_flag = read_simulation_robot_flag(arm)
-
-    return ControllerSettings(
-        tcp_offset=_float_tuple(getattr(arm, "tcp_offset", None)),
-        gravity_direction=_float_tuple(getattr(arm, "gravity_direction", None)),
-        tcp_load=flat_load,
-        report_tau_or_i=report_value,
-        self_collision_detection=self_collision,
-        simulation_robot=sim_flag,
-    )
-
-
-def controller_settings_changes(
-    before: ControllerSettings,
-    after: ControllerSettings,
-    *,
-    required: Sequence[str] = ("self_collision_detection", "simulation_robot"),
-) -> list[str]:
-    """Describe every setting that differs (or became unreadable) between two snapshots."""
-    changes: list[str] = []
-    required_set = set(required)
-    for name in ("tcp_offset", "gravity_direction", "tcp_load"):
-        old, new = getattr(before, name), getattr(after, name)
-        if old is None:
-            if name in required_set:
-                changes.append(f"{name}: initial value unreadable (after={None if new is None else list(new)})")
-            continue
-        if new is None or len(new) != len(old) or not np.allclose(new, old, atol=1e-3):
-            changes.append(f"{name}: {list(old)} -> {None if new is None else list(new)}")
-    for name in ("report_tau_or_i", "self_collision_detection", "simulation_robot"):
-        old, new = getattr(before, name), getattr(after, name)
-        if old is None:
-            if name in required_set:
-                changes.append(f"{name}: initial value unreadable (after={new})")
-            continue
-        if new != old:
-            changes.append(f"{name}: {old} -> {new}")
-    return changes
-
-
-def _validate_joint_vector(
-    values: Any,
-    *,
-    dof: int,
-    exact_length: bool,
-    label: str,
-) -> np.ndarray:
-    """Validate and copy a joint-space vector of at least (or exact) ``dof`` finite floats."""
-    if values is None or isinstance(values, (str, bytes)):
-        raise RuntimeError(f"invalid {label}: {type(values).__name__}")
-    try:
-        arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError(f"invalid {label}: {exc}") from exc
-    if exact_length:
-        if arr.shape != (dof,):
-            raise RuntimeError(f"invalid {label} shape {arr.shape}, expected ({dof},)")
-    elif arr.size < dof:
-        raise RuntimeError(f"invalid {label} length {arr.size}, expected >= {dof}")
-    q = arr[:dof]
-    if not bool(np.all(np.isfinite(q))):
-        raise RuntimeError(f"invalid {label}: contains NaN or Inf")
-    return q.copy()
 
 
 def _sdk_fk_z_mm(arm: Any, angles: list[float]) -> tuple[float | None, str | None, int | None]:
@@ -390,186 +265,6 @@ def controller_tool_z_issues(
     return reasons
 
 
-class PreMotionCheckError(RuntimeError):
-    """Raised when pre-motion start-state validation fails before any hardware command is sent."""
-
-    def __init__(self, message: str, *, step_index: int | None = None) -> None:
-        super().__init__(message)
-        self.step_index = step_index
-
-
-
-@dataclass
-class RealRobotSample:
-    """Aggregated hardware hold statistics at one pose."""
-
-    q: np.ndarray
-    qvel: np.ndarray
-    tau: np.ndarray
-    settled: bool
-    tau_median: np.ndarray | None = None
-    tau_std: np.ndarray | None = None
-    tau_min: np.ndarray | None = None
-    tau_max: np.ndarray | None = None
-    tau_direct: np.ndarray | None = None
-    tau_direct_std: np.ndarray | None = None
-    n_samples: int = 1
-    duration_s: float = 0.0
-    current: np.ndarray | None = None
-    current_std: np.ndarray | None = None
-
-
-class RobotMotionError(RuntimeError):
-    """Raised when a real robot motion command fails."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: int,
-        waypoint_index: int,
-        waypoint_count: int,
-        target_q: Sequence[float],
-        waypoint_q: Sequence[float],
-        actual_q: Sequence[float] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.waypoint_index = waypoint_index
-        self.waypoint_count = waypoint_count
-        self.target_q = np.asarray(target_q, dtype=np.float64)
-        self.waypoint_q = np.asarray(waypoint_q, dtype=np.float64)
-        self.actual_q = None if actual_q is None else np.asarray(actual_q, dtype=np.float64)
-
-
-def build_axis_sequential_waypoints(
-    start_q: Sequence[float],
-    target_q: Sequence[float],
-    *,
-    atol: float = 1e-9,
-) -> list[np.ndarray]:
-    """Build waypoints that move J1..Jn one axis at a time."""
-    start = np.asarray(start_q, dtype=np.float64).reshape(-1)
-    target = np.asarray(target_q, dtype=np.float64).reshape(-1)
-    if start.shape != target.shape:
-        raise ValueError(f"start_q shape {start.shape} does not match target_q shape {target.shape}")
-
-    current = start.copy()
-    waypoints: list[np.ndarray] = []
-    for idx in range(target.size):
-        if abs(float(current[idx] - target[idx])) <= atol:
-            continue
-        current = current.copy()
-        current[idx] = target[idx]
-        waypoints.append(current.copy())
-    return waypoints
-
-
-def build_motion_waypoints(
-    start_q: Sequence[float],
-    target_q: Sequence[float],
-    *,
-    strategy: str = MOVE_STRATEGY_DIRECT,
-) -> list[np.ndarray]:
-    """Build real-robot motion waypoints for ``direct`` or ``axis-sequential`` strategy."""
-    target = np.asarray(target_q, dtype=np.float64).reshape(-1)
-    if strategy == MOVE_STRATEGY_AXIS_SEQUENTIAL:
-        return build_axis_sequential_waypoints(start_q, target)
-    if strategy == MOVE_STRATEGY_DIRECT:
-        return [target.copy()]
-    raise ValueError(f"Unknown move strategy: {strategy}")
-
-
-@dataclass(frozen=True)
-class ControllerConfigSnapshot:
-    """Original controller settings captured before dynamics/sim configuration."""
-
-    tcp_load: tuple[float, list[float]] | None = None
-    tcp_offset: list[float] | None = None
-    gravity_direction: list[float] | None = None
-    report_tau_or_i: int | None = None
-    self_collision_detection: bool | None = None
-
-
-def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
-    tcp_load: tuple[float, list[float]] | None = None
-    raw_load = getattr(arm, "tcp_load", None)
-    if (
-        isinstance(raw_load, (list, tuple))
-        and len(raw_load) >= 2
-        and isinstance(raw_load[1], (list, tuple))
-        and len(raw_load[1]) >= 3
-    ):
-        try:
-            weight = float(raw_load[0])
-            com = [float(x) for x in raw_load[1][:3]]
-            if math.isfinite(weight) and all(math.isfinite(v) for v in com):
-                tcp_load = (weight, com)
-        except (TypeError, ValueError):
-            tcp_load = None
-
-    tcp_offset: list[float] | None = None
-    raw_offset = getattr(arm, "tcp_offset", None)
-    if isinstance(raw_offset, (list, tuple)) and len(raw_offset) >= 6:
-        try:
-            vals = [float(x) for x in raw_offset[:6]]
-            if all(math.isfinite(v) for v in vals):
-                tcp_offset = vals
-        except (TypeError, ValueError):
-            tcp_offset = None
-
-    gravity_direction: list[float] | None = None
-    raw_grav = getattr(arm, "gravity_direction", None)
-    if isinstance(raw_grav, (list, tuple)) and len(raw_grav) >= 3:
-        try:
-            vals = [float(x) for x in raw_grav[:3]]
-            if all(math.isfinite(v) for v in vals):
-                gravity_direction = vals
-        except (TypeError, ValueError):
-            gravity_direction = None
-
-    report_tau_or_i: int | None = None
-    tau_getter = getattr(arm, "get_report_tau_or_i", None)
-    if callable(tau_getter):
-        try:
-            res = tau_getter()
-            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
-                report_tau_or_i = _strict_int(res[1])
-        except Exception:
-            report_tau_or_i = None
-
-    self_collision = read_self_collision_detection_flag(arm)
-
-    return ControllerConfigSnapshot(
-        tcp_load=tcp_load,
-        tcp_offset=tcp_offset,
-        gravity_direction=gravity_direction,
-        report_tau_or_i=report_tau_or_i,
-        self_collision_detection=self_collision,
-    )
-
-
-def _describe_unrestored_config(
-    snap: ControllerConfigSnapshot,
-    *,
-    mod_dyn: bool,
-    mod_off: bool,
-) -> list[str]:
-    """Enumerate every controller setting modified by the session with its pre-session value."""
-    items: list[str] = []
-    if mod_off:
-        val = "unreadable" if snap.tcp_offset is None else repr(list(snap.tcp_offset))
-        items.append(f"unrestored tcp_offset (original={val})")
-    if mod_dyn:
-        grav = "unreadable" if snap.gravity_direction is None else repr(list(snap.gravity_direction))
-        load = "unreadable" if snap.tcp_load is None else repr(snap.tcp_load)
-        tau_i = "unreadable" if snap.report_tau_or_i is None else repr(snap.report_tau_or_i)
-        items.append(f"unrestored gravity_direction (original={grav})")
-        items.append(f"unrestored tcp_load (original={load})")
-        items.append(f"unrestored report_tau_or_i (original={tau_i})")
-    return items
-
-
 class RealRobotSession:
     """Controlled xArm SDK session for slow position holds and torque sampling."""
 
@@ -594,11 +289,6 @@ class RealRobotSession:
         robot_key: str | None = None,
     ) -> None:
         """Connect to ``ip``; with ``robot_key`` the controller model (axis + device_type) must match it."""
-        try:
-            from xarm.wrapper import XArmAPI
-        except ImportError as exc:
-            raise RuntimeError("xarm-python-sdk ('xarm') is required to connect to an xArm controller") from exc
-
         self.ip = ip
         self.dof = int(dof)
         self.home_qpos = np.asarray(
@@ -620,24 +310,24 @@ class RealRobotSession:
         self._sim_collision_sim_requested = False
         self._sim_collision_sc_requested = False
         self._sim_collision_c22_stopped = False
-        self.arm = XArmAPI(ip, is_radian=is_radian)
-        time.sleep(0.5)
-        if not self.arm.connected:
-            try:
-                self.arm.disconnect()
-            except Exception:
-                pass
-            raise ConnectionError(f"Failed to connect to xArm at {ip}")
+        self.arm = connect_xarm_sdk(
+            ip,
+            is_radian=is_radian,
+            retry_connect=False,
+            pre_check_sleep_s=0.5,
+            sleep_fn=time.sleep,
+            import_error_cls=RuntimeError,
+            connect_error_cls=ConnectionError,
+            import_error_msg="xarm-python-sdk ('xarm') is required to connect to an xArm controller",
+            connect_error_msg=f"Failed to connect to xArm at {ip}",
+        )
         if robot_key is not None:
             from ..safety import verify_controller_robot
 
             try:
                 verify_controller_robot(self.arm, robot_key)
             except Exception:
-                try:
-                    self.arm.disconnect()
-                except Exception:
-                    pass
+                disconnect_xarm_sdk(self.arm)
                 raise
 
     @property

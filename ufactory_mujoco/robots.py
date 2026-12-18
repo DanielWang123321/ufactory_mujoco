@@ -100,6 +100,19 @@ ARMS: dict[str, ArmSpec] = {
 # Firmware / URDF variant keys of the same arms.
 ROBOT_KEY_ALIASES = {"xarm5_1305": "xarm5", "xarm6_1305": "xarm6", "xarm7_1305": "xarm7"}
 
+
+def resolve_robot_alias(raw_key: object, *, case_insensitive: bool = False) -> str | None:
+    """Resolve an arm key or variant alias (e.g. ``xarm6_1305``) to ``ARMS``, or ``None``."""
+    if not isinstance(raw_key, str):
+        return None
+    cleaned = raw_key.strip()
+    if case_insensitive:
+        cleaned = cleaned.lower()
+    if not cleaned:
+        return None
+    mapped = ROBOT_KEY_ALIASES.get(cleaned, cleaned)
+    return mapped if mapped in ARMS else None
+
 # Controller ``device_type`` of each arm as reported by firmware v2.8.x together with ``axis``
 # (xArm6, Lite 6 and UF850 all report 6 axes; only the device type tells them apart).
 CONTROLLER_DEVICE_TYPES = {"xarm5": 5, "xarm6": 6, "xarm7": 7, "lite6": 9, "uf850": 12}

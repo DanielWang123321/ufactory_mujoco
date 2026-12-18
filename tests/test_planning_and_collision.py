@@ -444,5 +444,60 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
             with self.subTest(check_res=bad_res), self.assertRaises(ValueError):
                 shortcut_path(checker, [[-1.0, 0.0], [1.0, 0.0]], check_res=bad_res)
 
+    def test_collision_and_distance_single_forward_and_semantics(self):
+        from unittest.mock import patch
+
+        checker = CollisionChecker(PLANAR_XML, query_margin=0.05)
+
+        # Single mj_forward for _collision_and_distance vs two for separate calls.
+        with patch.object(mujoco, "mj_forward", wraps=mujoco.mj_forward) as fwd_mock:
+            col_comb, dist_comb = checker._collision_and_distance(NEAR_MISS)
+            n_combined = fwd_mock.call_count
+            fwd_mock.reset_mock()
+            col_sep = checker.in_collision(NEAR_MISS)
+            dist_sep = checker.min_distance(NEAR_MISS)
+            n_separate = fwd_mock.call_count
+        self.assertEqual(n_combined, 1)
+        self.assertEqual(n_separate, 2)
+        self.assertEqual((col_comb, dist_comb), (col_sep, dist_sep))
+        self.assertGreater(dist_comb, 0.0)
+        self.assertLess(dist_comb, checker.query_margin)
+
+        # Strict < margin boundary: dist == safety_margin is NOT colliding.
+        self.assertEqual(checker._collision_and_distance(NEAR_MISS, safety_margin=dist_comb), (False, dist_comb))
+        if dist_comb + 1e-6 <= checker.query_margin:
+            self.assertEqual(
+                checker._collision_and_distance(NEAR_MISS, safety_margin=dist_comb + 1e-6),
+                (True, dist_comb),
+            )
+
+        # Empty contact set returns (False, inf).
+        col_far, dist_far = checker._collision_and_distance([-1.5, -1.0])
+        self.assertFalse(col_far)
+        self.assertEqual(dist_far, float("inf"))
+
+        # Intra-gripper ignore filter matches separate calls; non-arm change is not stale-cached.
+        g2_checker = CollisionChecker("xarm6_with_gripper", ignore_pairs=[("link_base", "world")])
+        ready = g2_checker.data.qpos[:g2_checker.n_arm_qpos].copy()
+        self.assertEqual(
+            g2_checker._collision_and_distance(ready, safety_margin=0.01),
+            (g2_checker.in_collision(ready, safety_margin=0.01), g2_checker.min_distance(ready)),
+        )
+        strict_g2 = CollisionChecker(
+            "xarm6_with_gripper",
+            ignore_pairs=[("link_base", "world")],
+            ignore_intra_gripper=False,
+        )
+        res_open = strict_g2._collision_and_distance(ready, safety_margin=0.01)
+        tail = strict_g2.data.qpos[strict_g2.n_arm_qpos:].copy()
+        closed_tail = np.full_like(tail, 0.85)
+        strict_g2.set_non_arm_qpos(closed_tail)
+        res_closed = strict_g2._collision_and_distance(ready, safety_margin=0.01)
+        self.assertEqual(
+            res_closed,
+            (strict_g2.in_collision(ready, safety_margin=0.01), strict_g2.min_distance(ready)),
+        )
+        self.assertNotEqual(res_open, res_closed)
+
 if __name__ == "__main__":
     unittest.main()

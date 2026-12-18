@@ -16,17 +16,32 @@ from typing import Any
 
 import numpy as np
 
+from ._cli_args import (
+    _PD_HOLD_TORQUE_DEF as _PD_HOLD_TORQUE_DEF,
+    _add_shared_model_args as _add_shared_model_args,
+    _joint_dynamics_selection as _joint_dynamics_selection,
+    _parse_hardware_check_args as _parse_hardware_check_args,
+    _parse_ipv4 as _parse_ipv4,
+    _record_joint_dynamics as _record_joint_dynamics,
+    _resolve_strict_static_layers as _resolve_strict_static_layers,
+    _select_poses as _select_poses,
+)
+from ._cli_format import (
+    _display_float as _display_float,
+    _emit_hardware_check_reports as _emit_hardware_check_reports,
+    _static_analyses_from_results as _static_analyses_from_results,
+    print_compare_table as print_compare_table,
+    print_motion_current_summary as print_motion_current_summary,
+    print_safe_pose_table as print_safe_pose_table,
+    print_static_layer_summary as print_static_layer_summary,
+)
 from .arm import ArmDynamics
 from .analysis import (
-    STATIC_LAYERS,
-    StaticPoseAnalysis,
     build_dynamics_sample,
     build_static_pose_analysis,
     evaluate_pd_hold_gate,
     format_torque_row,
-    parse_strict_static_layers,
     sim_sample_for_torque_compare,
-    summarize_static_layers,
     validate_mjcf_dynamics,
 )
 from .profiles import (
@@ -43,20 +58,15 @@ from .backends import (
     compute_ee_z_table_from_sim,
     find_colliding_configs,
     mujoco_pd_hold_torque_at_q,
-    read_joint_armature,
-    read_joint_damping,
-    read_joint_frictionloss,
 )
+from .plotting import write_torque_plot
 from .report import (
-    write_torque_plot,
     DEFAULT_REPORT_ROOT,
     DynamicsSample,
     SafePose,
     ValidationStatus,
     compare_report_records,
     dynamics_report_paths,
-    has_friction_band,
-    joint_torque_rows,
     make_run_config,
     now_stamp,
     read_report_records,
@@ -85,22 +95,17 @@ from ..calibration import (
     kinematics_suffix_from_sn,
     load_kinematics_calibration,
     parse_sn_model_code,
-    validate_ipv4_address,
 )
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
-    PROFILE_COMPENSATED,
     PROFILE_RAW,
-    PROFILES,
     TORQUE_SOURCE_CURRENT,
     TORQUE_SOURCE_ESTIMATED,
-    TORQUE_SOURCES,
     JointDynamicsSelection,
     band_excess,
     kt_output,
     measured_torque_model,
-    selection_from_args,
 )
 
 from ..safety import (
@@ -114,208 +119,6 @@ DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 # Per-unit calibrations committed at the repository root (source checkouts only).
 REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[2] / "calibrations"
 DEFAULT_KINEMATICS_SUFFIX_ENV = "XARM_KINEMATICS_SUFFIX"
-_PD_HOLD_TORQUE_DEF = "In MuJoCo simulation, joint torques computed by the PD actuator to hold target joint angles."
-
-
-def _select_poses(
-    configs: Sequence[tuple[str, np.ndarray]],
-    names_csv: str | None,
-) -> tuple[list[tuple[str, np.ndarray]], set[str]]:
-    if not names_csv:
-        return list(configs), set()
-    wanted = {p.strip() for p in names_csv.split(",") if p.strip()}
-    selected = [(name, q) for name, q in configs if name in wanted]
-    missing = wanted - {name for name, _ in selected}
-    return selected, missing
-
-
-def print_safe_pose_table(safe_poses: Sequence[SafePose], rejected: Sequence[tuple[str, float]]) -> None:
-    print(f"\n{'Name':<20} {'EE z (mm)':>12}  Status")
-    print("-" * 48)
-    for pose in safe_poses:
-        print(f"{pose.name:<20} {pose.ee_z_mm:>12.2f}  SAFE")
-    for name, ee_z in rejected:
-        z_str = f"{ee_z:>12.2f}" if np.isfinite(ee_z) else f"{'n/a':>12}"
-        print(f"{name:<20} {z_str}  REJECTED")
-
-
-def _display_float(value: object, width: int = 10, precision: int = 3, *, signed: bool = False) -> str:
-    try:
-        v = float(value)  # type: ignore[arg-type]
-    except Exception:
-        return f"{'n/a':>{width}}"
-    if not np.isfinite(v):
-        return f"{'n/a':>{width}}"
-    sign = "+" if signed else ""
-    return f"{v:{sign}{width}.{precision}f}"
-
-
-def print_compare_table(
-    results: Sequence[DynamicsSample],
-    *,
-    runtime_profile: RobotRuntimeProfile | None = None,
-) -> None:
-    banded = any(has_friction_band(r) for r in results)
-    print("\n--- Torque validation summary ---")
-    if banded:
-        print("sdk_tau_mean_nm = kt_out * motor current (mean)")
-        print("torque_l2 / abs count only the part of sdk_tau_mean_nm outside mujoco_tau_nm +- frictionloss")
-        print("band use = max |sdk_tau_mean_nm - mujoco_tau_nm| / frictionloss over the joints")
-    else:
-        print("torque_l2_err_nm = sqrt(sum((mujoco_tau_nm - sdk_tau_mean_nm)^2))")
-    band_head = f" {'Band use':>13}" if banded else ""
-    print(
-        f"{'Pose':<20} {'EE z mm':>8} {'Status':<18} {'torque_l2':>10} "
-        f"{'Worst':>6} {'abs Nm':>9} {'rel':>7} {'N':>4} {'Warn':>4}{band_head}"
-    )
-    print("-" * (110 if banded else 96))
-    for r in results:
-        summary = torque_summary(r, runtime_profile=runtime_profile)
-        band_cell = ""
-        if banded:
-            use = summary.get("max_band_use")
-            band_cell = f" {use:8.0%} {summary['max_band_use_joint']:>4}" if use is not None else f" {'n/a':>13}"
-        print(
-            f"{r.pose:<20} {r.ee_z_mm:8.1f} {summary['status']:<18} "
-            f"{_display_float(summary['torque_l2_err_nm'], width=10)} "
-            f"{str(summary['worst_joint'] or '-'):>6} "
-            f"{_display_float(summary['worst_abs_err_nm'], width=9)} "
-            f"{_display_float(summary['worst_rel_err'], width=7, precision=4)} "
-            f"{summary['n_real_samples']:4d} {summary['warning_count']:4d}{band_cell}"
-        )
-
-    failures = [
-        r
-        for r in results
-        if torque_summary(r, runtime_profile=runtime_profile)["status"] != ValidationStatus.PASS.value
-    ]
-    if not failures:
-        return
-
-    print("\n--- Non-PASS pose details ---")
-    for r in failures:
-        summary = torque_summary(r, runtime_profile=runtime_profile)
-        reason = summary["status_reason"] or "non-PASS"
-        print(f"\n[{r.pose}] {summary['status']}: {reason}")
-        print(
-            f"{'Joint':<5} {'mujoco_tau_nm':>15} {'sdk_tau_mean_nm':>16} "
-            f"{'sdk_tau_std_nm':>15} {'abs_err_nm':>12} {'rel_err':>9} "
-            f"{'abs_limit_nm':>13} {'rel_limit':>9}" + (f" {'band_nm':>9}" if banded else "")
-        )
-        print("-" * (114 if banded else 104))
-        rows = joint_torque_rows(r, runtime_profile=runtime_profile)
-        printed = False
-        for row in rows:
-            if row["joint_status"] == "PASS" and summary["status"] in {
-                ValidationStatus.FAIL_BIAS.value,
-                ValidationStatus.FAIL_MODEL.value,
-            }:
-                continue
-            printed = True
-            print(
-                f"{row['joint']:<5} "
-                f"{_display_float(row['mujoco_tau_nm'], width=15, precision=6)} "
-                f"{_display_float(row['sdk_tau_mean_nm'], width=16, precision=6)} "
-                f"{_display_float(row['sdk_tau_std_nm'], width=15, precision=6)} "
-                f"{_display_float(row['abs_err_nm'], width=12, precision=6)} "
-                f"{_display_float(row['rel_err'], width=9, precision=4)} "
-                f"{_display_float(row['abs_limit_nm'], width=13, precision=3)} "
-                f"{_display_float(row['rel_limit'], width=9, precision=3)}"
-                + (f" {_display_float(row.get('friction_band_nm'), width=9, precision=3)}" if banded else "")
-            )
-        if not printed and r.notes:
-            for note in r.notes[:3]:
-                print(f"  note: {note}")
-
-
-def _static_analyses_from_results(results: Sequence[DynamicsSample]) -> list[StaticPoseAnalysis]:
-    analyses: list[StaticPoseAnalysis] = []
-    for result in results:
-        if not result.static_layers and not result.static_warnings:
-            continue
-        analyses.append(
-            StaticPoseAnalysis(
-                pose=result.pose,
-                layers=list(result.static_layers),
-                clamp_slack_est=result.clamp_slack_est,
-                armature=result.armature,
-                reference_mass_matrix=result.reference_mass_matrix,
-                mass_rel_fro=result.l3a_mass_rel_fro,
-                warnings=list(result.static_warnings),
-            )
-        )
-    return analyses
-
-
-def print_static_layer_summary(
-    results: Sequence[DynamicsSample],
-    *,
-    strict_layers: frozenset[str] | None = None,
-) -> tuple[dict[str, dict[str, int]], bool]:
-    analyses = _static_analyses_from_results(results)
-    if not analyses:
-        print("\n--- Static layer summary (L2/L3) ---")
-        print("  (no static layer data)")
-        return {layer: {"pass": 0, "warn": 0, "fail": 0} for layer in STATIC_LAYERS}, False
-
-    counts, strict_fail = summarize_static_layers(analyses, strict_layers=strict_layers or frozenset())
-    print("\n--- Static layer summary (L2/L3) ---")
-    print("  L2a/L2b/L3a/L3b are diagnostics; they affect Overall only with --strict-static.")
-    print("  L2a/L2b/L3b are Nm L2 residuals; L3a is mass-matrix relative Frobenius error.")
-    for layer in STATIC_LAYERS:
-        bucket = counts.get(layer, {"pass": 0, "warn": 0, "fail": 0})
-        print(f"  {layer}: pass={bucket.get('pass', 0)} warn={bucket.get('warn', 0)} fail={bucket.get('fail', 0)}")
-    if strict_layers:
-        print(f"  strict layers: {','.join(sorted(strict_layers))} -> {'FAIL' if strict_fail else 'PASS'}")
-    return counts, strict_fail
-
-
-def print_motion_current_summary(analysis: MotionCurrentAnalysis) -> None:
-    print("\n--- Motor-current motion check (port 30000, 250 Hz; informational) ---")
-    if analysis.status == "unavailable":
-        reason = "; ".join(analysis.notes) if analysis.notes else "stream unavailable"
-        print(f"  skipped (unavailable): {reason}")
-        return
-    if analysis.status != "ok":
-        reason = "; ".join(analysis.notes) if analysis.notes else "insufficient motion samples"
-        print(f"  {analysis.status}: {reason} (frames_total={analysis.frames_total})")
-        return
-
-    rate_str = f"{analysis.sample_rate_hz:.1f} Hz" if analysis.sample_rate_hz is not None else "n/a"
-    if analysis.qdd_filtered and analysis.qdd_lowpass_hz is not None:
-        qdd_str = f"Butterworth {analysis.qdd_lowpass_hz:g} Hz"
-    else:
-        qdd_str = "raw"
-    print(
-        f"  frames: {analysis.frames_moving} moving / {analysis.frames_total} total "
-        f"(|qd| > {analysis.move_vel_tol_rad_s:g} rad/s, fs={rate_str}, qdd={qdd_str})"
-    )
-    print(
-        f"  lag alignment ({analysis.lag_alignment_mode}): "
-        f"{analysis.best_lag_ms:+.1f} ms ({analysis.best_lag_frames:+.1f} frames)"
-    )
-    print(
-        f"  {'Joint':<5} {'N_mov (N+/N-)':>16} {'Rigid':>7} {'+Damp':>7} {'Full':>7} "
-        f"{'Full(0)':>8} {'Coulomb':>8} {'f_mod':>7} {'Ratio':>7} {'Bias':>8}"
-    )
-    print("  " + "-" * 91)
-    for jm in analysis.joints:
-        cnt = f"{jm.moving_frames} ({jm.pos_frames}/{jm.neg_frames})"
-        print(
-            f"  {jm.joint:<5} {cnt:>16} "
-            f"{_display_float(jm.rms_rigid_nm, width=7)} "
-            f"{_display_float(jm.rms_rigid_damping_nm, width=7)} "
-            f"{_display_float(jm.rms_full_nm, width=7)} "
-            f"{_display_float(jm.rms_full_lag0_nm, width=8)} "
-            f"{_display_float(jm.coulomb_amp_nm, width=8)} "
-            f"{_display_float(jm.frictionloss_model_nm, width=7, precision=2)} "
-            f"{_display_float(jm.coulomb_to_frictionloss_ratio, width=7)} "
-            f"{_display_float(jm.model_bias_nm, width=8, signed=True)}"
-        )
-    print("  units: RMS / Coulomb / f_mod / Bias in Nm; Full(0) is unshifted lag=0 RMS; Ratio = Coulomb / f_mod")
-    for note in analysis.notes:
-        print(f"  note: {note}")
-    print("  Note: informational only (does not affect Overall PASS/FAIL).")
 
 
 def _start_rt30000_stream(ip: str) -> RT30000Client:
@@ -526,83 +329,6 @@ def _hardware_path_reasons_by_waypoint(
             break
         segment_start = waypoint
     return reasons
-
-
-def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--robot", default="xarm6", choices=robot_runtime_cli_choices())
-    parser.add_argument("--ip", type=str, default=None, help="xArm IP")
-    parser.add_argument("--kinematics-suffix", type=str, default=None)
-    parser.add_argument("--kinematics-yaml", type=str, default=None)
-    parser.add_argument("--kinematics-yaml-dir", type=str, default=None)
-    parser.add_argument(
-        "--force-kinematics",
-        action="store_true",
-        help="Use kinematics YAML even when SN rules out factory compensation",
-    )
-    parser.add_argument(
-        "--nominal-model",
-        "--nominal-urdf",
-        dest="nominal_model",
-        action="store_true",
-        help="Use nominal MJCF only (skip per-unit kinematics YAML)",
-    )
-    parser.add_argument("--z-min-mm", type=float, default=None, help="Minimum EE z (mm)")
-    parser.add_argument(
-        "--reference-backend",
-        choices=("auto", "mujoco-rnea", "pinocchio", "none"),
-        default="auto",
-        help="Analytical reference backend (default: auto -> mujoco-rnea; optional pinocchio)",
-    )
-    parser.add_argument("--urdf-path", type=str, default=None, help="Optional URDF path for Pinocchio backend")
-    parser.add_argument("--require-reference", action="store_true", help="Fail if reference backend is unavailable")
-    parser.add_argument(
-        "--zero-joint-frictionloss",
-        action="store_true",
-        help="Set per-joint frictionloss to 0 for this run (applied after the dynamics profile)",
-    )
-    parser.add_argument(
-        "--dynamics-profile",
-        choices=PROFILES,
-        default=PROFILE_COMPENSATED,
-        help="Arm joint dynamics profile: compensated (default; frictionloss 0) or raw (Coulomb friction)",
-    )
-    parser.add_argument(
-        "--dynamics-calibration",
-        type=str,
-        default=None,
-        help="Per-unit schema-v1 joint dynamics YAML (checked against the robot and the controller SN)",
-    )
-    parser.add_argument("--strict-static", action="store_true", help="Treat L2/L3 warnings as FAIL")
-    parser.add_argument("--strict-static-layers", type=str, default=None, help="l2a,l2b,l3a,l3b or l2,l3,all")
-    parser.add_argument("--report", type=str, default=None, help="CSV report output path")
-    parser.add_argument("--jsonl-report", type=str, default=None, help="JSONL report output path")
-
-
-def _joint_dynamics_selection(
-    args: argparse.Namespace, runtime: Any, serial_number: str | None = None
-) -> JointDynamicsSelection:
-    return selection_from_args(
-        args.dynamics_profile,
-        args.dynamics_calibration,
-        robot=runtime.model.robot_name,
-        serial_number=serial_number,
-    )
-
-
-def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | None = None) -> None:
-    """Fill the run_config joint dynamics fields from the probe model and its selection."""
-    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
-    run_config.joint_armature = read_joint_armature(ctx).tolist()
-    run_config.joint_damping = read_joint_damping(ctx).tolist()
-    selection = getattr(ctx, "joint_dynamics", None)
-    run_config.dynamics_profile = selection.profile if selection is not None else None
-    calibration = selection.calibration if selection is not None else None
-    run_config.dynamics_calibration_path = calibration.source_path if calibration is not None else None
-    run_config.dynamics_calibration_sha256 = calibration.sha256 if calibration is not None else None
-    if torque_source is not None:
-        run_config.torque_source = torque_source
-        if torque_source == TORQUE_SOURCE_CURRENT:
-            run_config.kt_output_nm_per_a = kt_output(ctx.runtime_profile.model.robot_name).tolist()
 
 
 def _skipped_dynamics_sample(
@@ -1095,221 +821,14 @@ def _finalize_hardware_session(
     return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
 
 
-def _resolve_strict_static_layers(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-) -> frozenset[str]:
-    if args.strict_static_layers is not None and not args.strict_static:
-        parser.error("--strict-static-layers requires --strict-static")
-    if not args.strict_static:
-        return frozenset()
-    try:
-        return parse_strict_static_layers(args.strict_static_layers)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-
-def _parse_hardware_check_args(
-    argv: Sequence[str] | None,
-    move_strategies: Sequence[str],
-    move_strategy_direct: str,
-) -> tuple[argparse.Namespace, Any, frozenset[str]]:
-    parser = argparse.ArgumentParser(
-        description=f"UFACTORY MuJoCo vs real static torque validation. {_PD_HOLD_TORQUE_DEF}"
-    )
-    _add_shared_model_args(parser)
-    parser.add_argument("--dry-run", action="store_true", help="MuJoCo torques + safe poses only")
-    parser.add_argument(
-        "--confirm-real",
-        action="store_true",
-        help="Required before hardware controller motion or configuration changes",
-    )
-    parser.add_argument(
-        "--hold-current-only",
-        action="store_true",
-        help="Read-only check of real torque at current pose without enabling motors or altering config",
-    )
-    parser.add_argument("--clear-tcp-offset", action="store_true", help="Zero controller tcp_offset before checks")
-    parser.add_argument(
-        "--clear-tcp-load",
-        action="store_true",
-        help="Allow temporarily zeroing non-zero controller tcp_load during bare-arm check",
-    )
-    parser.add_argument(
-        "--no-return-home",
-        action="store_true",
-        help="Stay at the last evaluated pose instead of returning to home_qpos",
-    )
-    parser.add_argument(
-        "--speed",
-        type=float,
-        default=None,
-        help="Joint speed in rad/s (default & max: 40 deg/s = 0.6981 rad/s)",
-    )
-    parser.add_argument("--move-strategy", choices=move_strategies, default=move_strategy_direct)
-    parser.add_argument("--sample-duration", type=float, default=3.0, help="Seconds of hold samples per pose")
-    parser.add_argument("--sample-poll", type=float, default=0.1, help="Seconds between hold samples")
-    parser.add_argument("--repeats", type=int, default=1, help="Hardware repeats per pose")
-    parser.add_argument("--poses", type=str, default=None, help="Comma-separated pose names to run")
-    parser.add_argument(
-        "--torque-source",
-        choices=TORQUE_SOURCES,
-        default=TORQUE_SOURCE_ESTIMATED,
-        help="Hardware torque to compare: estimated (controller estimated torque, firmware friction "
-        "removed; default) or current (motor current x kt_out, judged outside a +-frictionloss band "
-        "at standstill, plus an informational port-30000 250 Hz motion check)",
-    )
-    parser.add_argument(
-        "--save-rt30000",
-        type=str,
-        default=None,
-        help="Optional .npz output path for the raw port-30000 stream (--torque-source current hardware runs only)",
-    )
-    args = parser.parse_args(argv)
-
-    if args.dry_run and args.hold_current_only:
-        parser.error("--dry-run cannot be combined with --hold-current-only")
-    if args.hold_current_only and (args.clear_tcp_offset or args.clear_tcp_load):
-        parser.error(
-            "--hold-current-only is strictly read-only and cannot be combined with "
-            "--clear-tcp-offset or --clear-tcp-load"
-        )
-    if args.save_rt30000 and (
-        args.torque_source != TORQUE_SOURCE_CURRENT or args.dry_run or args.hold_current_only
-    ):
-        parser.error("--save-rt30000 requires hardware mode with --torque-source current")
-    if not np.isfinite(args.sample_duration) or args.sample_duration <= 0.0:
-        parser.error("--sample-duration must be finite and positive")
-    if not np.isfinite(args.sample_poll) or args.sample_poll <= 0.0:
-        parser.error("--sample-poll must be finite and positive")
-    if args.repeats < 1:
-        parser.error("--repeats must be >= 1")
-
-    runtime = get_robot_runtime_profile(args.robot)
-    strict_layers = _resolve_strict_static_layers(parser, args)
-    if args.z_min_mm is None:
-        args.z_min_mm = runtime.dynamics.default_z_min_mm
-    if args.speed is None:
-        args.speed = runtime.dynamics.default_move_speed_rad_s
-    try:
-        args.speed = validate_dynamics_move_speed(args.speed)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if not args.dry_run:
-        args.ip = resolve_xarm_ip(args.ip)
-    if not args.dry_run and not args.ip:
-        parser.error("--ip is required unless --dry-run (or set XARM_IP)")
-    if not args.dry_run and not args.hold_current_only and not args.confirm_real:
-        parser.error("--confirm-real is required before hardware controller motion or configuration changes")
-
-    if args.z_min_mm < 50.0:
-        print(f"[WARN] z_min={args.z_min_mm:.1f} mm is a low-margin hardware mode")
-    return args, runtime, strict_layers
-
-
-def _emit_hardware_check_reports(
-    *,
-    results: list[DynamicsSample],
-    args: argparse.Namespace,
-    ctx: Any,
-    runtime: Any,
-    run_config: Any,
-    model_issues: list[Any],
-    strict_layers: frozenset[str],
-    interrupted: bool,
-    motion_analysis: MotionCurrentAnalysis | None = None,
-    home_return_unsafe: bool = False,
-) -> int:
-    if interrupted:
-        if results:
-            stamp = now_stamp()
-            csv_path, jsonl_path, _ = dynamics_report_paths(
-                identity=run_config.robot_sn or runtime.model.key,
-                report=args.report,
-                jsonl_report=args.jsonl_report,
-                report_root=DEFAULT_REPORT_ROOT,
-                stamp=stamp,
-            )
-            _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
-            write_csv_report(results, csv_path, runtime_profile=runtime)
-            write_jsonl_report(
-                results, jsonl_path, run_config=run_config, model_issues=model_issues, runtime_profile=runtime
-            )
-            print(f"Partial CSV report  : {csv_path}")
-            print(f"Partial JSONL report: {jsonl_path}")
-        return 130
-
-    print_compare_table(results, runtime_profile=runtime)
-    _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
-    if motion_analysis is not None:
-        print_motion_current_summary(motion_analysis)
-
-    stamp = now_stamp()
-    csv_path, jsonl_path, plot_path = dynamics_report_paths(
-        identity=run_config.robot_sn or runtime.model.key,
-        report=args.report,
-        jsonl_report=args.jsonl_report,
-        report_root=DEFAULT_REPORT_ROOT,
-        stamp=stamp,
-    )
-    _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
-    write_csv_report(results, csv_path, runtime_profile=runtime)
-    write_jsonl_report(
-        results,
-        jsonl_path,
-        run_config=run_config,
-        model_issues=model_issues,
-        runtime_profile=runtime,
-        motion_current=motion_analysis,
-    )
-    plot_written = write_torque_plot(results, plot_path, runtime_profile=runtime)
-    print(f"\nCSV report  : {csv_path}")
-    print(f"JSONL report: {jsonl_path}")
-    if plot_written:
-        print(f"Torque plot : {plot_path}")
-    else:
-        print("Torque plot : skipped (no SDK torque data or matplotlib unavailable)")
-
-    if args.dry_run:
-        print("\n[OK] Dry-run complete (MuJoCo quantities only)")
-        if strict_static_fail:
-            print("[FAIL] --strict-static: one or more L2/L3 layers exceeded thresholds")
-            return 1
-        return 0
-
-    eval_results = [
-        r
-        for r in results
-        if r.status not in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED, ValidationStatus.UNSAFE}
-    ]
-    n_pass = sum(1 for r in eval_results if r.status == ValidationStatus.PASS)
-    n_total = len(eval_results)
-    n_unsafe = sum(1 for r in results if r.status == ValidationStatus.UNSAFE)
-    n_blocked = sum(1 for r in results if r.status in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED})
-    all_passed = n_total > 0 and n_pass == n_total and n_unsafe == 0 and n_blocked == 0
-    overall_ok = all_passed and not strict_static_fail and not home_return_unsafe
-    print("\n" + "=" * 78)
-    print(f"SUMMARY: {n_pass}/{n_total} evaluated poses passed")
-    if n_unsafe:
-        print(f"UNSAFE: {n_unsafe} poses skipped/aborted")
-    if n_blocked:
-        print(f"BLOCKED: {n_blocked} poses failed MuJoCo PD hold check (NOT_SETTLED/SATURATED)")
-    print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")
-    if strict_static_fail:
-        print("STATIC: FAIL (--strict-static L2/L3 thresholds exceeded)")
-    if home_return_unsafe:
-        print("RETURN_HOME: FAIL (unsafe return path or return_home failed; left stationary)")
-    print("=" * 78)
-    return 0 if overall_ok else 1
-
-
 def _prepare_hardware_check_scene(
     args: argparse.Namespace,
     runtime: Any,
     calibration: Any,
     kinematics_yaml_path: Any,
     serial_number: str | None = None,
+    *,
+    run_sim_samples: bool = True,
 ) -> tuple[Any, list[Any], list[Any], Any, dict[str, Any]] | None:
     print("=" * 78)
     print(f"{runtime.model.key} Static Dynamics Validation: MuJoCo PD hold vs Real Robot")
@@ -1377,6 +896,9 @@ def _prepare_hardware_check_scene(
     if reference is None:
         print("[WARN] Reference backend disabled/unavailable; continuing without L2b/L3a/L3b")
 
+    if not run_sim_samples:
+        return ctx, model_issues, safe_poses, reference, {}
+
     print("\n--- MuJoCo PD hold torques ---")
     sim_data = _run_sim_samples(ctx, safe_poses, reference, runtime)
     return ctx, model_issues, safe_poses, reference, sim_data
@@ -1404,7 +926,14 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         force_kinematics=args.force_kinematics,
     )
 
-    prepared = _prepare_hardware_check_scene(args, runtime, calibration, kinematics_yaml_path, resolved_sn)
+    prepared = _prepare_hardware_check_scene(
+        args,
+        runtime,
+        calibration,
+        kinematics_yaml_path,
+        resolved_sn,
+        run_sim_samples=not args.hold_current_only,
+    )
     if prepared is None:
         return 1
     ctx, model_issues, safe_poses, reference, sim_data = prepared
@@ -2061,13 +1590,6 @@ def cli_report_compare(argv: Sequence[str] | None = None) -> int:
             f"{row['old_rmse']:10.4f} {row['new_rmse']:10.4f} {row['rmse_delta']:10.4f}"
         )
     return 0
-
-
-def _parse_ipv4(value: str) -> str:
-    try:
-        return validate_ipv4_address(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def cli_export_calibration(argv: Sequence[str] | None = None) -> int:

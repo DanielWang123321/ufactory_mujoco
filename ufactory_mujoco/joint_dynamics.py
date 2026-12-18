@@ -34,7 +34,7 @@ import mujoco
 import numpy as np
 import yaml
 
-from .robots import ARMS, CONFIGS_ROOT, RECIPES, ROBOT_KEY_ALIASES, ConfigError
+from .robots import ARMS, CONFIGS_ROOT, RECIPES, ConfigError, resolve_robot_alias
 
 PROFILE_COMPENSATED = "compensated"
 PROFILE_RAW = "raw"
@@ -61,8 +61,8 @@ def canonical_arm_key(raw_key: str) -> str:
     """Map an arm key or firmware variant key (``xarm6_1305``) to an ``ARMS`` key."""
     if not isinstance(raw_key, str) or not raw_key.strip():
         raise JointDynamicsError("robot key must be a non-empty string")
-    key = ROBOT_KEY_ALIASES.get(raw_key.strip(), raw_key.strip())
-    if key not in ARMS:
+    key = resolve_robot_alias(raw_key, case_insensitive=False)
+    if key is None:
         raise JointDynamicsError(f"unknown robot key: {raw_key!r}")
     return key
 

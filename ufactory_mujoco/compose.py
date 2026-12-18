@@ -767,6 +767,17 @@ def resolve_model_path(model_arg: str | Path, *, scene: bool = True) -> Path:
     )
 
 
+def load_spec(model: str | Path | mujoco.MjSpec, *, scene: bool = True) -> mujoco.MjSpec:
+    """Resolve a model name, MJCF path, or ``MjSpec`` into a fresh editable ``MjSpec``."""
+    if isinstance(model, mujoco.MjSpec):
+        return model.copy()
+    if isinstance(model, str) and is_composed_model(model) and not Path(model).is_file():
+        return compose_spec(model, scene=scene)
+    if isinstance(model, (str, Path)):
+        return mujoco.MjSpec.from_file(str(resolve_model_path(model, scene=scene)))
+    raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
+
+
 def load_model(
     model: str | Path | mujoco.MjSpec | mujoco.MjModel,
     *,

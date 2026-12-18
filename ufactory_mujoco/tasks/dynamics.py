@@ -27,9 +27,8 @@ from ufactory_mujoco.config import arm_scene_spec, resolve_arm_scene
 from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.safety import (
     SafetyGateError,
-    authorize_real_motion,
     check_controller_tcp_offset,
-    read_simulation_robot_flag,
+    prepare_verified_real_motion,
     resolve_xarm_ip,
     run_sdk_simulation,
     stream_sha256,
@@ -755,20 +754,7 @@ def run_hardware_dynamics_validation(
                 report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
                 report["failures"].append("sdk-sim replay failed; real motion refused")
                 return report
-            if read_simulation_robot_flag(hw_robot._arm) is not False:
-                raise SafetyGateError(
-                    "controller simulation mode unreadable or still active before real motion "
-                    f"(is_simulation_robot={getattr(hw_robot._arm, 'is_simulation_robot', None)!r}); "
-                    "refusing real motion"
-                )
-            q_live = hw_robot.get_joint_positions()
-            live_drift = float(np.max(np.abs(q_live - start_q)))
-            if live_drift > 0.02:
-                raise SafetyGateError(
-                    f"joint positions drifted by {live_drift:.4f} rad since preflight (> 0.0200 rad); "
-                    "refusing real motion"
-                )
-            approval = authorize_real_motion(
+            approval = prepare_verified_real_motion(
                 hw_robot._arm,
                 robot=robot,
                 calibration=calib,
@@ -778,7 +764,8 @@ def run_hardware_dynamics_validation(
                 config_sha256=cfg_hash,
                 program_sha256=prog_hash,
                 sdk_evidence=evidence,
-                require_sdk_evidence=True,
+                expected_start_q=start_q,
+                live_q=lambda: hw_robot.get_joint_positions(),
             )
             hw_robot.unlock_motion(approval)
             stream_stats = hw_robot.stream_joint_positions(shadow_q, dt=0.02)

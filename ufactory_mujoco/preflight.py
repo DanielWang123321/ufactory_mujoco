@@ -346,34 +346,105 @@ def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
     return reasons
 
 
+def _prepare_calibrated_checker(robot, scene_spec, checker: CollisionChecker | None, factory) -> CollisionChecker:
+    """Build a scene checker if omitted and apply active arm calibration."""
+    resolved = factory(scene_spec) if checker is None else checker
+    calib = getattr(robot, "calibration", None)
+    if calib is not None:
+        apply_calibration_to_model(resolved.model, calib, resolved.data)
+    return resolved
+
+
+def _plan_cycle_phases(
+    *,
+    q_start: np.ndarray,
+    home_q: np.ndarray | None,
+    pre_q: np.ndarray | None,
+    grasp_q: np.ndarray | None,
+    above_q: np.ndarray | None,
+    drop_q: np.ndarray | None,
+    spec,
+    grasp_gap_m: float,
+    allow_vacuum: bool,
+    checker: CollisionChecker,
+    segments: dict[str, SegmentPlan],
+    line,
+    tag: str = "",
+    grasp_phase_name: str,
+    drop_phase_name: str,
+    extra_drop_reasons: tuple[str | None, ...] = (),
+) -> list[PhaseResult]:
+    """Plan the 6 manipulation cycle phases (approach, grasp, lift, transport, drop, return)."""
+    phases: list[PhaseResult] = []
+
+    approach_reasons: list[str | None] = []
+    if home_q is None or pre_q is None or grasp_q is None:
+        approach_reasons.append("ik")
+    else:
+        approach_reasons.extend(_connect("接近", [
+            (f"approach_deploy{tag}", q_start, home_q),
+            (f"approach_pre{tag}", home_q, pre_q),
+            (f"approach_grasp{tag}", pre_q, grasp_q),
+        ], checker, segments, line))
+    phases.append(_phase(f"接近{tag}", approach_reasons))
+
+    phases.append(_check_grasp_phase(grasp_phase_name, spec, grasp_gap_m, allow_vacuum=allow_vacuum))
+
+    def motion(base_name: str, q0: np.ndarray | None, q1: np.ndarray | None) -> None:
+        phase_name = f"{base_name}{tag}"
+        if q0 is None or q1 is None:
+            phases.append(PhaseResult(phase_name, "fail", "ik"))
+            return
+        reasons = _connect(base_name, [(phase_name, q0, q1)], checker, segments, line)
+        phases.append(_phase(phase_name, reasons))
+
+    motion("抬起", grasp_q, home_q)
+    motion("运送", home_q, above_q)
+
+    drop_reasons: list[str | None] = []
+    drop_base = drop_phase_name[:-len(tag)] if tag and drop_phase_name.endswith(tag) else drop_phase_name
+    if above_q is None or drop_q is None:
+        drop_reasons.append("ik")
+    else:
+        drop_reasons.extend(_connect(drop_base, [
+            (drop_phase_name, above_q, drop_q),
+        ], checker, segments, line))
+    drop_reasons.extend(extra_drop_reasons)
+    phases.append(_phase(drop_phase_name, drop_reasons))
+
+    return_reasons: list[str | None] = []
+    if drop_q is None or above_q is None or home_q is None:
+        return_reasons.append("ik")
+    else:
+        return_reasons.extend(_connect("回位", [
+            (f"return_up{tag}", drop_q, above_q),
+            (f"return_home{tag}", above_q, home_q),
+        ], checker, segments, line))
+    phases.append(_phase(f"回位{tag}", return_reasons))
+    return phases
+
+
 def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = None) -> PreflightReport:
     """Plan one pick-and-place cycle and check it without stepping physics."""
     task = config.pick_place
-    checker = make_checker(config.scene_spec()) if checker is None else checker
-    calib = getattr(robot, "calibration", None)
-    if calib is not None:
-        apply_calibration_to_model(checker.model, calib, checker.data)
+    checker = _prepare_calibrated_checker(robot, config.scene_spec(), checker, make_checker)
     try:
         heights, q_home_full = tcp_task_heights(robot, task)
     except RuntimeError:
         ordered = [PhaseResult(name, "fail", "ik") for name in PHASES]
         return PreflightReport(False, ordered, {})
-    q_home = np.asarray(q_home_full[:robot.n_arm], dtype=float)
+    n_arm = robot.n_arm
     q_now = np.asarray(robot.get_joint_positions(), dtype=float)
 
     def line(q0, q1):
         return tcp_line_path(robot, q_home_full, q0, q1)
 
     def pose(xy, z, seed_full):
-        solved = _ik_full(robot, np.array([xy[0], xy[1], z], dtype=float), seed_full)
-        if solved is None:
-            return None
-        return solved
+        return _ik_full(robot, np.array([xy[0], xy[1], z], dtype=float), seed_full)
 
     cube_xy = np.asarray(task.cube_xy, dtype=float)
     target_xy = np.asarray(task.target_xy, dtype=float)
     segments: dict[str, SegmentPlan] = {}
-    phases: list[PhaseResult] = []
 
     pre = pose(cube_xy, heights["pre_grasp_z"], q_home_full)
     grasp = pose(cube_xy, heights["grasp_z"], q_home_full if pre is None else pre)
@@ -381,48 +452,24 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
     above = pose(target_xy, heights["lift_z"], q_home_full)
     place = pose(target_xy, heights["grasp_z"], q_home_full if above is None else above)
 
-    approach_reasons: list[str | None] = []
-    if pre is None or grasp is None:
-        approach_reasons.append("ik")
-    else:
-        approach_reasons.extend(_connect("接近", [
-            ("approach_deploy", q_now, q_home),
-            ("approach_pre", q_home, pre[:robot.n_arm]),
-            ("approach_grasp", pre[:robot.n_arm], grasp[:robot.n_arm]),
-        ], checker, segments, line))
-    phases.append(_phase("接近", approach_reasons))
-
-    spec = robot._gripper_spec
-    phases.append(_check_grasp_phase("闭合", spec, task.grasp_gap_m, allow_vacuum=True))
-
-    def motion(name: str, q0, q1) -> None:
-        if q0 is None or q1 is None:
-            phases.append(PhaseResult(name, "fail", "ik"))
-            return
-        reasons = _connect(name, [(name, q0, q1)], checker, segments, line)
-        phases.append(_phase(name, reasons))
-
-    motion("抬起", None if grasp is None else grasp[:robot.n_arm],
-           None if lift is None else lift[:robot.n_arm])
-    motion("运送", None if lift is None else lift[:robot.n_arm],
-           None if above is None else above[:robot.n_arm])
-    motion("放置", None if above is None else above[:robot.n_arm],
-           None if place is None else place[:robot.n_arm])
-
-    return_reasons: list[str | None] = []
-    if place is None or above is None:
-        return_reasons.append("ik")
-    else:
-        return_reasons.extend(_connect("回位", [
-            ("return_up", place[:robot.n_arm], above[:robot.n_arm]),
-            ("return_home", above[:robot.n_arm], q_home),
-        ], checker, segments, line))
-    phases.append(_phase("回位", return_reasons))
-
-    ordered = []
+    phases = _plan_cycle_phases(
+        q_start=q_now,
+        home_q=lift[:n_arm],
+        pre_q=None if pre is None else pre[:n_arm],
+        grasp_q=None if grasp is None else grasp[:n_arm],
+        above_q=None if above is None else above[:n_arm],
+        drop_q=None if place is None else place[:n_arm],
+        spec=robot._gripper_spec,
+        grasp_gap_m=task.grasp_gap_m,
+        allow_vacuum=True,
+        checker=checker,
+        segments=segments,
+        line=line,
+        grasp_phase_name="闭合",
+        drop_phase_name="放置",
+    )
     by_name = {phase.name: phase for phase in phases}
-    for name in PHASES:
-        ordered.append(by_name[name])
+    ordered = [by_name[name] for name in PHASES]
     return PreflightReport(all(phase.status == "ok" for phase in ordered), ordered, segments)
 
 
@@ -440,10 +487,7 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
     n_blocks = len(task.feed_xy)
     if not 1 <= cycles <= n_blocks:
         raise ValueError(f"cycles must be within 1..{n_blocks}, got {cycles}")
-    checker = make_box_pack_checker(config.scene_spec()) if checker is None else checker
-    calib = getattr(robot, "calibration", None)
-    if calib is not None:
-        apply_calibration_to_model(checker.model, calib, checker.data)
+    checker = _prepare_calibrated_checker(robot, config.scene_spec(), checker, make_box_pack_checker)
     try:
         heights, q_home_full = box_task_heights(robot, task)
     except RuntimeError:
@@ -477,53 +521,27 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
             release = pose(drop, heights["release_z"],
                            q_home_full if above is None else above)
 
-        approach_reasons: list[str | None] = []
-        if home is None or pre is None or grasp is None:
-            approach_reasons.append("ik")
-        else:
-            approach_reasons.extend(_connect("接近", [
-                (f"approach_deploy{tag}", q_prev, home[:n_arm]),
-                (f"approach_pre{tag}", home[:n_arm], pre[:n_arm]),
-                (f"approach_grasp{tag}", pre[:n_arm], grasp[:n_arm]),
-            ], checker, segments, line))
-        phases.append(_phase(f"接近{tag}", approach_reasons))
-
-        phases.append(_check_grasp_phase(f"抓取{tag}", spec, task.grasp_gap_m, allow_vacuum=False))
-
-        def motion(name: str, q0, q1) -> None:
-            if q0 is None or q1 is None:
-                phases.append(PhaseResult(f"{name}{tag}", "fail", "ik"))
-                return
-            reasons = _connect(name, [(f"{name}{tag}", q0, q1)], checker, segments, line)
-            phases.append(_phase(f"{name}{tag}", reasons))
-
-        motion("抬起", None if grasp is None else grasp[:n_arm],
-               None if home is None else home[:n_arm])
-        motion("运送", None if home is None else home[:n_arm],
-               None if above is None else above[:n_arm])
-
-        release_reasons: list[str | None] = []
-        if above is None or release is None:
-            release_reasons.append("ik")
-        else:
-            release_reasons.extend(_connect("释放", [
-                (f"释放{tag}", above[:n_arm], release[:n_arm]),
-            ], checker, segments, line))
-        if not _drop_in_box(task, drop):
-            release_reasons.append("out_of_box")
-        phases.append(_phase(f"释放{tag}", release_reasons))
-
-        return_reasons: list[str | None] = []
-        if release is None or above is None or home is None:
-            return_reasons.append("ik")
-        else:
-            return_reasons.extend(_connect("回位", [
-                (f"return_up{tag}", release[:n_arm], above[:n_arm]),
-                (f"return_home{tag}", above[:n_arm], home[:n_arm]),
-            ], checker, segments, line))
-        phases.append(_phase(f"回位{tag}", return_reasons))
-
-        if home is not None:
-            q_prev = home[:n_arm]
+        home_arm = None if home is None else home[:n_arm]
+        extra_drop = () if _drop_in_box(task, drop) else ("out_of_box",)
+        phases.extend(_plan_cycle_phases(
+            q_start=q_prev,
+            home_q=home_arm,
+            pre_q=None if pre is None else pre[:n_arm],
+            grasp_q=None if grasp is None else grasp[:n_arm],
+            above_q=None if above is None else above[:n_arm],
+            drop_q=None if release is None else release[:n_arm],
+            spec=spec,
+            grasp_gap_m=task.grasp_gap_m,
+            allow_vacuum=False,
+            checker=checker,
+            segments=segments,
+            line=line,
+            tag=tag,
+            grasp_phase_name=f"抓取{tag}",
+            drop_phase_name=f"释放{tag}",
+            extra_drop_reasons=extra_drop,
+        ))
+        if home_arm is not None:
+            q_prev = home_arm
 
     return PreflightReport(all(phase.status == "ok" for phase in phases), phases, segments)

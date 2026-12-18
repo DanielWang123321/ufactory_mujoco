@@ -84,6 +84,9 @@ class GripperSpec:
     sim_supports_zero_speed_pause: bool = False
     hardware_supports_zero_speed_pause: bool = False
     supports_speed_force: bool = False
+    has_calibrated_sim_servo: bool = False
+    drive_joint_name: str = ""
+    force_percent_min: float = 0.0
 
 
 _JAWS = (
@@ -98,6 +101,9 @@ _JAWS = (
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
         supports_speed_force=True,
+        has_calibrated_sim_servo=True,
+        drive_joint_name="left_driver_joint",
+        force_percent_min=1.0,
     ),
     GripperSpec(
         "jaw",
@@ -110,6 +116,8 @@ _JAWS = (
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
         supports_speed_force=True,
+        has_calibrated_sim_servo=True,
+        force_percent_min=1.0,
     ),
     GripperSpec(
         "jaw",
@@ -123,6 +131,8 @@ _JAWS = (
         sim_supports_zero_speed_pause=False,
         hardware_supports_zero_speed_pause=False,
         supports_speed_force=False,
+        has_calibrated_sim_servo=False,
+        force_percent_min=0.0,
     ),
     GripperSpec(
         "jaw",
@@ -135,6 +145,9 @@ _JAWS = (
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
         supports_speed_force=True,
+        has_calibrated_sim_servo=True,
+        drive_joint_name="robotiq_2f_85_drive_joint",
+        force_percent_min=0.0,
     ),
     GripperSpec(
         "jaw",
@@ -147,6 +160,9 @@ _JAWS = (
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
         supports_speed_force=True,
+        has_calibrated_sim_servo=True,
+        drive_joint_name="robotiq_2f_140_drive_joint",
+        force_percent_min=0.0,
     ),
 )
 _VACUUMS = (

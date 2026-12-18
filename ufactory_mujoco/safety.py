@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -1128,61 +1128,110 @@ def run_sdk_simulation(
     physical_drift = float(np.max(np.abs(q_physical_after - q_physical_before)))
 
     firmware = np.stack(firmware_rows, axis=0)
-    failures: list[str] = []
+    return evaluate_sdk_sim_replay(
+        shadow=shadow,
+        firmware=firmware,
+        checker=checker,
+        fk_model=fk_model,
+        fk_data=fk_data,
+        site_name=site_name,
+        dof=dof,
+        calib=calib,
+        serial_number=sn,
+        physical_drift=physical_drift,
+        max_joint_error_tol_rad=max_joint_error_tol_rad,
+        max_ee_error_tol_m=max_ee_error_tol_m,
+        max_ee_rotation_error_tol_rad=max_ee_rotation_error_tol_rad,
+        joint_limit_margin_rad=joint_limit_margin_rad,
+        physical_drift_tol_rad=physical_drift_tol_rad,
+        config_sha256=config_sha256,
+        program_sha256=program_sha256,
+    )
+
+
+def evaluate_sdk_sim_replay(
+    *,
+    shadow: np.ndarray,
+    firmware: np.ndarray,
+    checker: CollisionChecker,
+    fk_model: mujoco.MjModel,
+    fk_data: mujoco.MjData,
+    site_name: str,
+    dof: int,
+    calib: KinematicsCalibration,
+    serial_number: str,
+    physical_drift: float,
+    max_joint_error_tol_rad: float = 0.05,
+    max_ee_error_tol_m: float = 0.005,
+    max_ee_rotation_error_tol_rad: float = 0.05,
+    joint_limit_margin_rad: float = 0.02,
+    physical_drift_tol_rad: float = 1e-3,
+    config_sha256: str = "",
+    program_sha256: str = "",
+    extra_failures: Sequence[str] = (),
+) -> SdkSimEvidence:
+    """Pure verdict builder evaluating recorded firmware vs shadow stream against replay tolerances."""
+    failures: list[str] = [str(f) for f in extra_failures]
     if firmware.shape != shadow.shape:
         failures.append(f"firmware shape {firmware.shape} != shadow shape {shadow.shape}")
 
     self_motion_allowed = dof > 6
     max_joint_err = float(np.max(np.abs(firmware - shadow))) if firmware.shape == shadow.shape else math.inf
-    if max_joint_err > max_joint_error_tol_rad and not self_motion_allowed:
+    if (not math.isfinite(max_joint_err) or max_joint_err > max_joint_error_tol_rad) and not self_motion_allowed:
         failures.append(
             f"max joint error {max_joint_err:.6g} rad exceeds {max_joint_error_tol_rad:.6g} rad"
         )
 
-    lo = checker.q_lo[:dof] + joint_limit_margin_rad
-    hi = checker.q_hi[:dof] - joint_limit_margin_rad
-    outside = (firmware[:, :dof] < lo) | (firmware[:, :dof] > hi)
-    if np.any(outside):
-        sample, joint = (int(v) for v in np.argwhere(outside)[0])
-        failures.append(
-            f"firmware stream leaves the joint limits less {joint_limit_margin_rad:g} rad margin at "
-            f"{int(np.count_nonzero(np.any(outside, axis=1)))} sample(s) (first: sample {sample}, joint{joint + 1})"
-        )
+    if firmware.ndim == 2 and firmware.shape[1] >= dof and len(firmware) > 0:
+        lo = checker.q_lo[:dof] + joint_limit_margin_rad
+        hi = checker.q_hi[:dof] - joint_limit_margin_rad
+        outside = (firmware[:, :dof] < lo) | (firmware[:, :dof] > hi)
+        if np.any(outside):
+            sample, joint = (int(v) for v in np.argwhere(outside)[0])
+            failures.append(
+                f"firmware stream leaves the joint limits less {joint_limit_margin_rad:g} rad margin at "
+                f"{int(np.count_nonzero(np.any(outside, axis=1)))} sample(s) (first: sample {sample}, joint{joint + 1})"
+            )
 
     ee_errors: list[float] = []
     rot_errors: list[float] = []
     distances: list[float] = []
-    for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware)):
-        fk_data.qpos[:dof] = q_sh
-        pos_sh, quat_sh = fk_pose(fk_model, fk_data, site_name)
-        fk_data.qpos[:dof] = q_fw
-        pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
-        ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
-        rot_errors.append(2.0 * math.acos(min(1.0, abs(float(np.dot(quat_sh, quat_fw))))))
-        dist = float(checker.min_distance(q_fw))
-        distances.append(dist)
-        if checker.in_collision(q_fw):
-            failures.append(f"sample {idx}: firmware pose in collision (min_distance={dist:.6g} m)")
+    if firmware.shape == shadow.shape:
+        for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware)):
+            fk_data.qpos[:dof] = q_sh
+            pos_sh, quat_sh = fk_pose(fk_model, fk_data, site_name)
+            fk_data.qpos[:dof] = q_fw
+            pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
+            ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
+            rot_errors.append(2.0 * math.acos(min(1.0, abs(float(np.dot(quat_sh, quat_fw))))))
+            if hasattr(checker, "_collision_and_distance"):
+                colliding, dist = checker._collision_and_distance(q_fw)
+            else:
+                dist = float(checker.min_distance(q_fw))
+                colliding = bool(checker.in_collision(q_fw))
+            distances.append(dist)
+            if colliding:
+                failures.append(f"sample {idx}: firmware pose in collision (min_distance={dist:.6g} m)")
 
     max_ee_err = max(ee_errors, default=math.inf)
-    if max_ee_err > max_ee_error_tol_m:
+    if not math.isfinite(max_ee_err) or max_ee_err > max_ee_error_tol_m:
         failures.append(
             f"max EE error {max_ee_err:.6g} m exceeds {max_ee_error_tol_m:.6g} m"
         )
     max_rot_err = max(rot_errors, default=math.inf)
-    if max_rot_err > max_ee_rotation_error_tol_rad:
+    if not math.isfinite(max_rot_err) or max_rot_err > max_ee_rotation_error_tol_rad:
         failures.append(
             f"max EE rotation error {max_rot_err:.6g} rad exceeds {max_ee_rotation_error_tol_rad:.6g} rad"
         )
     min_dist = min(distances, default=math.inf)
 
-    if physical_drift > physical_drift_tol_rad:
+    if not math.isfinite(physical_drift) or physical_drift > physical_drift_tol_rad:
         failures.append(
             f"physical joint drift {physical_drift:.6g} rad exceeds {physical_drift_tol_rad:.6g} rad"
         )
 
     sh_hash = stream_sha256(shadow)
-    fw_hash = stream_sha256(firmware)
+    fw_hash = stream_sha256(firmware) if firmware.ndim == 2 and len(firmware) > 0 else hashlib.sha256(b"").hexdigest()
     cfg_hash = config_sha256 or hashlib.sha256(f"default:{calib.robot_key}".encode("utf-8")).hexdigest()
     prog_hash = program_sha256 or sh_hash
 
@@ -1190,7 +1239,7 @@ def run_sdk_simulation(
         schema_version=2,
         passed=not failures,
         robot=calib.robot_key,
-        serial_number=sn,
+        serial_number=serial_number,
         calibration_sha256=calib.sha256,
         config_sha256=cfg_hash,
         program_sha256=prog_hash,
@@ -1206,4 +1255,56 @@ def run_sdk_simulation(
         max_ee_rotation_error_rad=max_rot_err,
         self_motion_allowed=self_motion_allowed,
         joint_limit_margin_rad=float(joint_limit_margin_rad),
+    )
+
+
+def prepare_verified_real_motion(
+    arm: Any,
+    *,
+    robot: str,
+    calibration: KinematicsCalibration | str | Any,
+    preflight_ok: bool,
+    confirm_real: bool,
+    cycles: int,
+    config_sha256: str,
+    program_sha256: str,
+    sdk_evidence: SdkSimEvidence,
+    expected_start_q: np.ndarray,
+    live_q: np.ndarray | Callable[[], np.ndarray],
+    max_drift_rad: float = 0.02,
+) -> MotionApproval:
+    """Verify simulation mode is off and live arm did not drift, then issue ``MotionApproval``."""
+    if read_simulation_robot_flag(arm) is not False:
+        raise SafetyGateError(
+            "controller simulation mode unreadable or still active before real motion "
+            f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r}); "
+            "refusing real motion"
+        )
+    try:
+        live_positions = np.asarray(live_q() if callable(live_q) else live_q, dtype=np.float64)
+        expected_positions = np.asarray(expected_start_q, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SafetyGateError(f"invalid joint position array before real motion: {exc}; refusing real motion") from exc
+    if live_positions.shape != expected_positions.shape or live_positions.size == 0:
+        raise SafetyGateError(
+            f"live joint shape {live_positions.shape} does not match expected {expected_positions.shape}; "
+            "refusing real motion"
+        )
+    live_drift = float(np.max(np.abs(live_positions - expected_positions)))
+    if not math.isfinite(live_drift) or live_drift > max_drift_rad:
+        raise SafetyGateError(
+            f"joint positions drifted by {live_drift:.4f} rad since preflight (> {max_drift_rad:.4f} rad); "
+            "refusing real motion"
+        )
+    return authorize_real_motion(
+        arm,
+        robot=robot,
+        calibration=calibration,
+        preflight_ok=preflight_ok,
+        confirm_real=confirm_real,
+        cycles=cycles,
+        config_sha256=config_sha256,
+        program_sha256=program_sha256,
+        sdk_evidence=sdk_evidence,
+        require_sdk_evidence=True,
     )

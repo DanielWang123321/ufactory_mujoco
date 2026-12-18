@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from .report import SafePose
-from ..robots import ARMS, CONFIGS_ROOT, ROBOT_KEY_ALIASES, model_dir
+from ..robots import ARMS, CONFIGS_ROOT, ROBOT_KEY_ALIASES, model_dir, resolve_robot_alias
 
 DYNAMICS_VALIDATION_POSES_YAML = CONFIGS_ROOT / "dynamics_validation_pose.yaml"
 SEGMENTS_PER_LEG = 5
@@ -26,10 +26,10 @@ _ALIAS_TO_CANONICAL = {**{arm: arm for arm in ARMS}, **ROBOT_KEY_ALIASES}
 
 def canonical_robot_name(robot_key: str) -> str:
     """Resolve canonical arm key (e.g. ``xarm6_1305`` -> ``xarm6``)."""
-    cleaned = (robot_key or "").strip().lower()
-    if cleaned not in _ALIAS_TO_CANONICAL:
+    resolved = resolve_robot_alias(robot_key, case_insensitive=True)
+    if resolved is None:
         raise KeyError(f"Unknown robot key: {robot_key!r}. Valid: {sorted(_ALIAS_TO_CANONICAL)}")
-    return _ALIAS_TO_CANONICAL[cleaned]
+    return resolved
 
 
 def _lerp_deg(a_deg: Sequence[float], b_deg: Sequence[float], t: float) -> np.ndarray:

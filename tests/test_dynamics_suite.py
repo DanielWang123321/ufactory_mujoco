@@ -3634,3 +3634,90 @@ def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys):
     assert rc_hw == 2
     assert "paused" in err_hw.lower()
     assert "dynamics-hardware-check" in err_hw
+
+
+def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(
+        dyn_cli,
+        "_run_sim_samples",
+        lambda *_a, **_kw: pytest.fail("--hold-current-only must not call _run_sim_samples"),
+    )
+    fake_session = make_mock_real_session()
+    fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    fake_session.get_joints_torque.return_value = np.zeros(6)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+
+    rc = dyn_cli.cli_hardware_check(
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+    )
+    assert rc == 0
+    fake_session.disconnect.assert_called_once()
+
+
+def test_m3_session_settings_and_snapshot_share_low_level_readers():
+    from types import SimpleNamespace
+    from ufactory_mujoco.dynamics.session import (
+        _capture_controller_snapshot,
+        read_controller_settings,
+    )
+
+    class _TrapArm:
+        def __init__(self, *, tau_res):
+            self.tcp_load = [1.0, [0.0, 0.0, 20.0]]
+            self.tcp_offset = [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]
+            self.gravity_direction = [0.0, 0.0, -1.0]
+            self.self_collision_params = [1]
+            self._tau_res = tau_res
+
+        def get_report_tau_or_i(self):
+            return self._tau_res
+
+        @property
+        def is_simulation_robot(self):
+            raise AssertionError("_capture_controller_snapshot must not read is_simulation_robot")
+
+    # _capture_controller_snapshot never touches is_simulation_robot and parses nested/list fields
+    arm_trap = _TrapArm(tau_res=(0, 1))
+    snap = _capture_controller_snapshot(arm_trap)
+    assert snap.tcp_load == (1.0, [0.0, 0.0, 20.0])
+    assert snap.tcp_offset == [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]
+    assert snap.gravity_direction == [0.0, 0.0, -1.0]
+    assert snap.report_tau_or_i == 1
+    assert snap.self_collision_detection is True
+
+    # Both reject bool report_tau_or_i / unreadable values identically
+    bad_tau = SimpleNamespace(
+        tcp_load=[0.5, "bad"],
+        tcp_offset=[0.0, 0.0],
+        gravity_direction=[0.0, float("nan"), -1.0],
+        self_collision_params=[True],
+        is_simulation_robot=False,
+        get_report_tau_or_i=lambda: (0, True),
+    )
+    settings_bad = read_controller_settings(bad_tau)
+    snap_bad = _capture_controller_snapshot(bad_tau)
+    assert settings_bad.report_tau_or_i is None and snap_bad.report_tau_or_i is None
+    assert settings_bad.tcp_load is None and snap_bad.tcp_load is None
+    assert settings_bad.tcp_offset == (0.0, 0.0) and snap_bad.tcp_offset is None
+    assert settings_bad.gravity_direction is None and snap_bad.gravity_direction is None
+    assert settings_bad.self_collision_detection is True and snap_bad.self_collision_detection is True
+    assert settings_bad.simulation_robot is False
+
+    # Normal flat vs nested comparison/restore representation
+    good_arm = SimpleNamespace(
+        tcp_load=[0.82, [1.0, 2.0, 3.0]],
+        tcp_offset=[0.0, 0.0, 50.0, 0.0, 0.0, 0.0],
+        gravity_direction=[0.0, 0.0, -1.0],
+        self_collision_params=[0],
+        is_simulation_robot=True,
+        get_report_tau_or_i=lambda: (False, 1),
+    )
+    settings_good = read_controller_settings(good_arm)
+    snap_good = _capture_controller_snapshot(good_arm)
+    assert settings_good.tcp_load == (0.82, 1.0, 2.0, 3.0)
+    assert snap_good.tcp_load == (0.82, [1.0, 2.0, 3.0])
+    # Code False (bool) rejected strictly in _read_report_tau_or_i
+    assert settings_good.report_tau_or_i is None and snap_good.report_tau_or_i is None
+    assert settings_good.self_collision_detection is False and snap_good.self_collision_detection is False
+    assert settings_good.simulation_robot is True

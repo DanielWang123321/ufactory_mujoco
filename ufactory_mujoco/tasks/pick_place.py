@@ -21,7 +21,6 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot
-from ufactory_mujoco.config import ConfigError, task_gripper_mode_error
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
@@ -46,19 +45,17 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 
     ``dry_run`` only preflights. A failed preflight does not step the simulation.
     """
-    if type(cycles) is not int or cycles <= 0:
-        raise ValueError("cycles must be a positive integer")
-    mode_error = task_gripper_mode_error(
-        "pick_place", config.robot, config.gripper, "dry-run" if dry_run else "sim"
+    report, done = _common.prepare_sim_task(
+        robot,
+        config,
+        task_section="pick_place",
+        task_name="pick-place",
+        cycles=cycles,
+        dry_run=dry_run,
+        preflight_fn=lambda: preflight_pick_place(robot, config),
+        report_path=report_path,
     )
-    if mode_error is not None:
-        raise ConfigError(mode_error)
-    report = preflight_pick_place(robot, config)
-    _common.print_phases(report)
-    if dry_run or not report.ok:
-        write_report(report_path, task_report(report, config, dry_run, cycles,
-                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                                                  table_z=scene_table_z(robot.model)))
+    if done:
         return report if dry_run else []
 
     task = config.pick_place
@@ -74,12 +71,9 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     cube_z = float(robot.data.qpos[int(robot.model.jnt_qposadr[cube_joint]) + 2])
     target3 = np.array([task.target_xy[0], task.target_xy[1], cube_z])
 
-    def viewer_closed() -> bool:
-        return robot.has_viewer and not robot.viewer_is_running
-
     results = []
     for cycle in range(1, cycles + 1):
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         if cycle > 1:
             _common.set_cube(robot, "cube", task.cube_xy, "pick-place")
@@ -95,7 +89,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 
         # The approach runs without settles: each motion hands over to the next one.
         robot.open_gripper(wait=True)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         approach = [report.segments.get(name)
                     for name in ("approach_deploy", "approach_pre", "approach_grasp")]
@@ -118,13 +112,13 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             shift = float(np.linalg.norm(home - deploy))
             if shift > 1e-3:  # the cube is not on its preset spot
                 q_seed = mover.move(home, mover.duration(shift), q_seed)
-            if viewer_closed():
+            if _common.viewer_closed(robot):
                 break
             print("  Descend to the grasp pose ...")
             if any(seg is not None and seg.detour for seg in approach[1:]):
                 q_seed = mover.segment("approach_pre", pre_grasp, mover.duration(
                     abs(h["lift_z"] - h["pre_grasp_z"])), q_seed, report, wait=False)
-                if viewer_closed():
+                if _common.viewer_closed(robot):
                     break
                 q_seed = mover.segment("approach_grasp", grasp, mover.duration(
                     abs(h["pre_grasp_z"] - h["grasp_z"])), q_seed, report, wait=False)
@@ -140,47 +134,58 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             return abs(float(err[2])) < 1e-3 and float(np.linalg.norm(err[:2])) < 3e-3
 
         robot.settle_until(at_grasp, 1.0)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
 
         print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
         gap = _close_until_contact(robot, "cube", task.grasp_gap_m)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")
 
-        q_seed = mover.segment(
-            "抬起", np.array([cube_xy[0], cube_xy[1], h["lift_z"]]),
-            mover.duration(abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
-        if viewer_closed():
+        lifted = _common.run_lift_and_transport(
+            mover,
+            robot,
+            report,
+            lift_seg="抬起",
+            transport_seg="运送",
+            home=home,
+            above_target=above_target,
+            lift_dist=abs(h["lift_z"] - h["grasp_z"]),
+            q_seed=q_seed,
+            cube_id=cube_id,
+        )
+        if lifted is None:
             break
-        cube_lift_z = float(robot.data.body(cube_id).xpos[2])
+        q_seed, cube_lift_z = lifted
         cube_lifted = cube_lift_z - scene_table_z(robot.model) > task.cube_half_m + 0.05
-        q_seed = mover.segment("运送", above_target, mover.duration(
-            float(np.linalg.norm(above_target - home))), q_seed, report)
-        if viewer_closed():
-            break
 
         print("  Descend and release ...")
         q_seed = mover.segment("放置", place, mover.duration(
             abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         robot.open_gripper(wait=True)
         robot.settle(1.0)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
 
         print("  Retreat and return home ...")
-        q_seed = mover.segment("return_up", above_target, mover.duration(
-            abs(h["lift_z"] - h["grasp_z"])), q_seed, report)
-        if viewer_closed():
+        retreated = _common.run_retreat_home(
+            mover,
+            robot,
+            report,
+            up_seg="return_up",
+            home_seg="return_home",
+            above=above_target,
+            home=home,
+            up_dist=abs(h["lift_z"] - h["grasp_z"]),
+            settle_s=0.5,
+            q_seed=q_seed,
+        )
+        if retreated is None:
             break
-        q_seed = mover.segment("return_home", home, mover.duration(
-            float(np.linalg.norm(home - above_target))), q_seed, report)
-        robot.settle(0.5)
-        if viewer_closed():
-            break
+        q_seed = retreated
 
         cube_final = robot.data.body(cube_id).xpos.copy()
         tcp_final, _ = robot.get_tcp_pose()
@@ -201,8 +206,9 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
         print(f"  cube_lifted={result['cube_lifted']} (z={cube_lift_z:.3f})  "
               f"place_error={place_error_mm:.1f} mm  home_drift={home_drift_mm:.1f} mm")
     write_report(report_path, task_report(report, config, False, cycles, results,
-                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                                              table_z=scene_table_z(robot.model)))
+                                          task="pick-place",
+                                          joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                          table_z=scene_table_z(robot.model)))
     return results
 
 

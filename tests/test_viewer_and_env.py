@@ -168,5 +168,53 @@ class ViewerTests(unittest.TestCase):
                     _prepare_viewer()
         mock_glfw.init_hint.assert_called_once_with(mock_glfw.PLATFORM, mock_glfw.PLATFORM_X11)
 
+    def test_top_level_lazy_exports_and_import_isolation(self):
+        import json
+        import ufactory_mujoco
+
+        self.assertEqual(
+            set(ufactory_mujoco._LAZY_EXPORTS) | {"__version__"},
+            set(ufactory_mujoco.__all__),
+        )
+        exported_dir = set(dir(ufactory_mujoco))
+        self.assertTrue(set(ufactory_mujoco.__all__).issubset(exported_dir))
+
+        for name in ufactory_mujoco.__all__:
+            with self.subTest(symbol=name):
+                val = getattr(ufactory_mujoco, name)
+                ns: dict = {}
+                exec(f"from ufactory_mujoco import {name}", ns)
+                self.assertIs(ns[name], val)
+
+        with self.assertRaises(AttributeError):
+            _ = ufactory_mujoco.definitely_missing_top_level_symbol
+
+        env = dict(os.environ, PYTHONPATH=str(ROOT), DISPLAY=":0")
+        env.pop("PYGLFW_LIBRARY", None)
+        env.pop("PYGLFW_LIBRARY_VARIANT", None)
+        code = (
+            "import json, os, sys, ufactory_mujoco; "
+            "print(json.dumps({"
+            "'version': ufactory_mujoco.__version__, "
+            "'mujoco': 'mujoco' in sys.modules, "
+            "'scipy': 'scipy' in sys.modules, "
+            "'variant': os.environ.get('PYGLFW_LIBRARY_VARIANT')"
+            "}))"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        info = json.loads(res.stdout.strip())
+        self.assertEqual(info["version"], ufactory_mujoco.__version__)
+        self.assertFalse(info["mujoco"])
+        self.assertFalse(info["scipy"])
+        if sys.platform.startswith("linux"):
+            self.assertEqual(info["variant"], "x11")
+
 if __name__ == "__main__":
     unittest.main()

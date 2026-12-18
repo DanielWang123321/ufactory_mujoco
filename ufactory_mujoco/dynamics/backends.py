@@ -481,8 +481,12 @@ def check_mujoco_path_safety(
         if z < z_min_mm:
             reasons.append(f"MuJoCo path step {i}: EE z {z:.2f} mm < z_min {z_min_mm:.2f} mm")
             break
-        if ctx.checker.in_collision(q):
-            min_d = ctx.checker.min_distance(q)
+        if hasattr(ctx.checker, "_collision_and_distance"):
+            colliding, min_d = ctx.checker._collision_and_distance(q)
+        else:
+            colliding = bool(ctx.checker.in_collision(q))
+            min_d = float(ctx.checker.min_distance(q)) if colliding else float("inf")
+        if colliding:
             reasons.append(f"MuJoCo path step {i}: collision detected (min_dist={min_d:.4f} m)")
             break
     return reasons

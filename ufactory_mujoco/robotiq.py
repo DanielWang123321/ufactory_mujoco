@@ -13,6 +13,17 @@ from typing import Any
 
 import numpy as np
 
+from ._gripper_math import (
+    four_bar_drive_for_gap_m,
+    four_bar_drive_for_gap_m_vec,
+    four_bar_drive_for_gap_mm_scalar,
+    four_bar_gap_jacobian_m_per_rad,
+    four_bar_pad_gap_m,
+    four_bar_pad_gap_m_vec,
+    four_bar_pad_gap_mm_scalar,
+    validate_env_vector,
+    validate_scalar_input,
+)
 from .g2 import ControlOutput, checked
 
 ROBOTIQ_2F_85_PREFIX = "robotiq_2f_85"
@@ -78,29 +89,15 @@ class RobotiqLinkageGeometry:
 
     def pad_gap_m(self, drive_rad: float) -> float:
         """Full two-pad separation (m) for a drive joint angle (rad)."""
-        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
-        return 2.0 * (
-            self.base_joint_y_m
-            + self.finger_joint_y_m * math.cos(q)
-            - self.finger_joint_z_m * math.sin(q)
-            + self.pad_inner_y_m
-        )
+        return four_bar_pad_gap_m(self, drive_rad)
 
     def gap_jacobian_m_per_rad(self, drive_rad: float) -> float:
         """Absolute derivative ``|d gap / d q|`` (m/rad)."""
-        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
-        return abs(2.0 * (self.finger_joint_y_m * math.sin(q) + self.finger_joint_z_m * math.cos(q)))
+        return four_bar_gap_jacobian_m_per_rad(self, drive_rad)
 
     def drive_for_gap_m(self, gap_m: float) -> float:
         """Inverse linkage: pad gap (m) -> drive joint angle (rad)."""
-        gap = checked(gap_m, -math.inf, math.inf, "gap_m")
-        lo = self.pad_gap_m(self.drive_upper_rad) - 1e-6
-        hi = self.pad_gap_m(self.drive_lower_rad) + 1e-6
-        if not lo <= gap <= hi:
-            raise ValueError("calibration gap is outside the collision pads' physical range")
-        cosine = (gap / 2.0 - self.base_joint_y_m - self.pad_inner_y_m) / self.radius_m
-        q = math.acos(max(-1.0, min(1.0, cosine))) - self.phase_rad
-        return max(self.drive_lower_rad, min(self.drive_upper_rad, q))
+        return four_bar_drive_for_gap_m(self, gap_m, range_tol_m=1e-6)
 
 
 ROBOTIQ_2F_85_LINKAGE = RobotiqLinkageGeometry(
@@ -352,23 +349,12 @@ def robotiq_drive_for_gap_m(
     max_gap_m: float,
 ) -> np.ndarray:
     """Vectorized inverse linkage: pad gap (m) -> drive joint angle (rad)."""
-    g = geometry
-    clamped_gap = np.clip(gap_m, 0.0, max_gap_m)
-    cosine = (clamped_gap / 2.0 - g.base_joint_y_m - g.pad_inner_y_m) / g.radius_m
-    angles = np.arccos(np.clip(cosine, -1.0, 1.0)) - g.phase_rad
-    return np.clip(angles, g.drive_lower_rad, g.drive_upper_rad).astype(gap_m.dtype, copy=False)
+    return four_bar_drive_for_gap_m_vec(gap_m, geometry, max_gap_m)
 
 
 def robotiq_pad_gap_m(drive_rad: np.ndarray, geometry: RobotiqLinkageGeometry) -> np.ndarray:
     """Vectorized forward linkage: drive joint angle (rad) -> pad gap (m)."""
-    g = geometry
-    gap = 2.0 * (
-        g.base_joint_y_m
-        + g.finger_joint_y_m * np.cos(drive_rad)
-        - g.finger_joint_z_m * np.sin(drive_rad)
-        + g.pad_inner_y_m
-    )
-    return np.asarray(gap, dtype=drive_rad.dtype)
+    return four_bar_pad_gap_m_vec(drive_rad, geometry)
 
 
 class RobotiqController:
@@ -433,17 +419,13 @@ class RobotiqController:
         size: int | None = None,
         bounds: tuple[float, float] | None = None,
     ) -> np.ndarray:
-        size = self.num_envs if size is None else size
-        arr = np.asarray(value, dtype=self.dtype)
-        if arr.ndim == 0:
-            arr = np.broadcast_to(arr, (size,)).copy()
-        else:
-            arr = arr.copy()
-        if arr.shape != (size,) or not bool(np.isfinite(arr).all()):
-            raise ValueError(f"{name} must be finite with shape ({size},) or scalar")
-        if bounds is not None and not bool(((arr >= bounds[0]) & (arr <= bounds[1])).all()):
-            raise ValueError(f"{name} must be within {bounds}")
-        return arr
+        return validate_env_vector(
+            value,
+            name,
+            size=self.num_envs if size is None else size,
+            dtype=self.dtype,
+            bounds=bounds,
+        )
 
     def speed_mm_s(self, percent: np.ndarray) -> np.ndarray:
         """Map speed percent ``[0..100]`` to jaw speed (mm/s)."""
@@ -550,35 +532,19 @@ class RobotiqController:
         ).astype(self.dtype, copy=False)
 
     def _scalar_input(self, value: Any, name: str) -> float:
-        if isinstance(value, (int, float, np.floating, np.integer)) and not isinstance(value, bool):
-            val = float(value)
-        else:
-            arr = np.asarray(value, dtype=self.dtype)
-            if arr.ndim == 0:
-                val = float(arr)
-            elif arr.shape == (1,):
-                val = float(arr[0])
-            else:
-                raise ValueError(f"{name} must be finite with shape (1,) or scalar")
-        if not math.isfinite(val):
-            raise ValueError(f"{name} must be finite with shape (1,) or scalar")
-        return val
+        return validate_scalar_input(value, name, dtype=self.dtype)
 
     def _pad_gap_mm_scalar(self, q: float) -> float:
-        g = self.model.linkage
-        return 2000.0 * (
-            g.base_joint_y_m
-            + g.finger_joint_y_m * math.cos(q)
-            - g.finger_joint_z_m * math.sin(q)
-            + g.pad_inner_y_m
-        )
+        return four_bar_pad_gap_mm_scalar(self.model.linkage, q)
 
     def _drive_for_gap_mm_scalar(self, gap_mm: float) -> float:
-        g = self.model.linkage
-        clamped_gap = min(self.open_gap_m, max(0.0, gap_mm / 1000.0))
-        cosine = (clamped_gap / 2.0 - g.base_joint_y_m - g.pad_inner_y_m) / self._radius_m
-        angle = math.acos(min(1.0, max(-1.0, cosine))) - self._phase_rad
-        return min(g.drive_upper_rad, max(g.drive_lower_rad, angle))
+        return four_bar_drive_for_gap_mm_scalar(
+            self.model.linkage,
+            gap_mm,
+            max_gap_m=self.open_gap_m,
+            radius_m=self._radius_m,
+            phase_rad=self._phase_rad,
+        )
 
     def _update_single_env(
         self,

@@ -9,7 +9,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from .compose import compose_spec, initial_keyframe, is_composed_model, resolve_model_path
+from .compose import initial_keyframe, load_spec
 from .grippers import GRIPPER_ACTUATOR_NAMES, identify_gripper
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, inject_joint_dynamics
 from .robots import TOOLS
@@ -61,13 +61,8 @@ def _compile_collision_model(scene: str | Path | mujoco.MjSpec | mujoco.MjModel)
         spec = mujoco.MjSpec.from_string(scene)
         _strip_visual_meshes(spec)
         return spec.compile()
-    if isinstance(scene, mujoco.MjSpec):
-        spec = scene.copy()
-    elif isinstance(scene, (str, Path)):
-        if isinstance(scene, str) and is_composed_model(scene) and not Path(scene).is_file():
-            spec = compose_spec(scene)
-        else:
-            spec = mujoco.MjSpec.from_file(str(resolve_model_path(scene)))
+    if isinstance(scene, (mujoco.MjSpec, str, Path)):
+        spec = load_spec(scene, scene=True)
     else:
         raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
     _strip_visual_meshes(spec)
@@ -205,6 +200,16 @@ class CollisionChecker:
             raise ValueError("q must be finite")
         self.data.qpos[:self.n_arm_qpos] = q
         mujoco.mj_forward(self.model, self.data)
+
+    def _collision_and_distance(
+        self, q: np.ndarray, *, safety_margin: float | None = None
+    ) -> tuple[bool, float]:
+        """Evaluate collision status and closest filtered contact distance in one ``mj_forward``."""
+        margin = self._resolve_safety_margin(safety_margin)
+        contacts = self._contacts(q)
+        min_dist = min((dist for _, _, dist in contacts), default=float("inf"))
+        colliding = any(dist < margin for _, _, dist in contacts)
+        return colliding, min_dist
 
     def in_collision(self, q: np.ndarray, *, safety_margin: float | None = None) -> bool:
         """True when any non-ignored contact is closer than the safety margin."""

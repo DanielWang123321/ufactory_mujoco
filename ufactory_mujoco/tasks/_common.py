@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import importlib
 import json
@@ -35,10 +36,9 @@ from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
     resolve_xarm_ip,
     SafetyGateError,
-    authorize_real_motion,
     check_controller_tcp_offset,
     enforce_single_cycle,
-    read_simulation_robot_flag,
+    prepare_verified_real_motion,
     run_sdk_simulation,
 )
 from ..trajectory import plan_joint_waypoints
@@ -78,28 +78,187 @@ def table_line(base_plate: bool, table_z: float) -> str:
             "in the arm base frame")
 
 
-def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, joint_dynamics=None,
-                table_z=0.0):
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _canonical_manipulation_task(task: str) -> str:
+    if not isinstance(task, str):
+        raise ValueError(f"unknown manipulation task: {task!r}")
+    key = task.strip().replace("_", "-")
+    if key in ("pick-place", "box-pack"):
+        return key
+    raise ValueError(f"unknown manipulation task: {task!r}")
+
+
+def cycle_succeeded(result: Mapping[str, Any], task: str) -> bool:
+    """Return True when one cycle report meets the strict success criteria for ``task``."""
+    canonical = _canonical_manipulation_task(task)
+    if not isinstance(result, Mapping):
+        return False
+    cube_lifted = result.get("cube_lifted")
+    bilateral_contact = result.get("bilateral_contact")
+    home_drift = result.get("home_drift_mm")
+    if (
+        not isinstance(cube_lifted, (bool, np.bool_))
+        or not bool(cube_lifted)
+        or not isinstance(bilateral_contact, (bool, np.bool_))
+        or not bool(bilateral_contact)
+        or not _is_finite_number(home_drift)
+        or not (float(home_drift) < 10.0)
+    ):
+        return False
+    if canonical == "pick-place":
+        place_err = result.get("place_error_mm")
+        return _is_finite_number(place_err) and float(place_err) < 50.0
+    in_box = result.get("in_box")
+    return isinstance(in_box, (bool, np.bool_)) and bool(in_box)
+
+
+def cycles_succeeded(
+    cycles: Sequence[Mapping[str, Any]] | None,
+    requested_cycles: int,
+    task: str,
+) -> bool:
+    """Return True when all ``requested_cycles`` completed and passed ``task`` criteria."""
+    canonical = _canonical_manipulation_task(task)
+    if type(requested_cycles) is not int or requested_cycles <= 0 or cycles is None:
+        return False
+    if len(cycles) != requested_cycles:
+        return False
+    return all(cycle_succeeded(r, canonical) for r in cycles)
+
+
+def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, task: str | None = None,
+                joint_dynamics=None, table_z=0.0):
     """Build the task report from preflight results, config, per-cycle results and joint dynamics.
 
     A run on the base plate also records ``base_plate`` and the table height ``table_z_mm``.
     """
+    resolved_task = (
+        task
+        if task is not None
+        else ("box-pack" if getattr(config, "scene", None) == "box_pack" else "pick-place")
+    )
+    canonical_task = _canonical_manipulation_task(resolved_task)
     payload = preflight.as_dict("dry-run" if dry_run else "sim")
     payload.update(robot=config.robot, gripper=config.gripper, executor=config.executor,
                    config_sha256=config.sha256, joint_dynamics=joint_dynamics,
                    preflight_ok=preflight.ok, requested_cycles=requested_cycles)
     if config.base_plate:
         payload.update(base_plate=True, table_z_mm=_mm(table_z))
-    completed = preflight.ok if dry_run else len(cycles or []) == requested_cycles
+    completed = preflight.ok if dry_run else (cycles is not None and len(cycles) == requested_cycles)
     success = preflight.ok and completed
     if not dry_run:
         payload["cycles"] = cycles or []
-        success = success and all(
-            r["cube_lifted"] and r["bilateral_contact"] and r["home_drift_mm"] < 10.0
-            and (r["place_error_mm"] < 50.0 if "place_error_mm" in r else r["in_box"])
-            for r in payload["cycles"])
+        success = success and cycles_succeeded(payload["cycles"], requested_cycles, canonical_task)
     payload.update(ok=success, success=success, completed=completed)
     return payload
+
+
+def viewer_closed(robot) -> bool:
+    """Return True once the passive viewer exists and has been closed by the user."""
+    return bool(robot.has_viewer and not robot.viewer_is_running)
+
+
+def prepare_sim_task(
+    robot,
+    config,
+    *,
+    task_section: str,
+    task_name: str,
+    cycles: int,
+    dry_run: bool,
+    preflight_fn,
+    report_path: str | None,
+) -> tuple[Any, bool]:
+    """Validate cycle count and gripper mode, run preflight, and handle early exit/dry-run report."""
+    if type(cycles) is not int or cycles <= 0:
+        raise ValueError("cycles must be a positive integer")
+    mode_error = task_gripper_mode_error(
+        task_section, config.robot, config.gripper, "dry-run" if dry_run else "sim"
+    )
+    if mode_error is not None:
+        raise ConfigError(mode_error)
+    report = preflight_fn()
+    print_phases(report)
+    if dry_run or not report.ok:
+        write_report(
+            report_path,
+            task_report(
+                report,
+                config,
+                dry_run,
+                cycles,
+                task=task_name,
+                joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                table_z=scene_table_z(robot.model),
+            ),
+        )
+        return report, True
+    return report, False
+
+
+def run_lift_and_transport(
+    mover: "Mover",
+    robot,
+    report,
+    *,
+    lift_seg: str,
+    transport_seg: str,
+    home: np.ndarray,
+    above_target: np.ndarray,
+    lift_dist: float,
+    q_seed: np.ndarray,
+    cube_id: int,
+) -> tuple[np.ndarray, float] | None:
+    """Lift the grasped cube, read its lifted height, and transport above the target."""
+    q_seed = mover.segment(lift_seg, home, mover.duration(lift_dist), q_seed, report)
+    if viewer_closed(robot):
+        return None
+    cube_lift_z = float(robot.data.body(cube_id).xpos[2])
+    q_seed = mover.segment(
+        transport_seg,
+        above_target,
+        mover.duration(float(np.linalg.norm(above_target - home))),
+        q_seed,
+        report,
+    )
+    if viewer_closed(robot):
+        return None
+    return q_seed, cube_lift_z
+
+
+def run_retreat_home(
+    mover: "Mover",
+    robot,
+    report,
+    *,
+    up_seg: str,
+    home_seg: str,
+    above: np.ndarray,
+    home: np.ndarray,
+    up_dist: float,
+    settle_s: float,
+    q_seed: np.ndarray,
+) -> np.ndarray | None:
+    """Retreat straight above the target, return home, and settle."""
+    q_seed = mover.segment(up_seg, above, mover.duration(up_dist), q_seed, report)
+    if viewer_closed(robot):
+        return None
+    q_seed = mover.segment(
+        home_seg,
+        home,
+        mover.duration(float(np.linalg.norm(home - above))),
+        q_seed,
+        report,
+    )
+    robot.settle(settle_s)
+    if viewer_closed(robot):
+        return None
+    return q_seed
 
 
 def set_cube(robot, joint_name: str, xy, scene_kind: str) -> None:
@@ -323,20 +482,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             print(payload["error"], file=sys.stderr)
             payload.update(ok=False, success=False, completed=False)
             return 1, payload
-        if read_simulation_robot_flag(robot._arm) is not False:
-            raise SafetyGateError(
-                f"controller simulation mode unreadable or still active before real motion "
-                f"(is_simulation_robot={getattr(robot._arm, 'is_simulation_robot', None)!r}); "
-                "refusing real motion"
-            )
-        q_live = robot.get_joint_positions()
-        live_drift = float(np.max(np.abs(q_live - program.preposition[0])))
-        if live_drift > 0.02:
-            raise SafetyGateError(
-                f"joint positions drifted by {live_drift:.4f} rad since preflight (> 0.0200 rad); "
-                "refusing real motion"
-            )
-        approval = authorize_real_motion(
+        approval = prepare_verified_real_motion(
             robot._arm,
             robot=config.robot,
             calibration=robot.calibration,
@@ -346,7 +492,8 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             config_sha256=config.sha256,
             program_sha256=program.sha256,
             sdk_evidence=evidence,
-            require_sdk_evidence=True,
+            expected_start_q=program.preposition[0],
+            live_q=lambda: robot.get_joint_positions(),
         )
         robot.unlock_motion(approval)
         grasp_gap_m = float(task_cfg.grasp_gap_m)
@@ -483,10 +630,7 @@ def manipulation_main(command, argv=None):
                     run = task.run_pick_place if command == "pick-place" else task.run_box_pack
                     outcome = run(robot, config, cycles=args.cycles,
                                   dry_run=args.dry_run, report_path=args.report)
-                ok = outcome.ok if args.dry_run else len(outcome) == args.cycles and all(
-                    r["cube_lifted"] and r["bilateral_contact"] and r["home_drift_mm"] < 10.0
-                    and (r["place_error_mm"] < 50.0 if command == "pick-place" else r["in_box"])
-                    for r in outcome)
+                ok = outcome.ok if args.dry_run else cycles_succeeded(outcome, args.cycles, command)
                 code = 0 if ok else 1
             except Exception as exc:
                 payload = {"error": f"{type(exc).__name__}: {exc}"}

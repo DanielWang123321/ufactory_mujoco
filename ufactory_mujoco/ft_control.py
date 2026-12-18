@@ -25,6 +25,7 @@ import sys
 import time
 from typing import Any
 
+from ._sdk import connect_xarm_sdk
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
     REPORT_READY_STATES,
@@ -436,15 +437,17 @@ def _force_params(fz_n: float) -> FTForceControlParams:
 
 
 def _connect(ip: str) -> Any:
-    try:
-        from xarm.wrapper import XArmAPI
-    except ImportError as exc:
-        raise SafetyGateError("xArm-Python-SDK ('xarm') is required to connect to a real robot") from exc
-    arm = XArmAPI(ip, is_radian=True)
-    time.sleep(0.5)
-    if not bool(getattr(arm, "connected", False)):
-        raise SafetyGateError(f"cannot connect to xArm controller at {ip}")
-    return arm
+    return connect_xarm_sdk(
+        ip,
+        is_radian=True,
+        retry_connect=False,
+        pre_check_sleep_s=0.5,
+        sleep_fn=time.sleep,
+        import_error_cls=SafetyGateError,
+        connect_error_cls=SafetyGateError,
+        import_error_msg="xArm-Python-SDK ('xarm') is required to connect to a real robot",
+        connect_error_msg=f"cannot connect to xArm controller at {ip}",
+    )
 
 
 def _stream(sensor: XArmFTSensor, duration_s: float, rate_hz: float) -> list[dict[str, Any]]:

@@ -19,7 +19,6 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot
-from ufactory_mujoco.config import ConfigError, task_gripper_mode_error
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
@@ -67,19 +66,17 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
 
     ``dry_run`` only preflights. A failed preflight does not step the simulation.
     """
-    if type(cycles) is not int or cycles <= 0:
-        raise ValueError("cycles must be a positive integer")
-    mode_error = task_gripper_mode_error(
-        "box_pack", config.robot, config.gripper, "dry-run" if dry_run else "sim"
+    report, done = _common.prepare_sim_task(
+        robot,
+        config,
+        task_section="box_pack",
+        task_name="box-pack",
+        cycles=cycles,
+        dry_run=dry_run,
+        preflight_fn=lambda: preflight_box_pack(robot, config, cycles),
+        report_path=report_path,
     )
-    if mode_error is not None:
-        raise ConfigError(mode_error)
-    report = preflight_box_pack(robot, config, cycles)
-    _common.print_phases(report)
-    if dry_run or not report.ok:
-        write_report(report_path, task_report(report, config, dry_run, cycles,
-                                                  joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                                                  table_z=scene_table_z(robot.model)))
+    if done:
         return report if dry_run else []
 
     task = config.box_pack
@@ -88,9 +85,6 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                           np.deg2rad(90.0) * s, 3.5 * s)
     h, q_seed = box_task_heights(robot, task)
     n_arm = robot.n_arm
-
-    def viewer_closed() -> bool:
-        return robot.has_viewer and not robot.viewer_is_running
 
     results = []
     for i in range(cycles):
@@ -101,7 +95,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
         _common.set_cube(robot, cube, feed, "box-pack")
         cube_id = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_BODY, cube)
         cube_z0 = _cube_rest_z(robot, cube)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         print(f"\n--- Cycle {i + 1}/{cycles}: {config.robot} {config.gripper} "
               f"{config.executor} x{task.speed_scale:g}, {cube} at "
@@ -126,62 +120,71 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
         else:
             robot.move_joints(q_home[:n_arm], duration=_wait(task, 3.0))
             q_seed = robot.data.qpos.copy()
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         print("  Approach pre-grasp and descend ...")
         q_seed = mover.segment(f"approach_pre{tag}", pre_grasp,
                                mover.duration(abs(h["lift_z"] - h["pre_grasp_z"])),
                                q_seed, report)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         q_seed = mover.segment(f"approach_grasp{tag}", grasp,
                                mover.duration(abs(h["pre_grasp_z"] - h["grasp_z"])),
                                q_seed, report)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
 
         print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
         gap = _close_until_contact(robot, cube, task.grasp_gap_m)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")
 
-        q_seed = mover.segment(f"抬起{tag}", home,
-                               mover.duration(abs(h["lift_z"] - h["grasp_z"])),
-                               q_seed, report)
-        if viewer_closed():
+        lifted = _common.run_lift_and_transport(
+            mover,
+            robot,
+            report,
+            lift_seg=f"抬起{tag}",
+            transport_seg=f"运送{tag}",
+            home=home,
+            above_target=above_box,
+            lift_dist=abs(h["lift_z"] - h["grasp_z"]),
+            q_seed=q_seed,
+            cube_id=cube_id,
+        )
+        if lifted is None:
             break
-        cube_lift_z = float(robot.data.body(cube_id).xpos[2])
+        q_seed, cube_lift_z = lifted
         cube_lifted = cube_lift_z > cube_z0 + 0.05
-        q_seed = mover.segment(f"运送{tag}", above_box,
-                               mover.duration(float(np.linalg.norm(above_box - home))),
-                               q_seed, report)
-        if viewer_closed():
-            break
 
         print(f"  Release {task.release_above_rim_m * 1000:.0f} mm above the rim ...")
         q_seed = mover.segment(f"释放{tag}", release,
                                mover.duration(abs(h["lift_z"] - h["release_z"])),
                                q_seed, report)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
         released_z = float(robot.data.body(cube_id).xpos[2])
         robot.open_gripper(wait=False)
         rested = _settle_cube(robot, cube, task.settle_timeout_s)
-        if viewer_closed():
+        if _common.viewer_closed(robot):
             break
 
         print("  Retreat and return home ...")
-        q_seed = mover.segment(f"return_up{tag}", above_box,
-                               mover.duration(abs(h["lift_z"] - h["release_z"])),
-                               q_seed, report)
-        if viewer_closed():
-            break
-        mover.segment(f"return_home{tag}", home,
-                      mover.duration(float(np.linalg.norm(home - above_box))),
-                      q_seed, report)
-        robot.settle(_wait(task, 0.5))
-        if viewer_closed():
+        if (
+            _common.run_retreat_home(
+                mover,
+                robot,
+                report,
+                up_seg=f"return_up{tag}",
+                home_seg=f"return_home{tag}",
+                above=above_box,
+                home=home,
+                up_dist=abs(h["lift_z"] - h["release_z"]),
+                settle_s=_wait(task, 0.5),
+                q_seed=q_seed,
+            )
+            is None
+        ):
             break
 
         rest_pos = robot.data.body(cube_id).xpos.copy()
@@ -212,8 +215,9 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
               f"in_box={in_box} (margin={result['bounds_margin_mm']:.1f} mm)  "
               f"home_drift={home_drift_mm:.1f} mm")
     write_report(report_path, task_report(report, config, False, cycles, results,
-                                              joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                                              table_z=scene_table_z(robot.model)))
+                                          task="box-pack",
+                                          joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                                          table_z=scene_table_z(robot.model)))
     return results
 
 

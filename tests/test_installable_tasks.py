@@ -184,13 +184,67 @@ class TaskPackagingTests(unittest.TestCase):
                             self.assertTrue(outcome.ok)
 
     def test_cycle_failure_and_incomplete_reports_cannot_pass(self):
+        from ufactory_mujoco.tasks._common import cycle_succeeded, cycles_succeeded
+
         config = load_task_config()
         preflight = PreflightReport(True, [])
-        good = {"cube_lifted": True, "bilateral_contact": True, "home_drift_mm": 1., "place_error_mm": 1.}
-        self.assertTrue(task_report(preflight, config, False, 1, [good])["ok"])
-        for cycles in ([], [good, good], [good | {"place_error_mm": 50.}],
-                       [good | {"home_drift_mm": 10.}], [good | {"bilateral_contact": False}]):
-            self.assertFalse(task_report(preflight, config, False, 1, cycles)["ok"])
+        good_pp = {
+            "cube_lifted": True,
+            "bilateral_contact": True,
+            "home_drift_mm": 9.999,
+            "place_error_mm": 49.999,
+        }
+        good_bp = {
+            "cube_lifted": True,
+            "bilateral_contact": True,
+            "home_drift_mm": 9.999,
+            "in_box": True,
+        }
+        self.assertTrue(cycle_succeeded(good_pp, "pick-place"))
+        self.assertTrue(cycle_succeeded(good_pp, "pick_place"))
+        self.assertTrue(cycle_succeeded(good_bp, "box-pack"))
+        self.assertTrue(cycle_succeeded(good_bp, "box_pack"))
+        self.assertTrue(task_report(preflight, config, False, 1, [good_pp], task="pick-place")["ok"])
+        self.assertTrue(task_report(preflight, config, False, 1, [good_bp], task="box-pack")["ok"])
+
+        for cycles in (
+            None,
+            [],
+            [good_pp, good_pp],
+            [good_pp | {"place_error_mm": 50.0}],
+            [good_pp | {"home_drift_mm": 10.0}],
+            [good_pp | {"bilateral_contact": False}],
+            [good_pp | {"cube_lifted": False}],
+            [good_pp | {"place_error_mm": float("nan")}],
+            [good_pp | {"place_error_mm": float("inf")}],
+            [good_pp | {"place_error_mm": True}],
+            [good_pp | {"home_drift_mm": True}],
+            [good_bp],  # box-pack dict with in_box=True but no place_error_mm fails pick-place
+        ):
+            self.assertFalse(cycles_succeeded(cycles, 1, "pick-place"))
+            self.assertFalse(task_report(preflight, config, False, 1, cycles, task="pick-place")["ok"])
+
+        for missing_key in tuple(good_pp):
+            partial = {k: v for k, v in good_pp.items() if k != missing_key}
+            self.assertFalse(cycle_succeeded(partial, "pick-place"))
+            self.assertFalse(task_report(preflight, config, False, 1, [partial], task="pick-place")["ok"])
+
+        for bad_bp in (
+            good_bp | {"in_box": False},
+            good_bp | {"in_box": 1},
+            good_bp | {"home_drift_mm": 10.0},
+            good_pp,  # pick-place dict with place_error_mm but no in_box fails box-pack
+        ):
+            self.assertFalse(cycle_succeeded(bad_bp, "box-pack"))
+            self.assertFalse(task_report(preflight, config, False, 1, [bad_bp], task="box-pack")["ok"])
+
+        for missing_key in tuple(good_bp):
+            partial = {k: v for k, v in good_bp.items() if k != missing_key}
+            self.assertFalse(cycle_succeeded(partial, "box-pack"))
+            self.assertFalse(task_report(preflight, config, False, 1, [partial], task="box-pack")["ok"])
+
+        with self.assertRaises(ValueError):
+            cycle_succeeded(good_pp, "unknown-task")
 
     def test_legacy_imports_share_implementations(self):
         for old, new in (("05_pick_place", "pick_place"), ("08_dynamics", "dynamics"),
