@@ -6,15 +6,17 @@ The suite includes all five arms, seven end effectors (including Robotiq 2F-85 a
 
 ## Models
 
-| Arm | Built gripper models | `pick-place` / `box-pack` | `dynamics` |
+The `pick-place` / `box-pack` column lists the default task gripper (`lite6_gripper` for `lite6`; `gripper_g2` for xArm 5/6/7 and UF850). xArm 5/6/7 and UF850 also accept `--gripper` choices: `robotiq_2f_85` and `robotiq_2f_140` (all modes in both tasks), and `bio_gripper_g2` / `vacuum_gripper` (`pick-place` `dry-run`/`sdk-sim`/`real` only — see [Task Grippers](cli.md#task-grippers)).
+
+| Arm | Built gripper models | `pick-place` / `box-pack` (default) | `dynamics` |
 | :--- | :--- | :--- | :---: |
 | `lite6` | `lite6_gripper`, `lite6_vacuum_gripper` | with `lite6_gripper` | yes |
-| `xarm5` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` | yes |
-| `xarm6` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` | yes |
-| `xarm7` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` | yes |
-| `uf850` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` | yes |
+| `xarm5` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` (or optional `--gripper`) | yes |
+| `xarm6` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` (or optional `--gripper`) | yes |
+| `xarm7` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` (or optional `--gripper`) | yes |
+| `uf850` | `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper` | with `gripper_g2` (or optional `--gripper`) | yes |
 
-Named models cover 5 bare arms, 7 end effectors (`gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `lite6_gripper`, `lite6_vacuum_gripper`), the `robotiq_mounting` flange adapter, 4 depth cameras (`d405`, `d435`, `gemini_305`, `zed_x_nano`), camera stands, the AI1500 F/T sensor, mounting base plates (`{xarm,uf850,lite6}_base_plate`), the AL0700 linear motor (`al0700` and `xarm{5,6,7}_with_al0700`, plus `--linear-motor` dynamic accessory stacks), and arm + accessory combinations. `ufactory-mujoco export-model --list` prints every name. Load a model with `01_load_and_view.py --model <name>`, or export a standalone MJCF directory with `ufactory-mujoco export-model <name> --out-dir <dir>`; model names are explained in [examples/simulation/README.md](../examples/simulation/README.md#models).
+Named models cover 5 bare arms, 7 end effectors (`gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `lite6_gripper`, `lite6_vacuum_gripper`), the `robotiq_mounting` flange adapter, 4 depth cameras (`d405`, `d435`, `gemini_305`, `zed_x_nano`), camera stands, the AI1500 F/T sensor, mounting base plates (`{xarm,uf850,lite6}_base_plate`), the AL0700 linear motor (`al0700` and `xarm{5,6,7}_with_al0700`, plus `--linear-motor` dynamic accessory stacks), and arm + accessory combinations. `ufactory-mujoco export-model --list` prints every name. Load a model with `01_load_and_view.py --model <name>`, or export a standalone MJCF directory with `ufactory-mujoco export-model <name> --out-dir <dir>` (by default this writes absolute `<compiler meshdir>` / mesh paths on the local machine; add `--copy-meshes` for self-contained portable exports); model names are explained in [examples/simulation/README.md](../examples/simulation/README.md#models).
 
 ## Model Notes
 

@@ -95,9 +95,10 @@ def test_excluded_cameras_graceful_degradation(tmp_path: Path, monkeypatch: pyte
             resolve_model_path(f"xarm6_with_gripper_and_{cam}")
 
 
-def test_export_model_failure_creates_no_empty_dir_and_release_metadata_023(
+def test_export_model_failure_creates_no_empty_dir_and_release_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import importlib.metadata
     import ufactory_mujoco
     from ufactory_mujoco import export_model
 
@@ -111,9 +112,15 @@ def test_export_model_failure_creates_no_empty_dir_and_release_metadata_023(
     assert not out_dir.exists()
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.2.3"
-    assert ufactory_mujoco.__version__ == "0.2.3"
-    assert "## [0.2.3]" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    expected_version = str(pyproject["project"]["version"])
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[.-][0-9A-Za-z]+)*", expected_version)
+    assert ufactory_mujoco.__version__ == expected_version
+    try:
+        installed_version = importlib.metadata.version("ufactory_mujoco")
+    except importlib.metadata.PackageNotFoundError:
+        installed_version = expected_version
+    assert installed_version == expected_version
+    assert f"## [{expected_version}]" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
 
 def test_p2_batch5_cli_examples_and_link_checker(
@@ -179,6 +186,46 @@ def test_p2_batch5_cli_examples_and_link_checker(
     assert "0 problems" in res_links_run.stdout
 
 
+def test_check_links_offline_repo_urls_html_and_exact_case(tmp_path: Path) -> None:
+    """Verify scripts/check_links.py maps repo GitHub URLs offline, checks HTML img/a, and enforces case."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_scripts_check_links", ROOT / "scripts" / "check_links.py")
+    assert spec is not None and spec.loader is not None
+    cl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cl)
+
+    (tmp_path / "docs" / "media").mkdir(parents=True)
+    (tmp_path / "docs" / "media" / "demo.gif").write_bytes(b"GIF89a")
+    (tmp_path / "docs" / "guide.md").write_text("# Guide\n\n## Valid Anchor\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "[good-blob](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/docs/guide.md#valid-anchor)\n"
+        "[good-raw](https://raw.githubusercontent.com/DanielWang123321/ufactory_mujoco/master/docs/media/demo.gif)\n"
+        '<img src="https://raw.githubusercontent.com/DanielWang123321/ufactory_mujoco/master/docs/media/demo.gif">\n'
+        '<a href="docs/guide.md#valid-anchor">link</a>\n',
+        encoding="utf-8",
+    )
+    bad, msgs = cl.check_files(["README.md", "docs/guide.md"], root=tmp_path)
+    assert bad == 0, msgs
+
+    (tmp_path / "bad.md").write_text(
+        "[missing-file](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/docs/missing.md)\n"
+        "[bad-anchor](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/docs/guide.md#missing-anchor)\n"
+        '<img src="docs/media/missing.gif">\n'
+        '<a href="docs/guide.md#nope">bad</a>\n'
+        "[wrong-case](docs/Guide.md)\n",
+        encoding="utf-8",
+    )
+    bad_cnt, bad_msgs = cl.check_files(["bad.md"], root=tmp_path)
+    assert bad_cnt == 5, bad_msgs
+    joined = "\n".join(bad_msgs)
+    assert "docs/missing.md" in joined
+    assert "#missing-anchor" in joined
+    assert "docs/media/missing.gif" in joined
+    assert "#nope" in joined
+    assert "docs/Guide.md" in joined
+
+
 @pytest.mark.skipif(
     not (ROOT / "dev" / "asset_tools").is_dir(),
     reason="dev/asset_tools is gitignored and absent in clean checkouts",
@@ -186,7 +233,7 @@ def test_p2_batch5_cli_examples_and_link_checker(
 def test_p2_batch5_dev_asset_tools_symlink_and_deprecation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """P2-30: _mjcf_common.ensure_symlinks no longer shadows imported model_dir helper."""
+    """P2-30 & F6: ensure_symlinks works cleanly, fix-g2 is removed, and dev/check_links.py is gone."""
     monkeypatch.syspath_prepend(str(ROOT / "dev" / "asset_tools"))
     import _mjcf_common
     import mesh_pipeline
@@ -196,6 +243,7 @@ def test_p2_batch5_dev_asset_tools_symlink_and_deprecation(
     assert (target_dir / "assets" / "xarm6").is_symlink()
     assert (target_dir / "assets" / "gripper_g2").is_symlink()
 
+    assert not (ROOT / "dev" / "check_links.py").exists()
     rc_fix_g2 = mesh_pipeline.main(["fix-g2"])
     assert rc_fix_g2 == 2
-    assert "sync_g2_base.py" in capsys.readouterr().err
+    assert "Unknown subcommand" in capsys.readouterr().err

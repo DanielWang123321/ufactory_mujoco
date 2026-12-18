@@ -9,7 +9,7 @@
 | 脚本 | 演示内容 | 模型 |
 | :--- | :--- | :--- |
 | `01_load_and_view.py` | 在视窗中查看任意模型 | 全部 |
-| `02_joint_control.py` | 五次多项式关节运动；裸臂 `xarm6` 运行动力学校验的 20 个姿态 | 含机械臂的模型 |
+| `02_joint_control.py` | 五次多项式关节运动；裸臂 `xarm6` 运行动力学校验的 20 个姿态 | 含机械臂的模型（不含 AL0700 滑轨组合） |
 | `03_cartesian_ik.py` | 用 DLS 逆解跟踪直线和圆 | `xarm6` |
 | `04_gripper_control.py` | 闭合、张开、半开；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 支持 `--speed-percent` 和 `--force-percent` | 带可动夹爪的模型 |
 | `05_pick_place.py` | 带预检的方块抓放 | `--robot`，五款机械臂 |
@@ -19,7 +19,7 @@
 | `09_obstacle_avoidance.py` | RRT-Connect 绕过立柱和上方横板 | `xarm6` |
 | `10_box_pack.py` | 把方块投进盒子 | `--robot`，五款机械臂 |
 | `11_force_torque_sensor.py` | AI1500 六维力/力矩读数（200 Hz） | 含 `ft_sensor` 的模型 |
-| `12_linear_motor.py` | AL0700 700 mm 滑轨控制、拖链联动与机械臂叠加 | `al0700`、`xarm5`/`6`/`7`（`--arm`） |
+| `12_linear_motor.py` | AL0700 700 mm 滑轨控制、拖链联动与机械臂叠加 | `al0700`、`xarm5`/`6`/`7`（`--arm <机型> --gripper ...` 或 `--model`） |
 
 ## 运行
 
@@ -47,7 +47,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 | 机械臂 | `<部件>` |
 | :--- | :--- |
-| `xarm5`、`xarm6`、`xarm7` | `gripper`（Gripper G2）、`bio_gripper`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`d435`、`gripper_and_d435`、`ft_sensor`、`ft_sensor_and_gripper`、`ft_sensor_and_vacuum_gripper`、`base_plate`、`al0700`（另支持 `--linear-motor` 在 `12`/`export-model` 中叠装末端与相机） |
+| `xarm5`、`xarm6`、`xarm7` | `gripper`（Gripper G2）、`bio_gripper`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`d435`、`gripper_and_d435`、`ft_sensor`、`ft_sensor_and_gripper`、`ft_sensor_and_vacuum_gripper`、`base_plate`、`al0700`（滑轨叠装在 `12_linear_motor.py` 中用 `--arm xarm6 --gripper gripper_g2` 等参数或传 `--model`，静态导出则用 `ufactory-mujoco export-model --linear-motor`） |
 | `uf850` | `gripper`（Gripper G2）、`bio_gripper`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`d435`、`gripper_and_d435`、`ft_sensor`、`ft_sensor_and_gripper`、`ft_sensor_and_vacuum_gripper`、`base_plate` |
 | 仅 `xarm6` | `gripper_and_d405`、`gripper_and_gemini_305`、`gripper_and_zed_x_nano`、`robotiq_2f_85_and_d435`、`robotiq_2f_140_and_d435` |
 | `lite6` | `gripper`（Lite 6 夹爪）、`vacuum_gripper`、`d435`、`gripper_and_d435`、`base_plate` |
@@ -56,31 +56,31 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 起始姿态
 
-- `home`：所有模型都是关节全零。
+- `home`：将**机械臂关节**设为全零（所装末端工具保持自身默认 `qpos`）。
 - `ready`：工具竖直朝下。装有工具、相机或力矩传感器的 xArm 与 UF850 模型，`ready` 让 Gripper G2 的 TCP 位于 `(300, 0, 300)` mm，其他工具沿用同一组关节角。Lite 6 模型用出厂位姿 `[0, 9.9, 31.8, 0, 21.9, 0]°`。xArm 与 UF850 裸臂（包括装了底板的）的 `ready` 仍是全零。
 - 在全零姿态下会伸到地面以下的工具组合（装有工具、相机或力矩传感器的 xArm 5/6/7 模型，以及配 `robotiq_2f_140` 的 `uf850`）另有 `init`，与 `ready` 相同。
-- 示例在模型有 `init` 时从 `init` 起步，否则从 `home` 起步；`01 --pose` 可以选其他关键帧。`05` 与 `10` 让每款机械臂的 TCP 从 `(300, 0, 300)` mm 竖直朝下起步。在 `05` 中这个位置正好在方块上方，五款机械臂都把方块从 `(300, 0)` 搬到 `(300, 300)` mm。
-- `al0700` 与 `xarm{5,6,7}_with_al0700` 默认从 `home`（滑轨 `0 mm`）起步；叠装了全零触地工具的 `--linear-motor` 组合自动从 `init` 起步。
-- 独立的可动夹爪有 `open` 与 `close` 关键帧，其他独立部件没有关键帧。
+- 示例按 `init` → 首个关键帧 → `qpos0` 顺序选择起始姿态；`01 --pose` 仅支持 `init`、`home` 或 `ready`。`05` 与 `10` 让每款机械臂的 TCP 从 `(300, 0, 300)` mm 竖直朝下起步。在 `05` 默认配置（`default.yaml`）中该位置正好在方块上方，五款机械臂默认将方块从 `(300, 0)` 搬到 `(300, 300)` mm（`bio_gripper_g2` 预设使用偏移坐标 `(380, -120)` → `(380, 120)` mm）。
+- 独立 `al0700` 与 `xarm{5,6,7}_with_al0700` 定义有 `home`/`ready`，默认从 `home`（滑轨 `0 mm`）起步；叠装了全零触地工具的滑轨组合自动从 `init` 起步。
+- 独立的可动夹爪定义有 `open` 与 `close` 关键帧，其他独立部件没有关键帧。
 
 ## 真机
 
-真机模式需要 `pip install xarm-python-sdk` 和从机械臂导出的标定文件；标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
+真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出的标定文件（只读的 `11_force_torque_sensor.py --ip` 例外，标定文件可选）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号；运行时按 `--calibration` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
 
 ```bash
-# 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN>.yaml
+# 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml
 ufactory-mujoco export-calibration 192.168.1.60 --output-dir calibrations
 
 # 2. 只读检查：机械臂不动
-ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
-python examples/simulation/08_dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
-python examples/simulation/11_force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor
+ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+python examples/simulation/08_dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+python examples/simulation/11_force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor   # 标定可选
 
 # 3. 在控制器内置仿真中重放：机械臂不动
-python examples/simulation/05_pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
+python examples/simulation/05_pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
 
 # 4. 真机运动：清空工作区，确保急停可用
-python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
+python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 

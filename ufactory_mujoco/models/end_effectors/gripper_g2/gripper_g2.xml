@@ -1,5 +1,5 @@
 <mujoco model="gripper_g2">
-  <!-- UFACTORY Gripper G2, high-fidelity multi-material visual OBJs
+  <!-- UFACTORY Gripper G2, high-fidelity multi-material visual MSHs
        with dedicated collision STLs and 4-bar linkage mechanism. -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
@@ -12,7 +12,7 @@
     <material name="g2_anodized_black" rgba="0.12 0.12 0.125 1" specular="0.50" shininess="0.18" reflectance="0.02" metallic="0.8" roughness="0.62"/>
     <material name="g2_silicone" rgba="0.92 0.92 0.90 0.75" specular="0.45" shininess="0.55" metallic="0.0" roughness="0.30"/>
 
-    <!-- Visual OBJs -->
+    <!-- Visual MSHs -->
     <mesh name="base_white_vis" file="gripper_g2/visual/base_white.msh" inertia="shell"/>
     <mesh name="base_silver_vis" file="gripper_g2/visual/base_silver.msh" inertia="shell"/>
     <mesh name="base_black_vis" file="gripper_g2/visual/base_black.msh" inertia="shell"/>

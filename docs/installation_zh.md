@@ -4,11 +4,11 @@
 
 | 组件 | 支持范围 | 已验证版本 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Python** | **3.12、3.13、3.14** (`>=3.12`) | `3.12.13`、`3.13.13`、`3.14.6` | CI 与发版验收全量覆盖三版本；**不支持 Python ≤ 3.11**；Python ≥ 3.15 未测试 |
+| **Python** | **3.12、3.13、3.14** (`>=3.12`) | `3.12.13`、`3.13.13`、`3.14.6` | 普通 CI 在 3.14 跑全量、`3.12`/`3.13` 跑 `-m "not slow"`，`v*` 标签或手动全矩阵在三版本均跑全量；本地验收（`dev/accept.sh`）默认单测 `py314`（加 `--all-envs` 测三版本）；**不支持 Python ≤ 3.11**；Python ≥ 3.15 未测试 |
 | **MuJoCo** | **≥ 4.0、< 5** | `4.0.0`、`4.0.1`、`4.1.0` | 自 `v0.1.5` 起不再支持 MuJoCo 3.x |
 | 核心依赖 | `numpy>=2.0,<3`、`scipy>=1.14,<2`、`pyyaml>=6.0,<7` | 见 `requirements-lock.txt` | 执行 `pip install -e .` 时自动安装 |
 | `.[test]`（可选） | `pytest>=8` | — | 仅运行单元测试套件时需要 |
-| `xarm-python-sdk`（可选） | 与控制器匹配的版本 | — | 仅 `--mode sdk-sim` / `real` / `real-read-only`、`dynamics-hardware-check` / `dynamics-sim-collision-check` 与标定导出需要 |
+| `xarm-python-sdk`（可选） | 与控制器匹配的版本 | — | 仅 `--mode sdk-sim` / `real` / `real-read-only`、`ft-sensor`、`kinematics-check`、`11_force_torque_sensor.py --ip`、`dynamics-sim-check --ip`（查询序列号）、`dynamics-hardware-check` / `dynamics-sim-collision-check` 与 `export-calibration` 需要 |
 | `matplotlib`（可选） | `>=3.8` | — | 可选；用于在 `dynamics-hardware-check` 生成 `_torque.png` 力矩对比图（未安装时自动跳过） |
 
 网格体积较大，请使用 `--depth 1` 克隆，并在 Python **3.12–3.14** 环境中安装：

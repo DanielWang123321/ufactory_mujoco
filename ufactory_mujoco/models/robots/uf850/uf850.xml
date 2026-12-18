@@ -1,5 +1,5 @@
 <mujoco model="uf850">
-  <!-- UFACTORY UF850 robot arm, high-fidelity multi-material visual OBJs with multi-convex collision STLs. -->
+  <!-- UFACTORY UF850 robot arm, high-fidelity multi-material visual MSHs with multi-convex collision STLs. -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
   <option integrator="implicitfast"/>
@@ -10,7 +10,7 @@
     <material name="black" rgba="0.25 0.25 0.25 1" specular="0.2" shininess="0.1"/>
     <material name="silver" rgba="0.85 0.85 0.88 1" specular="0.9" shininess="0.8" reflectance="0.05"/>
 
-    <!-- High-fidelity visual OBJs -->
+    <!-- High-fidelity visual MSHs -->
     <mesh name="link_base_vis" file="uf850/visual/link_base.msh"/>
     <mesh name="link1_white_vis" file="uf850/visual/link1_white.msh"/>
     <mesh name="link1_silver_vis" file="uf850/visual/link1_silver.msh"/>

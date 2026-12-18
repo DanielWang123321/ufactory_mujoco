@@ -1,5 +1,5 @@
 <mujoco model="xarm7">
-  <!-- UFACTORY xArm 7 (1305 variant), high-fidelity multi-material visual OBJs with multi-convex collision STLs. -->
+  <!-- UFACTORY xArm 7 (1305 variant), high-fidelity multi-material visual MSHs with multi-convex collision STLs. -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
   <option integrator="implicitfast"/>
@@ -11,7 +11,7 @@
     <material name="black" rgba="0.25 0.25 0.25 1" specular="0.2" shininess="0.1"/>
     <material name="gray" rgba="0.753 0.753 0.753 1"/>
 
-    <!-- High-fidelity visual OBJs -->
+    <!-- High-fidelity visual MSHs -->
     <mesh name="link_base_vis" file="../../xarm6/assets/xarm6/visual/link_base.msh"/>
     <mesh name="link1_white_vis" file="xarm7/visual/link1_white.msh"/>
     <mesh name="link1_silver_vis" file="xarm7/visual/link1_silver.msh"/>

@@ -95,11 +95,17 @@ class FakeFTArm:
     def set_ft_sensor_force_parameters(self, **kwargs):
         return self._log("set_ft_sensor_force_parameters", kwargs)
 
-    def set_ft_collision_threshold(self, values):
-        return self._log("set_ft_collision_threshold", tuple(values))
+    def set_ft_collision_threshold(self, thresholds):
+        return self._log("set_ft_collision_threshold", tuple(thresholds))
 
-    def set_ft_collision_detection(self, on):
-        return self._log("set_ft_collision_detection", on)
+    def set_ft_collision_reb_distance(self, distances, is_radian=None):
+        return self._log("set_ft_collision_reb_distance", tuple(distances), is_radian)
+
+    def set_ft_collision_rebound(self, on_off):
+        return self._log("set_ft_collision_rebound", on_off)
+
+    def set_ft_collision_detection(self, on_off):
+        return self._log("set_ft_collision_detection", on_off)
 
     def disconnect(self):
         self._log("disconnect")
@@ -275,3 +281,85 @@ def test_set_mode_allows_in_motion_state_1_and_rejects_paused_or_stopped():
                 XArmFTSensor(arm_bad).set_mode(FT_MODE_FORCE, confirm_real=True)
         assert ("set_state", 4) in arm_bad.calls
         assert arm_bad.state == 4
+
+
+def test_configure_collision_detection_validation_and_error_handling():
+    """Z10: validate all args before first write, halt on partial write failure, and propagate errors."""
+    valid_thresh = (5.0, 5.0, 5.0, 0.1, 0.1, 0.1)
+    valid_dist = (2.0, 2.0, 2.0, 0.1, 0.1, 0.1)
+
+    # 1. Valid full and partial calls write in the exact SDK order.
+    arm_full = FakeFTArm()
+    XArmFTSensor(arm_full).configure_collision_detection(
+        enabled=True,
+        thresholds=valid_thresh,
+        rebound=True,
+        rebound_distance=valid_dist,
+        is_radian=True,
+    )
+    assert arm_full.names() == [
+        "set_ft_collision_threshold",
+        "set_ft_collision_reb_distance",
+        "set_ft_collision_rebound",
+        "set_ft_collision_detection",
+    ]
+    assert arm_full.calls[1] == ("set_ft_collision_reb_distance", valid_dist, True)
+
+    arm_partial = FakeFTArm()
+    XArmFTSensor(arm_partial).configure_collision_detection(enabled=False)
+    assert arm_partial.calls == [("set_ft_collision_detection", False)]
+
+    # 2. Invalid thresholds or invalid rebound_distance (even paired with valid thresholds) refuse before first write.
+    for kwargs in (
+        {"thresholds": (5.0, 5.0)},
+        {"thresholds": (4.0, 5.0, 5.0, 0.1, 0.1, 0.1)},
+        {"thresholds": (True, 5.0, 5.0, 0.1, 0.1, 0.1)},
+        {"thresholds": (5.0, 5.0, float("nan"), 0.1, 0.1, 0.1)},
+        {
+            "thresholds": valid_thresh,
+            "rebound_distance": (2.0, 2.0, 2.0, 1.0, 1.0, 1.0),
+            "rebound": True,
+            "enabled": True,
+        },
+        {"thresholds": valid_thresh, "rebound_distance": (2.0, 2.0, 2.0, float("nan"), 0.1, 0.1)},
+    ):
+        arm_invalid = FakeFTArm()
+        with pytest.raises(ValueError):
+            XArmFTSensor(arm_invalid).configure_collision_detection(**kwargs)
+        assert arm_invalid.calls == [], f"kwargs={kwargs} wrote before validation failed"
+
+    # 3. Non-zero SDK return code on intermediate call fails closed and stops remaining writes.
+    arm_fail_code = FakeFTArm()
+    arm_fail_code.set_ft_collision_rebound = (  # type: ignore[method-assign]
+        lambda on_off: (arm_fail_code._log("set_ft_collision_rebound", on_off), 19)[1]
+    )
+    with pytest.raises(SafetyGateError, match="code 19"):
+        XArmFTSensor(arm_fail_code).configure_collision_detection(
+            enabled=True,
+            thresholds=valid_thresh,
+            rebound=True,
+            rebound_distance=valid_dist,
+        )
+    assert arm_fail_code.names() == [
+        "set_ft_collision_threshold",
+        "set_ft_collision_reb_distance",
+        "set_ft_collision_rebound",
+    ]
+    assert "set_ft_collision_detection" not in arm_fail_code.names()
+
+    # 4. SDK exception propagates cleanly and halts later writes.
+    arm_boom = FakeFTArm()
+
+    def _boom_dist(distances, is_radian=None):
+        arm_boom._log("set_ft_collision_reb_distance", tuple(distances), is_radian)
+        raise RuntimeError("modbus link down")
+
+    arm_boom.set_ft_collision_reb_distance = _boom_dist  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="modbus link down"):
+        XArmFTSensor(arm_boom).configure_collision_detection(
+            enabled=True,
+            thresholds=valid_thresh,
+            rebound=False,
+            rebound_distance=valid_dist,
+        )
+    assert arm_boom.names() == ["set_ft_collision_threshold", "set_ft_collision_reb_distance"]

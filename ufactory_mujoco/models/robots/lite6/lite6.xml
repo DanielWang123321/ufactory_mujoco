@@ -1,5 +1,5 @@
 <mujoco model="lite6">
-  <!-- UFACTORY Lite 6 desktop robot arm, high-fidelity multi-material visual OBJs with multi-convex collision STLs. -->
+  <!-- UFACTORY Lite 6 desktop robot arm, high-fidelity multi-material visual MSHs with multi-convex collision STLs. -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
   <option integrator="implicitfast"/>
@@ -12,7 +12,7 @@
     <material name="seal" rgba="0.8 0.82 0.88 1" specular="0.3" shininess="0.2"/>
     <material name="black" rgba="0.15 0.15 0.15 1" specular="0.2" shininess="0.1"/>
 
-    <!-- High-fidelity visual OBJs -->
+    <!-- High-fidelity visual MSHs -->
     <mesh name="link_base_white_vis" file="lite6/visual/link_base_white.msh"/>
     <mesh name="link_base_gray_vis" file="lite6/visual/link_base_gray.msh"/>
     <mesh name="link1_white_vis" file="lite6/visual/link1_white.msh"/>

@@ -4,11 +4,11 @@
 
 | Component | Supported range | Verified versions | Notes |
 | :--- | :--- | :--- | :--- |
-| **Python** | **3.12, 3.13, 3.14** (`>=3.12`) | `3.12.13`, `3.13.13`, `3.14.6` | Covered by CI and release checks; **Python ≤ 3.11 is unsupported**; Python ≥ 3.15 is untested |
+| **Python** | **3.12, 3.13, 3.14** (`>=3.12`) | `3.12.13`, `3.13.13`, `3.14.6` | Regular CI runs full `pytest` on 3.14 and `-m "not slow"` on 3.12 / 3.13 (all three run the full suite on `v*` tags and manual full-matrix runs); local `dev/accept.sh` defaults to `py314` (`--all-envs` for all three); **Python ≤ 3.11 is unsupported**; Python ≥ 3.15 is untested |
 | **MuJoCo** | **≥ 4.0, < 5** | `4.0.0`, `4.0.1`, `4.1.0` | MuJoCo 3.x is no longer supported from `v0.1.5` |
 | Core deps | `numpy>=2.0,<3`, `scipy>=1.14,<2`, `pyyaml>=6.0,<7` | see `requirements-lock.txt` | Installed automatically with `pip install -e .` |
 | `.[test]` (optional) | `pytest>=8` | — | Needed only to run the unit test suite |
-| `xarm-python-sdk` (optional) | matching controller SDK | — | Needed only for `--mode sdk-sim` / `real` / `real-read-only`, `dynamics-hardware-check` / `dynamics-sim-collision-check`, and calibration export |
+| `xarm-python-sdk` (optional) | matching controller SDK | — | Needed only for `--mode sdk-sim` / `real` / `real-read-only`, `ft-sensor`, `kinematics-check`, `11_force_torque_sensor.py --ip`, `dynamics-sim-check --ip` (SN lookup), `dynamics-hardware-check` / `dynamics-sim-collision-check`, and `export-calibration` |
 | `matplotlib` (optional) | `>=3.8` | — | Optional; generates `_torque.png` comparison plots in `dynamics-hardware-check` (skipped when absent) |
 
 The visual meshes are large, so clone with `--depth 1` and install in a Python **3.12–3.14** environment:

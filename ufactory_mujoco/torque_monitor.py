@@ -201,7 +201,7 @@ class ArmTorqueMonitor:
                 raise ValueError(
                     f"Non-finite total torque {val_total!r} (ff={val_ff!r}, fb={val_fb!r}) for joint {jname}"
                 )
-            if gear == 0.0 or lo_act >= hi_act or (lo_act == 0.0 and hi_act == 0.0):
+            if gear == 0.0 or lo_act >= hi_act:
                 continue
             lim_a, lim_b = lo_act * gear, hi_act * gear
             lo, hi = (lim_a, lim_b) if lim_a < lim_b else (lim_b, lim_a)

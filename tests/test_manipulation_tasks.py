@@ -1111,6 +1111,88 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(SafetyGateError, "refusing real motion"):
                 _common._run_hardware_manipulation("pick-place", fake_args, config)
 
+    def test_z14_preflight_reuses_q_home_full_without_pose_or_phase_drift(self):
+        from ufactory_mujoco.preflight import _ik_full
+
+        cases = (
+            ("lite6", False),
+            ("xarm6", False),
+            ("uf850", False),
+            ("xarm6", True),
+        )
+        for robot_name, base_plate in cases:
+            with self.subTest(robot=robot_name, base_plate=base_plate):
+                config = load_task_config(
+                    preset=("pick_place", robot_name),
+                    overrides={"base_plate": base_plate},
+                )
+                with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+                    heights, q_home_full = tcp_task_heights(robot, config.pick_place)
+                    cube_xy = np.asarray(config.pick_place.cube_xy, dtype=float)
+                    recomputed = _ik_full(
+                        robot,
+                        np.array([cube_xy[0], cube_xy[1], heights["lift_z"]], dtype=float),
+                        q_home_full,
+                    )
+                    self.assertIsNotNone(recomputed)
+                    assert recomputed is not None
+                    np.testing.assert_allclose(q_home_full, recomputed, atol=1e-9)
+
+                    report = preflight_pick_place(robot, config)
+                    self.assertTrue(report.ok, f"{robot_name} base_plate={base_plate}: {report.phases}")
+                    self.assertEqual([p.name for p in report.phases], list(PHASES))
+                    np.testing.assert_allclose(
+                        report.segments["抬起"].waypoints[-1],
+                        q_home_full[: robot.n_arm],
+                        atol=1e-9,
+                    )
+                    np.testing.assert_allclose(
+                        report.segments["运送"].waypoints[0],
+                        q_home_full[: robot.n_arm],
+                        atol=1e-9,
+                    )
+
+    def test_z15_mover_servo_j_passes_planned_trajectory_and_validates_dim(self):
+        from types import SimpleNamespace
+        from ufactory_mujoco.tasks import _common
+        from ufactory_mujoco.trajectory import JointTrajectory
+
+        config = load_task_config(preset=("pick_place", "xarm6"))
+        with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
+            self.assertGreater(robot.model.nq, robot.n_arm)
+            captured = []
+            orig_exec = robot.execute_trajectory
+
+            def _capture_exec(traj, wait=True):
+                captured.append(traj)
+                return orig_exec(traj, wait=wait)
+
+            mover = _common.Mover(robot, "servo_j", 0.2, 0.5, 1.0, 2.0)
+            q_now = robot.get_joint_positions()
+            target_pos, _ = fk_pose(robot.model, robot.eval_data, robot._tcp_site_name(), robot.data.qpos.copy())
+            target_pos = target_pos + np.array([0.0, 0.0, 0.02])
+            robot.execute_trajectory = _capture_exec  # type: ignore[method-assign]
+            try:
+                mover.move(target_pos, 0.5, q_now, wait=False)
+            finally:
+                robot.execute_trajectory = orig_exec  # type: ignore[method-assign]
+
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].n_joints, robot.n_arm)
+
+        # Custom backend returning mismatched n_joints is rejected before execute_trajectory.
+        bad_traj = JointTrajectory(np.array([0.0, 0.1]), np.zeros((2, 7)), np.zeros((2, 7)), np.zeros((2, 7)))
+        executed = []
+        fake_robot = SimpleNamespace(
+            n_arm=6,
+            plan_cartesian_trajectory=lambda *_a, **_kw: (bad_traj, True),
+            execute_trajectory=lambda traj, wait=True: executed.append((traj, wait)),
+        )
+        bad_mover = _common.Mover(fake_robot, "servo_j", 0.2, 0.5, 1.0, 2.0)
+        with self.assertRaisesRegex(ValueError, "n_joints must be 6, got 7"):
+            bad_mover.move(np.zeros(3), 0.5, np.zeros(6))
+        self.assertEqual(executed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 <mujoco model="xarm5">
-  <!-- UFACTORY xArm 5 (1305 variant), sharing visual OBJs and multi-convex collision STLs with xarm6. -->
+  <!-- UFACTORY xArm 5 (1305 variant), sharing visual MSHs and multi-convex collision STLs with xarm6. -->
   <compiler angle="radian" autolimits="true" meshdir="../xarm6/assets"/>
 
   <option integrator="implicitfast"/>
@@ -11,7 +11,7 @@
     <material name="black" rgba="0.25 0.25 0.25 1" specular="0.2" shininess="0.1"/>
     <material name="seal" rgba="0.8 0.82 0.85 1" specular="0.3" shininess="0.2"/>
 
-    <!-- High-fidelity visual OBJs (shared with xarm6) -->
+    <!-- High-fidelity visual MSHs (shared with xarm6) -->
     <mesh name="link_base_vis" file="xarm6/visual/link_base.msh"/>
     <mesh name="link1_seal_vis" file="xarm6/visual/link1_seal.msh" inertia="shell"/>
     <mesh name="link1_white_vis" file="xarm6/visual/link1_white.msh"/>

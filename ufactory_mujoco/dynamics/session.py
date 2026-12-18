@@ -114,11 +114,6 @@ def _inspect_controller_stop_state(arm: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _is_controller_stopped(arm: Any) -> bool:
-    """Return True when the controller reports STOP state (4) or state cannot be safely read."""
-    return _inspect_controller_stop_state(arm)[0]
-
-
 def format_arm_status(arm: Any) -> str:
     """Human-readable controller status summary."""
     parts = [
@@ -559,13 +554,9 @@ def _describe_unrestored_config(
     *,
     mod_dyn: bool,
     mod_off: bool,
-    mod_sc: bool,
 ) -> list[str]:
     """Enumerate every controller setting modified by the session with its pre-session value."""
     items: list[str] = []
-    if mod_sc:
-        val = "unreadable" if snap.self_collision_detection is None else repr(snap.self_collision_detection)
-        items.append(f"unrestored self_collision_detection (original={val})")
     if mod_off:
         val = "unreadable" if snap.tcp_offset is None else repr(list(snap.tcp_offset))
         items.append(f"unrestored tcp_offset (original={val})")
@@ -587,7 +578,6 @@ class RealRobotSession:
     _ready_established: bool = False
     _modified_dynamics: bool = False
     _modified_tcp_offset: bool = False
-    _modified_self_collision: bool = False
     _sim_collision_active: bool = False
     _sim_collision_sim_requested: bool = False
     _sim_collision_sc_requested: bool = False
@@ -626,7 +616,6 @@ class RealRobotSession:
         self._ready_established = False
         self._modified_dynamics = False
         self._modified_tcp_offset = False
-        self._modified_self_collision = False
         self._sim_collision_active = False
         self._sim_collision_sim_requested = False
         self._sim_collision_sc_requested = False
@@ -1004,12 +993,11 @@ class RealRobotSession:
             return []
         mod_dyn = bool(getattr(self, "_modified_dynamics", False))
         mod_off = bool(getattr(self, "_modified_tcp_offset", False))
-        mod_sc = bool(getattr(self, "_modified_self_collision", False))
-        if not (mod_dyn or mod_off or mod_sc):
+        if not (mod_dyn or mod_off):
             return []
         errors: list[str] = []
         arm = self.arm
-        unrestored = _describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=mod_off, mod_sc=mod_sc)
+        unrestored = _describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=mod_off)
         if preserve_stop or bool(getattr(self, "_stopped", False)):
             errors.append(
                 f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
@@ -1053,14 +1041,6 @@ class RealRobotSession:
             except Exception as exc:
                 errors.append(f"{label} raised {exc}")
 
-        if mod_sc:
-            if snap.self_collision_detection is None:
-                errors.append("unrestored self_collision_detection (original=unreadable)")
-            else:
-                _try_restore(
-                    f"set_self_collision_detection({snap.self_collision_detection})",
-                    lambda: arm.set_self_collision_detection(snap.self_collision_detection),
-                )
         if mod_off:
             if snap.tcp_offset is None:
                 errors.append("unrestored tcp_offset (original=unreadable)")
@@ -1100,7 +1080,6 @@ class RealRobotSession:
                 )
         self._modified_dynamics = False
         self._modified_tcp_offset = False
-        self._modified_self_collision = False
         return errors
 
     def disable_simulation_robot(

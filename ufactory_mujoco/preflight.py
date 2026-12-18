@@ -377,7 +377,7 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
 
     pre = pose(cube_xy, heights["pre_grasp_z"], q_home_full)
     grasp = pose(cube_xy, heights["grasp_z"], q_home_full if pre is None else pre)
-    lift = pose(cube_xy, heights["lift_z"], q_home_full)
+    lift = np.asarray(q_home_full, dtype=float).copy()
     above = pose(target_xy, heights["lift_z"], q_home_full)
     place = pose(target_xy, heights["grasp_z"], q_home_full if above is None else above)
 

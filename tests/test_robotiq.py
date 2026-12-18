@@ -726,5 +726,49 @@ def test_p2_26_robotiq_validation_zero_speed_and_torque_utilization():
             rmodel.torque_utilization(bad)
 
 
+def test_robotiq_drive_joint_static_force_and_force_lookup() -> None:
+    """Z07: verify Robotiq drive_joint_name, static_force_n, and controller force_lookup telemetry."""
+    import math
+
+    for variant in ("robotiq_2f_85", "robotiq_2f_140"):
+        spec = get_robotiq_spec(variant)
+        assert spec.drive_joint_name == f"{variant}_drive_joint"
+
+        rmodel = RobotiqModel.load(variant)
+        lookup = rmodel.curve.lookup(spec.speed_max_mm_s, 100.0)
+        assert rmodel.static_force_n(lookup, rmodel.reference_gap_mm) == pytest.approx(lookup.force_n)
+
+        for gap_mm in (0.0, 0.25 * spec.open_gap_mm, 0.75 * spec.open_gap_mm, spec.open_gap_mm):
+            q_drv = rmodel.linkage.drive_for_gap_m(gap_mm / 1000.0)
+            expected = rmodel.torque_limit_nm(lookup) / rmodel.linkage.gap_jacobian_m_per_rad(q_drv)
+            actual = rmodel.static_force_n(lookup, gap_mm)
+            assert math.isfinite(actual) and actual > 0.0
+            assert actual == pytest.approx(expected)
+
+        for bad in (-1.0, spec.open_gap_mm + 1.0, float("nan"), float("inf"), True, False):
+            with pytest.raises(ValueError):
+                rmodel.static_force_n(lookup, bad)
+
+        ctrl = RobotiqController(rmodel, num_envs=2, dtype=np.float64)
+        ctrl.command(
+            np.array([0.2 * spec.open_gap_mm, 0.6 * spec.open_gap_mm]),
+            speed_percent=np.array([40.0, 80.0]),
+            force_percent=np.array([25.0, 90.0]),
+        )
+        for env_idx, (spd_pct, frc_pct) in enumerate(((40.0, 25.0), (80.0, 90.0))):
+            expected_lu = rmodel.curve.lookup(spec.speed_percent_to_mm_s(spd_pct), frc_pct)
+            actual_lu = ctrl.force_lookup(env=env_idx)
+            assert actual_lu.requested_speed_mm_s == pytest.approx(expected_lu.requested_speed_mm_s)
+            assert actual_lu.force_percent == pytest.approx(expected_lu.force_percent)
+            assert actual_lu.force_n == pytest.approx(expected_lu.force_n)
+
+        # Pausing with speed_percent=0 preserves last_nonzero_speed_percent for force_lookup.
+        ctrl.command(spec.open_gap_mm * 0.5, speed_percent=0.0, force_percent=60.0, envs_idx=[0])
+        paused_lu = ctrl.force_lookup(env=0)
+        expected_paused = rmodel.curve.lookup(spec.speed_percent_to_mm_s(40.0), 60.0)
+        assert paused_lu.requested_speed_mm_s == pytest.approx(expected_paused.requested_speed_mm_s)
+        assert paused_lu.force_n == pytest.approx(expected_paused.force_n)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

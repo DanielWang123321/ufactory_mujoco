@@ -9,7 +9,7 @@ The examples need only the core install ([installation](../../README.md#installa
 | Script | What it shows | Models |
 | :--- | :--- | :--- |
 | `01_load_and_view.py` | Any model in the viewer | all |
-| `02_joint_control.py` | Quintic joint moves; bare `xarm6` runs the 20 dynamics-check poses | with an arm |
+| `02_joint_control.py` | Quintic joint moves; bare `xarm6` runs the 20 dynamics-check poses | with an arm (excluding AL0700 linear-motor models) |
 | `03_cartesian_ik.py` | Straight line and circle tracked with DLS IK | `xarm6` |
 | `04_gripper_control.py` | Close, open, half open; Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 take `--speed-percent` and `--force-percent` | with a jaw gripper |
 | `05_pick_place.py` | Cube pick-and-place with preflight | `--robot`, five arms |
@@ -19,7 +19,7 @@ The examples need only the core install ([installation](../../README.md#installa
 | `09_obstacle_avoidance.py` | RRT-Connect around a pillar and an overhead board | `xarm6` |
 | `10_box_pack.py` | Cubes dropped into a box | `--robot`, five arms |
 | `11_force_torque_sensor.py` | AI1500 force/torque readings at 200 Hz | with `ft_sensor` |
-| `12_linear_motor.py` | AL0700 700 mm linear rail control, drag-chain deformation, and stacked arms | `al0700`, `xarm5`/`6`/`7` (`--arm`) |
+| `12_linear_motor.py` | AL0700 700 mm linear rail control, drag-chain deformation, and stacked arms | `al0700`, `xarm5`/`6`/`7` (`--arm <arm> --gripper ...` or `--model`) |
 
 ## Running
 
@@ -47,7 +47,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 | Arm | `<parts>` |
 | :--- | :--- |
-| `xarm5`, `xarm6`, `xarm7` | `gripper`, ..., `al0700` (and custom `--linear-motor` stacks with grippers/F/T/cameras) |
+| `xarm5`, `xarm6`, `xarm7` | `gripper` (Gripper G2), `bio_gripper`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `d435`, `gripper_and_d435`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper`, `base_plate`, `al0700` (for stacked rail models use `12_linear_motor.py --arm <arm> --gripper ...` or `--model`; `--linear-motor` is an option on `ufactory-mujoco export-model`) |
 | `uf850` | `gripper` (Gripper G2), `bio_gripper`, `robotiq_2f_85`, `robotiq_2f_140`, `vacuum_gripper`, `d435`, `gripper_and_d435`, `ft_sensor`, `ft_sensor_and_gripper`, `ft_sensor_and_vacuum_gripper`, `base_plate` |
 | `xarm6` only | `gripper_and_d405`, `gripper_and_gemini_305`, `gripper_and_zed_x_nano`, `robotiq_2f_85_and_d435`, `robotiq_2f_140_and_d435` |
 | `lite6` | `gripper` (Lite 6 gripper), `vacuum_gripper`, `d435`, `gripper_and_d435`, `base_plate` |
@@ -56,31 +56,31 @@ Standalone parts open in `01`: the grippers `gripper_g2`, `bio_gripper_g2`, `rob
 
 ## Start Pose
 
-- `home` sets every joint to zero on every model.
+- `home` sets every **arm joint** to zero on every model (mounted tools/grippers keep their own default `qpos`).
 - `ready` points the tool down. On xArm and UF850 models with a tool, camera or F/T sensor it puts the Gripper G2 TCP at `(300, 0, 300)` mm, and the other tools use the same joint angles. Lite 6 models use the factory pose `[0, 9.9, 31.8, 0, 21.9, 0]°`. Bare xArm and UF850 arms, also on a base plate, keep `ready` at zero.
 - Models whose mounted tool reaches below the floor at zero (xArm 5/6/7 combinations and `uf850` with `robotiq_2f_140`) also have `init`, equal to `ready`.
-- The examples start from `init` when the model has it, otherwise from `home`; `01 --pose` selects another keyframe. `05` and `10` start every arm with the TCP at `(300, 0, 300)` mm pointing down. In `05` this is straight above the cube, which every arm carries from `(300, 0)` to `(300, 300)` mm.
-- `al0700` and `xarm{5,6,7}_with_al0700` start at `home` (`0 mm` rail travel); `--linear-motor` stacks carrying floor-reaching tools start from `init`.
-- The standalone jaw grippers have `open` and `close` keyframes; the other standalone parts have none.
+- The examples pick the start keyframe in order `init` → first keyframe → `qpos0`; `01 --pose` accepts only `init`, `home`, or `ready`. `05` and `10` start every arm with the TCP at `(300, 0, 300)` mm pointing down. In `05` default presets (`default.yaml`), this is straight above the cube, which every arm carries from `(300, 0)` to `(300, 300)` mm (`bio_gripper_g2` uses its own preset coordinates `(380, -120)` → `(380, 120)` mm).
+- Standalone `al0700` and `xarm{5,6,7}_with_al0700` define `home`/`ready` and start at `home` (`0 mm` rail travel); stacked rail models carrying floor-reaching tools start from `init`.
+- The standalone jaw grippers define `open` and `close` keyframes; the other standalone parts have none.
 
 ## Real Robot
 
-Hardware modes need `pip install xarm-python-sdk` and a calibration file exported from the arm. They refuse to run when the file's serial number or model does not match the connected controller. Replace the IP with your controller's.
+Hardware modes need `pip install xarm-python-sdk` and (except read-only `11_force_torque_sensor.py --ip`, where calibration is optional) a calibration file exported from the arm. `export-calibration` defaults the filename suffix to the last 6 characters of the serial number (overridable via `--suffix`) while writing the full serial number inside the YAML; runtime lookup checks `--calibration` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → auto-match by SN last-6 chars when `--ip` is set. Commands refuse to run when the file's serial number or model does not match the connected controller. Replace the IP with your controller's.
 
 ```bash
-# 1. Export this arm's calibration to calibrations/<arm>_kinematics_<SN>.yaml
+# 1. Export this arm's calibration to calibrations/<arm>_kinematics_<SN_LAST6>.yaml
 ufactory-mujoco export-calibration 192.168.1.60 --output-dir calibrations
 
 # 2. Read-only checks: the arm does not move
-ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
-python examples/simulation/08_dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
-python examples/simulation/11_force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor
+ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+python examples/simulation/08_dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+python examples/simulation/11_force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor   # calibration optional
 
 # 3. Replay in the controller's built-in simulator: the arm does not move
-python examples/simulation/05_pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
+python examples/simulation/05_pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
 
 # 4. Real motion: clear the workspace and keep the E-stop within reach
-python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN>.yaml
+python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 

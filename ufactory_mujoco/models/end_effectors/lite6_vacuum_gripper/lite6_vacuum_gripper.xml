@@ -1,5 +1,5 @@
 <mujoco model="lite6_vacuum_gripper">
-  <!-- UFACTORY Lite6 Vacuum Suction Gripper, visual OBJ and collision STL. -->
+  <!-- UFACTORY Lite6 Vacuum Suction Gripper, visual MSH and collision STL. -->
   <compiler angle="radian" autolimits="true" meshdir="assets"/>
 
   <option integrator="implicitfast"/>

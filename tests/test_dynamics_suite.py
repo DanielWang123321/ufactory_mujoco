@@ -636,7 +636,6 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
     session._config_snapshot = None
     session._modified_dynamics = False
     session._modified_tcp_offset = False
-    session._modified_self_collision = False
 
     # Read-only by default: refuses configuration and motion
     with pytest.raises(SafetyGateError, match="read-only"):
@@ -1205,7 +1204,6 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     session._config_snapshot = None
     session._modified_dynamics = False
     session._modified_tcp_offset = False
-    session._modified_self_collision = False
     session._sim_collision_sim_requested = False
     session._sim_collision_sc_requested = False
 
@@ -2692,7 +2690,6 @@ def _init_manual_session(arm, *, dof: int = 6) -> RealRobotSession:
     s._ready_established = False
     s._modified_dynamics = False
     s._modified_tcp_offset = False
-    s._modified_self_collision = False
     s._sim_collision_active = False
     s._sim_collision_sim_requested = False
     s._sim_collision_sc_requested = False

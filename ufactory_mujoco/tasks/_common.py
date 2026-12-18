@@ -41,7 +41,7 @@ from ..safety import (
     read_simulation_robot_flag,
     run_sdk_simulation,
 )
-from ..trajectory import JointTrajectory, plan_joint_waypoints
+from ..trajectory import plan_joint_waypoints
 from ..xarm_robot import XArmRobot
 from .hardware import (
     HARDWARE_EXECUTOR,
@@ -147,9 +147,11 @@ class Mover:
             traj, ok = robot.plan_cartesian_trajectory(
                 pos, GRIP_DOWN_QUAT, max_lin_vel=self.max_lin_vel, max_lin_acc=self.max_lin_acc)
             if ok:
-                n = robot.n_arm
-                robot.execute_trajectory(JointTrajectory(
-                    traj.times, traj.q[:, :n], traj.qd[:, :n], traj.qdd[:, :n]), wait=wait)
+                if traj.n_joints != robot.n_arm:
+                    raise ValueError(
+                        f"planned Cartesian trajectory n_joints must be {robot.n_arm}, got {traj.n_joints}"
+                    )
+                robot.execute_trajectory(traj, wait=wait)
                 return robot.data.qpos.copy()
             q, ok = robot.solve_tcp(pos, GRIP_DOWN_QUAT, q_init=q_seed)
             if not ok:
