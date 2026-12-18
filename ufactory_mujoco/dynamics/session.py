@@ -712,14 +712,26 @@ class RealRobotSession:
             "unlock_motion() or unlock_controller_sim() required"
         )
 
-    def ensure_ready(
+    def _ensure_ready(
         self,
         mode: int | None = None,
         *,
         allow_stop: bool | None = None,
         require_simulation: bool = False,
+        allow_sim_transition: bool = False,
     ) -> None:
-        """Enable an already healthy controller without clearing faults or rejecting initial stop states."""
+        if self.motion_unlocked:
+            effective_require_sim = bool(
+                require_simulation
+                or ((not allow_sim_transition) and getattr(self, "_sim_collision_active", False))
+            )
+        elif self.simulation_unlocked:
+            effective_require_sim = bool(require_simulation or (not allow_sim_transition))
+        else:
+            raise SafetyGateError(
+                "ensure_ready refused: session is read-only; "
+                "unlock_motion() or unlock_controller_sim() required"
+            )
         arm = self.arm
         if allow_stop is None:
             allow_stop = not (
@@ -741,9 +753,24 @@ class RealRobotSession:
             dof=getattr(self, "dof", None),
             label=f"set_mode({selected_mode})/set_state(0)",
             allow_initial_stop=allow_stop,
-            require_simulation=require_simulation,
+            require_simulation=effective_require_sim,
         )
         self._ready_established = True
+
+    def ensure_ready(
+        self,
+        mode: int | None = None,
+        *,
+        allow_stop: bool | None = None,
+        require_simulation: bool = False,
+    ) -> None:
+        """Enable an already healthy controller without clearing faults or rejecting initial stop states."""
+        self._ensure_ready(
+            mode,
+            allow_stop=allow_stop,
+            require_simulation=require_simulation,
+            allow_sim_transition=False,
+        )
 
     def _apply_dynamics_config(self, *, clear_tcp_offset: bool = False) -> None:
         if getattr(self, "_config_snapshot", None) is None:
@@ -802,7 +829,7 @@ class RealRobotSession:
             self.ensure_ready(MODE_POSITION, require_simulation=True)
             self._sim_collision_active = True
         else:
-            self.ensure_ready(MODE_POSITION)
+            self._ensure_ready(MODE_POSITION, allow_sim_transition=True)
             self._sim_collision_active = True
             self._sim_collision_sim_requested = True
             _check_config_code("set_simulation_robot(True)", arm.set_simulation_robot(on_off=True))
@@ -951,7 +978,7 @@ class RealRobotSession:
                 and not sim_lost_before_cleanup
             ):
                 try:
-                    self.ensure_ready(MODE_POSITION, allow_stop=True)
+                    self._ensure_ready(MODE_POSITION, allow_stop=True, allow_sim_transition=True)
                     did_ready_wait = True
                 except Exception as exc:
                     problems.append(f"post-sim ready restore failed: {exc}")
@@ -1116,7 +1143,7 @@ class RealRobotSession:
             and not sim_lost_before_cleanup
         ):
             try:
-                self.ensure_ready(MODE_POSITION, allow_stop=True)
+                self._ensure_ready(MODE_POSITION, allow_stop=True, allow_sim_transition=True)
             except Exception as exc:
                 errors.append(f"post-sim ready restore failed: {exc}")
         time.sleep(0.2)

@@ -81,6 +81,9 @@ class GripperSpec:
     open_gap_m: float = 0.0
     closed_gap_m: float = 0.0
     drive_range_rad: tuple[float, float] = (0.0, 0.0)
+    sim_supports_zero_speed_pause: bool = False
+    hardware_supports_zero_speed_pause: bool = False
+    supports_speed_force: bool = False
 
 
 _JAWS = (
@@ -92,6 +95,9 @@ _JAWS = (
         open_gap_m=0.084,
         closed_gap_m=0.0,
         drive_range_rad=(GRIPPER_G2_SIM_OPEN_DRIVE, GRIPPER_G2_SIM_CLOSE_DRIVE),
+        sim_supports_zero_speed_pause=True,
+        hardware_supports_zero_speed_pause=False,
+        supports_speed_force=True,
     ),
     GripperSpec(
         "jaw",
@@ -101,6 +107,9 @@ _JAWS = (
         open_gap_m=BIO_G2_OPEN_GAP_M,
         closed_gap_m=BIO_G2_CLOSED_GAP_M,
         drive_range_rad=(BIO_G2_STROKE_M, 0.0),
+        sim_supports_zero_speed_pause=True,
+        hardware_supports_zero_speed_pause=False,
+        supports_speed_force=True,
     ),
     GripperSpec(
         "jaw",
@@ -111,6 +120,9 @@ _JAWS = (
         open_gap_m=0.038,
         closed_gap_m=0.020,
         drive_range_rad=(0.0089, 0.0),
+        sim_supports_zero_speed_pause=False,
+        hardware_supports_zero_speed_pause=False,
+        supports_speed_force=False,
     ),
     GripperSpec(
         "jaw",
@@ -120,6 +132,9 @@ _JAWS = (
         open_gap_m=ROBOTIQ_2F_85_OPEN_GAP_M,
         closed_gap_m=0.0,
         drive_range_rad=(ROBOTIQ_2F_85_SIM_OPEN_DRIVE, ROBOTIQ_2F_85_SIM_CLOSE_DRIVE),
+        sim_supports_zero_speed_pause=True,
+        hardware_supports_zero_speed_pause=False,
+        supports_speed_force=True,
     ),
     GripperSpec(
         "jaw",
@@ -129,6 +144,9 @@ _JAWS = (
         open_gap_m=ROBOTIQ_2F_140_OPEN_GAP_M,
         closed_gap_m=0.0,
         drive_range_rad=(ROBOTIQ_2F_140_SIM_OPEN_DRIVE, ROBOTIQ_2F_140_SIM_CLOSE_DRIVE),
+        sim_supports_zero_speed_pause=True,
+        hardware_supports_zero_speed_pause=False,
+        supports_speed_force=True,
     ),
 )
 _VACUUMS = (

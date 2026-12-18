@@ -682,12 +682,11 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
 def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     arm = make_mock_arm_api()
+    session = _init_manual_session(arm)
+    session.unlock_motion(authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True))
     arm.get_err_warn_code.return_value = (0, [22, 0])
     arm.get_state.return_value = (0, 4)
 
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session._motion_mode = 0
     with pytest.raises(SafetyGateError, match="controller is not healthy"):
         session.ensure_ready()
     arm.clean_error.assert_not_called()
@@ -700,9 +699,8 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(mo
         arm_ok.set_mode.return_value = 0
         arm_ok.set_state.return_value = 0
         arm_ok.get_state.side_effect = [(0, 2)]
-        s_ok = object.__new__(RealRobotSession)
-        s_ok.arm = arm_ok
-        s_ok._motion_mode = 0
+        s_ok = _init_manual_session(arm_ok)
+        s_ok.unlock_motion(authorize_dynamics_hardware_check(arm_ok, robot="xarm6", confirm_real=True))
         s_ok.ensure_ready()
         arm_ok.set_state.assert_called_once_with(0)
 
@@ -713,9 +711,8 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(mo
         arm2.set_mode.return_value = 0
         arm2.set_state.return_value = 0
         arm2.get_state.side_effect = [(0, bad_post)]
-        session2 = object.__new__(RealRobotSession)
-        session2.arm = arm2
-        session2._motion_mode = 0
+        session2 = _init_manual_session(arm2)
+        session2.unlock_motion(authorize_dynamics_hardware_check(arm2, robot="xarm6", confirm_real=True))
         with pytest.raises(SafetyGateError, match="did not enter ready state"):
             session2.ensure_ready()
         assert arm2.set_state.call_args_list[-1].args == (4,)
@@ -1367,7 +1364,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
             ["--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim", "--clear-tcp-offset"]
         )
     assert exc_clear.value.code == 2
-    assert "zero-config-write" in capsys.readouterr().err
+    assert "never modifies tool or dynamics config" in capsys.readouterr().err
 
     # Prepare mock sessions before monkeypatching RealRobotSession
     moving_session = make_mock_real_session()
@@ -2917,6 +2914,7 @@ def test_r09_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monk
     restore_ok_arm.set_tcp_load.return_value = 0
     restore_ok_arm.set_report_tau_or_i.return_value = 0
     s_rok = _init_manual_session(restore_ok_arm)
+    s_rok.unlock_motion(authorize_dynamics_hardware_check(restore_ok_arm, robot="xarm6", confirm_real=True))
     s_rok._config_snapshot = snap
     s_rok._modified_dynamics = True
     s_rok._modified_tcp_offset = True
@@ -3525,3 +3523,117 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     from ufactory_mujoco.dynamics.session import _check_config_code
     with pytest.raises(RuntimeError, match="failed with code None"):
         _check_config_code("set_tcp_offset", None)
+
+
+def test_h1_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    # 1) Read-only session cannot trigger motion_enable / set_mode / set_state via ensure_ready()
+    ro_arm = _make_sim_session_mock_arm()
+    ro_session = _init_manual_session(ro_arm)
+    with pytest.raises(SafetyGateError, match="read-only"):
+        ro_session.ensure_ready()
+    ro_arm.motion_enable.assert_not_called()
+    ro_arm.set_mode.assert_not_called()
+    ro_arm.set_state.assert_not_called()
+
+    # 2) Wrong-robot approval is rejected before enabling
+    wrong_arm = _make_sim_session_mock_arm()
+    wrong_arm.axis = 7
+    wrong_arm.device_type = 7
+    wrong_arm.get_robot_sn.return_value = (0, "XS130502F56A0C")
+    wrong_session = _init_manual_session(wrong_arm, dof=6)
+    wrong_app = authorize_dynamics_hardware_check(wrong_arm, robot="xarm7", confirm_real=True)
+    with pytest.raises(SafetyGateError, match="does not match session"):
+        wrong_session.unlock_motion(wrong_app)
+    wrong_sim_app, _ = authorize_controller_sim(
+        wrong_arm, robot="xarm7", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+    with pytest.raises(SafetyGateError, match="does not match session"):
+        wrong_session.unlock_controller_sim(wrong_sim_app)
+
+    # 3) Simulation-only session requires active simulation mode on public ensure_ready()
+    sim_arm = _make_sim_session_mock_arm()
+    sim_arm.is_simulation_robot = False
+    sim_session = _init_manual_session(sim_arm)
+    sim_app, _ = authorize_controller_sim(
+        sim_arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+    sim_session.unlock_controller_sim(sim_app)
+    with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
+        sim_session.ensure_ready()
+    sim_arm.motion_enable.assert_not_called()
+    sim_arm.set_mode.assert_not_called()
+    sim_arm.set_state.assert_not_called()
+
+    # Authorized sim-collision lifecycle can transition into and out of simulation mode
+    before = _make_sim_session_mock_arm()
+    del before
+    from ufactory_mujoco.dynamics.session import read_controller_settings
+
+    snap_before = read_controller_settings(sim_arm)
+    sim_session.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+    assert sim_arm.is_simulation_robot is True
+    # Public ensure_ready succeeds while simulation is active, and fails if simulation drops
+    sim_session.ensure_ready()
+    sim_arm.is_simulation_robot = False
+    with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
+        sim_session.ensure_ready()
+    sim_arm.is_simulation_robot = True
+    assert sim_session.finish_simulation_collision_check(snap_before, settle_timeout_s=0.0) == []
+
+    # 4) STOP latch blocks re-enable unless allow_stop=True, and authorized recovery works
+    hw_arm = _make_sim_session_mock_arm()
+    hw_session = _init_manual_session(hw_arm)
+    hw_session.unlock_motion(authorize_dynamics_hardware_check(hw_arm, robot="xarm6", confirm_real=True))
+    hw_session.ensure_ready()
+    hw_session.stop()
+    with pytest.raises(SafetyGateError, match="STOP state"):
+        hw_session.ensure_ready()
+    hw_session._stopped = False
+    hw_session.ensure_ready(allow_stop=True)
+    assert hw_arm.state == 2
+
+
+def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys):
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[1]
+    tool_ab = root / "dev" / "dyn" / "run_s1_tool_ab.py"
+    hw_ab = root / "dev" / "dyn" / "run_xarm6_s1_hardware_ab.py"
+    if not (tool_ab.is_file() and hw_ab.is_file()):
+        pytest.skip("dev/dyn legacy A/B scripts not present in clean checkout")
+
+    monkeypatch.setattr(
+        "ufactory_mujoco.dynamics.session.RealRobotSession",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not connect")),
+    )
+
+    def _load_mod(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    mod_tool = _load_mod("_test_run_s1_tool_ab", tool_ab)
+    rc_tool = mod_tool.main(
+        [
+            "--robot", "xarm5",
+            "--ip", "192.0.2.1",
+            "--calibration", str(root / "calibrations" / "xarm5_kinematics_D43A02.yaml"),
+            "--confirm-real",
+        ]
+    )
+    err_tool = capsys.readouterr().err
+    assert rc_tool == 2
+    assert "paused" in err_tool.lower()
+    assert "dynamics-hardware-check" in err_tool
+
+    mod_hw = _load_mod("_test_run_xarm6_s1_hw_ab", hw_ab)
+    rc_hw = mod_hw.main(["--stage", "smoke", "--ip", "192.0.2.1", "--confirm-real"])
+    err_hw = capsys.readouterr().err
+    assert rc_hw == 2
+    assert "paused" in err_hw.lower()
+    assert "dynamics-hardware-check" in err_hw

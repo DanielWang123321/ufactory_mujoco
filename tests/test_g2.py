@@ -846,7 +846,12 @@ def test_g2_pause_cancel_and_reset_restores_nonzero_speed(model):
 
 
 def test_p2_26_g2_helpers_reject_bool_and_non_finite():
-    from ufactory_mujoco.g2 import clamp_gripper_g2_gap_m, gripper_g2_sim_drive_to_gap_m, sdk_position_mm
+    from ufactory_mujoco.g2 import (
+        G2_LINKAGE_GEOMETRY,
+        clamp_gripper_g2_gap_m,
+        gripper_g2_sim_drive_to_gap_m,
+        sdk_position_mm,
+    )
 
     for bad in (True, False, float("nan"), float("inf"), -float("inf")):
         with pytest.raises(ValueError):
@@ -855,6 +860,12 @@ def test_p2_26_g2_helpers_reject_bool_and_non_finite():
             gripper_g2_sim_drive_to_gap_m(bad)
         with pytest.raises(ValueError):
             sdk_position_mm(bad)
+        with pytest.raises(ValueError):
+            G2_LINKAGE_GEOMETRY.pad_gap_m(bad)
+        with pytest.raises(ValueError):
+            G2_LINKAGE_GEOMETRY.gap_jacobian_m_per_rad(bad)
+        with pytest.raises(ValueError):
+            G2_LINKAGE_GEOMETRY.drive_for_gap_m(bad)
 
 
 if __name__ == "__main__":

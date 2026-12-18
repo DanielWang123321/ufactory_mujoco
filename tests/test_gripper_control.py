@@ -316,6 +316,32 @@ class GripperControlTest(unittest.TestCase):
             robot.set_gripper_gap(0.0, speed_percent=0.0)
             self.assertEqual(float(robot.data.ctrl[aid]), ctrl_open)
 
+    def test_h4_uncalibrated_sim_gripper_rejects_zero_speed_and_bool_inputs(self):
+        with SimRobot("lite6_with_gripper", viewer=False) as robot:
+            aid = robot._gripper_actuator_id
+            ctrl_before = float(robot.data.ctrl[aid])
+            for call in (
+                lambda: robot.set_gripper(0.5, speed_percent=0.0),
+                lambda: robot.set_gripper_gap(0.025, speed_percent=0.0),
+                lambda: robot.open_gripper(wait=True, speed_percent=0.0),
+                lambda: robot.close_gripper(wait=True, speed_percent=0.0),
+                lambda: robot.set_gripper(True),
+                lambda: robot.set_gripper(0.5, speed_percent=True),
+                lambda: robot.set_gripper(0.5, force_percent=False),
+            ):
+                with self.assertRaises(ValueError):
+                    call()
+                self.assertEqual(float(robot.data.ctrl[aid]), ctrl_before)
+        with SimRobot(resolve_model_path("xarm6_with_gripper"), viewer=False) as g2_robot:
+            for call in (
+                lambda: g2_robot.set_gripper(True),
+                lambda: g2_robot.set_gripper_gap(True),
+                lambda: g2_robot.set_gripper(0.5, speed_percent=False),
+                lambda: g2_robot.set_gripper(0.5, force_percent=True),
+            ):
+                with self.assertRaises(ValueError):
+                    call()
+
 
 if __name__ == "__main__":
     unittest.main()

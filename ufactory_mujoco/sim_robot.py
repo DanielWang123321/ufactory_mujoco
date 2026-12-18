@@ -21,7 +21,7 @@ from .bio_g2 import (
     q_to_gap as bio_g2_q_to_gap,
 )
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
-from .g2 import ControlOutput, G2Controller
+from .g2 import ControlOutput, G2Controller, checked
 from .g2 import (
     GRIPPER_G2_SIM_CLOSE_DRIVE,
     GRIPPER_G2_SIM_OPEN_DRIVE,
@@ -772,17 +772,13 @@ class SimRobot(RobotInterface):
         if speed_percent is None:
             spd = self._last_active_gripper_speed_percent if cur_speed <= 0.0 else cur_speed
         else:
-            spd = float(speed_percent)
-            if not math.isfinite(spd) or not (0.0 <= spd <= 100.0):
-                raise ValueError(f"speed_percent must be finite in [0, 100], got {speed_percent!r}")
+            spd = checked(speed_percent, 0.0, 100.0, "speed_percent")
             if spd > 0.0:
                 self._last_active_gripper_speed_percent = spd
         if force_percent is None:
             frc = cur_force
         else:
-            frc = float(force_percent)
-            if not math.isfinite(frc) or not (1.0 <= frc <= 100.0):
-                raise ValueError(f"force_percent must be finite in [1, 100], got {force_percent!r}")
+            frc = checked(force_percent, 1.0, 100.0, "force_percent")
         return spd, frc
 
     def set_gripper(
@@ -794,15 +790,13 @@ class SimRobot(RobotInterface):
     ) -> None:
         """Set gripper target (0.0 = fully open, 1.0 = fully closed).
 
-        For Gripper G2 / Bio Gripper G2, ``speed_percent=0`` pauses jaw motion while
-        holding contact preload; subsequent calls with ``speed_percent=None`` automatically
-        resume at the last positive speed percent.
+        In simulation, Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 pause jaw motion
+        when ``speed_percent=0`` while holding contact preload, and automatically resume at
+        the last positive speed when ``speed_percent=None``; other grippers reject ``speed_percent=0``.
         """
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
-        pos_f = float(pos)
-        if not math.isfinite(pos_f):
-            raise ValueError(f"gripper position must be finite, got {pos!r}")
+        pos_f = checked(pos, -math.inf, math.inf, "pos")
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
         if (
             self._g2_controller is not None
@@ -812,10 +806,17 @@ class SimRobot(RobotInterface):
             gap_m = position_to_gap(self._gripper_spec, pos_clamped)
             self.set_gripper_gap(gap_m, speed_percent=speed_percent, force_percent=force_percent)
             return
-        if speed_percent is not None and not math.isfinite(float(speed_percent)):
-            raise ValueError(f"speed_percent must be finite, got {speed_percent!r}")
-        if force_percent is not None and not math.isfinite(float(force_percent)):
-            raise ValueError(f"force_percent must be finite, got {force_percent!r}")
+        if speed_percent is not None:
+            spd_f = checked(speed_percent, 0.0, 100.0, "speed_percent")
+            if spd_f == 0.0 and not (
+                self._gripper_spec is not None and self._gripper_spec.sim_supports_zero_speed_pause
+            ):
+                label = self._gripper_spec.name if self._gripper_spec is not None else "gripper"
+                raise ValueError(
+                    f"{label} simulation backend does not support speed_percent=0 pause semantics"
+                )
+        if force_percent is not None:
+            checked(force_percent, 0.0, 100.0, "force_percent")
         target_ctrl = self._gripper_open_ctrl + pos_clamped * (self._gripper_close_ctrl - self._gripper_open_ctrl)
         self.data.ctrl[self._gripper_actuator_id] = target_ctrl
 
@@ -860,16 +861,15 @@ class SimRobot(RobotInterface):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        """Command a finger gap in meters, with optional speed/force percent for Gripper G2 / Bio Gripper G2.
+        """Command a finger gap in meters for simulation grippers.
 
-        ``speed_percent=0`` pauses jaw motion while holding contact preload; subsequent
-        commands omitting ``speed_percent`` resume at the last positive speed percent.
+        In simulation, Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 pause jaw motion
+        when ``speed_percent=0`` while holding contact preload, and resume at the last positive
+        speed when ``speed_percent`` is omitted; uncalibrated jaws reject ``speed_percent=0``.
         """
         if self.gripper_kind == "vacuum":
             raise NotImplementedError("vacuum gripper has no jaw gap")
-        gap_f = float(gap_m)
-        if not math.isfinite(gap_f):
-            raise ValueError(f"gap_m must be finite, got {gap_m!r}")
+        gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         spec = self._require_jaw()
         norm_pos = gap_to_position(spec, gap_f)
         if self._g2_controller is not None and self._gripper_actuator_id is not None:

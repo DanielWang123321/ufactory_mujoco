@@ -2,7 +2,7 @@
 
 ## [0.2.3] - 2026-12-17
 
-Hardened real-robot safety gates and controller state machines (non-initial-state readiness, live `get_state()` / `get_err_warn_code()` fail-closed enforcement, zero-config-write `dynamics-sim-collision-check`, mid-session STOP preservation, pre-motion dual-read drift checks, and preposition collision/limit validation), synced 13 convex collision hull groups with `ufactory_genesis`, added runtime arm joint torque overload monitoring (`ArmTorqueMonitor`), fixed `RailSimulation` bias-force feedforward and hardware F/T `raw` overload detection, and completed PyPI packaging compliance (`py.typed`, `MANIFEST.in`, excluded camera fallbacks, and absolute GitHub README links).
+Hardened real-robot safety gates and controller state machines (non-initial-state readiness, live `get_state()` / `get_err_warn_code()` fail-closed enforcement, no tool/dynamics config writes in `dynamics-sim-collision-check`, mid-session STOP preservation, pre-motion dual-read drift checks, and preposition collision/limit validation), synced 13 convex collision hull groups with `ufactory_genesis`, added runtime arm joint torque overload monitoring (`ArmTorqueMonitor`), fixed `RailSimulation` bias-force feedforward and hardware F/T `raw` overload detection, and completed PyPI packaging compliance (`py.typed`, `MANIFEST.in`, excluded camera fallbacks, and absolute GitHub README links).
 
 ### Added
 
@@ -12,7 +12,7 @@ Hardened real-robot safety gates and controller state machines (non-initial-stat
 ### Changed
 
 - **Synced 13 convex collision hull groups** (`ufactory_genesis@8544fd4`): compacted `camera_stand` (`45 -> 15` hulls), `vacuum_gripper` (`33 -> 8`), `xarm_base_plate` (`17 -> 2`), `xarm7` `link4` (`5 -> 4`), and gripper link hulls, regenerated static MJCF XMLs, and added watertightness, outward-winding, face-count (`<= 480`), and strict convexity checks in `tests/test_converted_assets.py`.
-- **Hardened hardware safety gates & simulation cleanup**: unified readiness verification on `get_state() == (0, 2)` without rejecting fault-free initial states `4`/`5` or auto-clearing errors; refused non-integer/boolean `get_state()` and non-zero `get_err_warn_code()` responses fail-closed; converted `dynamics-sim-collision-check` to a zero-config-write policy with bidirectional `self_collision_params` readback; preserved mid-session/external STOP and Ctrl-C STOP across `XArmRobot`, `RealRobotSession`, and `run_sdk_simulation`; enforced post-ready drift/simulation re-verification and `preposition` joint-limit/opening-finger collision checks in `compile_hardware_program`.
+- **Hardened hardware safety gates & simulation cleanup**: unified readiness verification on `get_state() == (0, 2)` without rejecting fault-free initial states `4`/`5` or auto-clearing errors; refused non-integer/boolean `get_state()` and non-zero `get_err_warn_code()` responses fail-closed; converted `dynamics-sim-collision-check` to write no tool/dynamics config (`tcp_offset`, `tcp_load`, `gravity_direction`, `report_tau_or_i`) with bidirectional `self_collision_params` readback; preserved mid-session/external STOP and Ctrl-C STOP across `XArmRobot`, `RealRobotSession`, and `run_sdk_simulation`; enforced post-ready drift/simulation re-verification and `preposition` joint-limit/opening-finger collision checks in `compile_hardware_program`.
 
 ### Fixed
 

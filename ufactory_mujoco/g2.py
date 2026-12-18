@@ -395,7 +395,7 @@ class G2LinkageGeometry:
 
     def pad_gap_m(self, drive_rad: float) -> float:
         """Pad gap (m) for a drive angle (rad)."""
-        q = float(drive_rad)
+        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
         return 2.0 * (
             self.base_joint_y_m
             + self.finger_joint_y_m * math.cos(q)
@@ -405,13 +405,13 @@ class G2LinkageGeometry:
 
     def gap_jacobian_m_per_rad(self, drive_rad: float) -> float:
         """Absolute derivative of the full pad gap with respect to joint angle."""
-        q = float(drive_rad)
+        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
         return abs(2.0 * (self.finger_joint_y_m * math.sin(q) + self.finger_joint_z_m * math.cos(q)))
 
     def drive_for_gap_m(self, gap_m: float) -> float:
         """Drive angle (rad) for a pad gap (m); raises if the gap is outside the physical range."""
-        gap = float(gap_m)
-        if not math.isfinite(gap) or not self.pad_gap_m(self.drive_upper_rad) <= gap <= self.pad_gap_m(
+        gap = checked(gap_m, -math.inf, math.inf, "gap_m")
+        if not self.pad_gap_m(self.drive_upper_rad) <= gap <= self.pad_gap_m(
             self.drive_lower_rad
         ):
             raise ValueError("calibration gap is outside the collision pads' physical range")
@@ -451,7 +451,7 @@ def gripper_g2_sim_drive_to_gap_m(drive: float) -> float:
 
 def checked(value: float, low: float, high: float, name: str) -> float:
     """Return ``value`` as float, raising ValueError unless it is a finite number within ``[low, high]``."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be finite and within {low:g}–{high:g}")
     try:
         numeric = float(value)

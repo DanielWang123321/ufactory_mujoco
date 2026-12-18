@@ -78,7 +78,7 @@ class RobotiqLinkageGeometry:
 
     def pad_gap_m(self, drive_rad: float) -> float:
         """Full two-pad separation (m) for a drive joint angle (rad)."""
-        q = float(drive_rad)
+        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
         return 2.0 * (
             self.base_joint_y_m
             + self.finger_joint_y_m * math.cos(q)
@@ -88,15 +88,15 @@ class RobotiqLinkageGeometry:
 
     def gap_jacobian_m_per_rad(self, drive_rad: float) -> float:
         """Absolute derivative ``|d gap / d q|`` (m/rad)."""
-        q = float(drive_rad)
+        q = checked(drive_rad, -math.inf, math.inf, "drive_rad")
         return abs(2.0 * (self.finger_joint_y_m * math.sin(q) + self.finger_joint_z_m * math.cos(q)))
 
     def drive_for_gap_m(self, gap_m: float) -> float:
         """Inverse linkage: pad gap (m) -> drive joint angle (rad)."""
-        gap = float(gap_m)
+        gap = checked(gap_m, -math.inf, math.inf, "gap_m")
         lo = self.pad_gap_m(self.drive_upper_rad) - 1e-6
         hi = self.pad_gap_m(self.drive_lower_rad) + 1e-6
-        if not math.isfinite(gap) or not lo <= gap <= hi:
+        if not lo <= gap <= hi:
             raise ValueError("calibration gap is outside the collision pads' physical range")
         cosine = (gap / 2.0 - self.base_joint_y_m - self.pad_inner_y_m) / self.radius_m
         q = math.acos(max(-1.0, min(1.0, cosine))) - self.phase_rad

@@ -664,10 +664,10 @@ def assert_arm_still(
         raise SafetyGateError(
             f"controller reports state 1 (in motion); {context} refused until the arm is still"
         )
-    q_probe = read_arm_joint_positions(arm, dof)
+    q_probe = read_measured_arm_joint_positions(arm, dof)
     if window_s > 0.0:
         time.sleep(window_s)
-    q_after = read_arm_joint_positions(arm, dof)
+    q_after = read_measured_arm_joint_positions(arm, dof)
     moved = float(np.max(np.abs(q_after - q_probe)))
     if moved > tol_rad:
         raise SafetyGateError(
@@ -851,13 +851,42 @@ def authorize_controller_sim(
 
 
 def read_arm_joint_positions(arm: Any, dof: int) -> np.ndarray:
-    """Read ``(dof,)`` joint angles in radians without issuing any motion command."""
-    code, angles = arm.get_servo_angle(is_radian=True)
-    if int(code) != 0:
-        raise SafetyGateError(f"get_servo_angle failed with SDK code {code}")
+    """Read ``(dof,)`` controller target/simulation joint angles in radians without issuing motion."""
+    res = arm.get_servo_angle(is_radian=True)
+    if not isinstance(res, tuple) or len(res) != 2:
+        raise SafetyGateError(f"get_servo_angle returned invalid response {res!r}")
+    raw_code, angles = res
+    code = _strict_int(raw_code)
+    if code is None or code != 0:
+        raise SafetyGateError(f"get_servo_angle failed with SDK code {raw_code!r}")
     q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
     if q.shape != (dof,) or not np.all(np.isfinite(q)):
         raise SafetyGateError(f"invalid joint feedback shape {q.shape} for dof={dof}")
+    return q.copy()
+
+
+def read_measured_arm_joint_positions(arm: Any, dof: int) -> np.ndarray:
+    """Read ``(dof,)`` measured encoder joint angles (rad) with ``is_real=True`` (no fallback)."""
+    try:
+        res = arm.get_servo_angle(is_radian=True, is_real=True)
+    except TypeError as exc:
+        raise SafetyGateError(
+            "SDK get_servo_angle does not support is_real=True measured encoder feedback; "
+            "refusing to fall back to target angles"
+        ) from exc
+    if not isinstance(res, tuple) or len(res) != 2:
+        raise SafetyGateError(
+            f"get_servo_angle(is_real=True) returned invalid response {res!r}"
+        )
+    raw_code, angles = res
+    code = _strict_int(raw_code)
+    if code is None or code != 0:
+        raise SafetyGateError(
+            f"get_servo_angle(is_real=True) failed with SDK code {raw_code!r}"
+        )
+    q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
+    if q.shape != (dof,) or not np.all(np.isfinite(q)):
+        raise SafetyGateError(f"invalid measured joint feedback shape {q.shape} for dof={dof}")
     return q.copy()
 
 
@@ -1095,7 +1124,7 @@ def run_sdk_simulation(
     # Give controller report stream a brief moment to refresh real encoder values
     if step_dt_s > 0.0:
         time.sleep(0.2)
-    q_physical_after = read_arm_joint_positions(arm, dof)
+    q_physical_after = read_measured_arm_joint_positions(arm, dof)
     physical_drift = float(np.max(np.abs(q_physical_after - q_physical_before)))
 
     firmware = np.stack(firmware_rows, axis=0)

@@ -70,6 +70,7 @@ from .safety import (
     parse_get_state_response,
     prepare_arm_for_motion,
     read_arm_joint_positions,
+    read_measured_arm_joint_positions,
     tool_load_in_flange,
     verify_controller_robot,
     verify_hardware_identity_and_calibration,
@@ -85,7 +86,7 @@ ROBOTIQ_STATUS_KEYS = ("gACT", "gGTO", "gSTA", "gOBJ", "gFLT", "gPR", "gPO", "gC
 # gOBJ: what stopped the fingers.
 ROBOTIQ_OBJECT_STATES = {0: "moving", 1: "contact_while_opening", 2: "contact_while_closing",
                          3: "at_requested_position"}
-BIO_G2_DEDUP_TOL_MM = 0.05
+_MISSING = object()
 
 # Joint streaming (set_servo_angle_j, mode 1); the monitor follows ufactory_genesis real execution.
 STREAM_MIN_DT_S = 0.004
@@ -100,18 +101,8 @@ STREAM_MINOR_LATE_LIMIT = 3         # minor misses within one second that stop t
 
 
 def _read_measured_joints(arm: Any, dof: int) -> np.ndarray:
-    """Encoder joint angles (rad). ``get_servo_angle()`` alone returns the controller's target angles,
-    which follow every servo command at once and so cannot show the arm falling behind."""
-    try:
-        code, angles = arm.get_servo_angle(is_radian=True, is_real=True)
-    except TypeError:  # an SDK without measured angles
-        return read_arm_joint_positions(arm, dof)
-    if int(code) != 0:
-        raise SafetyGateError(f"get_servo_angle(is_real=True) failed with SDK code {code}")
-    q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
-    if q.shape != (dof,) or not np.all(np.isfinite(q)):
-        raise SafetyGateError(f"invalid measured joint feedback shape {q.shape} for dof={dof}")
-    return q.copy()
+    """Encoder joint angles (rad); never falls back to target angles."""
+    return read_measured_arm_joint_positions(arm, dof)
 
 
 class _SystemClock:
@@ -154,8 +145,12 @@ class StreamStats:
 
 
 def _sdk_code(result: Any) -> int:
-    """SDK return code of ``code`` or ``(code, value)``."""
-    return int(result[0]) if isinstance(result, (tuple, list)) else int(result)
+    """Strict SDK return code of ``code`` or ``(code, value)`` (rejects bools, floats, None)."""
+    raw = result[0] if isinstance(result, (tuple, list)) else result
+    code = _strict_int(raw)
+    if code is None:
+        raise SafetyGateError(f"SDK returned non-integer code {raw!r}")
+    return code
 
 
 def _connect_xarm_sdk(ip: str) -> Any:
@@ -199,7 +194,7 @@ class XArmRobot(RobotInterface):
         self._suction_on: bool | None = None
         self._suction_used = False
         self._robotiq_ready = False
-        self._bio_last_pos_mm: int | None = None
+        self._bio_last_cmd: tuple[int, int, int] | None = None
         self._bio_position_cached = False
         max_speed = float(max_joint_speed_rad_s)
         if not np.isfinite(max_speed) or max_speed <= 0.0:
@@ -266,7 +261,7 @@ class XArmRobot(RobotInterface):
             self._commanded_gripper_pos: float = 0.0
 
             mujoco.mj_resetDataKeyframe(self.model, self.data, 0)
-            q_init = read_arm_joint_positions(self._arm, self._n_arm_qpos)
+            q_init = read_measured_arm_joint_positions(self._arm, self._n_arm_qpos)
             self.data.qpos[: self._n_arm_qpos] = q_init
             self.eval_data.qpos[: self._n_arm_qpos] = q_init
             mujoco.mj_forward(self.model, self.data)
@@ -399,8 +394,12 @@ class XArmRobot(RobotInterface):
     def _prepare_mode(self, mode: int) -> None:
         self._require_motion_unlocked(f"set_mode({mode})")
         already_prepared = self._has_prepared_motion or (self._motion_prepared_mode is not None)
-        actual_mode_raw = getattr(self._arm, "mode", None)
-        actual_mode = None if actual_mode_raw is None else _strict_int(actual_mode_raw)
+        actual_mode_raw = getattr(self._arm, "mode", _MISSING)
+        actual_mode = (
+            None
+            if (actual_mode_raw is _MISSING or actual_mode_raw is None)
+            else _strict_int(actual_mode_raw)
+        )
         state_getter = getattr(self._arm, "get_state", None)
         if callable(state_getter):
             code, actual_state = parse_get_state_response(state_getter(), label="set_mode get_state()")
@@ -418,7 +417,7 @@ class XArmRobot(RobotInterface):
             )
         if (
             self._motion_prepared_mode == mode
-            and (actual_mode_raw is None or actual_mode == mode)
+            and (actual_mode_raw is _MISSING or actual_mode == mode)
             and actual_state in REPORT_READY_STATES
         ):
             self._has_prepared_motion = True
@@ -430,7 +429,7 @@ class XArmRobot(RobotInterface):
             label=f"set_mode({mode})/set_state(0)",
             allow_initial_stop=not already_prepared,
         )
-        if actual_mode_raw is not None:
+        if actual_mode_raw is not _MISSING:
             deadline = time.monotonic() + 0.5
             reported_int = _strict_int(getattr(self._arm, "mode", None))
             while reported_int != mode and time.monotonic() < deadline:
@@ -468,22 +467,29 @@ class XArmRobot(RobotInterface):
 
 
     # -- read-only observations ---------------------------------------------
-    def get_joint_positions(self) -> np.ndarray:
-        """Read current arm joint positions in radians without issuing motion commands."""
-        q = read_arm_joint_positions(self._arm, self.n_arm)
+    def get_joint_positions(self, *, measured: bool = True) -> np.ndarray:
+        """Read current arm joint positions in radians without issuing motion commands.
+
+        Defaults to physical encoder angles (``is_real=True``); pass ``measured=False``
+        only when controller target/simulation angles are intentionally required.
+        """
+        reader = read_measured_arm_joint_positions if measured else read_arm_joint_positions
+        q = reader(self._arm, self.n_arm)
         self.data.qpos[: self.n_arm] = q
         mujoco.mj_forward(self.model, self.data)
         return q
 
     def get_joint_states(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Read ``(q_rad, qd_rad_s, tau_nm)`` of shape ``(n_arm,)``."""
-        code, states = self._arm.get_joint_states(is_radian=True)
-        if int(code) != 0:
-            raise SafetyGateError(f"get_joint_states failed with SDK code {code}")
+        raw_code, states = self._arm.get_joint_states(is_radian=True)
+        code = _strict_int(raw_code)
+        if code is None or code != 0:
+            raise SafetyGateError(f"get_joint_states failed with SDK code {raw_code!r}")
         pos, vel, _eff = states
-        code_t, tau = self._arm.get_joints_torque()
-        if int(code_t) != 0:
-            raise SafetyGateError(f"get_joints_torque failed with SDK code {code_t}")
+        raw_code_t, tau = self._arm.get_joints_torque()
+        code_t = _strict_int(raw_code_t)
+        if code_t is None or code_t != 0:
+            raise SafetyGateError(f"get_joints_torque failed with SDK code {raw_code_t!r}")
         q = np.asarray(pos[: self.n_arm], dtype=np.float64)
         qd = np.asarray(vel[: self.n_arm], dtype=np.float64)
         torques = np.asarray(tau[: self.n_arm], dtype=np.float64)
@@ -506,14 +512,20 @@ class XArmRobot(RobotInterface):
         getter = getattr(self._arm, "get_err_warn_code", None)
         if callable(getter):
             res = getter()
-            if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-                err, warn = int(res[1][0]), int(res[1][1])
-        state_val = int(getattr(self._arm, "state", 0) or 0)
+            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
+                ew_e = _strict_int(res[1][0])
+                ew_w = _strict_int(res[1][1])
+                if ew_e is not None and ew_w is not None:
+                    err, warn = ew_e, ew_w
+        raw_state = getattr(self._arm, "state", 0)
+        state_val = 0 if raw_state is None else (_strict_int(raw_state) or 0)
         state_getter = getattr(self._arm, "get_state", None)
         if callable(state_getter):
             res = state_getter()
-            if isinstance(res, tuple) and len(res) == 2 and int(res[0]) == 0:
-                state_val = int(res[1])
+            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
+                parsed_st = _strict_int(res[1])
+                if parsed_st is not None:
+                    state_val = parsed_st
         load = getattr(self._arm, "tcp_load", [0.0, [0.0, 0.0, 0.0]])
         return {
             "robot": self.robot_key,
@@ -603,8 +615,14 @@ class XArmRobot(RobotInterface):
             raise RuntimeError(f"IK did not converge for target pos={pos} quat={quat}")
         self.move_joints(q_sol[: self.n_arm], duration=duration, wait=wait)
 
-    def execute_trajectory(self, traj: JointTrajectory, wait: bool = True) -> None:
-        """Stream ``traj`` over ``stream_joint_positions`` and return to position mode."""
+    def execute_trajectory(
+        self,
+        traj: JointTrajectory,
+        wait: bool = True,
+        *,
+        clock: Any = None,
+    ) -> None:
+        """Stream ``traj`` over ``stream_joint_positions`` at <= 50 Hz and return to position mode."""
         del wait
         self._require_motion_unlocked("execute_trajectory")
         if traj.n_joints != self.n_arm:
@@ -649,9 +667,14 @@ class XArmRobot(RobotInterface):
             if is_uniform_stream_dt:
                 waypoints = np.asarray(traj.q, dtype=np.float64).copy()
                 dt = float(dts[0])
+            elif total_duration < 0.02:
+                waypoints = np.vstack([traj.q[0].copy(), traj.q[-1].copy()])
+                dt = 0.02
             else:
-                n_intervals = max(1, int(math.ceil(total_duration / 0.02)))
-                dt = min(STREAM_MAX_DT_S, max(STREAM_MIN_DT_S, total_duration / n_intervals))
+                n_intervals = max(1, int(math.floor(total_duration / 0.02 + 1e-12)))
+                while n_intervals > 1 and (total_duration / n_intervals) < 0.02:
+                    n_intervals -= 1
+                dt = total_duration / n_intervals
                 sample_times = np.linspace(float(traj.times[0]), float(traj.times[-1]), n_intervals + 1)
                 waypoints = np.empty((n_intervals + 1, self.n_arm), dtype=np.float64)
                 for idx, t_val in enumerate(sample_times):
@@ -660,7 +683,7 @@ class XArmRobot(RobotInterface):
                 waypoints[0] = traj.q[0].copy()
                 waypoints[-1] = traj.q[-1].copy()
 
-        self.stream_joint_positions(waypoints, dt=dt, start_tol_rad=0.05)
+        self.stream_joint_positions(waypoints, dt=dt, start_tol_rad=0.05, clock=clock)
 
     def stream_joint_positions(
         self,
@@ -719,13 +742,14 @@ class XArmRobot(RobotInterface):
             deadline = t_start + dt
             for i in range(n_sent):
                 q_cmd = q[i + 1]
-                code = int(
-                    self._arm.set_servo_angle_j(
-                        angles=q_cmd.tolist(), speed=0, mvacc=0, mvtime=0, is_radian=True
-                    )
+                raw_code = self._arm.set_servo_angle_j(
+                    angles=q_cmd.tolist(), speed=0, mvacc=0, mvtime=0, is_radian=True
                 )
-                if code != 0:
-                    raise SafetyGateError(f"set_servo_angle_j failed with SDK code {code} at sample {i + 1}")
+                code = _strict_int(raw_code)
+                if code is None or code != 0:
+                    raise SafetyGateError(
+                        f"set_servo_angle_j failed with SDK code {raw_code!r} at sample {i + 1}"
+                    )
                 fb = _read_measured_joints(self._arm, self.n_arm)
                 feedback[i] = fb
                 max_lag = max(max_lag, float(np.max(np.abs(fb - q_cmd))))
@@ -844,7 +868,7 @@ class XArmRobot(RobotInterface):
                                 pass
                 else:
                     code, gap_mm = bio_getter()
-                if int(code) == 0 and gap_mm is not None:
+                if _strict_int(code) == 0 and gap_mm is not None:
                     gap_m = float(np.clip(
                         float(gap_mm) / 1000.0,
                         self._gripper_spec.closed_gap_m,
@@ -863,7 +887,7 @@ class XArmRobot(RobotInterface):
                     code, pos = getter()
             else:
                 code, pos = getter()
-            if int(code) == 0 and pos is not None:
+            if _strict_int(code) == 0 and pos is not None:
                 if self._gripper_spec is not None and self._gripper_spec.name == "gripper_g2":
                     gap_m = sdk_position_mm(float(pos)) / 1000.0
                     gap_clamped = float(
@@ -884,16 +908,26 @@ class XArmRobot(RobotInterface):
         self._require_motion_unlocked("set_gripper")
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
-        if not np.isfinite(float(pos)):
-            raise ValueError(f"gripper position must be finite, got {pos!r}")
-        pos_clamped = float(np.clip(pos, 0.0, 1.0))
+        pos_f = checked(pos, -math.inf, math.inf, "pos")
+        pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
+
+        # Validate speed/force parameters up front before any dedup or SDK write.
+        if speed_percent is not None:
+            spd_checked = checked(speed_percent, 0.0, 100.0, "speed_percent")
+            if spd_checked == 0.0 and not (
+                self._gripper_spec is not None and self._gripper_spec.hardware_supports_zero_speed_pause
+            ):
+                gripper_label = self._gripper_spec.name if self._gripper_spec is not None else "gripper"
+                raise ValueError(
+                    f"{gripper_label} hardware backend does not support speed_percent=0 pause semantics"
+                )
 
         if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
+            spd = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
+            frc = 50.0 if force_percent is None else checked(force_percent, 0.0, 100.0, "force_percent")
             self._prepare_robotiq()
             spec = get_robotiq_spec(self._gripper_spec.name)
             register = spec.gap_m_to_register(position_to_gap(self._gripper_spec, pos_clamped))
-            spd = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
-            frc = 50.0 if force_percent is None else checked(force_percent, 0.0, 100.0, "force_percent")
             code = _sdk_code(self._arm.robotiq_set_position(
                 register,
                 speed=robotiq_percent_to_register(spd),
@@ -908,28 +942,29 @@ class XArmRobot(RobotInterface):
 
         if self._gripper_spec is not None and self._gripper_spec.name == "bio_gripper_g2":
             gap_cmd_mm = int(round(position_to_gap(self._gripper_spec, pos_clamped) * 1000.0))
-            if self._bio_last_pos_mm is not None and abs(gap_cmd_mm - self._bio_last_pos_mm) < BIO_G2_DEDUP_TOL_MM:
+            spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
+            frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
+            spd_mm = bio_g2_speed_mm_s_from_percent(spd_pct)
+            spd_rpm = int(round(np.clip(
+                bio_g2_speed_rpm_from_mm_s(spd_mm), BIO_G2_MIN_SPEED_RPM, BIO_G2_MAX_SPEED_RPM
+            )))
+            frc_int = int(round(frc_pct))
+            cmd_key = (gap_cmd_mm, spd_rpm, frc_int)
+            if self._bio_last_cmd == cmd_key:
                 self._commanded_gripper_pos = pos_clamped
                 return
             err_fn = getattr(self._arm, "get_bio_gripper_error", None)
             if callable(err_fn):
                 code, err = err_fn()
-                if int(code) != 0 or int(err) != 0:
-                    raise SafetyGateError(f"Bio Gripper G2 error check failed (code={code}, err={err})")
+                code_i = _strict_int(code)
+                err_i = _strict_int(err)
+                if code_i is None or err_i is None or code_i != 0 or err_i != 0:
+                    raise SafetyGateError(f"Bio Gripper G2 error check failed (code={code!r}, err={err!r})")
             bio_enable = getattr(self._arm, "set_bio_gripper_enable", None)
             if callable(bio_enable):
-                code = int(bio_enable(True))
+                code = _sdk_code(bio_enable(True))
                 if code != 0:
                     raise SafetyGateError(f"set_bio_gripper_enable failed with SDK code {code}")
-            spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
-            frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
-            spd_mm = bio_g2_speed_mm_s_from_percent(spd_pct)
-            spd_rpm = (
-                int(round(BIO_G2_MIN_SPEED_RPM))
-                if spd_mm <= 0.0
-                else int(round(np.clip(bio_g2_speed_rpm_from_mm_s(spd_mm), BIO_G2_MIN_SPEED_RPM,
-                                       BIO_G2_MAX_SPEED_RPM)))
-            )
             bio_pos_fn = getattr(self._arm, "set_bio_gripper_g2_position", None)
             if callable(bio_pos_fn):
                 if not self._bio_position_cached:
@@ -938,17 +973,17 @@ class XArmRobot(RobotInterface):
                     if callable(getter):
                         getter()
                     self._bio_position_cached = True
-                code = int(
+                code = _sdk_code(
                     bio_pos_fn(
                         gap_cmd_mm,
                         speed=spd_rpm,
-                        force=int(round(frc_pct)),
+                        force=frc_int,
                         wait=True,
                     )
                 )
                 if code != 0:
                     raise SafetyGateError(f"set_bio_gripper_g2_position failed with SDK code {code}")
-                self._bio_last_pos_mm = gap_cmd_mm
+                self._bio_last_cmd = cmd_key
                 self._commanded_gripper_pos = pos_clamped
                 return
             fallback_fn = getattr(
@@ -957,7 +992,7 @@ class XArmRobot(RobotInterface):
                 None,
             )
             if callable(fallback_fn):
-                code = int(fallback_fn(speed=spd_rpm, wait=True))
+                code = _sdk_code(fallback_fn(speed=spd_rpm, wait=True))
                 if code != 0:
                     raise SafetyGateError(f"Bio Gripper SDK command failed with code {code}")
             self._commanded_gripper_pos = pos_clamped
@@ -969,18 +1004,14 @@ class XArmRobot(RobotInterface):
             and callable(getattr(self._arm, "open_lite6_gripper", None))
             and callable(getattr(self._arm, "close_lite6_gripper", None))
         ):
+            if force_percent is not None:
+                checked(force_percent, 0.0, 100.0, "force_percent")
             method_name = "open_lite6_gripper" if pos_clamped <= 0.5 else "close_lite6_gripper"
-            code = int(getattr(self._arm, method_name)(sync=True))
+            code = _sdk_code(getattr(self._arm, method_name)(sync=True))
             if code != 0:
                 raise SafetyGateError(f"{method_name} failed with SDK code {code}")
             self._commanded_gripper_pos = 0.0 if pos_clamped <= 0.5 else 1.0
             return
-
-        enable_fn = getattr(self._arm, "set_gripper_enable", None)
-        if callable(enable_fn):
-            code = int(enable_fn(True))
-            if code != 0:
-                raise SafetyGateError(f"set_gripper_enable failed with SDK code {code}")
 
         if (
             self._gripper_spec is not None
@@ -991,9 +1022,14 @@ class XArmRobot(RobotInterface):
             spd_pct = 50.0 if speed_percent is None else checked(speed_percent, 0.0, 100.0, "speed_percent")
             frc_pct = 50.0 if force_percent is None else checked(force_percent, 1.0, 100.0, "force_percent")
             spd_mm = speed_mm_s(spd_pct)
+            enable_fn = getattr(self._arm, "set_gripper_enable", None)
+            if callable(enable_fn):
+                code = _sdk_code(enable_fn(True))
+                if code != 0:
+                    raise SafetyGateError(f"set_gripper_enable failed with SDK code {code}")
             g2_fn = getattr(self._arm, "set_gripper_g2_position", None)
             if callable(g2_fn):
-                code = int(
+                code = _sdk_code(
                     g2_fn(
                         int(round(gap_mm)),
                         speed=int(round(spd_mm)),
@@ -1007,16 +1043,24 @@ class XArmRobot(RobotInterface):
                 return
             speed_fn = getattr(self._arm, "set_gripper_speed", None)
             if callable(speed_fn) and spd_mm > 0:
-                code = int(speed_fn(sdk_speed_rpm(spd_mm)))
+                code = _sdk_code(speed_fn(sdk_speed_rpm(spd_mm)))
                 if code != 0:
                     raise SafetyGateError(f"set_gripper_speed failed with SDK code {code}")
             set_pos_fn = getattr(self._arm, "set_gripper_position", None)
             if callable(set_pos_fn):
-                code = int(set_pos_fn(sdk_position_counts(gap_mm), wait=True))
+                code = _sdk_code(set_pos_fn(sdk_position_counts(gap_mm), wait=True))
                 if code != 0:
                     raise SafetyGateError(f"set_gripper_position failed with SDK code {code}")
             self._commanded_gripper_pos = pos_clamped
             return
+
+        if force_percent is not None:
+            checked(force_percent, 0.0, 100.0, "force_percent")
+        enable_fn = getattr(self._arm, "set_gripper_enable", None)
+        if callable(enable_fn):
+            code = _sdk_code(enable_fn(True))
+            if code != 0:
+                raise SafetyGateError(f"set_gripper_enable failed with SDK code {code}")
 
         set_pos_fn = getattr(self._arm, "set_gripper_position", None)
         if callable(set_pos_fn):
@@ -1025,7 +1069,7 @@ class XArmRobot(RobotInterface):
                 sdk_pulse = float(sdk_position_counts(gap_mm))
             else:
                 sdk_pulse = float((1.0 - pos_clamped) * 850.0)
-            code = int(set_pos_fn(sdk_pulse, wait=True))
+            code = _sdk_code(set_pos_fn(sdk_pulse, wait=True))
             if code != 0:
                 raise SafetyGateError(f"set_gripper_position failed with SDK code {code}")
         self._commanded_gripper_pos = pos_clamped
@@ -1111,10 +1155,11 @@ class XArmRobot(RobotInterface):
             return
         # Keep the SDK default sync=True: with sync=False firmware v2.8.2 can drop one of the two
         # back-to-back TGPIO writes in servo mode and leave both outputs energized.
-        code = int(self._arm.set_vacuum_gripper(on, wait=False, hardware_version=self._vacuum_hardware_version))
+        raw_code = self._arm.set_vacuum_gripper(on, wait=False, hardware_version=self._vacuum_hardware_version)
         self._suction_used = True
-        if code != 0:
-            raise SafetyGateError(f"set_vacuum_gripper({on}) failed with SDK code {code}")
+        code = _strict_int(raw_code)
+        if code is None or code != 0:
+            raise SafetyGateError(f"set_vacuum_gripper({on}) failed with SDK code {raw_code!r}")
         self._suction_on = on
 
     def shutdown_suction(self) -> int:
@@ -1125,7 +1170,7 @@ class XArmRobot(RobotInterface):
         getter = getattr(self._arm, "get_tgpio_output_digital", None)
         if callable(getter):
             code, outputs = getter()
-            values = list(outputs) if int(code) == 0 and outputs is not None else []
+            values = list(outputs) if _strict_int(code) == 0 and outputs is not None else []
             if len(values) > release_pin and (int(values[suction_pin]), int(values[release_pin])) == (0, 1):
                 self._suction_on = False
                 return 0
@@ -1140,11 +1185,14 @@ class XArmRobot(RobotInterface):
             tgpio_set = getattr(getattr(getattr(self._arm, "_arm", None), "arm_cmd", None), "tgpio_set_digital", None)
             if not callable(tgpio_set):
                 return -1
-            code = _sdk_code(tgpio_set(suction_pin + 1, 0, sync=True))
-            code = _sdk_code(tgpio_set(release_pin + 1, 1, sync=True)) or code
+            c1 = _strict_int(tgpio_set(suction_pin + 1, 0, sync=True))
+            c2 = _strict_int(tgpio_set(release_pin + 1, 1, sync=True))
+            code = -1 if (c1 is None or c2 is None) else (c2 or c1)
         else:
-            code = int(self._arm.set_vacuum_gripper(False, wait=False,
-                                                    hardware_version=self._vacuum_hardware_version))
+            parsed = _strict_int(
+                self._arm.set_vacuum_gripper(False, wait=False, hardware_version=self._vacuum_hardware_version)
+            )
+            code = -1 if parsed is None else parsed
         if code == 0:
             self._suction_on = False
         return code

@@ -25,7 +25,7 @@ MuJoCo simulation of UFACTORY robot arms (Lite 6, xArm 5/6/7, UF850) and their a
 - **Kinematics and planning**: FK, Jacobians, DLS IK, quintic/LSPB/spline and Cartesian trajectories, collision checks, RRT-Connect.
 - **Dynamics**: mass matrix, gravity/Coriolis, inverse/forward dynamics, payloads, static torque checks against real controllers ([validation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/docs/validation.md)).
 - **Tasks**: cube pick-and-place and box packing on all five arms, with preflight and JSON reports.
-- **Real robot**: read-only by default; motion needs a per-unit calibration, an sdk-sim replay and `--confirm-real`.
+- **Real robot**: read-only by default; `pick-place`, `box-pack`, and `dynamics` `--mode real` runs require a per-unit calibration, an `sdk-sim` replay, and `--confirm-real` (standalone checks like `dynamics-hardware-check` and `ft-sensor` apply their own command-level checks and `--confirm-real`; see [CLI docs](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/docs/cli.md)).
 
 ## Quick Start
 

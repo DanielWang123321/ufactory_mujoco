@@ -1856,7 +1856,8 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     if args.clear_tcp_offset:
         parser.error(
             "--clear-tcp-offset is no longer supported by dynamics-sim-collision-check: "
-            "controller simulation check now uses a zero-config-write policy and never modifies tcp_offset"
+            "controller simulation check never modifies tool or dynamics config (tcp_offset, tcp_load, "
+            "gravity_direction, or report_tau_or_i)"
         )
     if args.confirm_real:
         parser.error(

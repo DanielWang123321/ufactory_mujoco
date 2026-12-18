@@ -25,7 +25,7 @@
 - **运动学与规划**：正运动学、雅可比、DLS 逆解、五次/LSPB/样条与笛卡尔直线轨迹、碰撞检测与 RRT-Connect。
 - **动力学**：质量矩阵、重力/科氏力、正逆动力学、负载与对齐真机的静态力矩验证（[验证记录](docs/validation_zh.md)）。
 - **脚本化任务**：全部 5 款机械臂的方块抓放与装箱，带预检和 JSON 报告。
-- **真机**：默认只读；运动需单机标定、sdk-sim 重放与 `--confirm-real`。
+- **真机**：默认只读；`pick-place`、`box-pack` 与 `dynamics` 的 `--mode real` 需要单机标定、`sdk-sim` 重放与 `--confirm-real`（`dynamics-hardware-check`、`ft-sensor` 等独立命令采用各自的安全校验与 `--confirm-real`，见[命令行任务](docs/cli_zh.md)）。
 
 ## 快速上手
 

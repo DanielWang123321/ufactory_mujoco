@@ -1325,9 +1325,9 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         jogged.physical_q[:6] = shadow[0]
         read = jogged.get_servo_angle
 
-        def slow_jog(is_radian=True):
+        def slow_jog(is_radian=True, is_real=False):
             jogged.physical_q[0] += 0.001  # hand guiding or a slow jog between moves (state not 1)
-            return read(is_radian)
+            return read(is_radian=is_radian, is_real=is_real)
 
         jogged.get_servo_angle = slow_jog
         with self.assertRaisesRegex(SafetyGateError, "joints moved"):
@@ -2487,6 +2487,325 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
             require_sdk_evidence=True,
         )
 
+
+def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_path):
+    """H3-1: real-joint callers must use is_real=True encoder angles and never fall back on TypeError."""
+    from ufactory_mujoco.safety import assert_arm_still, read_measured_arm_joint_positions
+    from ufactory_mujoco.tasks import _common as tasks_common
+    from ufactory_mujoco.tasks import dynamics as tasks_dyn
+
+    # 1) Legacy SDK without is_real kwarg must fail closed (never fall back to target angles)
+    class LegacyNoIsRealAPI(FakeXArmAPI):
+        def get_servo_angle(self, is_radian: bool = True):  # type: ignore[override]
+            del is_radian
+            return 0, self.physical_q.tolist()
+
+    legacy = LegacyNoIsRealAPI()
+    with pytest.raises(SafetyGateError, match="is_real=True"):
+        read_measured_arm_joint_positions(legacy, 6)
+    with pytest.raises(SafetyGateError, match="is_real=True"):
+        assert_arm_still(legacy, 6, window_s=0.0)
+    with pytest.raises(SafetyGateError, match="is_real=True"):
+        validate_fk_ik_with_controller(legacy, robot="xarm6", calibration=CALIB_PATH)
+    with pytest.raises(SafetyGateError, match="is_real=True"):
+        XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=legacy)
+
+    # 2) Target (is_real=False) != Encoder (is_real=True) routing across XArmRobot & safety checks
+    class SplitFeedbackAPI(FakeXArmAPI):
+        def __init__(self):
+            super().__init__()
+            self.target_q = np.zeros(7, dtype=float)
+            self.physical_q[:6] = np.array([0.25, -0.5, -0.4, 0.0, 0.9, 0.0])
+            self.servo_calls: list[bool] = []
+
+        def get_servo_angle(self, is_radian: bool = True, is_real: bool = False):
+            del is_radian
+            self.servo_calls.append(bool(is_real))
+            self.calls.append(("get_servo_angle", (bool(is_real),)))
+            if self.is_simulation_robot:
+                return 0, (self.physical_q if is_real else self.virtual_q).tolist()
+            return 0, (self.physical_q if is_real else self.target_q).tolist()
+
+    split = SplitFeedbackAPI()
+    appr = authorize_real_motion(
+        split, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=split) as robot:
+        np.testing.assert_allclose(robot.get_joint_positions(), split.physical_q[:6])
+        np.testing.assert_allclose(robot.get_joint_positions(measured=False), split.target_q[:6])
+        assert split.servo_calls[-2:] == [True, False]
+
+        # move_tcp solves IK from measured encoder q (not stale target_q) even with stale data.qpos
+        robot.data.qpos[:6] = np.zeros(6)
+        p_enc, q_enc = fk_pose(robot.model, robot.eval_data, robot._site, split.physical_q[:6])
+        seen_q_init: list[np.ndarray] = []
+        orig_solve_tcp = robot.solve_tcp
+
+        def spy_solve_tcp(pos, quat=None, q_init=None):
+            seed = robot._eval_qpos(q_init, "q_init")
+            seen_q_init.append(seed[:6].copy())
+            return orig_solve_tcp(pos, quat, q_init=seed)
+
+        with patch.object(robot, "solve_tcp", side_effect=spy_solve_tcp):
+            robot.move_tcp(p_enc, q_enc, duration=0.5, wait=True)
+        np.testing.assert_allclose(seen_q_init[0], split.physical_q[:6], atol=1e-9)
+
+        # set_joint_positions step limit uses encoder q (target is 0, encoder is 0.25)
+        with pytest.raises(SafetyGateError, match="servo step cap"):
+            robot.set_joint_positions(np.zeros(6))
+
+    # run_sdk_simulation reads target angles inside sim replay, and encoder angles for stationary/drift
+    split_sim = SplitFeedbackAPI()
+    split_sim.physical_q[:6] = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+    split_sim.target_q[:6] = np.full(6, 0.8)  # target differs wildly from stationary physical encoder
+    checker = CollisionChecker(
+        model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")], query_margin=1e-9
+    )
+    shadow = np.linspace(split_sim.physical_q[:6], split_sim.physical_q[:6] + np.array([0.1, 0, 0, 0, 0, 0]), 3)
+    ev = run_sdk_simulation(
+        split_sim,
+        robot="xarm6",
+        calibration=CALIB_PATH,
+        shadow_joint_stream_rad=shadow,
+        checker=checker,
+        preflight_ok=True,
+        cycles=1,
+        step_dt_s=0.0,
+    )
+    assert ev.passed, ev.failures
+    assert ev.physical_joint_drift_rad == pytest.approx(0.0)
+
+    # tasks/_common.py live drift check before real motion must detect encoder drift even when target matches start
+    split_drift = SplitFeedbackAPI()
+    split_drift.physical_q[:6] = np.array(HardwareStreamTests.START_Q6, dtype=float)
+    split_drift.target_q[:6] = split_drift.physical_q[:6].copy()
+    split_drift.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
+
+    def _inject_drift_during_sdk_sim(arm, **kw):
+        res = run_sdk_simulation(arm, **kw)
+        # Physical arm moved after sdk-sim, while target stays stale at start pose
+        split_drift.physical_q[0] += 0.05
+        return res
+
+    err_buf = io.StringIO()
+    with (
+        patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", return_value=split_drift),
+        patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+        patch.object(tasks_common, "run_sdk_simulation", side_effect=_inject_drift_during_sdk_sim),
+        redirect_stderr(err_buf),
+    ):
+        rc = tasks_common.manipulation_main(
+            "pick-place",
+            ["--robot", "xarm6", "--ip", "192.0.2.1", "--calibration", str(CALIB_PATH), "--mode", "real",
+             "--confirm-real", "--headless", "--report", str(tmp_path / "pp_drift.json")],
+        )
+    assert rc == 1
+    assert "drifted" in err_buf.getvalue()
+
+    # tasks/dynamics.py live drift check before real motion must detect encoder drift when target stays stale
+    split_dyn = SplitFeedbackAPI()
+    split_dyn.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    split_dyn.tcp_offset = [0.0] * 6
+    split_dyn.physical_q[:6] = np.array(tasks_dyn.PRESETS["xarm6"][0], dtype=float)
+    split_dyn.target_q[:6] = split_dyn.physical_q[:6].copy()
+
+    def _inject_dyn_drift(arm, **kw):
+        res = run_sdk_simulation(arm, **kw)
+        split_dyn.physical_q[0] += 0.05
+        return res
+
+    with (
+        patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", return_value=split_dyn),
+        patch("time.sleep", return_value=None),
+        patch.object(tasks_dyn, "run_sdk_simulation", side_effect=_inject_dyn_drift),
+    ):
+        report = tasks_dyn.run_hardware_dynamics_validation(
+            robot="xarm6",
+            mode="real",
+            ip="192.0.2.1",
+            calibration=CALIB_PATH,
+            confirm_real=True,
+        )
+    assert report["success"] is False
+    assert any("drifted" in f for f in report["failures"]), report["failures"]
+
+
+def test_h3_execute_trajectory_frequency_cap_and_clock():
+    """H3-2: execute_trajectory guarantees dt in [0.02, 0.04] s (<= 50 Hz) and hits endpoints."""
+
+    class FakeClock:
+        def __init__(self):
+            self.t = 0.0
+            self.sleeps: list[float] = []
+
+        def now(self) -> float:
+            return self.t
+
+        def sleep(self, seconds: float) -> None:
+            self.sleeps.append(seconds)
+            self.t += seconds
+
+    cases = [
+        ("1ms", np.array([0.0, 0.001]), 0.02, 1, 0.02),
+        ("19ms", np.array([0.0, 0.019]), 0.02, 1, 0.02),
+        ("20ms", np.array([0.0, 0.020]), 0.02, 1, 0.02),
+        ("21ms", np.array([0.0, 0.021]), 0.021, 1, 0.021),
+        ("40ms", np.array([0.0, 0.020, 0.040]), 0.02, 2, 0.04),
+        ("45ms", np.array([0.0, 0.015, 0.030, 0.045]), 0.0225, 2, 0.045),
+        ("nonuniform_60ms", np.array([0.0, 0.005, 0.025, 0.060]), 0.02, 3, 0.06),
+    ]
+    for label, times, exp_dt, exp_sent, exp_dur in cases:
+        fake = FakeXArmAPI()
+        appr = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake
+        ) as robot:
+            q0 = robot.get_joint_positions()
+            delta = np.array([0.0005, 0.0, 0.0, 0.0, 0.0, 0.0])
+            q_end = q0 + delta
+            q_mat = np.linspace(q0, q_end, len(times))
+            traj = JointTrajectory(
+                times=times,
+                q=q_mat,
+                qd=np.zeros_like(q_mat),
+                qdd=np.zeros_like(q_mat),
+            )
+            clk = FakeClock()
+            with patch.object(robot, "stream_joint_positions", wraps=robot.stream_joint_positions) as spy:
+                with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+                    robot.execute_trajectory(traj, wait=False, clock=clk)
+            sent_waypoints = spy.call_args.args[0]
+            sent_dt = spy.call_args.kwargs["dt"]
+            assert 0.02 <= sent_dt <= 0.04, f"{label}: dt={sent_dt}"
+            assert sent_dt == pytest.approx(exp_dt), f"{label}"
+            assert len(sent_waypoints) - 1 == exp_sent, f"{label}"
+            assert (len(sent_waypoints) - 1) * sent_dt == pytest.approx(exp_dur), f"{label}"
+            np.testing.assert_allclose(sent_waypoints[0], q0, atol=1e-12)
+            np.testing.assert_allclose(sent_waypoints[-1], q_end, atol=1e-12)
+            np.testing.assert_allclose(robot.get_joint_positions(), q_end, atol=1e-9)
+            assert fake.mode == 0
+
+
+def test_adjacent_gaps_strict_int_and_initial_mode_none():
+    """Adjacent gaps: _strict_int rejects bool/float/None SDK codes; initial arm.mode=None polls & fails closed."""
+    from ufactory_mujoco.safety import read_arm_joint_positions, read_measured_arm_joint_positions
+
+    for bad_code in (False, True, 0.5, None, "0"):
+        bad_arm = FakeXArmAPI()
+        bad_arm.get_servo_angle = lambda is_radian=True, is_real=False, _bc=bad_code: (_bc, [0.0] * 6)  # type: ignore[method-assign]
+        with pytest.raises(SafetyGateError):
+            read_arm_joint_positions(bad_arm, 6)
+        with pytest.raises(SafetyGateError):
+            read_measured_arm_joint_positions(bad_arm, 6)
+
+    for bad_code in (False, 0.5, None):
+        fake = FakeXArmAPI()
+        appr = authorize_real_motion(
+            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake) as robot:
+            q0 = robot.get_joint_positions()
+            fake.set_servo_angle_j = lambda *a, _bc=bad_code, **kw: _bc  # type: ignore[method-assign]
+            with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+                robot.stream_joint_positions(np.vstack([q0, q0]), dt=0.02)
+            assert fake.state == 4
+
+    # Initial arm.mode=None must still poll mode after prepare_arm_for_motion and fail closed if still None
+    fake_init_none = FakeXArmAPI()
+    fake_init_none.mode = None  # type: ignore[assignment]
+    fake_init_none.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
+    appr_none = authorize_real_motion(
+        fake_init_none, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_none, arm_api=fake_init_none
+    ) as robot_none:
+        with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
+            with patch("ufactory_mujoco.xarm_robot.time.monotonic", side_effect=[0.0, 0.0, 0.6]):
+                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                    robot_none.set_joint_positions(robot_none.get_joint_positions() + 0.01)
+        assert fake_init_none.state == 4
+
+
+def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
+    """H4 + Z13: validate before dedup, dedup only when all command params match, and reject speed=0 on real."""
+    import ufactory_mujoco.xarm_robot as xr_mod
+
+    assert not hasattr(xr_mod, "BIO_G2_DEDUP_TOL_MM")
+
+    # 1) Bio G2: validate before dedup; same gap with new speed/force is sent; identical params deduped
+    fake_bio = FakeXArmAPI()
+    appr_bio = authorize_real_motion(
+        fake_bio, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=False, approval=appr_bio,
+        arm_api=fake_bio,
+    ) as bio_robot:
+        bio_robot.set_gripper(0.0, speed_percent=50.0, force_percent=50.0)
+        # Same gap & same speed & same force -> deduplicated
+        bio_robot.set_gripper(0.0, speed_percent=50.0, force_percent=50.0)
+        cmds = [c[1] for c in fake_bio.calls if c[0] == "set_bio_gripper_g2_position"]
+        assert len(cmds) == 1
+        # Same gap with changed force -> MUST NOT be skipped by dedup
+        bio_robot.set_gripper(0.0, speed_percent=50.0, force_percent=80.0)
+        # Same gap with changed speed -> MUST NOT be skipped by dedup
+        bio_robot.set_gripper(0.0, speed_percent=90.0, force_percent=80.0)
+        cmds = [c[1] for c in fake_bio.calls if c[0] == "set_bio_gripper_g2_position"]
+        assert len(cmds) == 3
+        assert cmds[1][2] == 80 and cmds[2][1] > cmds[1][1]
+        # Same gap with invalid speed/force/bool -> MUST fail validation (not skipped by dedup!)
+        for bad_kw in (
+            {"speed_percent": -1.0},
+            {"speed_percent": 0.0},
+            {"force_percent": 0.0},
+            {"force_percent": 150.0},
+            {"speed_percent": True},
+            {"force_percent": False},
+        ):
+            with pytest.raises(ValueError):
+                bio_robot.set_gripper(0.0, **bad_kw)
+
+    # 2) All hardware jaw backends reject speed_percent=0 with 0 SDK commands sent
+    for gripper_name in ("gripper_g2", "bio_gripper_g2", "robotiq_2f_85", "robotiq_2f_140"):
+        fake_hw = FakeXArmAPI()
+        appr_hw = authorize_real_motion(
+            fake_hw, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        )
+        with XArmRobot(
+            robot="xarm6", gripper=gripper_name, calibration=CALIB_PATH, read_only=False, approval=appr_hw,
+            arm_api=fake_hw,
+        ) as hw_robot:
+            before_n = len(fake_hw.calls)
+            with pytest.raises(ValueError, match="speed_percent=0"):
+                hw_robot.set_gripper(0.5, speed_percent=0.0)
+            new_cmds = [c[0] for c in fake_hw.calls[before_n:]]
+            assert not any(
+                cmd.startswith(("set_", "open_", "close_", "robotiq_", "motion_")) for cmd in new_cmds
+            ), new_cmds
+
+    # Lite 6 hardware gripper also rejects speed_percent=0 without issuing open/close commands
+    fake_l6 = FakeXArmAPI()
+    fake_l6.axis = 6
+    fake_l6.device_type = 9
+    fake_l6.get_robot_sn = lambda: (0, "LI100609241B56")  # type: ignore[method-assign]
+    l6_calib = ROOT / "calibrations" / "lite6_kinematics_241B56.yaml"
+    appr_l6 = authorize_real_motion(
+        fake_l6, robot="lite6", calibration=l6_calib, preflight_ok=True, confirm_real=True, cycles=1
+    )
+    with XArmRobot(
+        robot="lite6", gripper="lite6_gripper", calibration=l6_calib, read_only=False, approval=appr_l6,
+        arm_api=fake_l6,
+    ) as l6_robot:
+        before_n = len(fake_l6.calls)
+        with pytest.raises(ValueError, match="speed_percent=0"):
+            l6_robot.set_gripper(0.5, speed_percent=0.0)
+        new_cmds = [c[0] for c in fake_l6.calls[before_n:]]
+        assert not any(
+            cmd.startswith(("set_", "open_", "close_", "robotiq_", "motion_")) for cmd in new_cmds
+        ), new_cmds
 
 
 if __name__ == "__main__":

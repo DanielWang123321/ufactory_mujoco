@@ -25,7 +25,7 @@ from .kinematics import fk_pose, solve_ik
 from .robots import ARMS, model_dir
 from .safety import (
     SafetyGateError,
-    read_arm_joint_positions,
+    read_measured_arm_joint_positions,
     resolve_xarm_ip,
     verify_hardware_identity_and_calibration,
 )
@@ -112,7 +112,7 @@ def validate_fk_ik_with_controller(
     mujoco.mj_forward(model, eval_data)
 
     tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
-    current_q = read_arm_joint_positions(arm, dof)
+    current_q = read_measured_arm_joint_positions(arm, dof)
     poses = default_validation_poses(robot_key, current_q=current_q)
 
     fk_results: list[dict[str, Any]] = []

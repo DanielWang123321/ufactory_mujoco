@@ -92,8 +92,8 @@ class _StubXArmAPI:
     def get_state(self):
         return 0, self.state
 
-    def get_servo_angle(self, is_radian: bool = True):
-        del is_radian
+    def get_servo_angle(self, is_radian: bool = True, is_real: bool = False):
+        del is_radian, is_real
         return 0, self.physical_q.tolist()
 
     def set_state(self, state: int = 0):
@@ -710,6 +710,13 @@ def test_p2_26_robotiq_validation_zero_speed_and_torque_utilization():
             robotiq_percent_to_register(bad)
 
     rmodel = RobotiqModel.load("robotiq_2f_85")
+    for bad in (True, False, float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            rmodel.linkage.pad_gap_m(bad)
+        with pytest.raises(ValueError):
+            rmodel.linkage.gap_jacobian_m_per_rad(bad)
+        with pytest.raises(ValueError):
+            rmodel.linkage.drive_for_gap_m(bad)
     high = rmodel.curve.lookup(spec.speed_max_mm_s, 100.0)
     t_lim = rmodel.torque_limit_nm(high)
     assert rmodel.torque_utilization(t_lim) == pytest.approx(1.0)
