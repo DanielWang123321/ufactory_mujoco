@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见[任务夹爪](../../docs/cli_zh.md#任务夹爪)）。`--report <文件>` 输出 JSON 报告；`--dry-run`（仅适用于 `05` 与 `10`，`08` 无此选项）只做预检、不步进物理。
+- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见[任务夹爪](../../ufactory_mujoco/README_zh.md#任务夹爪)）。`--report <文件>` 输出 JSON 报告；`--dry-run`（仅适用于 `05` 与 `10`，`08` 无此选项）只做预检、不步进物理。
 - 对齐 `ufactory_genesis` 的静态力矩验证有单独的命令：仿真用 `dynamics-sim-check`，真机用 `dynamics-hardware-check`，比较两份报告用 `dynamics-report-compare`。
 
 ## 模型
@@ -49,10 +49,10 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 | :--- | :--- |
 | `xarm5`、`xarm6`、`xarm7` | `gripper`（Gripper G2）、`bio_gripper`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`d435`、`gripper_and_d435`、`ft_sensor`、`ft_sensor_and_gripper`、`ft_sensor_and_vacuum_gripper`、`base_plate`、`al0700`（滑轨叠装在 `12_linear_motor.py` 中用 `--arm xarm6 --gripper gripper_g2` 等参数或传 `--model`，静态导出则用 `ufactory-mujoco export-model --linear-motor`） |
 | `uf850` | `gripper`（Gripper G2）、`bio_gripper`、`robotiq_2f_85`、`robotiq_2f_140`、`vacuum_gripper`、`d435`、`gripper_and_d435`、`ft_sensor`、`ft_sensor_and_gripper`、`ft_sensor_and_vacuum_gripper`、`base_plate` |
-| 仅 `xarm6` | `gripper_and_d405`、`gripper_and_gemini_305`、`gripper_and_zed_x_nano`、`robotiq_2f_85_and_d435`、`robotiq_2f_140_and_d435` |
+| 仅 `xarm6` | `gripper_and_d405`、`gripper_and_gemini_305`（仅源码）、`gripper_and_zed_x_nano`（仅源码）、`robotiq_2f_85_and_d435`、`robotiq_2f_140_and_d435` |
 | `lite6` | `gripper`（Lite 6 夹爪）、`vacuum_gripper`、`d435`、`gripper_and_d435`、`base_plate` |
 
-独立部件可以在 `01` 中查看：夹爪 `gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`lite6_gripper`、`vacuum_gripper`、`lite6_vacuum_gripper`；`robotiq_mounting`（11 mm xArm 转 Robotiq 法兰转接板）；相机 `d405`、`d435`、`gemini_305`、`zed_x_nano`；`camera_stand` 与 `camera_stand_with_<相机>`；`ft_sensor`；安装底板 `xarm_base_plate`、`uf850_base_plate`、`lite6_base_plate`；以及直线滑轨 `al0700`（运动与拖链联动见 `12_linear_motor.py`）。`04` 还支持五款独立的可动夹爪，`11` 还支持 `ft_sensor`。脚本遇到不支持的模型时以退出码 `2` 退出。
+独立部件可以在 `01` 中查看：夹爪 `gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`lite6_gripper`、`vacuum_gripper`、`lite6_vacuum_gripper`；`robotiq_mounting`（11 mm xArm 转 Robotiq 法兰转接板）；相机 `d405`、`d435`、`gemini_305`（仅源码）、`zed_x_nano`（仅源码）；`camera_stand` 与 `camera_stand_with_<相机>`；`ft_sensor`；安装底板 `xarm_base_plate`、`uf850_base_plate`、`lite6_base_plate`；以及直线滑轨 `al0700`（运动与拖链联动见 `12_linear_motor.py`）。其中 `gemini_305`、`zed_x_nano` 及其组合模型仅随源码仓库提供，PyPI wheel/sdist 不含这两款相机（包含 `d405` 与 `d435`）。`04` 还支持五款独立的可动夹爪，`11` 还支持 `ft_sensor`。脚本遇到不支持的模型时以退出码 `2` 退出。
 
 ## 起始姿态
 
@@ -65,7 +65,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 真机
 
-真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出到本地 `calibrations/`（已 `.gitignore` 忽略）的标定文件（只读的 `11_force_torque_sensor.py --ip` 标定可选；只读 `kinematics-check` 与 `08_dynamics.py --mode real-read-only` 可传 `--no-calibration` 改用标准未标定模型）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号；运行时按 `--calibration` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。`sdk-sim` 与 `real` 任务运行（`05`、`10`、`08`）仍必须提供 `--calibration`，且标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
+真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出到本地 `calibrations/`（已 `.gitignore` 忽略）的标定文件（只读的 `11_force_torque_sensor.py --ip` 标定可选；只读 `kinematics-check` 与 `08_dynamics.py --mode real-read-only` 可传 `--no-calibration` 改用标准未标定模型）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号。`05`、`08`、`10`（`ufactory-mujoco`）仅接受显式 `--calibration`（不读取 `XARM_KINEMATICS_SUFFIX` 或按 SN 自动匹配），而 `dynamics-*-check` 按 `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。`sdk-sim` 与 `real` 任务运行（`05`、`10`、`08`）仍必须提供 `--calibration`，且标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
 
 ```bash
 # 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml

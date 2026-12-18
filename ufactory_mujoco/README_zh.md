@@ -1,0 +1,86 @@
+[English](README.md) | [中文](README_zh.md) · [README](../README_zh.md)
+
+# `ufactory_mujoco` 核心包
+
+提供 MuJoCo 仿真、运动学、动力学、轨迹规划、脚本化操作任务以及带安全门的 xArm 真机执行接口。
+
+## 目录与模块
+
+| 路径 | 内容 |
+| :--- | :--- |
+| [models/](models/README_zh.md) | 原子级 MJCF 部件（`robots/`、`end_effectors/`、`cameras/`、`mounts/`、`accessories/`）、运行时 `MjSpec.attach` 装配与部件限制 |
+| [dynamics/](dynamics/README_zh.md) | 运行时关节动力学注入（`joint_dynamics.yaml`）、`dynamics-*` 验证命令与真机力矩验证记录 |
+| `tasks/` | 脚本化 `pick-place`、`box-pack` 与 `dynamics` 任务运行器（`_common.py`，与仿真示例 `05`、`08`、`10` 共用） |
+| `configs/` | 任务预设（`default.yaml`）、验证姿态（`dynamics_validation_pose.yaml`）与关节动力学参数（`joint_dynamics.yaml`） |
+| 核心模块 | `SimRobot`（`sim_robot.py`）、`XArmRobot`（`xarm_robot.py`）、`RobotInterface`（`robot_interface.py`）、`compose.py`、`calibration.py`、`kinematics.py`、`planning.py`、`trajectory.py`、`preflight.py`、`safety.py`、`ft_sensor.py`、`linear_motor.py` |
+
+## 命令行
+
+`ufactory-mujoco <命令>`（等价于 `python -m ufactory_mujoco <命令>`）提供统一命令行入口，`命令 --help` 可查看全部参数。独立的静态力矩校验命令（`dynamics-sim-check`、`dynamics-sim-collision-check`、`dynamics-hardware-check`、`dynamics-report-compare`）见 [dynamics/README_zh.md](dynamics/README_zh.md)。
+
+```bash
+ufactory-mujoco pick-place --robot xarm6
+ufactory-mujoco box-pack --robot lite6 --cycles 3
+ufactory-mujoco dynamics --robot all --headless --report reports/dynamics.json
+ufactory-mujoco export-model xarm6_with_ft_sensor_and_gripper --out-dir exported/xarm6_ft_g2
+ufactory-mujoco export-calibration <ROBOT_IP> --output-dir calibrations
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
+ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
+```
+
+- **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `05`、`08`、`10` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`05`）与 `box-pack`（`10`）支持 `--dry-run`（只做预检、不步进物理）；`dynamics`（`08`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
+- **关节动力学配置**：`--dynamics-profile {compensated,raw}` 与 `--dynamics-calibration <YAML>` 适用于 `pick-place` / `box-pack` 仿真及 `export-model`；`ufactory-mujoco dynamics` 不接收这两个参数（见 [models/README_zh.md](models/README_zh.md#模型说明)）。
+- **`export-model`**：为命名模型或自定义组合（`--arm`、`--linear-motor`、`--base-plate`、`--ft-sensor`、`--gripper`、`--camera`、`--camera-stand`）导出独立 MJCF 与 `scene.xml`；`--list` 列出全部模型名。默认写入本机绝对 `<compiler meshdir>` / 网格路径，跨机器复制需加 `--copy-meshes`。
+- **`export-calibration` 与 `kinematics-check`**：`export-calibration` 按控制器自身的正运动学识别单机关节原点（只读，约 140 次 FK 查询，机械臂不动），在 100 个留出姿态上校验（1 mm / 0.5°），并写出 `calibrations/<arm>_kinematics_<后缀>.yaml`（`calibrations/` 已被 `.gitignore` 忽略且不随仓库/发行包分发；后缀默认取序列号后 6 位，可用 `--suffix` 覆盖，YAML 内保存完整序列号）。`--source register8` 改为复制 502 端口寄存器块，该数据在 xArm 5、UF850 与 Lite 6 上有误。只读检查（`kinematics-check`、`dynamics --mode real-read-only`）也支持传入 `--no-calibration`（兼容别名 `--nominal-model`）改用标准未标定 MJCF 模型。
+- **`ft-sensor`**：读取并控制真机 AI1500：`status` 只读；`enable`、`disable`、`zero` 无需 `--confirm-real` 即会写入控制器状态；会让机械臂运动的 `identify-load`、`admittance-test`、`force-test` 须加 `--confirm-real`（不经过单机运动学标定与 `sdk-sim` 重放）。导纳和力控的控制回路在控制器里运行，仅 `disable`、`admittance-test` 与 `force-test` 在结束时切回传感器 mode 0（`enable`、`zero` 与 `identify-load` 保持当前模式）。`force-test --fz` 是机械臂沿工具 Z 向外施加的力：默认 −2 N 时工具在空中向法兰方向后退，正值时压向前方表面。
+
+## 任务夹爪
+
+在 `xarm5`、`xarm6`、`xarm7` 与 `uf850` 上，任务默认配 `gripper_g2`（`lite6` 配 `lite6_gripper`）。可用 `--gripper` 切换其他任务夹爪：
+
+| 夹爪 | 支持的任务与模式 | 说明 |
+| :--- | :--- | :--- |
+| `robotiq_2f_85`、`robotiq_2f_140` | `pick-place` 与 `box-pack`，全部模式 | 支持完整夹爪驱动与抓取物理 |
+| `bio_gripper_g2`、`vacuum_gripper` | 仅 `pick-place` 的 `--mode dry-run` / `sdk-sim` / `real` | 空抓，不模拟抓取物理；吸盘可用 `--vacuum-hardware-version 1\|2` |
+
+真机接受机械臂能装的全部任务夹爪；每次运行都须通过单机标定、控制器 TCP 校验、预检与程序检查，以及 `real` 前的 `sdk-sim` 回放。已实测的真机组合见[真机任务运行](#真机任务运行)。
+
+## 安装底板
+
+`--base-plate`（配置 `base_plate: true`）让 `pick-place` / `box-pack` 的机械臂装在 UFACTORY 安装底板上（`xarm5`/`xarm6`/`xarm7`：8 mm，`uf850`：10 mm，`lite6`：5 mm）。臂座保持在原点（控制器基座坐标系），地面、道具以及从桌面算起的任务高度（`flange_grasp_z_m`、`lift_z_m`、`box_rim_z_m`、释放高度）一同下移一个板厚。仅在物理装有底板时启用，否则模型桌面会低于真实桌面。`sdk-sim` 与 `real` 开始时打印该设置与桌面高度并在报告记录 `base_plate` 和 `table_z_mm`；`sim` 与 `dry-run` 仅在开启底板时记录。
+
+## 真机模式与安全门
+
+| 命令入口 | 机型校验（`device_type`） | 标定查找规则 | 控制器 TCP 偏移校验 | 运动确认门 |
+| :--- | :--- | :--- | :--- | :--- |
+| `pick-place`、`box-pack`（`--mode sdk-sim` / `real`） | 校验 | 必须显式传 `--calibration`（不读 `XARM_KINEMATICS_SUFFIX` 或自动匹配 SN） | 比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警 | `real` 须 `--confirm-real` |
+| `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 显式传 `--calibration`（`real-read-only` 也可传 `--no-calibration` / `--nominal-model`；不做环境变量/SN 自动匹配） | 传入 `--gripper` 时不符仅告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
+| `kinematics-check` | 校验 | 显式传 `--calibration` 或 `--no-calibration`（`--nominal-model`） | 不校验 | 无（只读） |
+| `ft-sensor` | 校验 | 无需 | 不校验 | 运动子命令须 `--confirm-real` |
+| `dynamics-*-check` | 校验 | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN 后 6 位自动匹配（或 `--no-calibration`） | `dynamics-hardware-check` 校验裸臂 Z 偏移（除非传 `--clear-tcp-offset`） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |
+
+- 真机模式（`--mode sdk-sim` / `real`，`dynamics` 另有 `real-read-only`）需传入 `--ip`（或设置 `XARM_IP`）。`sdk-sim` 与 `real` 每次只运行一个周期。
+- 在 `sdk-sim` 与 `real` 模式下，`pick-place` 与 `box-pack` 的 TCP 走直线（`dynamics` 运行预设关节轨迹）：`sdk-sim` 重放 50 Hz `set_servo_angle_j` 关节流（任务前有一段点到点起始部署）后即返回，记录 `executor: servo_j`、`hardware_program` 与 `sdk_sim`；`real` 在重放通过后下发同一已验证序列到真机，并追加记录 `hardware_execution`、`gripper_status` 与 `object_detected` / `object_held_until_release`（`dynamics --mode real` 记录 `sdk_sim` 与 `real_motion.stream`）。
+
+## 真机任务运行
+
+- 已在真机上跑过的组合：xArm 6 的 Gripper G2 `pick-place`/`box-pack`（固件 v2.8.0）与 Robotiq 2F-85 `pick-place`（v2.8.2），xArm 7 的 Bio Gripper G2 `pick-place` 与 Gripper G2 `box-pack`（v2.8.2），以及 xArm 5 的吸盘 `pick-place`（v2.8.2，吸盘硬件版本 1，4 次单周期空抓，现场确认吸放切换）。
+- **报告可复现性**：任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同。
+
+## 跨后端语义（RobotInterface）
+
+- `SimRobot.move_tcp` 执行笛卡尔直线与 SLERP 插值，而 `XArmRobot.move_tcp` 求解目标位姿 IK 后走关节空间运动（`XArmRobot.move_joints` 受 `max_joint_speed_rad_s` 限速约束，`SimRobot` 运动方法中如 `robot.move_tcp(..., wait=False)` 仅跳过末尾 `settle`）；需跨仿真与真机严格走同一空间直线时请统一调用 `plan_cartesian_trajectory` + `execute_trajectory`。
+- 仅在仿真（`SimRobot`）中，Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 传入 `speed_percent=0` 会暂停夹爪运动并维持接触预紧，后续省略 `speed_percent` 的指令自动恢复上一次正速度；真机（`XArmRobot`）及未标定仿真夹爪（`lite6_gripper`、`vacuum_gripper`）显式拒绝 `speed_percent=0`。
+- `SimRobot` 显式拒绝 AL0700 直线滑轨模型（抛出 `ValueError`），请改用 `RailSimulation` / `RailController`（`12_linear_motor.py`）。
+
+## 环境变量与退出码
+
+| 环境变量 | 作用 |
+| :--- | :--- |
+| `UFACTORY_MUJOCO_MODELS` | 使用指定的模型目录，替代包内或仓库中的模型 |
+| `XARM_IP` | 真机模式的默认控制器 IP |
+| `XARM_KINEMATICS_SUFFIX` | 未传 `--kinematics-yaml` 与 `--kinematics-suffix` 时供 `dynamics-*-check` 使用的默认标定文件名后缀 |
+| `MUJOCO_GL` | Linux OpenGL 后端（`egl`、`osmesa`）；`--headless` 不需要 |
+
+退出码：`0` 成功；`1` 运行、预检、安全门、模型资源缺失（`UFACTORY_MUJOCO_MODELS`）或报告失败；`2` 参数或配置非法（含任务与场景类型不匹配）。

@@ -1,0 +1,86 @@
+[English](README.md) | [中文](README_zh.md) · [README](../README.md)
+
+# `ufactory_mujoco` Package
+
+Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning, scripted manipulation tasks, and safety-gated xArm hardware execution.
+
+## Package Layout
+
+| Path | Contents |
+| :--- | :--- |
+| [models/](models/README.md) | Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`, `accessories/`), runtime `MjSpec.attach` composition, and component limitations |
+| [dynamics/](dynamics/README.md) | Runtime joint dynamics injection (`joint_dynamics.yaml`), `dynamics-*` verification CLIs, and hardware torque validation records |
+| `tasks/` | Scripted `pick-place`, `box-pack`, and `dynamics` task runners (`_common.py`, shared with simulation examples `05`, `08`, and `10`) |
+| `configs/` | Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), and arm joint dynamics (`joint_dynamics.yaml`) |
+| Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `preflight.py`, `safety.py`, `ft_sensor.py`, `linear_motor.py` |
+
+## Command-Line Interface
+
+`ufactory-mujoco <command>` (equivalent to `python -m ufactory_mujoco <command>`) provides the unified CLI; run `COMMAND --help` for full options. For standalone static-torque validation commands (`dynamics-sim-check`, `dynamics-sim-collision-check`, `dynamics-hardware-check`, `dynamics-report-compare`), see [dynamics/README.md](dynamics/README.md).
+
+```bash
+ufactory-mujoco pick-place --robot xarm6
+ufactory-mujoco box-pack --robot lite6 --cycles 3
+ufactory-mujoco dynamics --robot all --headless --report reports/dynamics.json
+ufactory-mujoco export-model xarm6_with_ft_sensor_and_gripper --out-dir exported/xarm6_ft_g2
+ufactory-mujoco export-calibration <ROBOT_IP> --output-dir calibrations
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
+ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
+```
+
+- **Tasks (`pick-place`, `box-pack`, `dynamics`)**: run the same code as `examples/simulation/` scripts `05`, `08`, and `10`. They open the 3D viewer by default (`--headless` disables it). `--report <file>` writes a JSON report relative to the current directory (creating parent directories). `--dry-run` runs only preflight without stepping physics on `pick-place` (`05`) and `box-pack` (`10`); `dynamics` (`08`) has no `--dry-run` option and enforces `torque_overload_steps == 0` in simulation checks.
+- **Joint dynamics selection**: `--dynamics-profile {compensated,raw}` and `--dynamics-calibration <YAML>` select arm joint dynamics for `pick-place` / `box-pack` simulation and `export-model`; `ufactory-mujoco dynamics` does not accept these two flags (see [models/README.md](models/README.md#model-notes)).
+- **`export-model`**: exports a standalone MJCF and `scene.xml` for named models or custom composition flags (`--arm`, `--linear-motor`, `--base-plate`, `--ft-sensor`, `--gripper`, `--camera`, `--camera-stand`). `--list` prints every model name. By default, exported XML uses absolute local `<compiler meshdir>` / mesh paths; add `--copy-meshes` for self-contained portable exports.
+- **`export-calibration` & `kinematics-check`**: `export-calibration` identifies per-unit joint origins from the controller's own forward kinematics (read-only, ~140 FK queries; the arm does not move), validates against 100 held-out poses (1 mm / 0.5°), and writes `calibrations/<arm>_kinematics_<suffix>.yaml` (`calibrations/` is gitignored and excluded from source/wheel distributions; `<suffix>` defaults to the last 6 characters of the serial number, overridable via `--suffix`, while the YAML stores the full SN). `--source register8` copies the port-502 register block instead, which is wrong on xArm 5, UF850, and Lite 6. Read-only checks (`kinematics-check`, `dynamics --mode real-read-only`) also accept `--no-calibration` (alias `--nominal-model`) to use the standard uncalibrated MJCF model.
+- **`ft-sensor`**: reads and controls a real AI1500: `status` is read-only; `enable`, `disable`, and `zero` write controller state without `--confirm-real`; `identify-load`, `admittance-test`, and `force-test` move the arm and require `--confirm-real` (they do not require per-unit kinematics calibration or `sdk-sim` replay). The control loops run in the controller; `disable`, `admittance-test`, and `force-test` return the sensor to mode 0 on exit (`enable`, `zero`, and `identify-load` leave the sensor mode active). `force-test --fz` is the force the arm applies along tool Z: the default −2 N backs the tool off toward the flange in free air, while a positive value presses against a surface ahead of the tool.
+
+## Task Grippers
+
+On `xarm5`, `xarm6`, `xarm7`, and `uf850`, tasks mount `gripper_g2` by default (`lite6` uses `lite6_gripper`). `--gripper` selects another task gripper:
+
+| Gripper | Supported tasks & modes | Notes |
+| :--- | :--- | :--- |
+| `robotiq_2f_85`, `robotiq_2f_140` | `pick-place` and `box-pack`, all modes | Full gripper actuation and grasp simulation |
+| `bio_gripper_g2`, `vacuum_gripper` | `pick-place` `--mode dry-run` / `sdk-sim` / `real` only | Empty grasps without grasp physics; vacuum uses `--vacuum-hardware-version 1\|2` |
+
+Real controllers accept every task gripper the arm carries; each run is gated by the unit's calibration, controller TCP check, preflight and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
+
+## Base Plate Mode
+
+`--base-plate` (config `base_plate: true`) mounts the `pick-place` / `box-pack` arm on its UFACTORY base plate (`xarm5`/`xarm6`/`xarm7`: 8 mm, `uf850`: 10 mm, `lite6`: 5 mm). The arm base remains at the origin (the controller base frame), while the floor, props, and table-relative task heights (`flange_grasp_z_m`, `lift_z_m`, `box_rim_z_m`, and the release height) shift down by the plate thickness. Enable it only when the plate is physically fitted; otherwise the model table lies below the real table. `sdk-sim` and `real` print this setting and table height at startup and record `base_plate` and `table_z_mm` in reports; `sim` and `dry-run` reports record them when enabled.
+
+## Real-Robot Modes and Safety Gates
+
+| Entry point | Model check (`device_type`) | Calibration resolution | Controller TCP offset check | Motion confirmation |
+| :--- | :--- | :--- | :--- | :--- |
+| `pick-place`, `box-pack` (`--mode sdk-sim` / `real`) | Yes | Explicit `--calibration` required (does not read `XARM_KINEMATICS_SUFFIX` or auto-match SN) | Selected tool (10 mm / 2°): `real` refuses mismatch, `sdk-sim` warns | `--confirm-real` for `real` |
+| `ufactory-mujoco dynamics` (`--mode real-read-only` / `sdk-sim` / `real`) | Yes | Explicit `--calibration` (`real-read-only` also accepts `--no-calibration` / `--nominal-model`; no env/SN lookup) | With `--gripper`: warns on mismatch; without `--gripper`: refuses if controller reports tool or enabled F/T sensor | `--confirm-real` for `real` |
+| `kinematics-check` | Yes | Explicit `--calibration` or `--no-calibration` (`--nominal-model`) | None | None (read-only) |
+| `ft-sensor` | Yes | None | None | `--confirm-real` for moving subcommands |
+| `dynamics-*-check` | Yes | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN last-6 auto-match (or `--no-calibration`) | Bare-arm Z offset in `dynamics-hardware-check` unless `--clear-tcp-offset` | `--confirm-real` (`hardware-check`) / `--confirm-controller-sim` (`sim-collision-check`) |
+
+- Hardware modes (`--mode sdk-sim` / `real`, and `real-read-only` for `dynamics`) require `--ip` (or `XARM_IP`). `sdk-sim` and `real` run one cycle only.
+- In `sdk-sim` and `real`, `pick-place` and `box-pack` move the TCP in straight lines (`dynamics` runs its preset joint trajectory): `sdk-sim` replays the 50 Hz `set_servo_angle_j` stream (after a point-to-point deploy move for tasks) and returns early with `executor: servo_j`, `hardware_program`, and `sdk_sim`; `real` requires that replay to pass first, streams the same verified sequence to the physical arm, and also records `hardware_execution`, `gripper_status`, and `object_detected` / `object_held_until_release` (`dynamics --mode real` records `sdk_sim` and `real_motion.stream`).
+
+## Real-Robot Task Runs
+
+- Combinations run on real arms so far: Gripper G2 `pick-place` and `box-pack` (firmware v2.8.0) and Robotiq 2F-85 `pick-place` (v2.8.2) on xArm 6, Bio Gripper G2 `pick-place` and Gripper G2 `box-pack` (v2.8.2) on xArm 7, and vacuum `pick-place` on xArm 5 (v2.8.2, vacuum hardware version 1; four single-cycle empty-grasp runs, suction switching confirmed on site).
+- **Report reproducibility**: task reports are byte-identical on MuJoCo 4.0.0 and 4.0.1; other MuJoCo versions can change results numerically.
+
+## Backend Semantics (`RobotInterface`)
+
+- `SimRobot.move_tcp` interpolates a straight Cartesian line with SLERP, whereas `XArmRobot.move_tcp` solves endpoint IK and moves in joint space (`XArmRobot.move_joints` is capped by `max_joint_speed_rad_s`, and `wait=False` on `SimRobot` motion methods such as `robot.move_tcp(..., wait=False)` skips only the trailing `settle`). Use `plan_cartesian_trajectory` + `execute_trajectory` when identical straight-line Cartesian paths are required across simulation and hardware.
+- In simulation (`SimRobot`), `speed_percent=0` on Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 pauses jaw motion while holding contact preload, and subsequent calls omitting `speed_percent` automatically resume at the last positive speed; `XArmRobot` (hardware) and uncalibrated simulation grippers (`lite6_gripper`, `vacuum_gripper`) reject `speed_percent=0`.
+- `SimRobot` rejects AL0700 linear-motor models (`ValueError`); use `RailSimulation` / `RailController` (`12_linear_motor.py`).
+
+## Environment Variables and Exit Codes
+
+| Environment variable | Effect |
+| :--- | :--- |
+| `UFACTORY_MUJOCO_MODELS` | Use another model tree instead of the bundled or repository models |
+| `XARM_IP` | Default controller IP for hardware modes |
+| `XARM_KINEMATICS_SUFFIX` | Default calibration filename suffix for `dynamics-*-check` when `--kinematics-yaml` / `--kinematics-suffix` are omitted |
+| `MUJOCO_GL` | Linux OpenGL backend (`egl`, `osmesa`); not needed for `--headless` |
+
+Exit codes: `0` success; `1` runtime, preflight, safety-gate, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure; `2` invalid arguments or configuration (including task/scene mismatch).

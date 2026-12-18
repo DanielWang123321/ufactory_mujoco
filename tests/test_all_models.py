@@ -143,8 +143,10 @@ SHARED_XARM6_MESHES = frozenset({"xarm5", "xarm7"})
 class AllModelsLoadingTest(unittest.TestCase):
     def test_models_directory_categories_match_registry(self):
         """MODELS_ROOT uses the 5 categorized subdirectories matching MODEL_CATEGORIES."""
-        top_entries = sorted(p.name for p in MODELS_ROOT.iterdir())
-        self.assertEqual(top_entries, sorted(MODEL_CATEGORIES))
+        top_dirs = sorted(p.name for p in MODELS_ROOT.iterdir() if p.is_dir())
+        top_files = {p.name for p in MODELS_ROOT.iterdir() if not p.is_dir()}
+        self.assertEqual(top_dirs, sorted(MODEL_CATEGORIES))
+        self.assertLessEqual(top_files, {"README.md", "README_zh.md"})
         for category, expected_names in MODEL_CATEGORIES.items():
             cat_dir = MODELS_ROOT / category
             self.assertTrue(cat_dir.is_dir(), f"Missing category directory: {category}")

@@ -53,6 +53,8 @@ ufactory_mujoco = ["py.typed", "models/**/*", "configs/*.yaml"]
 
 [tool.setuptools.exclude-package-data]
 ufactory_mujoco = [
+    "models/README.md",
+    "models/README_zh.md",
     "models/cameras/gemini_305/*",
     "models/cameras/gemini_305/**/*",
     "models/cameras/zed_x_nano/*",

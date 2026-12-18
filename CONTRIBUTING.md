@@ -65,10 +65,11 @@ Commits that are not pushed do not need this acceptance.
 ## Project Structure
 
 ```text
+.github/media/             README demo GIFs
 calibrations/              Local gitignored output dir for per-unit kinematic calibration YAMLs (created by export-calibration)
-ufactory_mujoco/
+ufactory_mujoco/           Package CLI, tasks, safety gates, and backend docs (`README.md`, `README_zh.md`)
   models/                  Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`,
-                           `accessories/`) with their meshes, and `robots/xarm6/scene_obstacles.xml`
+                           `accessories/`) with meshes, `robots/xarm6/scene_obstacles.xml`, and model docs (`README.md`, `README_zh.md`)
   configs/                 Task and validation configs: default.yaml (with per-task/arm presets),
                            dynamics_validation_pose.yaml, joint_dynamics.yaml (arm joint dynamics profiles)
   sim_robot.py             SimRobot: physics stepping, joint/TCP/gripper/FT-sensor control, viewer
@@ -91,7 +92,7 @@ ufactory_mujoco/
   kinematics.py            FK, Jacobians, manipulability, and DLS IK
   trajectory.py            JointTrajectory, quintic/LSPB, spline, Cartesian line
   planning.py              Collision/clearance queries, RRT-Connect, and path shortcutting
-  dynamics/                Mass matrix, gravity/Coriolis, inverse/forward dynamics, payload, and Schema v4 torque validation CLI (`dynamics-*`)
+  dynamics/                Mass matrix, gravity/Coriolis, inverse/forward dynamics, payload, Schema v4 torque validation CLI (`dynamics-*`), and validation docs (`README.md`, `README_zh.md`)
   tasks/                   pick-place, box-pack and dynamics commands (sharing _common.py)
   cli.py, __main__.py      `ufactory-mujoco` / `python -m ufactory_mujoco` entry point
   viewer.py                Passive viewer with Linux GLFW/X11 handling
@@ -102,7 +103,7 @@ tests/                     Test suite (pytest)
 
 ## Documentation
 
-- `README.md` and `README_zh.md` describe the same content, as do `docs/*.md` / `docs/*_zh.md` and each `README.md` / `README_zh.md` pair under `examples/`. Update both languages.
+- `README.md` and `README_zh.md` describe the same content, as does each subdirectory `README.md` / `README_zh.md` pair under `ufactory_mujoco/` and `examples/`. Update both languages.
 - Add user-visible changes to `CHANGELOG.md`.
 - Measured numbers (accuracy, timing, sizes) state the Python and MuJoCo versions they were measured with. When behaviour changes, measure again instead of copying old numbers.
 
