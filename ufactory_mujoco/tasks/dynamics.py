@@ -20,6 +20,7 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco.calibration import apply_calibration_to_model, has_per_unit_kinematics_calibration
+from ufactory_mujoco.collision_monitor import CollisionMonitorError
 from ufactory_mujoco.dynamics import ArmDynamics, MAX_DYNAMICS_MOVE_SPEED_RAD_S
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
 from ufactory_mujoco.planning import CollisionChecker
@@ -304,8 +305,15 @@ class MonitoredSimRobot(SimRobot):
     final step of each deployment, move, settle and return.
     """
 
-    def __init__(self, scene, checker, *, viewer=False):
-        super().__init__(scene, viewer=viewer, overload_mode="ignore")
+    def __init__(self, scene, checker, *, viewer=False,
+                 collision_sensitivity: int = 0, collision_rebound: bool = False):
+        super().__init__(
+            scene,
+            viewer=viewer,
+            overload_mode="ignore",
+            collision_sensitivity=collision_sensitivity,
+            collision_rebound=collision_rebound,
+        )
         self.checker = checker
         self.motion_report = empty_motion_report()
         self._start_time = float(self.data.time)
@@ -396,6 +404,14 @@ def execute_motion(robot: MonitoredSimRobot, segments) -> dict:
                         raise ValidationFailure(f"{name}: arrival error {error:.9g} rad")
                 phase["completed"] = True
         report.update(success=True, completed=True)
+    except CollisionMonitorError as exc:
+        phase_name = robot.phase["name"] if robot.phase is not None else "initial"
+        event = exc.event_dict()
+        if not event.get("phase"):
+            event["phase"] = phase_name
+        report["error_code"] = exc.error_code
+        report["collision_event"] = event
+        report["failures"].append(f"{phase_name}: {type(exc).__name__}: {exc}")
     except Exception as exc:
         phase_name = robot.phase["name"] if robot.phase is not None else "initial"
         report["failures"].append(f"{phase_name}: {type(exc).__name__}: {exc}")
@@ -446,7 +462,8 @@ def empty_robot_report(robot) -> dict:
     }
 
 
-def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False) -> dict:
+def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
+               collision_sensitivity: int = 0, collision_rebound: bool = False) -> dict:
     """One independent, reproducible validation, including actual motion."""
     report = empty_robot_report(robot)
     try:
@@ -487,14 +504,27 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False) -> dict:
         if report["failures"]:
             report["motion"]["failures"].append("motion not started: static checks or preflight failed")
             return report
-        with MonitoredSimRobot(scene, checker, viewer=viewer) as simulation:
+        with MonitoredSimRobot(
+            scene,
+            checker,
+            viewer=viewer,
+            collision_sensitivity=collision_sensitivity,
+            collision_rebound=collision_rebound,
+        ) as simulation:
             report["motion"] = simulation.motion_report
             if not np.array_equal(simulation.get_joint_positions(), home):
                 raise ValidationFailure("initial simulation pose differs from preflight home")
             execute_motion(simulation, segments)
+        if "error_code" in report["motion"]:
+            report["error_code"] = report["motion"]["error_code"]
         report["failures"].extend(f"motion: {reason}" for reason in report["motion"]["failures"])
         report["completed"] = report["motion"]["completed"]
         report["success"] = bool(report["completed"] and not report["failures"])
+    except CollisionMonitorError as exc:
+        report["error_code"] = exc.error_code
+        report["motion"]["collision_event"] = exc.event_dict()
+        report["motion"]["failures"].append(str(exc))
+        report["failures"].append(f"motion: {exc}")
     except KeyboardInterrupt:
         report["interrupted"] = True
         report["failures"].append("validation interrupted")
@@ -503,7 +533,8 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False) -> dict:
     return report
 
 
-def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True) -> dict:
+def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True,
+                   collision_sensitivity: int = 0, collision_rebound: bool = False) -> dict:
     """Validate one robot or ``all``; returns the full JSON-serializable report."""
     if robot not in (*ARMS, "all"):
         raise ValueError(f"unknown robot: {robot}")
@@ -530,7 +561,14 @@ def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True) -> dict:
             result["failures"].append("not started: validation interrupted")
         else:
             try:
-                result = run_checks(name, samples, seed, viewer=not headless)
+                result = run_checks(
+                    name,
+                    samples,
+                    seed,
+                    viewer=not headless,
+                    collision_sensitivity=collision_sensitivity,
+                    collision_rebound=collision_rebound,
+                )
                 interrupted = result.get("interrupted", False)
             except KeyboardInterrupt:
                 interrupted = True
@@ -835,7 +873,15 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
+    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=0,
+                        help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
+    parser.add_argument("--collision-rebound", action="store_true",
+                        help="sim: execute post-collision joint rebound when C31 triggers")
     args = parser.parse_args(argv)
+    if args.mode != "sim" and (args.collision_sensitivity != 0 or args.collision_rebound):
+        parser.error(
+            "--collision-sensitivity and --collision-rebound are only supported in --mode sim"
+        )
     if args.no_calibration and args.mode != "real-read-only":
         parser.error(
             "--no-calibration is only supported in --mode real-read-only (sdk-sim and real require --calibration)"
@@ -868,7 +914,14 @@ def main(argv=None) -> None:
                 raise SystemExit(1) from exc
         raise SystemExit(0 if report["success"] and report["completed"] else 1)
 
-    report = run_validation(args.robot, args.samples, args.seed, headless=args.headless)
+    report = run_validation(
+        args.robot,
+        args.samples,
+        args.seed,
+        headless=args.headless,
+        collision_sensitivity=args.collision_sensitivity,
+        collision_rebound=args.collision_rebound,
+    )
     for result in report["robots"]:
         motion = result["motion"]
         print(f"{result['robot']}: {'PASS' if result['success'] else 'FAIL'}; "

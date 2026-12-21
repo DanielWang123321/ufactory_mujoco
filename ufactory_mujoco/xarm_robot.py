@@ -35,6 +35,7 @@ from .calibration import (
     get_robot_sn,
     read_tcp_offset,
 )
+from .collision_detection import MAX_COLLISION_SENSITIVITY, MIN_COLLISION_SENSITIVITY
 from .planning import arm_joint_limits
 from .ft_sensor import (
     SensorReading,
@@ -605,6 +606,114 @@ class XArmRobot(RobotInterface):
             "error_code": err,
             "warn_code": warn,
         }
+
+    def _rich_report_available(self) -> bool:
+        report_type = getattr(self._arm, "report_type", None)
+        if report_type is None:
+            return True
+        return str(report_type).strip().lower() == "rich"
+
+    @staticmethod
+    def _unpack_sdk_get_reply(reply: Any) -> tuple[int, Any]:
+        if isinstance(reply, (tuple, list)):
+            if len(reply) == 2:
+                code = _strict_int(reply[0])
+                if code is None:
+                    raise SafetyGateError(f"SDK returned non-integer code {reply[0]!r}")
+                return code, reply[1]
+            if len(reply) == 1:
+                code = _strict_int(reply[0])
+                if code is None:
+                    raise SafetyGateError(f"SDK returned non-integer code {reply[0]!r}")
+                return code, None
+        code = _strict_int(reply)
+        if code is None:
+            raise SafetyGateError(f"SDK returned malformed reply {reply!r}")
+        return code, None
+
+    def get_collision_sensitivity(self) -> int | None:
+        """Read controller C31 collision sensitivity (0..5) without modifying hardware state.
+
+        Queries ``get_collision_sensitivity()`` when available; otherwise reads the
+        rich-report ``collision_sensitivity`` attribute. Returns ``None`` when unavailable.
+        """
+        getter = getattr(self._arm, "get_collision_sensitivity", None)
+        if callable(getter):
+            code, val = self._unpack_sdk_get_reply(getter())
+            if code != 0:
+                raise SafetyGateError(f"get_collision_sensitivity failed with SDK code {code}")
+            iv = _strict_int(val)
+            if iv is None or not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
+                raise SafetyGateError(f"get_collision_sensitivity returned invalid value {val!r}")
+            return iv
+        if self._rich_report_available() and hasattr(self._arm, "collision_sensitivity"):
+            raw = getattr(self._arm, "collision_sensitivity")
+            if raw is None:
+                return None
+            iv = _strict_int(raw)
+            if iv is None or not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
+                raise SafetyGateError(f"collision_sensitivity report has invalid value {raw!r}")
+            return iv
+        return None
+
+    def get_collision_rebound(self) -> bool | None:
+        """Read controller C31 collision rebound switch without modifying hardware state.
+
+        Queries ``get_collision_rebound()`` when available; otherwise inspects rich-report
+        attributes ``is_collision_rebound`` / ``collision_rebound``. Returns ``None`` when unavailable.
+        """
+        getter = getattr(self._arm, "get_collision_rebound", None)
+        if callable(getter):
+            code, val = self._unpack_sdk_get_reply(getter())
+            if code != 0:
+                raise SafetyGateError(f"get_collision_rebound failed with SDK code {code}")
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return val
+            iv = _strict_int(val)
+            if iv in (0, 1):
+                return bool(iv)
+            raise SafetyGateError(f"get_collision_rebound returned invalid value {val!r}")
+        if self._rich_report_available():
+            for attr_name in ("is_collision_rebound", "collision_rebound"):
+                if hasattr(self._arm, attr_name):
+                    raw = getattr(self._arm, attr_name)
+                    if raw is not None:
+                        if isinstance(raw, bool):
+                            return raw
+                        iv = _strict_int(raw)
+                        if iv in (0, 1):
+                            return bool(iv)
+                        raise SafetyGateError(f"{attr_name} report has invalid value {raw!r}")
+        return None
+
+    def set_collision_sensitivity(self, value: int, *, wait: bool = True) -> None:
+        """Set controller C31 collision sensitivity (0..5); requires unlocked motion session."""
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise TypeError(
+                f"collision sensitivity must be an integer in "
+                f"[{MIN_COLLISION_SENSITIVITY}, {MAX_COLLISION_SENSITIVITY}], got {type(value).__name__}"
+            )
+        iv = int(value)
+        if not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
+            raise ValueError(
+                f"collision sensitivity must lie in "
+                f"[{MIN_COLLISION_SENSITIVITY}, {MAX_COLLISION_SENSITIVITY}], got {iv}"
+            )
+        self._require_motion_unlocked("set_collision_sensitivity")
+        code = _sdk_code(self._arm.set_collision_sensitivity(iv, wait=bool(wait)))
+        if code != 0:
+            raise SafetyGateError(f"set_collision_sensitivity({iv}) failed with SDK code {code}")
+
+    def set_collision_rebound(self, on: bool) -> None:
+        """Enable or disable controller collision rebound; requires unlocked motion session."""
+        if not isinstance(on, bool):
+            raise TypeError(f"collision rebound flag must be a bool, got {type(on).__name__}")
+        self._require_motion_unlocked("set_collision_rebound")
+        code = _sdk_code(self._arm.set_collision_rebound(on))
+        if code != 0:
+            raise SafetyGateError(f"set_collision_rebound({on!r}) failed with SDK code {code}")
 
     # -- motion commands (gated) --------------------------------------------
     def set_joint_positions(self, q: np.ndarray) -> None:

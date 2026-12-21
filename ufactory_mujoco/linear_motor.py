@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import time
+from typing import Any
 import weakref
 
 import mujoco
@@ -16,6 +17,11 @@ import numpy as np
 
 from . import viewer as viewer_mod
 from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
+from .collision_monitor import (
+    ArmCollisionMonitor,
+    ArmCollisionMonitorConfig,
+    resolve_collision_monitor_config,
+)
 from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
@@ -343,6 +349,10 @@ class RailSimulation:
         joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
         overload_mode: OverloadMode = "warn",
         overload_min_steps: int = 1,
+        collision_sensitivity: int = 0,
+        collision_rebound: bool = False,
+        collision_monitor_config: ArmCollisionMonitorConfig | None = None,
+        collision_dynamics_model: Any | None = None,
     ):
         has_components = any((arm is not None, gripper is not None, ft_sensor, camera is not None))
         if model is not None and has_components:
@@ -405,16 +415,31 @@ class RailSimulation:
             if not _ARM_JOINT_RE.fullmatch(joint_name):
                 raise ValueError(f"Unexpected arm joint actuator target: {joint_name!r}")
             self.arm_actuators[joint_name] = actuator
-        # Arm joint DOFs that receive the bias-force feedforward in step().
+        ordered_arm_actuators = [
+            self.arm_actuators[jname]
+            for jname in sorted(self.arm_actuators, key=lambda n: int(n[5:]))
+        ]
+        # Arm joint DOFs that receive the bias-force feedforward in step(), ordered joint1..N.
         self._arm_dofs = np.array(
-            sorted(int(self.model.jnt_dofadr[self.model.actuator_trnid[a, 0]]) for a in self.arm_actuators.values()),
+            [int(self.model.jnt_dofadr[self.model.actuator_trnid[a, 0]]) for a in ordered_arm_actuators],
             dtype=np.intp,
         )
         self._torque_monitor = ArmTorqueMonitor(
             self.model,
-            list(self.arm_actuators.values()),
+            ordered_arm_actuators,
             mode=overload_mode,
             min_steps=overload_min_steps,
+        )
+        col_cfg = resolve_collision_monitor_config(
+            sensitivity=collision_sensitivity,
+            rebound=collision_rebound,
+            config=collision_monitor_config,
+        )
+        self._collision_monitor = ArmCollisionMonitor(
+            self.model,
+            ordered_arm_actuators,
+            config=col_cfg,
+            dynamics_model=collision_dynamics_model,
         )
 
         self.gripper_spec: GripperSpec | None = identify_gripper(self.model)
@@ -443,8 +468,38 @@ class RailSimulation:
         """Reset accumulated torque overload statistics and episode state."""
         self._torque_monitor.reset()
 
+    @property
+    def collision_monitor(self) -> ArmCollisionMonitor:
+        """C31 current-dynamics collision monitor for the rail-mounted manipulator."""
+        return self._collision_monitor
+
+    @property
+    def collision_sensitivity(self) -> int:
+        """Active C31 collision sensitivity (0=disabled, 1..5=enabled)."""
+        return self._collision_monitor.sensitivity
+
+    def set_collision_sensitivity(self, value: int) -> None:
+        """Set C31 collision sensitivity (0=off, 1..5=on) and clear accumulated credits."""
+        self._collision_monitor.set_sensitivity(value)
+
+    def set_collision_rebound(self, enabled: bool) -> None:
+        """Enable or disable post-collision joint rebound on C31 trigger."""
+        self._collision_monitor.set_rebound(enabled)
+
+    def clean_collision_error(self) -> None:
+        """Clear any latched C31 collision error, rebound lock, and credit integrators."""
+        self._collision_monitor.clean_error()
+
+    @property
+    def last_collision_event(self) -> dict[str, Any] | None:
+        """JSON-serializable event dict for the latched or last triggered C31 collision."""
+        return self._collision_monitor.last_event_dict
+
     def reset(self) -> None:
-        """Reset physics state, rail trajectory, drag-chain visuals, torque monitor, and F/T sensor."""
+        """Reset physics state, rail trajectory, drag-chain visuals, torque/collision monitors, and F/T sensor.
+
+        Clears any latched C31 collision error because the world returns to its initial keyframe.
+        """
         key = initial_keyframe(self.model)
         if key >= 0:
             mujoco.mj_resetDataKeyframe(self.model, self.data, key)
@@ -455,12 +510,14 @@ class RailSimulation:
         self.rail.reset()
         self.chain.update(self.rail.get_position_mm())
         self._torque_monitor.reset()
+        self._collision_monitor.clean_error()
         if self.ft_sensor is not None:
             self.ft_sensor.reset()
             self._ft_reading = self._read_ft_sensor()
 
     def set_arm_target_rad(self, joint: str, value: float) -> None:
         """Set one arm actuator target independently of the rail (radians)."""
+        self._collision_monitor.assert_not_latched(self.data, phase="set_arm_target_rad")
         if joint not in self.arm_actuators:
             raise ValueError(f"Unknown arm joint: {joint}")
         angle = _finite(value, "joint target")
@@ -533,18 +590,14 @@ class RailSimulation:
         """Tare the F/T sensor with arm gravity feedforward so ``ext`` reads zero."""
         return self._update_ft_sensor(reset=True, zero=True)
 
-    def step(self) -> None:
-        """Update the rail command and step physics by one timestep.
-
-        As in ``SimRobot``, the arm joints get current-step bias-force feedforward
-        computed between ``mj_step1`` and ``mj_step2`` so targets hold without droop.
-        """
-        self.rail.update()
+    def _step_rebound(self) -> None:
+        """Advance physics during C31 rebound while holding the rail target constant."""
         step_with_arm_feedforward(
             self.model,
             self.data,
             self._arm_dofs,
             torque_monitor=self._torque_monitor,
+            capture_snapshot=False,
         )
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
@@ -554,6 +607,35 @@ class RailSimulation:
             if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
                 self.ft_sensor.reset()
             self._ft_reading = self._read_ft_sensor()
+
+    def step(self) -> None:
+        """Update the rail command and step physics by one timestep.
+
+        As in ``SimRobot``, the arm joints get current-step bias-force feedforward
+        computed between ``mj_step1`` and ``mj_step2`` so targets hold without droop.
+        """
+        self._collision_monitor.assert_not_latched(self.data, phase="rail.step")
+        self.rail.update()
+        capture = self._collision_monitor.active
+        snapshot = step_with_arm_feedforward(
+            self.model,
+            self.data,
+            self._arm_dofs,
+            torque_monitor=self._torque_monitor,
+            capture_snapshot=capture,
+        )
+        if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
+            raise RuntimeError("Non-finite simulation state")
+        if bool(self.data.warning.number.any()):
+            raise RuntimeError("MuJoCo reported a simulation warning")
+        if self.ft_sensor is not None:
+            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
+                self.ft_sensor.reset()
+            self._ft_reading = self._read_ft_sensor()
+        if snapshot is not None:
+            self._collision_monitor.observe_and_handle(
+                snapshot, self.data, step_fn=self._step_rebound, phase="rail.step"
+            )
 
     def refresh_visuals(self) -> bool:
         """Run forward kinematics and update the drag-chain mesh vertices for current rail travel."""

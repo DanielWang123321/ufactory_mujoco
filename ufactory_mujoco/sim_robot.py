@@ -45,6 +45,12 @@ from .grippers import (
     require_bilateral_contact,
 )
 from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
+from .collision_monitor import (
+    ArmCollisionMonitor,
+    ArmCollisionMonitorConfig,
+    CollisionMonitorError,
+    resolve_collision_monitor_config,
+)
 from .robotiq import (
     ROBOTIQ_ADAPTERS,
     RobotiqController,
@@ -96,7 +102,11 @@ class SimRobot(RobotInterface):
                  start: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
                  joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
                  overload_mode: OverloadMode = "warn",
-                 overload_min_steps: int = 1):
+                 overload_min_steps: int = 1,
+                 collision_sensitivity: int = 0,
+                 collision_rebound: bool = False,
+                 collision_monitor_config: ArmCollisionMonitorConfig | None = None,
+                 collision_dynamics_model: Any | None = None):
         if not np.isfinite(viewer_hz) or viewer_hz <= 0:
             raise ValueError("viewer_hz must be finite and positive")
         loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
@@ -279,6 +289,18 @@ class SimRobot(RobotInterface):
             mode=overload_mode,
             min_steps=overload_min_steps,
         )
+        col_cfg = resolve_collision_monitor_config(
+            sensitivity=collision_sensitivity,
+            rebound=collision_rebound,
+            config=collision_monitor_config,
+        )
+        self._collision_monitor = ArmCollisionMonitor(
+            self.model,
+            range(self._n_arm_actuators),
+            robot_key=arm,
+            config=col_cfg,
+            dynamics_model=collision_dynamics_model,
+        )
         self._ft_sensor: AI1500Reader | None = None
         self._ft_sensor_last_reading: SensorReading | None = None
         if has_ft_sensor(self.model):
@@ -314,6 +336,36 @@ class SimRobot(RobotInterface):
     def reset_torque_monitor(self) -> None:
         """Reset accumulated torque overload statistics and episode state."""
         self._torque_monitor.reset()
+
+    @property
+    def collision_monitor(self) -> ArmCollisionMonitor:
+        """C31 current-dynamics collision monitor for the simulated arm."""
+        return self._collision_monitor
+
+    @property
+    def collision_sensitivity(self) -> int:
+        """Active C31 collision sensitivity (0=disabled, 1..5=enabled)."""
+        return self._collision_monitor.sensitivity
+
+    def set_collision_sensitivity(self, value: int) -> None:
+        """Set C31 collision sensitivity (0=off, 1..5=on) and clear accumulated credits."""
+        self._collision_monitor.set_sensitivity(value)
+
+    def set_collision_rebound(self, enabled: bool) -> None:
+        """Enable or disable post-collision joint rebound on C31 trigger."""
+        self._collision_monitor.set_rebound(enabled)
+
+    def clean_collision_error(self) -> None:
+        """Clear any latched C31 collision error, rebound lock, and credit integrators."""
+        self._collision_monitor.clean_error()
+
+    @property
+    def last_collision_event(self) -> dict[str, Any] | None:
+        """JSON-serializable event dict for the latched or last triggered C31 collision."""
+        return self._collision_monitor.last_event_dict
+
+    def _assert_no_collision_latch(self, action: str) -> None:
+        self._collision_monitor.assert_not_latched(self.data, phase=action)
 
     @property
     def has_viewer(self) -> bool:
@@ -427,15 +479,40 @@ class SimRobot(RobotInterface):
             dt = float(self.model.opt.timestep)
             self._bio_g2_last_output = self._bio_g2_controller.apply(dt)
 
-    def _step(self) -> None:
-        """One physics step with current-step gravity-compensation feedforward (like real
-        xArm position mode, which has model-based compensation built in)."""
+    def _step_rebound(self) -> None:
+        """One physics step during C31 rebound without re-entering collision checks."""
         step_with_arm_feedforward(
             self.model,
             self.data,
             slice(None, self._n_arm_dof),
             before_step2=self._update_gripper_controllers,
             torque_monitor=self._torque_monitor,
+            capture_snapshot=False,
+        )
+        if self._ft_sensor is not None:
+            needs_reset = ft_sensor_needs_reset(
+                self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)
+            )
+            self._update_ft_sensor(reset=needs_reset)
+        if self._viewer is not None:
+            wall_elapsed = time.monotonic() - self._wall_start
+            sim_ahead = self.data.time - wall_elapsed
+            if sim_ahead > 0:
+                time.sleep(sim_ahead)
+        self._sync()
+
+    def _step(self) -> None:
+        """One physics step with current-step gravity-compensation feedforward (like real
+        xArm position mode, which has model-based compensation built in)."""
+        self._assert_no_collision_latch("step")
+        capture = self._collision_monitor.active
+        snapshot = step_with_arm_feedforward(
+            self.model,
+            self.data,
+            slice(None, self._n_arm_dof),
+            before_step2=self._update_gripper_controllers,
+            torque_monitor=self._torque_monitor,
+            capture_snapshot=capture,
         )
         if self._ft_sensor is not None:
             needs_reset = ft_sensor_needs_reset(
@@ -444,6 +521,14 @@ class SimRobot(RobotInterface):
             self._update_ft_sensor(reset=needs_reset)
         for hook in tuple(self._step_hooks):
             hook()
+        if snapshot is not None:
+            try:
+                self._collision_monitor.observe_and_handle(
+                    snapshot, self.data, step_fn=self._step_rebound
+                )
+            except CollisionMonitorError:
+                self._sync(force=True)
+                raise
         # real-time sync: sleep until wall-clock catches up with sim time
         if self._viewer is not None:
             wall_elapsed = time.monotonic() - self._wall_start
@@ -467,6 +552,7 @@ class SimRobot(RobotInterface):
                 self._step_hooks.remove(callback)
 
     def _step_until(self, condition, timeout: float) -> None:
+        self._assert_no_collision_latch("settle")
         t0 = self.data.time
         while self.data.time - t0 < timeout:
             if self._viewer is not None and not self._viewer.is_running():
@@ -482,6 +568,7 @@ class SimRobot(RobotInterface):
 
     def settle_until(self, condition, timeout: float) -> bool:
         """Step physics until ``condition()`` holds; return False on timeout."""
+        self._assert_no_collision_latch("settle_until")
         t0 = self.data.time
         while self.data.time - t0 < timeout:
             if self._viewer is not None and not self._viewer.is_running():
@@ -496,11 +583,13 @@ class SimRobot(RobotInterface):
     # -- arm commands ------------------------------------------------------
     def set_joint_positions(self, q: np.ndarray) -> None:
         """Set arm joint targets only (does not affect gripper)."""
+        self._assert_no_collision_latch("set_joint_positions")
         q = self._require_arm_q(q, "q")
         self.data.ctrl[:self.n_arm] = q
 
     def move_joints(self, q_goal: np.ndarray, duration: float, wait: bool = True) -> None:
         """Move the arm to ``q_goal`` with quintic interpolation over ``duration`` s, from the last command."""
+        self._assert_no_collision_latch("move_joints")
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("duration must be finite and positive")
         q_goal = self._require_arm_q(q_goal, "q_goal")
@@ -523,6 +612,7 @@ class SimRobot(RobotInterface):
     def move_tcp(self, pos: np.ndarray, quat: np.ndarray, duration: float,
                  wait: bool = True, *, steps: int = 50) -> None:
         """Move along a straight Cartesian path with shortest-path rotation."""
+        self._assert_no_collision_latch("move_tcp")
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("duration must be finite and positive")
         if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
@@ -554,6 +644,7 @@ class SimRobot(RobotInterface):
 
         Interpolates control targets at simulation timestep resolution model.opt.timestep.
         """
+        self._assert_no_collision_latch("execute_trajectory")
         if traj.n_joints != self.n_arm:
             raise ValueError(
                 f"trajectory n_joints must be {self.n_arm}, got {traj.n_joints}"

@@ -27,6 +27,7 @@
 - **执行器规范**：遵循 [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) 规范；Lite 6 关节位置执行器 PD 增益按统一时间常数 `0.04 s` 调优以提升笛卡尔直线跟踪精度，Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用实测/标定伺服模型。
 - **视觉、碰撞与安装位点组**：视觉网格（`group=2`，`contype=0 conaffinity=0`）与简化凸包碰撞网格（`group=3`，对齐 `ufactory_genesis` 凸分解）分离；相机与支架安装基准及螺钉孔以 `group=4` 的 `<site>` 提供（D435 含 `0.055 mm` 法向间隙以避免 ROS 视觉网格越过支架安装面；安装在机械臂上的 `d435` 采用与人眼一致的正向视野朝向，工具朝下姿态下 USB-C 口位于法兰 `+Y` / 基座 `Y-` 侧）。
 - **力矩过载监测**：`SimRobot` 与 `RailSimulation` 通过 `ArmTorqueMonitor` 运行时监测臂关节合外力矩（偏置前馈 `data.qfrc_applied` + 反馈力矩 `data.actuator_force`）与 `forcerange` 上限的比值（默认 `overload_mode="warn"`，每次连续过载仅触发一次 `TorqueOverloadWarning`；亦支持 `"raise"` / `"ignore"` 与 `torque_overload_summary()`），`tasks/dynamics.py` 强制要求 `torque_overload_steps == 0`。
+- **C31 电流/动力学碰撞检测**：`collision_detection.py`（单臂 `CurrentCollisionDetector` 与批量向量化 `BatchedCurrentCollisionDetector`）及 `collision_monitor.py`（`ArmCollisionMonitor`、`ArmCollisionMonitorConfig`）对齐 UFACTORY 固件 C31 逻辑（`error_code=31`、灵敏度 `0..5`、大小关节缩放、`0.01 rad/s` 反馈速度门控及单次锁存回弹）。`SimRobot` 与 `RailSimulation` 默认 `collision_sensitivity=0`（零开销）；启用 `1..5` 时在独立无接触/限位/等式约束的 `mj_inverse` 模型副本上比对合驱动力矩 `tau_drive = tau_ff + tau_fb` 与步前理论逆动力学。
 
 ## 限制
 

@@ -15,6 +15,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from ..collision_monitor import CollisionMonitorError
 from ..config import (
     EXECUTORS,
     ConfigError,
@@ -132,7 +133,10 @@ def cycles_succeeded(
 
 
 def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, task: str | None = None,
-                joint_dynamics=None, table_z=0.0):
+                joint_dynamics=None, table_z=0.0,
+                collision_event: dict[str, Any] | None = None,
+                error_code: int | None = None,
+                error: str | None = None):
     """Build the task report from preflight results, config, per-cycle results and joint dynamics.
 
     A run on the base plate also records ``base_plate`` and the table height ``table_z_mm``.
@@ -154,6 +158,21 @@ def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, ta
     if not dry_run:
         payload["cycles"] = cycles or []
         success = success and cycles_succeeded(payload["cycles"], requested_cycles, canonical_task)
+    if collision_event is not None:
+        payload["collision_event"] = collision_event
+        payload["error_code"] = (
+            int(error_code) if error_code is not None else int(collision_event.get("error_code", 31))
+        )
+        if error is not None:
+            payload["error"] = error
+        completed = False
+        success = False
+    elif error_code is not None:
+        payload["error_code"] = int(error_code)
+        if error is not None:
+            payload["error"] = error
+        completed = False
+        success = False
     payload.update(ok=success, success=success, completed=completed)
     return payload
 
@@ -554,6 +573,10 @@ def manipulation_main(command, argv=None):
                         help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration",
                         help="sim/dry-run per-unit schema-v1 joint dynamics YAML for this robot model")
+    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=0,
+                        help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
+    parser.add_argument("--collision-rebound", action="store_true",
+                        help="sim: execute post-collision joint rebound when C31 triggers")
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
     parser.add_argument("--headless", action="store_true", help="run without a viewer")
@@ -603,6 +626,13 @@ def manipulation_main(command, argv=None):
                 "--dynamics-profile and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
                 f"{effective_mode} runs on the controller"
             )
+        if effective_mode in ("sdk-sim", "real") and (
+            args.collision_sensitivity != 0 or args.collision_rebound
+        ):
+            raise ConfigError(
+                "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation (sim); "
+                f"{effective_mode} does not modify controller collision settings"
+            )
         joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration,
                                              robot=config.robot)
     except ModelResourceError as exc:
@@ -625,13 +655,29 @@ def manipulation_main(command, argv=None):
                 payload = {"error": f"{type(exc).__name__}: {exc}"}
         else:
             try:
-                with task.SimRobot(config.scene_spec(), viewer=not args.headless and not args.dry_run,
-                                   start=TASK_START, joint_dynamics=joint_dynamics) as robot:
+                with task.SimRobot(
+                    config.scene_spec(),
+                    viewer=not args.headless and not args.dry_run,
+                    start=TASK_START,
+                    joint_dynamics=joint_dynamics,
+                    collision_sensitivity=0 if args.dry_run else args.collision_sensitivity,
+                    collision_rebound=bool(args.collision_rebound),
+                ) as robot:
                     run = task.run_pick_place if command == "pick-place" else task.run_box_pack
                     outcome = run(robot, config, cycles=args.cycles,
                                   dry_run=args.dry_run, report_path=args.report)
                 ok = outcome.ok if args.dry_run else cycles_succeeded(outcome, args.cycles, command)
                 code = 0 if ok else 1
+            except CollisionMonitorError as exc:
+                code = 1
+                if getattr(exc, "_report_written", False):
+                    print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+                else:
+                    payload = {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "error_code": exc.error_code,
+                        "collision_event": exc.event_dict(),
+                    }
             except Exception as exc:
                 payload = {"error": f"{type(exc).__name__}: {exc}"}
     if payload is not None:
