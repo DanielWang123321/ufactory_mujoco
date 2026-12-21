@@ -392,3 +392,123 @@ def test_raise_mode_continues_raising_and_asymmetric_utilization() -> None:
         assert exc_info.value.event.step == step_idx
     assert mon.summary().overload_steps == 3
     assert mon.summary().overload_episodes == 1
+
+
+def test_m08_forcelimited_degenerate_limits_validation_and_external_qfrc() -> None:
+    """M08: honor actuator_forcelimited, enforce [0,0], reject bad configs/tau_ff, preserve external qfrc_applied."""
+    import math
+    from ufactory_mujoco._sim_step import step_with_arm_feedforward
+
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    data = mujoco.MjData(model)
+
+    # 1. forcelimited == 0 skips check even when forcerange is tiny.
+    model.actuator_forcelimited[1] = 0
+    model.actuator_forcerange[1] = [-0.1, 0.1]
+    mon_unlim = ArmTorqueMonitor(model, [1], mode="raise")
+    assert mon_unlim.check_step(data, tau_ff=np.array([100.0])) is None
+    assert mon_unlim.summary().overload_steps == 0
+
+    # 2. forcelimited == 1 with forcerange == [0, 0] flags non-zero ff and accepts zero.
+    model.actuator_forcelimited[1] = 1
+    model.actuator_forcerange[1] = [0.0, 0.0]
+    mon_zero = ArmTorqueMonitor(model, [1], mode="raise")
+    assert mon_zero.check_step(data, tau_ff=np.array([0.0])) is None
+    with pytest.raises(TorqueOverloadError) as exc_zero:
+        mon_zero.check_step(data, tau_ff=np.array([1.0]))
+    assert math.isinf(exc_zero.value.event.utilization)
+
+    # 3. Inverted forcerange raises ValueError.
+    model.actuator_forcerange[1] = [5.0, -5.0]
+    with pytest.raises(ValueError, match="Invalid actuator forcerange"):
+        ArmTorqueMonitor(model, [1], mode="raise").check_step(data, tau_ff=np.array([0.0]))
+
+    # 4. Duplicate actuator id, same-joint multiple actuators, and non-1-DOF joint raise ValueError.
+    with pytest.raises(ValueError, match="Duplicate actuator id"):
+        ArmTorqueMonitor(model, [0, 0])
+
+    dup_spec = mujoco.MjSpec()
+    b = dup_spec.worldbody.add_body(name="arm")
+    b.add_joint(name="j1", type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0, 0, 1])
+    b.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.05], mass=1.0)
+    a1 = dup_spec.add_actuator(name="a1", target="j1")
+    a1.trntype = mujoco.mjtTrn.mjTRN_JOINT
+    a2 = dup_spec.add_actuator(name="a2", target="j1")
+    a2.trntype = mujoco.mjtTrn.mjTRN_JOINT
+    dup_model = dup_spec.compile()
+    with pytest.raises(ValueError, match="Multiple actuators"):
+        ArmTorqueMonitor(dup_model, [0, 1])
+
+    ball_spec = mujoco.MjSpec()
+    bb = ball_spec.worldbody.add_body(name="ball_b")
+    bb.add_joint(name="jb", type=mujoco.mjtJoint.mjJNT_BALL)
+    bb.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.05], mass=1.0)
+    ab = ball_spec.add_actuator(name="ab", target="jb")
+    ab.trntype = mujoco.mjtTrn.mjTRN_JOINT
+    ball_model = ball_spec.compile()
+    with pytest.raises(ValueError, match="non-1-DOF"):
+        ArmTorqueMonitor(ball_model, [0])
+
+    # 5. Wrong-length or 2-D tau_ff raises ValueError.
+    model2 = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    mon_ok = ArmTorqueMonitor(model2, [0, 1], mode="raise")
+    for bad_ff in (np.zeros(3), np.zeros(20), np.zeros((1, 2))):
+        with pytest.raises(ValueError, match="tau_ff"):
+            mon_ok.check_step(data, tau_ff=bad_ff)
+
+    # 6. step_with_arm_feedforward & _update_ft_sensor preserve external qfrc_applied and isolate monitor tau_ff.
+    with SimRobot("xarm6_with_ft_sensor", overload_mode="ignore") as bot:
+        ext = np.array([0.5, -1.25, 0.75, 0.0, 0.0, 0.0])
+        bot.data.qfrc_applied[bot._arm_dof_ids] = ext
+        bot.step()
+        np.testing.assert_allclose(bot.data.qfrc_applied[bot._arm_dof_ids], ext, rtol=0.0, atol=0.0)
+        bot.get_ft_sensor_reading()
+        np.testing.assert_allclose(bot.data.qfrc_applied[bot._arm_dof_ids], ext, rtol=0.0, atol=0.0)
+
+    # Verify monitor receives pure gravity feedforward without external disturbance torque.
+    m_ext = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    m_ext.actuator_forcerange[1] = [-50.0, 50.0]
+    d_ext = mujoco.MjData(m_ext)
+    d_ext.qpos[:] = [0.0, -0.5, -0.5, 0.0, 0.5, 0.0]
+    d_ext.ctrl[:] = d_ext.qpos[:]
+    d_ext.qfrc_applied[1] = 200.0
+    mon_ext = ArmTorqueMonitor(m_ext, range(6), mode="ignore")
+    step_with_arm_feedforward(m_ext, d_ext, np.arange(6), torque_monitor=mon_ext)
+    np.testing.assert_allclose(d_ext.qfrc_applied[1], 200.0, rtol=0.0, atol=0.0)
+    assert mon_ext.summary().max_feedforward_utilization < 1.0
+
+
+def test_l03_torque_overload_warning_points_to_caller() -> None:
+    """L03: TorqueOverloadWarning points to this test file across check_step/SimRobot/RailSimulation."""
+    from ufactory_mujoco.linear_motor import RailSimulation
+
+    this_file = __file__
+    model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))
+    model.actuator_forcerange[1] = [-1.0, 1.0]
+    data = mujoco.MjData(model)
+    mon = ArmTorqueMonitor(model, [1], mode="warn")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", TorqueOverloadWarning)
+        mon.check_step(data, tau_ff=np.array([5.0]))
+    assert caught and caught[0].filename == this_file
+
+    with SimRobot("xarm6", overload_mode="warn") as robot:
+        robot.model.actuator_forcerange[1] = [-1.0, 1.0]
+        with warnings.catch_warnings(record=True) as caught_step:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            robot.step()
+        assert caught_step and caught_step[0].filename == this_file
+
+        robot.reset_torque_monitor()
+        with warnings.catch_warnings(record=True) as caught_move:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            robot.move_joints(robot.get_joint_positions(), duration=0.02, wait=False)
+        assert caught_move and caught_move[0].filename == this_file
+
+    with RailSimulation("xarm6_with_al0700", overload_mode="warn") as rail:
+        j2_aid = int(rail.torque_monitor._act_ids[1])
+        rail.model.actuator_forcerange[j2_aid] = [-1.0, 1.0]
+        with warnings.catch_warnings(record=True) as caught_rail:
+            warnings.simplefilter("always", TorqueOverloadWarning)
+            rail.step()
+        assert caught_rail and caught_rail[0].filename == this_file

@@ -563,9 +563,11 @@ class RailSimulation:
             raise ValueError("Model has no AI1500 force/torque sensor")
         dofs = self._arm_dofs
         saved_actuator_force = self.data.actuator_force.copy()
+        prev_applied: np.ndarray | None = None
         if dofs.size:
+            prev_applied = np.array(self.data.qfrc_applied[dofs], dtype=np.float64, copy=True)
             mujoco.mj_forward(self.model, self.data)
-            self.data.qfrc_applied[dofs] = self.data.qfrc_bias[dofs]
+            self.data.qfrc_applied[dofs] = prev_applied + self.data.qfrc_bias[dofs]
         try:
             if zero:
                 self.ft_sensor.zero()
@@ -573,8 +575,8 @@ class RailSimulation:
                 self.ft_sensor.reset()
             reading = self.ft_sensor.update()
         finally:
-            if dofs.size:
-                self.data.qfrc_applied[dofs] = 0.0
+            if dofs.size and prev_applied is not None:
+                self.data.qfrc_applied[dofs] = prev_applied
             self.data.actuator_force[:] = saved_actuator_force
         self._ft_reading = reading
         return reading

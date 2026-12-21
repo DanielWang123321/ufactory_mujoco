@@ -247,3 +247,50 @@ def test_p2_batch5_dev_asset_tools_symlink_and_deprecation(
     rc_fix_g2 = mesh_pipeline.main(["fix-g2"])
     assert rc_fix_g2 == 2
     assert "Unknown subcommand" in capsys.readouterr().err
+
+
+def test_l06_check_links_flags_non_master_repo_ref(tmp_path: Path) -> None:
+    """L06-3: check_links rejects non-master GitHub/raw refs offline instead of skipping them."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_scripts_check_links_ref", ROOT / "scripts" / "check_links.py")
+    assert spec is not None and spec.loader is not None
+    cl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cl)
+
+    (tmp_path / "README.md").write_text("# OK\n", encoding="utf-8")
+    (tmp_path / "refs.md").write_text(
+        "[ok](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/README.md)\n"
+        "[bad-branch](https://github.com/DanielWang123321/ufactory_mujoco/blob/main/README.md)\n"
+        "[bad-raw](https://raw.githubusercontent.com/DanielWang123321/ufactory_mujoco/dev/README.md)\n",
+        encoding="utf-8",
+    )
+    bad_cnt, msgs = cl.check_files(["refs.md"], root=tmp_path)
+    assert bad_cnt == 2, msgs
+    joined = "\n".join(msgs)
+    assert "main" in joined and "dev" in joined
+
+
+def test_m09_03_pep561_explicit_reexports() -> None:
+    """M09-3: mypy --strict accepts re-exported g2.checked, calibration rotations, and config.ConfigError."""
+    import shutil
+    import subprocess
+
+    mypy = shutil.which("mypy")
+    if mypy is None:
+        pytest.skip("mypy not installed")
+    res = subprocess.run(
+        [
+            mypy,
+            "--strict",
+            "--follow-imports=silent",
+            "-c",
+            "from ufactory_mujoco.g2 import checked; "
+            "from ufactory_mujoco.calibration import rpy_to_matrix, matrix_to_rpy; "
+            "from ufactory_mujoco.config import ConfigError",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr

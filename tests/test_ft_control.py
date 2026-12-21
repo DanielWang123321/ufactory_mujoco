@@ -363,3 +363,114 @@ def test_configure_collision_detection_validation_and_error_handling():
             rebound_distance=valid_dist,
         )
     assert arm_boom.names() == ["set_ft_collision_threshold", "set_ft_collision_reb_distance"]
+
+
+def test_m01_identify_load_strict_code_and_interrupt_stop():
+    """M01: non-int SDK codes raise SafetyGateError and exceptions/interrupts stop the controller."""
+    for bad_raw in ((None, []), (True, []), ("10", []), ()):
+        arm = FakeFTArm()
+        arm.iden_ft_sensor_load_offset = lambda _raw=bad_raw: _raw  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError):
+                XArmFTSensor(arm).identify_load_offset(confirm_real=True)
+
+    for exc_cls in (RuntimeError, KeyboardInterrupt):
+        arm = FakeFTArm()
+
+        def _boom(_exc_cls=exc_cls):
+            raise _exc_cls("aborted")
+
+        arm.iden_ft_sensor_load_offset = _boom  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(exc_cls):
+                XArmFTSensor(arm).identify_load_offset(confirm_real=True)
+        assert ("set_state", 4) in arm.calls
+
+
+def test_m01_set_mode_partial_failure_reverts_mode_and_stops():
+    """M01: failing set_state(0)/verify_ready_state after set_ft_sensor_mode(1|2) stops and reverts to mode 0."""
+    for mode in (FT_MODE_ADMITTANCE, FT_MODE_FORCE):
+        arm = FakeFTArm()
+        orig_set_state = arm.set_state
+
+        def _fail_after_mode(state=0, _arm=arm, _orig=orig_set_state):
+            if _arm.ft_mode != 0 and state == 0:
+                _arm._log("set_state", state)
+                raise RuntimeError("set_state failed")
+            return _orig(state)
+
+        arm.set_state = _fail_after_mode  # type: ignore[method-assign]
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(RuntimeError, match="set_state failed"):
+                XArmFTSensor(arm).set_mode(mode, confirm_real=True)
+        assert ("set_state", 4) in arm.calls
+        assert ("set_ft_sensor_mode", 0) in arm.calls
+        assert arm.ft_mode == 0
+
+    arm_ki = FakeFTArm()
+    orig_ki_state = arm_ki.set_state
+
+    def _ki_after_mode(state=0):
+        if arm_ki.ft_mode != 0 and state == 0:
+            arm_ki._log("set_state", state)
+            raise KeyboardInterrupt
+        return orig_ki_state(state)
+
+    arm_ki.set_state = _ki_after_mode  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(KeyboardInterrupt):
+            XArmFTSensor(arm_ki).set_mode(FT_MODE_FORCE, confirm_real=True)
+    assert ("set_state", 4) in arm_ki.calls
+    assert ("set_ft_sensor_mode", 0) in arm_ki.calls
+
+
+def test_m01_session_and_cli_active_stop_guarantees():
+    """M01: _session and CLI active commands send set_state(4) on failure/interrupt; status does not."""
+    arm_sess = FakeFTArm()
+    arm_sess.set_ft_sensor_mode = (  # type: ignore[method-assign]
+        lambda mode: (
+            arm_sess._log("set_ft_sensor_mode", mode),
+            setattr(arm_sess, "ft_mode", mode),
+            9 if mode == 0 else 0,
+        )[2]
+    )
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None), patch(
+        "ufactory_mujoco.ft_control.time.sleep", return_value=None
+    ):
+        with pytest.raises(SafetyGateError, match="code 9"):
+            with XArmFTSensor(arm_sess).admittance_session(DEFAULT_ADMITTANCE, confirm_real=True):
+                pass
+    assert ("set_state", 4) in arm_sess.calls
+
+    for cmd in ("identify-load", "admittance-test", "force-test"):
+        for exc_cls, expect_raise in ((RuntimeError, False), (KeyboardInterrupt, True)):
+            arm_cli = FakeFTArm()
+            events: list[str] = []
+            orig_set_state = arm_cli.set_state
+            arm_cli.set_state = lambda state=0, _ev=events, _orig=orig_set_state: (  # type: ignore[method-assign]
+                _ev.append(f"set_state:{state}"),
+                _orig(state),
+            )[1]
+            arm_cli.disconnect = lambda _ev=events: _ev.append("disconnect")  # type: ignore[method-assign]
+
+            def _boom_run(_args, _arm, _exc_cls=exc_cls):
+                raise _exc_cls("cli boom")
+
+            with patch("ufactory_mujoco.ft_control._run", _boom_run):
+                argv = [cmd, "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real"]
+                if expect_raise:
+                    with pytest.raises(KeyboardInterrupt):
+                        main(argv, connect=lambda _ip, _a=arm_cli: _a)
+                else:
+                    assert main(argv, connect=lambda _ip, _a=arm_cli: _a) == 1
+            assert "set_state:4" in events
+            assert events.index("set_state:4") < events.index("disconnect")
+
+    arm_ro = FakeFTArm()
+    ro_events: list[str] = []
+    arm_ro.set_state = lambda state=0: ro_events.append(f"set_state:{state}") or 0  # type: ignore[method-assign]
+    arm_ro.disconnect = lambda: ro_events.append("disconnect")  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.ft_control._run", side_effect=RuntimeError("read failed")):
+        assert main(["status", "--robot", "xarm6", "--ip", "192.0.2.1"], connect=lambda _ip: arm_ro) == 1
+    assert "set_state:4" not in ro_events
+    assert "disconnect" in ro_events

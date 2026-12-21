@@ -138,3 +138,16 @@ def validate_scalar_input(value: Any, name: str, *, dtype: np.dtype) -> float:
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite with shape (1,) or scalar")
     return val
+
+
+def normalize_envs_idx(envs_idx: Any) -> Any:
+    """Normalize environment index so scalar integer indices stay 1-D under NumPy 2.x."""
+    if envs_idx is None:
+        return slice(None)
+    if isinstance(envs_idx, (bool, np.bool_)):
+        return envs_idx
+    if isinstance(envs_idx, (int, np.integer)):
+        return [int(envs_idx)]
+    if isinstance(envs_idx, np.ndarray) and envs_idx.ndim == 0 and np.issubdtype(envs_idx.dtype, np.integer):
+        return [int(envs_idx.item())]
+    return envs_idx

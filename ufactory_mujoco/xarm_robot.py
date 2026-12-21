@@ -313,7 +313,7 @@ class XArmRobot(RobotInterface):
                 raise SafetyGateError(
                     "non-read-only XArmRobot session requires a valid MotionApproval token"
                 )
-        except Exception:
+        except BaseException:
             if self._owns_connection:
                 try:
                     self._arm.disconnect()
@@ -544,18 +544,43 @@ class XArmRobot(RobotInterface):
 
     def get_joint_states(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Read ``(q_rad, qd_rad_s, tau_nm)`` of shape ``(n_arm,)``."""
-        raw_code, states = self._arm.get_joint_states(is_radian=True)
+        raw = self._arm.get_joint_states(is_radian=True)
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            raise SafetyGateError(f"get_joint_states returned invalid response: {raw!r}")
+        raw_code, states = raw
         code = _strict_int(raw_code)
         if code is None or code != 0:
             raise SafetyGateError(f"get_joint_states failed with SDK code {raw_code!r}")
-        pos, vel, _eff = states
-        raw_code_t, tau = self._arm.get_joints_torque()
+        if not isinstance(states, (tuple, list)) or len(states) < 3:
+            raise SafetyGateError(f"get_joint_states returned invalid payload: {states!r}")
+        pos, vel, _eff = states[0], states[1], states[2]
+        raw_t = self._arm.get_joints_torque()
+        if not isinstance(raw_t, (tuple, list)) or len(raw_t) != 2:
+            raise SafetyGateError(f"get_joints_torque returned invalid response: {raw_t!r}")
+        raw_code_t, tau = raw_t
         code_t = _strict_int(raw_code_t)
         if code_t is None or code_t != 0:
             raise SafetyGateError(f"get_joints_torque failed with SDK code {raw_code_t!r}")
-        q = np.asarray(pos[: self.n_arm], dtype=np.float64)
-        qd = np.asarray(vel[: self.n_arm], dtype=np.float64)
-        torques = np.asarray(tau[: self.n_arm], dtype=np.float64)
+
+        def _parse_arm_vec(values: Any, label: str) -> np.ndarray:
+            if values is None or isinstance(values, (str, bytes)):
+                raise SafetyGateError(f"{label} returned invalid value: {values!r}")
+            try:
+                arr = np.asarray(values, dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError) as exc:
+                raise SafetyGateError(f"{label} returned non-numeric value: {values!r}") from exc
+            if arr.size < self.n_arm:
+                raise SafetyGateError(
+                    f"{label} length {arr.size} is shorter than expected {self.n_arm}"
+                )
+            vec = arr[: self.n_arm].copy()
+            if not bool(np.all(np.isfinite(vec))):
+                raise SafetyGateError(f"{label} contains non-finite values: {vec.tolist()}")
+            return vec
+
+        q = _parse_arm_vec(pos, "get_joint_states positions")
+        qd = _parse_arm_vec(vel, "get_joint_states velocities")
+        torques = _parse_arm_vec(tau, "get_joints_torque")
         self.data.qpos[: self.n_arm] = q
         mujoco.mj_forward(self.model, self.data)
         return q, qd, torques
@@ -994,10 +1019,18 @@ class XArmRobot(RobotInterface):
 
     def _check_stream_health(self, sample: int) -> None:
         """Error, warning and state from the SDK report stream (no extra controller request)."""
-        err = int(getattr(self._arm, "error_code", 0) or 0)
-        warn = int(getattr(self._arm, "warn_code", 0) or 0)
-        state = int(getattr(self._arm, "state", 0) or 0)
-        if err or warn:
+        raw_err = getattr(self._arm, "error_code", None)
+        raw_warn = getattr(self._arm, "warn_code", None)
+        raw_state = getattr(self._arm, "state", None)
+        err = _strict_int(raw_err)
+        warn = _strict_int(raw_warn)
+        state = _strict_int(raw_state)
+        if err is None or warn is None or state is None:
+            raise SafetyGateError(
+                f"controller stream health unreadable at sample {sample} "
+                f"(error_code={raw_err!r}, warn_code={raw_warn!r}, state={raw_state!r})"
+            )
+        if err != 0 or warn != 0:
             raise SafetyGateError(f"controller reported error_code={err} warn_code={warn} at sample {sample}")
         if state not in REPORT_READY_STATES:
             raise SafetyGateError(f"controller entered state {state} at sample {sample}")

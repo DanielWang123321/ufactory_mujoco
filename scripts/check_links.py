@@ -20,6 +20,12 @@ _REPO_BLOB_RE = re.compile(
 _REPO_RAW_RE = re.compile(
     r"^https://raw\.githubusercontent\.com/DanielWang123321/ufactory_mujoco/master/(.+)$"
 )
+_REPO_ANY_BLOB_RE = re.compile(
+    r"^https://github\.com/DanielWang123321/ufactory_mujoco/(?:blob|tree|raw)/([^/]+)/(.+)$"
+)
+_REPO_ANY_RAW_RE = re.compile(
+    r"^https://raw\.githubusercontent\.com/DanielWang123321/ufactory_mujoco/([^/]+)/(.+)$"
+)
 
 
 def slugs(path: Path) -> set[str]:
@@ -120,6 +126,10 @@ def check_files(
                 if target.startswith(("http://", "https://")):
                     mapped = _map_repo_url_to_rel(target)
                     if mapped is None:
+                        other_ref = _REPO_ANY_BLOB_RE.match(target) or _REPO_ANY_RAW_RE.match(target)
+                        if other_ref is not None:
+                            messages.append(f"{rel}: non-master repo ref {other_ref.group(1)!r} in {target}")
+                            continue
                         external.setdefault(target, []).append(rel)
                         continue
                     repo_rel, anchor = mapped

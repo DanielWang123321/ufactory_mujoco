@@ -307,8 +307,21 @@ def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat:
     waypoints = pos0 + s[:, None] * (np.asarray(pos, dtype=float) - pos0)
     if quat is None:
         return waypoints, None
+    q0_arr = np.asarray(quat0, dtype=float)
+    if q0_arr.shape != (4,) or not np.all(np.isfinite(q0_arr)):
+        raise ValueError(f"quat0 must be a finite 4-element quaternion, got shape {q0_arr.shape}")
+    q0_norm = float(np.linalg.norm(q0_arr))
+    if q0_norm <= 1e-12:
+        raise ValueError("quat0 must be a non-zero quaternion")
+    q0_unit = q0_arr / q0_norm
     quat_goal = np.asarray(quat, dtype=float)
-    q0_conj = np.array([quat0[0], -quat0[1], -quat0[2], -quat0[3]])
+    if quat_goal.shape != (4,) or not np.all(np.isfinite(quat_goal)):
+        raise ValueError(f"quat must be a finite 4-element quaternion, got shape {quat_goal.shape}")
+    qg_norm = float(np.linalg.norm(quat_goal))
+    if qg_norm <= 1e-12:
+        raise ValueError("quat must be a non-zero quaternion")
+    quat_goal = quat_goal / qg_norm
+    q0_conj = np.array([q0_unit[0], -q0_unit[1], -q0_unit[2], -q0_unit[3]])
     # The integrator right-multiplies a tool-frame rotation increment.
     q_delta_local = np.empty(4)
     mujoco.mju_mulQuat(q_delta_local, q0_conj, quat_goal)  # conj(start) * goal
@@ -316,7 +329,7 @@ def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat:
     mujoco.mju_quat2Vel(rotvec_local, q_delta_local, 1.0)
     quat_traj = np.empty((steps, 4))
     for i in range(steps):
-        quat_traj[i] = quat0
+        quat_traj[i] = q0_unit
         mujoco.mju_quatIntegrate(quat_traj[i], rotvec_local, s[i])
     return waypoints, quat_traj
 

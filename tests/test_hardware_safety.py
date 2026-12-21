@@ -3634,3 +3634,80 @@ def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, cap
     assert rep_conflict["success"] is False
     assert any("mutually exclusive" in f for f in rep_conflict["failures"])
 
+
+def test_m04_get_robot_sn_and_old_sdk_error_rpc_fail_closed() -> None:
+    """M04: get_robot_sn rejects malformed/non-int responses; old SDK error RPC failures fail closed."""
+    from ufactory_mujoco.calibration import CalibrationError, get_robot_sn, read_tcp_offset
+
+    for bad_res in (
+        ["XI130505L56A01"],
+        "XI130505L56A01",
+        [-1, "XI130505L56A01"],
+        (False, "XI130505L56A01"),
+        (None, "XI130505L56A01"),
+        (0, ["XI130505L56A01"]),
+    ):
+        arm = FakeXArmAPI()
+        arm.get_robot_sn = lambda _r=bad_res: _r  # type: ignore[method-assign]
+        with pytest.raises(CalibrationError):
+            get_robot_sn(arm)
+
+    for bad_err_rpc in (
+        lambda: (_ for _ in ()).throw(RuntimeError("rpc timeout")),
+        lambda: (9, [0, 0]),
+        lambda: (0, None),
+        lambda: (0, [True, 0]),
+        lambda: "malformed",
+    ):
+        arm = FakeXArmAPI()
+        arm.error_code = 0
+        arm.get_err_warn_code = bad_err_rpc  # type: ignore[method-assign]
+        with pytest.raises(CalibrationError):
+            read_tcp_offset(arm, sdk_version="1.18.4")
+        with pytest.raises(CalibrationError):
+            _orig_read_tcp_offset_settled(arm, timeout_s=0.0, sdk_version="1.18.4")
+
+    # SDK >= 1.18.15 skips the old-SDK freeze guard.
+    arm_new = FakeXArmAPI()
+    arm_new.error_code = 12
+    arm_new.get_err_warn_code = lambda: (_ for _ in ()).throw(RuntimeError("not called"))  # type: ignore[method-assign]
+    np.testing.assert_allclose(read_tcp_offset(arm_new, sdk_version="1.18.15"), arm_new.tcp_offset)
+
+
+def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt() -> None:
+    """L04: validate get_joint_states before mutating qpos, use _strict_int in stream health, disconnect on KI."""
+    arm = FakeXArmAPI()
+    robot = XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=arm)
+    saved_qpos = robot.data.qpos.copy()
+
+    for bad_states, bad_torque in (
+        ((0, ([0.0] * 3, [0.0] * 6, [0.0] * 6)), (0, [0.0] * 6)),
+        ((0, ([float("nan")] * 6, [0.0] * 6, [0.0] * 6)), (0, [0.0] * 6)),
+        ((0, ([0.0] * 6, [float("inf")] * 6, [0.0] * 6)), (0, [0.0] * 6)),
+        ((0, ([0.0] * 6, [0.0] * 6, [0.0] * 6)), (0, [float("nan")] * 6)),
+        ((0, ([0.0] * 6, [0.0] * 6, [0.0] * 6)), (0, [0.0] * 2)),
+        ((0, "bad"), (0, [0.0] * 6)),
+    ):
+        arm.get_joint_states = lambda is_radian=True, num=3, _r=bad_states: _r  # type: ignore[method-assign]
+        arm.get_joints_torque = lambda _r=bad_torque: _r  # type: ignore[method-assign]
+        with pytest.raises(SafetyGateError):
+            robot.get_joint_states()
+        np.testing.assert_array_equal(robot.data.qpos, saved_qpos)
+
+    for attr, bad_val in (("state", True), ("error_code", False), ("warn_code", True), ("state", None)):
+        arm_h = FakeXArmAPI()
+        bot_h = XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=arm_h)
+        setattr(arm_h, attr, bad_val)
+        with pytest.raises(SafetyGateError, match="unreadable"):
+            bot_h._check_stream_health(1)
+
+    ki_arm = FakeXArmAPI()
+    ki_arm.disconnect = lambda: ki_arm.calls.append(("disconnect", ()))  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", return_value=ki_arm), patch(
+        "ufactory_mujoco.xarm_robot.verify_controller_robot",
+        side_effect=KeyboardInterrupt,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            XArmRobot("192.0.2.1", robot="xarm6", read_only=True)
+    assert ("disconnect", ()) in ki_arm.calls
+

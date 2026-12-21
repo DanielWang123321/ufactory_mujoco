@@ -307,3 +307,34 @@ def test_p2_20_calibration_fetch_reconstructs_fragments_and_setconst_preserves_q
         assert const_spy.call_count == 1
         assert const_spy.call_args.args[1] is not data
     np.testing.assert_allclose(data.qpos, custom_q, atol=1e-12)
+
+
+def test_m04_read_world_offset_unreported_error_guard():
+    """M04: read_world_offset fails closed under error_code 1..17 on SDK < 1.18.15 and passes on >= 1.18.15."""
+    from ufactory_mujoco.calibration import CalibrationError
+    from ufactory_mujoco.controller_fk import read_world_offset
+
+    class _WorldArm:
+        def __init__(self, err: int):
+            self.error_code = err
+            self.world_offset = [0.0] * 6
+
+        def get_err_warn_code(self):
+            return 0, (self.error_code, 0)
+
+    for err in (1, 10, 17):
+        with pytest.raises(CalibrationError, match="world_offset"):
+            read_world_offset(_WorldArm(err), timeout_s=0.0, sdk_version="1.18.4")
+        vals = read_world_offset(_WorldArm(err), timeout_s=0.0, sdk_version="1.18.15")
+        np.testing.assert_allclose(vals, np.zeros(6))
+
+    # RPC error triggers fail-closed on old SDK.
+    class _BrokenRpcArm:
+        error_code = 0
+        world_offset = [0.0] * 6
+
+        def get_err_warn_code(self):
+            raise RuntimeError("link lost")
+
+    with pytest.raises(CalibrationError, match="world_offset"):
+        read_world_offset(_BrokenRpcArm(), timeout_s=0.0, sdk_version="1.18.4")

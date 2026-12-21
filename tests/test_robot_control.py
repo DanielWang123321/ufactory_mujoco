@@ -345,6 +345,86 @@ class StartPoseTests(unittest.TestCase):
             self.assertEqual(len(recorded_durs), 50)
             self.assertAlmostEqual(recorded_durs[0], 0.002, places=9)
 
+    def test_m06_non_prefix_freejoint_and_actuatorless_scene(self):
+        import mujoco
+
+        # Build custom MjSpec with a floating prop BEFORE xarm6 (arm qpos starts at 7, dof at 6).
+        prop_spec = mujoco.MjSpec()
+        prop_spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+        prop_body = prop_spec.worldbody.add_body(name="leading_prop", pos=[1.0, 1.0, 0.5])
+        prop_body.add_freejoint(name="leading_prop_free")
+        prop_body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.02, 0.02, 0.02], mass=0.1)
+        arm_xml = str(resolve_model_path("xarm6", scene=False))
+        arm_spec = mujoco.MjSpec.from_file(arm_xml)
+        frame = prop_spec.worldbody.add_frame()
+        prop_spec.attach(arm_spec, frame=frame, prefix="")
+        model = prop_spec.compile()
+
+        with SimRobot(model, collision_sensitivity=3, joint_dynamics=None) as robot:
+            self.assertEqual(robot.n_arm, 6)
+            self.assertEqual(robot.n_arm_actuators, 6)
+            self.assertGreaterEqual(int(robot._arm_qpos_ids[0]), 7)
+            prop_jid = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_JOINT, "leading_prop_free")
+            prop_adr = int(robot.model.jnt_qposadr[prop_jid])
+            prop_start = robot.data.qpos[prop_adr : prop_adr + 7].copy()
+
+            q_start = robot.get_joint_positions()
+            robot.set_joint_positions(q_start)
+            q_cmd = np.array([0.1, -0.2, -0.3, 0.0, 0.2, 0.1])
+            robot.move_joints(q_cmd, duration=0.4, wait=True)
+            # Arm commands must not corrupt the prop's horizontal coordinates (prop falls freely in z).
+            np.testing.assert_allclose(robot.data.qpos[prop_adr : prop_adr + 2], prop_start[:2], atol=1e-6)
+            pos, quat = robot.get_tcp_pose()
+            q_ik, ok = robot.solve_tcp(pos, quat)
+            self.assertTrue(ok)
+            self.assertEqual(len(robot.fk_positions(np.array([q_ik[robot._arm_qpos_ids]]))), 1)
+            qd = robot.solve_tcp_velocity(np.zeros(6))
+            self.assertEqual(qd.shape, (6,))
+            traj, ok_cart = robot.plan_cartesian_trajectory(pos, quat)
+            self.assertTrue(ok_cart)
+            robot.execute_trajectory(traj, wait=False)
+            robot.move_tcp(pos, quat, duration=0.1, wait=False, steps=2)
+            self.assertIsNone(robot.last_collision_event)
+            self.assertEqual(robot.torque_overload_summary().overload_steps, 0)
+
+        # Actuator-less model with a freejoint initializes cleanly with n_arm == 0.
+        bare_spec = mujoco.MjSpec()
+        b = bare_spec.worldbody.add_body(name="free_box", pos=[0.0, 0.0, 0.5])
+        b.add_freejoint(name="free_box_j")
+        b.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.05, 0.05], mass=1.0)
+        with SimRobot(bare_spec.compile(), joint_dynamics=None) as empty_bot:
+            self.assertEqual(empty_bot.n_arm, 0)
+            self.assertEqual(empty_bot.n_arm_actuators, 0)
+            self.assertEqual(empty_bot.get_joint_positions().shape, (0,))
+
+    def test_m09_02_joint_control_rejects_no_arm_model(self):
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parent.parent
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(root / "examples" / "simulation" / "02_joint_control.py"),
+                "--model",
+                "gripper_g2",
+                "--headless",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("no arm", res.stderr.lower())
+
+    def test_l06_move_tcp_rejects_invalid_quaternion(self):
+        with SimRobot("xarm6") as robot:
+            pos, _quat = robot.get_tcp_pose()
+            for bad_quat in ([0.0, 0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0, 0.0], [1.0, 0.0, 0.0]):
+                with self.subTest(bad_quat=bad_quat), self.assertRaises(ValueError):
+                    robot.move_tcp(pos, np.array(bad_quat, dtype=float), duration=0.1, wait=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from ._gripper_math import (
-    checked_scalar as checked,
+    checked_scalar,
     four_bar_drive_for_gap_m,
     four_bar_drive_for_gap_m_vec,
     four_bar_drive_for_gap_mm_scalar,
@@ -19,9 +19,13 @@ from ._gripper_math import (
     four_bar_pad_gap_m,
     four_bar_pad_gap_m_vec,
     four_bar_pad_gap_mm_scalar,
+    normalize_envs_idx,
     validate_env_vector,
     validate_scalar_input,
 )
+
+# Public explicit binding (PEP 484 treats renamed ``as`` imports as private without ``__all__``).
+checked = checked_scalar
 
 GRIPPER_G2_CLOSED_GAP_MM = 0.0
 GRIPPER_G2_OPEN_GAP_MM = 84.0
@@ -772,7 +776,7 @@ class G2Controller:
 
         Reversing direction or pausing (speed 0) resets the integral term.
         """
-        idx = slice(None) if envs_idx is None else envs_idx
+        idx = normalize_envs_idx(envs_idx)
         size = int(self.position_mm[idx].size)
         position = self._vector(position_mm, "position_mm", size=size, bounds=(0.0, 84.0))
         speed = self._vector(speed_percent, "speed_percent", size=size, bounds=(0.0, 100.0))
@@ -806,7 +810,7 @@ class G2Controller:
         prime: bool = False,
     ) -> None:
         """Reset the reference; optionally seed a saturated pre-held grasp."""
-        idx = slice(None) if envs_idx is None else envs_idx
+        idx = normalize_envs_idx(envs_idx)
         size = int(self.position_mm[idx].size)
         position = self._vector(position_mm, "position_mm", size=size, bounds=(0.0, 84.0))
         target = position if target_mm is None else self._vector(target_mm, "target_mm", size=size, bounds=(0.0, 84.0))

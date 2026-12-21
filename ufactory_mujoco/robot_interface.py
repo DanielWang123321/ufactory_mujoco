@@ -203,9 +203,10 @@ class RobotInterface(ABC):
             raise ValueError(f"{name} must be a finite 1-D array, got shape {arr.shape}")
         if len(arr) == self.model.nq:
             return arr.copy()
+        qpos_ids = getattr(self, "_arm_qpos_ids", slice(None, self.n_arm))
         if len(arr) == self.n_arm:
             full = self.data.qpos.copy()
-            full[: self.n_arm] = arr
+            full[qpos_ids] = arr
             return full
         raise ValueError(
             f"{name} must have length {self.n_arm} (n_arm) or {self.model.nq} (nq), got {len(arr)}"
@@ -246,12 +247,13 @@ class RobotInterface(ABC):
             q_init=self.data.qpos.copy(), dt=self.model.opt.timestep,
             eval_data=self.eval_data,
         )
-        n = self.n_arm
+        qpos_ids = getattr(self, "_arm_qpos_ids", slice(None, self.n_arm))
+        dof_ids = getattr(self, "_arm_dof_ids", slice(None, self.n_arm))
         arm_traj = JointTrajectory(
             times=traj_full.times,
-            q=traj_full.q[:, :n],
-            qd=traj_full.qd[:, :n],
-            qdd=traj_full.qdd[:, :n],
+            q=traj_full.q[:, qpos_ids],
+            qd=traj_full.qd[:, dof_ids],
+            qdd=traj_full.qdd[:, dof_ids],
         )
         return arm_traj, ok
 

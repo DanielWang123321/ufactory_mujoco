@@ -29,7 +29,9 @@ from ._sdk import connect_xarm_sdk
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
     REPORT_READY_STATES,
+    REPORT_STATE_STOPPING,
     SafetyGateError,
+    _strict_int,
     assert_controller_healthy,
     prepare_arm_for_motion as _prepare_arm_for_motion,
     resolve_xarm_ip,
@@ -221,6 +223,15 @@ def validate_collision_rebound_distance(values: Sequence[Any], *, is_radian: boo
     return _bounded(values, (COLLISION_REBOUND_POS_MM_BOUNDS,) * 3 + (rot,) * 3, "rebound_distance")
 
 
+def _safe_stop(arm: Any, *, primary_exc: BaseException | None = None, label: str = "set_state(4)") -> None:
+    """Best-effort controller STOP (state=4) without masking the primary exception."""
+    try:
+        arm.set_state(REPORT_STATE_STOPPING)
+    except Exception as exc:
+        if primary_exc is not None:
+            primary_exc.add_note(f"cleanup {label} failed: {exc}")
+
+
 def prepare_arm_for_motion(
     arm: Any,
     *,
@@ -296,8 +307,12 @@ class XArmFTSensor:
             raise SafetyGateError("identify_load_offset moves the arm; pass confirm_real=True (--confirm-real)")
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
-        raw = self.arm.iden_ft_sensor_load_offset()
-        if isinstance(raw, (tuple, list)) and raw and int(raw[0]) == 10:
+        try:
+            raw = self.arm.iden_ft_sensor_load_offset()
+        except BaseException as exc:
+            _safe_stop(self.arm, primary_exc=exc)
+            raise
+        if isinstance(raw, (tuple, list)) and raw and _strict_int(raw[0]) == 10:
             raise SafetyGateError(
                 "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
                 "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
@@ -353,12 +368,20 @@ class XArmFTSensor:
         _sdk_code(f"set_ft_sensor_mode({target})", self.arm.set_ft_sensor_mode(target))
         if target != FT_MODE_OFF:
             # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
-            _sdk_code("set_state(0)", self.arm.set_state(0))
-            verify_ready_state(
-                self.arm,
-                label=f"set_ft_sensor_mode({target})/set_state(0)",
-                allowed_states=REPORT_READY_STATES,
-            )
+            try:
+                _sdk_code("set_state(0)", self.arm.set_state(0))
+                verify_ready_state(
+                    self.arm,
+                    label=f"set_ft_sensor_mode({target})/set_state(0)",
+                    allowed_states=REPORT_READY_STATES,
+                )
+            except BaseException as exc:
+                _safe_stop(self.arm, primary_exc=exc)
+                try:
+                    _sdk_code("set_ft_sensor_mode(0)", self.arm.set_ft_sensor_mode(FT_MODE_OFF), allow_warning=True)
+                except Exception as revert_exc:
+                    exc.add_note(f"cleanup revert set_ft_sensor_mode(0) failed: {revert_exc}")
+                raise
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
         """Return to mode 0 (and optionally disable the sensor); always attempts both calls."""
@@ -399,12 +422,15 @@ class XArmFTSensor:
             primary_exc = exc
             raise
         finally:
+            if primary_exc is not None:
+                _safe_stop(self.arm, primary_exc=primary_exc)
             try:
                 self.stop_force_mode(disable_sensor=disable_on_exit)
             except BaseException as cleanup_exc:
                 if primary_exc is not None:
                     primary_exc.add_note(f"cleanup stop_force_mode failed: {cleanup_exc}")
                 else:
+                    _safe_stop(self.arm, primary_exc=cleanup_exc)
                     raise
 
     def admittance_session(self, params: FTAdmittanceParams, *, confirm_real: bool = False,
@@ -546,11 +572,16 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
     except Exception as exc:
         print(f"[Failed] {exc}", file=sys.stderr)
         return 1
+    motion_cmd = args.command in _MOTION_COMMANDS
     try:
         result = _run(args, arm)
-    except Exception as exc:
-        print(f"[Failed] {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+    except BaseException as exc:
+        if motion_cmd:
+            _safe_stop(arm, primary_exc=exc)
+        if isinstance(exc, Exception):
+            print(f"[Failed] {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        raise
     finally:
         try:
             arm.disconnect()

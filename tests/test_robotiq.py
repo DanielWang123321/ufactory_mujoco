@@ -767,5 +767,58 @@ def test_robotiq_drive_joint_static_force_and_force_lookup() -> None:
         assert paused_lu.force_n == pytest.approx(expected_paused.force_n)
 
 
+@pytest.mark.parametrize("variant", ["robotiq_2f_85", "robotiq_2f_140"])
+@pytest.mark.parametrize("num_envs", [1, 3])
+@pytest.mark.parametrize("scalar_idx", [0, np.int64(0), -1, np.array(0)])
+def test_m07_robotiq_scalar_envs_idx_numpy2(variant, num_envs, scalar_idx):
+    """M07: RobotiqController command()/reset() accept scalar integer envs_idx on NumPy 2.x."""
+    rmodel = RobotiqModel.load(variant)
+    target_i = int(np.asarray(scalar_idx).item()) % num_envs
+    ctrl_scalar = RobotiqController(rmodel, num_envs=num_envs)
+    ctrl_list = RobotiqController(rmodel, num_envs=num_envs)
+
+    ctrl_scalar.command(20.0, speed_percent=60.0, force_percent=40.0, envs_idx=scalar_idx)
+    ctrl_list.command(20.0, speed_percent=60.0, force_percent=40.0, envs_idx=[target_i])
+    np.testing.assert_array_equal(ctrl_scalar.position_mm, ctrl_list.position_mm)
+    np.testing.assert_array_equal(ctrl_scalar.speed_percent, ctrl_list.speed_percent)
+    np.testing.assert_array_equal(ctrl_scalar.force_percent, ctrl_list.force_percent)
+
+    for prime in (False, True):
+        ctrl_scalar.reset(envs_idx=scalar_idx, position_mm=50.0, target_mm=10.0, prime=prime)
+        ctrl_list.reset(envs_idx=[target_i], position_mm=50.0, target_mm=10.0, prime=prime)
+        np.testing.assert_array_equal(ctrl_scalar.reference_gap_mm, ctrl_list.reference_gap_mm)
+        np.testing.assert_array_equal(ctrl_scalar.position_mm, ctrl_list.position_mm)
+        np.testing.assert_array_equal(ctrl_scalar.integral_torque_nm, ctrl_list.integral_torque_nm)
+
+
+@pytest.mark.parametrize("variant", ["robotiq_2f_85", "robotiq_2f_140"])
+def test_l06_robotiq_force_percent_zero_clamps_to_min_force(variant):
+    """L06-1: Robotiq accepts force_percent=0.0 matching force_min_n while G2 still rejects 0.0."""
+    rmodel = RobotiqModel.load(variant)
+    spec = rmodel.spec
+    lu0 = rmodel.curve.lookup(spec.speed_max_mm_s, 0.0)
+    lu1 = rmodel.curve.lookup(spec.speed_max_mm_s, 1.0)
+    assert lu0.force_percent == 0.0
+    assert lu0.force_n == pytest.approx(spec.force_min_n)
+    assert lu0.force_n == pytest.approx(lu1.force_n)
+
+    ctrl = RobotiqController(rmodel, num_envs=1)
+    ctrl.command(spec.open_gap_mm * 0.5, speed_percent=50.0, force_percent=0.0)
+    assert float(ctrl.force_n()[0]) == pytest.approx(spec.force_min_n)
+    out0 = ctrl.update(0.2, 0.0, 0.02)
+    assert float(out0.torque_limit_nm[0]) == pytest.approx(rmodel.torque_limit_nm(lu1))
+
+    with SimRobot(compose_spec(variant, scene=False)) as robot:
+        robot.set_gripper(0.5, speed_percent=50.0, force_percent=0.0)
+        assert float(robot.robotiq_controller.force_percent[0]) == 0.0
+        assert float(robot.robotiq_controller.force_n()[0]) == pytest.approx(spec.force_min_n)
+        robot.set_gripper_gap(spec.open_gap_m * 0.5, speed_percent=50.0, force_percent=0.0)
+        assert float(robot.robotiq_controller.force_n()[0]) == pytest.approx(spec.force_min_n)
+
+    with SimRobot(compose_spec("gripper_g2", scene=False)) as g2_bot:
+        with pytest.raises(ValueError, match="force_percent"):
+            g2_bot.set_gripper(0.5, force_percent=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

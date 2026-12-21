@@ -19,7 +19,11 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from ufactory_mujoco.calibration import apply_calibration_to_model, has_per_unit_kinematics_calibration
+from ufactory_mujoco.calibration import (
+    apply_calibration_to_model,
+    has_per_unit_kinematics_calibration,
+    read_tcp_offset_settled,
+)
 from ufactory_mujoco.collision_monitor import CollisionMonitorError
 from ufactory_mujoco.dynamics import ArmDynamics, MAX_DYNAMICS_MOVE_SPEED_RAD_S
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
@@ -676,10 +680,27 @@ def run_hardware_dynamics_validation(
             state = hw_robot.read_state()
             q_now, _qd_now, tau_real = hw_robot.get_joint_states()
             load_raw = state["tcp_load"]
-            mass_kg = float(load_raw[0]) if isinstance(load_raw, (list, tuple)) and len(load_raw) >= 2 else 0.0
-            com_mm = load_raw[1] if isinstance(load_raw, (list, tuple)) and len(load_raw) >= 2 else [0.0, 0.0, 0.0]
-            com_m = (np.asarray(com_mm, dtype=float) / 1000.0).tolist()
-            offset_xyz_norm_mm = float(np.linalg.norm(np.asarray(state["tcp_offset"][:3], dtype=float)))
+            if not isinstance(load_raw, (list, tuple)) or len(load_raw) < 2:
+                raise SafetyGateError(f"controller tcp_load is unreadable or invalid: {load_raw!r}")
+            raw_mass, raw_com = load_raw[0], load_raw[1]
+            if isinstance(raw_mass, (bool, np.bool_)) or not isinstance(raw_mass, (int, float, np.number)):
+                raise SafetyGateError(f"controller tcp_load mass is unreadable or invalid: {load_raw!r}")
+            mass_kg = float(raw_mass)
+            if not bool(np.isfinite(mass_kg)) or mass_kg < 0.0:
+                raise SafetyGateError(f"controller tcp_load mass must be finite and >= 0: {load_raw!r}")
+            if not isinstance(raw_com, (list, tuple, np.ndarray)) or len(raw_com) != 3:
+                raise SafetyGateError(f"controller tcp_load CoM is unreadable or invalid: {load_raw!r}")
+            if any(isinstance(v, (bool, np.bool_)) for v in raw_com):
+                raise SafetyGateError(f"controller tcp_load CoM contains boolean: {load_raw!r}")
+            try:
+                com_mm_arr = np.asarray(raw_com, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise SafetyGateError(f"controller tcp_load CoM is non-numeric: {load_raw!r}") from exc
+            if com_mm_arr.shape != (3,) or not bool(np.all(np.isfinite(com_mm_arr))):
+                raise SafetyGateError(f"controller tcp_load CoM must be 3 finite values: {load_raw!r}")
+            com_m = (com_mm_arr / 1000.0).tolist()
+            settled_tcp_offset = read_tcp_offset_settled(hw_robot._arm)
+            offset_xyz_norm_mm = float(np.linalg.norm(np.asarray(settled_tcp_offset[:3], dtype=float)))
             ft_enabled = is_hardware_ft_sensor_enabled(hw_robot._arm)
             model_has_ft = has_ft_sensor(hw_robot.model)
 

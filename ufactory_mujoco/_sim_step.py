@@ -60,18 +60,22 @@ def step_with_arm_feedforward(
     else:
         mujoco.mj_step1(model, data)
     snapshot: ArmStepSnapshot | None = None
+    prev_applied: np.ndarray | None = None
+    tau_ff: np.ndarray | None = None
+    injected: np.ndarray | None = None
     try:
         if has_dofs:
-            data.qfrc_applied[arm_dofs] = data.qfrc_bias[arm_dofs]
+            prev_applied = np.array(data.qfrc_applied[arm_dofs], dtype=np.float64, copy=True)
+            tau_ff = np.array(data.qfrc_bias[arm_dofs], dtype=np.float64, copy=True)
+            injected = prev_applied + tau_ff
+            data.qfrc_applied[arm_dofs] = injected
         if before_step2 is not None:
             before_step2()
         if capture_snapshot:
             q_pre = np.array(data.qpos, dtype=np.float64, copy=True)
             qd_pre = np.array(data.qvel, dtype=np.float64, copy=True)
-            tau_ff = (
-                np.array(data.qfrc_bias[arm_dofs], dtype=np.float64, copy=True)
-                if has_dofs
-                else np.empty(0, dtype=np.float64)
+            snap_tau_ff = (
+                tau_ff.copy() if tau_ff is not None else np.empty(0, dtype=np.float64)
             )
         if rk4:
             mujoco.mj_step(model, data)
@@ -93,14 +97,20 @@ def step_with_arm_feedforward(
                 qd_pre=qd_pre,
                 qacc=np.array(data.qacc, dtype=np.float64, copy=True),
                 qd_post=qd_post,
-                tau_ff=tau_ff,
+                tau_ff=snap_tau_ff,
                 tau_fb=tau_fb,
                 sim_time=float(data.time),
                 dt_s=float(model.opt.timestep),
             )
         if torque_monitor is not None:
-            torque_monitor.check_step(data)
+            tau_ff_full = np.zeros(int(model.nv), dtype=np.float64)
+            if has_dofs and tau_ff is not None:
+                tau_ff_full[arm_dofs] = tau_ff
+            torque_monitor.check_step(data, tau_ff=tau_ff_full)
     finally:
-        if has_dofs:
-            data.qfrc_applied[arm_dofs] = 0.0
+        if has_dofs and prev_applied is not None and tau_ff is not None and injected is not None:
+            if np.array_equal(data.qfrc_applied[arm_dofs], injected):
+                data.qfrc_applied[arm_dofs] = prev_applied
+            else:
+                data.qfrc_applied[arm_dofs] -= tau_ff
     return snapshot

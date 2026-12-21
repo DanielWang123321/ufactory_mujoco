@@ -38,6 +38,7 @@ from ._rotations import axis_angle_matrix, matrix_to_rpy, rotation_angle, rotati
 from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
     CalibrationError,
+    _raise_if_offset_unreported,
     canonical_robot_key,
     get_robot_sn,
     has_per_unit_kinematics_calibration,
@@ -398,15 +399,28 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
     return flange_fk
 
 
-def read_world_offset(arm: Any, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> np.ndarray:
+def read_world_offset(
+    arm: Any,
+    *,
+    timeout_s: float = 2.0,
+    poll_s: float = 0.05,
+    sdk_version: str | None = None,
+) -> np.ndarray:
     """Controller world offset ``[mm, rad]``, waiting up to ``timeout_s`` for a non-zero report."""
+    if float(timeout_s) < 0.0:
+        raise ValueError("timeout_s must be >= 0")
+    if float(poll_s) <= 0.0:
+        raise ValueError("poll_s must be > 0")
+    _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=True)
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
+        _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=False)
         raw = getattr(arm, "world_offset", None)
         values = np.zeros(6) if raw is None else np.asarray(raw, dtype=np.float64).reshape(-1)
         if values.shape != (6,) or not np.all(np.isfinite(values)):
             raise CalibrationError(f"invalid controller world_offset: {raw!r}")
         if np.any(np.abs(values) > 1e-6) or time.monotonic() >= deadline:
+            _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=False)
             return values
         time.sleep(poll_s)
 

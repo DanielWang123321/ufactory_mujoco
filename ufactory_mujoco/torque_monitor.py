@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+from pathlib import Path
 from typing import Literal
 import warnings
 
@@ -21,6 +22,7 @@ import numpy as np
 
 OverloadMode = Literal["warn", "raise", "ignore"]
 _VALID_MODES: tuple[OverloadMode, ...] = ("warn", "raise", "ignore")
+_PACKAGE_DIR = str(Path(__file__).resolve().parent)
 
 
 class TorqueOverloadWarning(RuntimeWarning):
@@ -72,8 +74,10 @@ def _signed_utilization(value: float, low: float, high: float) -> float:
         raise ValueError(
             f"Non-finite torque utilization inputs: value={value!r}, low={low!r}, high={high!r}"
         )
-    if low >= high:
-        raise ValueError(f"Invalid torque limits: low={low!r} >= high={high!r}")
+    if low > high:
+        raise ValueError(f"Invalid torque limits: low={low!r} > high={high!r}")
+    if low == high:
+        return 0.0 if value == low else math.inf
     if low < 0.0 < high:
         if value > 0.0:
             return value / high
@@ -116,15 +120,28 @@ class ArmTorqueMonitor:
         act_ids: list[int] = []
         dof_ids: list[int] = []
         names: list[str] = []
+        seen_aids: set[int] = set()
+        seen_jids: set[int] = set()
 
         for raw_aid in actuator_ids:
             aid = int(raw_aid)
             if not (0 <= aid < int(model.nu)):
                 raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
+            if aid in seen_aids:
+                raise ValueError(f"Duplicate actuator id {aid} in ArmTorqueMonitor")
+            seen_aids.add(aid)
             if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
                 continue
             jid = int(model.actuator_trnid[aid, 0])
             jname = model.joint(jid).name or f"joint_{jid}"
+            jtype = int(model.jnt_type[jid])
+            if jtype not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
+                raise ValueError(
+                    f"Actuator {aid} targets non-1-DOF joint {jname!r} (type={jtype})"
+                )
+            if jid in seen_jids:
+                raise ValueError(f"Multiple actuators target joint {jname!r} (joint id {jid})")
+            seen_jids.add(jid)
             act_ids.append(aid)
             dof_ids.append(int(model.jnt_dofadr[jid]))
             names.append(jname)
@@ -166,10 +183,19 @@ class ArmTorqueMonitor:
             ff = np.asarray(data.qfrc_applied[self._dof_ids], dtype=np.float64)
         else:
             ff_arr = np.asarray(tau_ff, dtype=np.float64)
-            ff = ff_arr if ff_arr.shape == (len(self._act_ids),) else ff_arr[self._dof_ids]
-        if ff.shape != (len(self._act_ids),):
-            raise ValueError(f"tau_ff shape mismatch: expected ({len(self._act_ids)},), got {ff.shape}")
+            if ff_arr.ndim != 1:
+                raise ValueError(f"tau_ff must be 1-D, got shape {ff_arr.shape}")
+            if ff_arr.shape == (len(self._act_ids),):
+                ff = ff_arr
+            elif ff_arr.shape == (int(self._model.nv),):
+                ff = ff_arr[self._dof_ids]
+            else:
+                raise ValueError(
+                    f"tau_ff length mismatch: expected {len(self._act_ids)} (arm actuators) "
+                    f"or {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
+                )
 
+        forcelimited = self._model.actuator_forcelimited
         forcerange = self._model.actuator_forcerange
         gear_arr = self._model.actuator_gear
         act_force = data.actuator_force
@@ -201,10 +227,14 @@ class ArmTorqueMonitor:
                 raise ValueError(
                     f"Non-finite total torque {val_total!r} (ff={val_ff!r}, fb={val_fb!r}) for joint {jname}"
                 )
-            if gear == 0.0 or lo_act >= hi_act:
+            if int(forcelimited[aid]) == 0 or gear == 0.0:
                 continue
+            if lo_act > hi_act:
+                raise ValueError(
+                    f"Invalid actuator forcerange ({lo_act!r}, {hi_act!r}) for joint {jname}"
+                )
             lim_a, lim_b = lo_act * gear, hi_act * gear
-            lo, hi = (lim_a, lim_b) if lim_a < lim_b else (lim_b, lim_a)
+            lo, hi = (lim_a, lim_b) if lim_a <= lim_b else (lim_b, lim_a)
             if not (math.isfinite(lo) and math.isfinite(hi)):
                 raise ValueError(f"Non-finite scaled torque limits ({lo!r}, {hi!r}) for joint {jname}")
             validated.append((idx, jname, lo, hi, val_ff, val_fb, val_total))
@@ -217,8 +247,12 @@ class ArmTorqueMonitor:
         sim_time = float(data.time)
 
         for idx, jname, lo, hi, val_ff, val_fb, val_total in validated:
-            u_total = _signed_utilization(val_total, lo, hi)
-            u_ff = _signed_utilization(val_ff, lo, hi)
+            if lo == hi:
+                u_total = 0.0 if abs(val_total - lo) <= self.tol else _signed_utilization(val_total, lo, hi)
+                u_ff = 0.0 if abs(val_ff - lo) <= self.tol else _signed_utilization(val_ff, lo, hi)
+            else:
+                u_total = _signed_utilization(val_total, lo, hi)
+                u_ff = _signed_utilization(val_ff, lo, hi)
             if u_total > self._max_utilization:
                 self._max_utilization = u_total
             if u_ff > self._max_ff_utilization:
@@ -275,7 +309,7 @@ class ArmTorqueMonitor:
                 f"({step_peak_event.utilization * 100.0:.1f}% limit, excess={step_peak_event.excess:.4g} Nm)."
             )
             if should_warn:
-                warnings.warn(msg, TorqueOverloadWarning, stacklevel=3)
+                warnings.warn(msg, TorqueOverloadWarning, skip_file_prefixes=(_PACKAGE_DIR,))
             else:
                 raise TorqueOverloadError(msg, event=step_peak_event)
 

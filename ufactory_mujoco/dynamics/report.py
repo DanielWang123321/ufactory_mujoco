@@ -502,9 +502,9 @@ def _jsonable(value: Any) -> Any:
     if is_dataclass(value):
         return _jsonable(asdict(value))
     if isinstance(value, np.ndarray):
-        return value.astype(float).tolist()
+        return _jsonable(value.tolist())
     if isinstance(value, np.generic):
-        return value.item()
+        return _jsonable(value.item())
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
@@ -592,15 +592,24 @@ def write_jsonl_report(
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8") as f:
-        f.write(json.dumps({"type": "run_config", "data": _jsonable(run_config)}, sort_keys=True) + "\n")
+        f.write(
+            json.dumps({"type": "run_config", "data": _jsonable(run_config)}, sort_keys=True, allow_nan=False) + "\n"
+        )
         for issue in model_issues or ():
-            f.write(json.dumps({"type": "model_issue", "data": _jsonable(issue)}, sort_keys=True) + "\n")
+            f.write(
+                json.dumps({"type": "model_issue", "data": _jsonable(issue)}, sort_keys=True, allow_nan=False) + "\n"
+            )
         for result in results:
             data = sample_json_record(result, runtime_profile=runtime_profile)
-            f.write(json.dumps({"type": "sample", "data": data}, sort_keys=True) + "\n")
+            f.write(json.dumps({"type": "sample", "data": data}, sort_keys=True, allow_nan=False) + "\n")
         if motion_current is not None:
             f.write(
-                json.dumps({"type": "motion_current_check", "data": _jsonable(motion_current)}, sort_keys=True) + "\n"
+                json.dumps(
+                    {"type": "motion_current_check", "data": _jsonable(motion_current)},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
             )
 
 

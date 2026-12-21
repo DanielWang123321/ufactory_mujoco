@@ -101,6 +101,8 @@ def move_duration(q_start: np.ndarray, q_goal: np.ndarray, speed_deg_s: float,
 
 
 def get_arm_targets(robot: SimRobot, model_name: str) -> tuple[np.ndarray, np.ndarray]:
+    if robot.n_arm == 0:
+        raise ValueError(f"Model {model_name!r} has no arm joints")
     if model_name in PRESETS:
         ready, demo = PRESETS[model_name]
         return np.array(ready, dtype=float), np.array(demo, dtype=float)
@@ -167,6 +169,13 @@ def main() -> None:
         raise
 
     with sim_ctx as robot:
+        if robot.n_arm == 0 or robot.n_arm_actuators == 0:
+            print(
+                f"Error: model {args.model!r} has no arm joints/actuators; "
+                "02_joint_control.py requires an arm model.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         print(f"Loaded: {args.model} ({robot.n_arm_actuators} arm actuators)")
         if motion == "dynamics":
             ready_q, targets = get_dynamics_targets()

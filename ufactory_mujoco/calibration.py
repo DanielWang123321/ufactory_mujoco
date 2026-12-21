@@ -31,7 +31,7 @@ import mujoco
 import numpy as np
 import yaml
 
-from ._rotations import matrix_to_rpy, rpy_to_matrix
+from ._rotations import matrix_to_rpy as matrix_to_rpy, rpy_to_matrix as rpy_to_matrix
 from ._sdk import open_xarm_sdk
 from .robots import ARMS, ConfigError, resolve_robot_alias
 
@@ -107,18 +107,26 @@ def kinematics_suffix_from_sn(sn: str) -> str:
     return cleaned[-6:]
 
 
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        return None
+    return int(value)
+
+
 def get_robot_sn(arm: Any) -> str:
     """Read and validate the full serial number from an XArmAPI instance."""
     getter = getattr(arm, "get_robot_sn", None)
     if not callable(getter):
         raise CalibrationError("controller API does not provide get_robot_sn()")
     res = getter()
-    if isinstance(res, tuple) and len(res) == 2:
-        code, sn = res
-    else:
-        code, sn = 0, res
-    sn_text = str(sn or "").strip().rstrip("\x00")
-    if int(code) != 0 or len(sn_text) < 8:
+    if not isinstance(res, (tuple, list)) or len(res) != 2:
+        raise CalibrationError(f"failed to read valid serial number from controller (invalid response={res!r})")
+    raw_code, sn = res
+    code = _strict_int(raw_code)
+    if code != 0 or not isinstance(sn, str):
+        raise CalibrationError(f"failed to read valid serial number from controller (code={raw_code!r}, sn={sn!r})")
+    sn_text = sn.strip().rstrip("\x00")
+    if len(sn_text) < 8:
         raise CalibrationError(f"failed to read valid serial number from controller (code={code}, sn={sn!r})")
     return sn_text
 
@@ -157,28 +165,42 @@ def _installed_xarm_sdk_version() -> str | None:
     return None
 
 
-def _sync_controller_error_once(arm: object) -> int | None:
-    """Query ``get_err_warn_code()`` once when available so connect races cannot hide error 1-17."""
+def _sync_controller_error_once(arm: object, *, field_name: str = "tcp_offset") -> int | None:
+    """Query ``get_err_warn_code()`` once on SDK < 1.18.15; fail closed if the RPC fails."""
     getter = getattr(arm, "get_err_warn_code", None)
     if not callable(getter):
         return None
     try:
         result = getter()
-    except Exception:
-        return None
-    if (
-        isinstance(result, (tuple, list))
-        and len(result) == 2
-        and isinstance(result[0], (int, np.integer))
-        and not isinstance(result[0], bool)
-        and int(result[0]) == 0
-        and isinstance(result[1], (tuple, list))
-        and len(result[1]) >= 1
-        and isinstance(result[1][0], (int, np.integer))
-        and not isinstance(result[1][0], bool)
-    ):
-        return int(result[1][0])
-    return None
+    except Exception as exc:
+        raise CalibrationError(
+            f"failed to query controller error state via get_err_warn_code() before reading {field_name} "
+            f"on xarm-python-sdk < 1.18.15: {exc}"
+        ) from exc
+    if not isinstance(result, (tuple, list)) or len(result) != 2:
+        raise CalibrationError(
+            f"invalid get_err_warn_code() response {result!r} before reading {field_name} "
+            "on xarm-python-sdk < 1.18.15"
+        )
+    status = _strict_int(result[0])
+    if status != 0:
+        raise CalibrationError(
+            f"get_err_warn_code() failed with SDK code {result[0]!r} before reading {field_name} "
+            "on xarm-python-sdk < 1.18.15"
+        )
+    payload = result[1]
+    if not isinstance(payload, (tuple, list)) or len(payload) < 1:
+        raise CalibrationError(
+            f"invalid get_err_warn_code() payload {payload!r} before reading {field_name} "
+            "on xarm-python-sdk < 1.18.15"
+        )
+    err_code = _strict_int(payload[0])
+    if err_code is None:
+        raise CalibrationError(
+            f"invalid controller error code {payload[0]!r} from get_err_warn_code() before reading {field_name} "
+            "on xarm-python-sdk < 1.18.15"
+        )
+    return err_code
 
 
 def tcp_offset_unreported_error(arm: object, *, sdk_version: str | None = None) -> int | None:
@@ -188,29 +210,46 @@ def tcp_offset_unreported_error(arm: object, *, sdk_version: str | None = None) 
     if parsed is not None and parsed >= _SDK_FIXED_TCP_OFFSET_VERSION:
         return None
     raw_err = getattr(arm, "error_code", 0) or 0
-    if isinstance(raw_err, bool) or not isinstance(raw_err, (int, np.integer)):
+    code = _strict_int(raw_err)
+    if code is None:
         return None
-    code = int(raw_err)
     return code if code in _SDK_UNREPORTED_ERROR_CODES else None
 
 
-def _raise_if_tcp_offset_unreported(arm: object, *, sdk_version: str | None = None, sync_rpc: bool = False) -> None:
+def _raise_if_offset_unreported(
+    arm: object,
+    *,
+    field_name: str = "tcp_offset",
+    sdk_version: str | None = None,
+    sync_rpc: bool = False,
+) -> None:
     resolved = sdk_version if sdk_version is not None else _installed_xarm_sdk_version()
     parsed = _parse_sdk_version(resolved)
     if parsed is not None and parsed >= _SDK_FIXED_TCP_OFFSET_VERSION:
         return
+    if hasattr(arm, "error_code"):
+        raw_err = getattr(arm, "error_code")
+        if raw_err is not None and _strict_int(raw_err) is None:
+            raise CalibrationError(
+                f"unreadable controller error_code {raw_err!r} before reading {field_name} "
+                "on xarm-python-sdk < 1.18.15"
+            )
     code = tcp_offset_unreported_error(arm, sdk_version=resolved)
     if code is None and sync_rpc:
-        rpc_code = _sync_controller_error_once(arm)
+        rpc_code = _sync_controller_error_once(arm, field_name=field_name)
         if rpc_code in _SDK_UNREPORTED_ERROR_CODES:
             code = rpc_code
         else:
             code = tcp_offset_unreported_error(arm, sdk_version=resolved)
     if code is not None:
         raise CalibrationError(
-            f"controller error code {code}: xarm-python-sdk < 1.18.15 does not report tcp_offset while error 1-17 "
+            f"controller error code {code}: xarm-python-sdk < 1.18.15 does not report {field_name} while error 1-17 "
             "is active; clear the error in UFACTORY Studio or upgrade xarm-python-sdk >= 1.18.15, then retry"
         )
+
+
+def _raise_if_tcp_offset_unreported(arm: object, *, sdk_version: str | None = None, sync_rpc: bool = False) -> None:
+    _raise_if_offset_unreported(arm, field_name="tcp_offset", sdk_version=sdk_version, sync_rpc=sync_rpc)
 
 
 def _read_tcp_offset_raw(arm: Any) -> np.ndarray:

@@ -619,8 +619,13 @@ def _sample_hardware_poses(
                 motion_started = True
                 _sync_state()
             except PreMotionCheckError as exc:
-                if getattr(exc, "step_index", None) is not None and int(exc.step_index) >= 2:
+                step_idx = getattr(exc, "step_index", None)
+                if step_idx is not None and int(step_idx) >= 2:
                     motion_started = True
+                if (step_idx is not None and int(step_idx) >= 1) or getattr(session, "_stopped", False) is True:
+                    motion_uncertain = True
+                    if getattr(session, "_stopped", False) is not True:
+                        session.stop()
                 print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; pre-motion check failed: {exc}")
                 results.append(
                     _skipped_dynamics_sample(
@@ -744,13 +749,14 @@ def _finalize_hardware_session(
     rt_stream: Any | None = None,
     interrupted: bool = False,
     motion_uncertain: bool = False,
-) -> tuple[RT30000Recording | None, str | None, bool, bool]:
+) -> tuple[RT30000Recording | None, str | None, bool, bool, list[str]]:
     from .session import PreMotionCheckError, read_session_q_for_path
 
     rt_recording: RT30000Recording | None = None
     rt_error: str | None = None
     home_return_unsafe = False
     finalize_interrupted = bool(interrupted)
+    restore_errors: list[str] = []
 
     def _stop_rt() -> None:
         nonlocal rt_recording, rt_error
@@ -768,7 +774,7 @@ def _finalize_hardware_session(
 
     if session is None:
         _stop_rt()
-        return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
+        return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, restore_errors
     try:
         try:
             if (
@@ -816,7 +822,12 @@ def _finalize_hardware_session(
                             )
                         except PreMotionCheckError as exc:
                             home_return_unsafe = True
-                            if getattr(session, "_motion_outcome_uncertain", False) is True:
+                            step_idx = getattr(exc, "step_index", None)
+                            if (
+                                (step_idx is not None and int(step_idx) >= 1)
+                                or getattr(session, "_stopped", False) is True
+                                or getattr(session, "_motion_outcome_uncertain", False) is True
+                            ):
                                 motion_uncertain = True
                                 if getattr(session, "_stopped", False) is not True:
                                     session.stop()
@@ -857,13 +868,14 @@ def _finalize_hardware_session(
                 except Exception as exc:
                     restore_msgs = [f"controller config restore failed: {exc}"]
                 for err in restore_msgs:
+                    restore_errors.append(str(err))
                     print(f"[WARN] {err}")
         finally:
             try:
                 session.disconnect()
             except Exception as exc:
                 print(f"[WARN] disconnect failed: {exc}")
-    return rt_recording, rt_error, home_return_unsafe, finalize_interrupted
+    return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, restore_errors
 
 
 def _prepare_hardware_check_scene(
@@ -963,7 +975,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
 
     calibration, kinematics_yaml_path, resolved_sn = _resolve_calibration(
         runtime=runtime,
-        ip=args.ip,
+        ip=None if args.dry_run else args.ip,
         kinematics_yaml=args.kinematics_yaml,
         kinematics_suffix=args.kinematics_suffix,
         kinematics_yaml_dir=args.kinematics_yaml_dir,
@@ -1120,25 +1132,27 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         ):
             session.stop()
     finally:
-        rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted = _finalize_hardware_session(
-            session=session,
-            args=args,
-            ctx=ctx,
-            runtime=runtime,
-            motion_started=bool(motion_started or sample_state["motion_started"]),
-            completed_without_interrupt=completed_without_interrupt,
-            hardware_abort=bool(hardware_abort or sample_state["hardware_abort"]),
-            joint_lower=joint_lower,
-            joint_upper=joint_upper,
-            rt_stream=rt_stream,
-            interrupted=interrupted,
-            motion_uncertain=bool(
-                sample_state["motion_uncertain"]
-                or (
-                    session is not None
-                    and getattr(session, "_motion_outcome_uncertain", False) is True
-                )
-            ),
+        rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted, restore_errors = (
+            _finalize_hardware_session(
+                session=session,
+                args=args,
+                ctx=ctx,
+                runtime=runtime,
+                motion_started=bool(motion_started or sample_state["motion_started"]),
+                completed_without_interrupt=completed_without_interrupt,
+                hardware_abort=bool(hardware_abort or sample_state["hardware_abort"]),
+                joint_lower=joint_lower,
+                joint_upper=joint_upper,
+                rt_stream=rt_stream,
+                interrupted=interrupted,
+                motion_uncertain=bool(
+                    sample_state["motion_uncertain"]
+                    or (
+                        session is not None
+                        and getattr(session, "_motion_outcome_uncertain", False) is True
+                    )
+                ),
+            )
         )
         interrupted = interrupted or finalize_interrupted
 
@@ -1180,6 +1194,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         interrupted=interrupted,
         motion_analysis=motion_analysis,
         home_return_unsafe=home_return_unsafe,
+        config_restore_errors=restore_errors,
+        report_root=DEFAULT_REPORT_ROOT,
+        write_plot_fn=write_torque_plot,
     )
 
 

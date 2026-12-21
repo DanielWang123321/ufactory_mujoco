@@ -517,6 +517,64 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             with patch.object(validation, "run_validation", return_value=five_arm_report()):
                 self.assertEqual(main_exit(["--headless", "--report", tmp]), 1)
 
+    def test_l05_hardware_dynamics_rejects_bad_tcp_load_and_uses_settled_offset(self):
+        from ufactory_mujoco.tasks import dynamics as tasks_dyn
+
+        class _FakeHW:
+            def __init__(self, tcp_load, offsets):
+                self.calibration = None
+                self.serial_number = "XI100000TEST01"
+                self.model = None
+                self._offsets = list(offsets)
+                self._arm = type(
+                    "_Arm",
+                    (),
+                    {
+                        "error_code": 0,
+                        "get_err_warn_code": lambda _s: (0, (0, 0)),
+                        "tcp_offset": property(
+                            lambda _s: self._offsets.pop(0) if len(self._offsets) > 1 else self._offsets[0]
+                        ),
+                    },
+                )()
+                self._tcp_load = tcp_load
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                pass
+
+            def read_state(self):
+                return {"tcp_load": self._tcp_load, "tcp_offset": [0.0] * 6}
+
+            def get_joint_states(self):
+                return np.zeros(6), np.zeros(6), np.zeros(6)
+
+        for bad_load in (None, [float("nan"), [0.0, 0.0, 0.0]], [-0.5, [0.0, 0.0, 0.0]], [0.5, [0.0, 0.0]]):
+            with patch.object(tasks_dyn, "XArmRobot", return_value=_FakeHW(bad_load, [[0.0] * 6])):
+                rep = tasks_dyn.run_hardware_dynamics_validation(
+                    "xarm6", mode="real-read-only", ip="192.0.2.1", no_calibration=True
+                )
+            self.assertFalse(rep["success"])
+            self.assertTrue(any("tcp_load" in f for f in rep["failures"]), rep["failures"])
+
+        # First offset read zero, second non-zero -> read_tcp_offset_settled catches attached tool.
+        hw_settled = _FakeHW(
+            [0.0, [0.0, 0.0, 0.0]],
+            [[0.0] * 6, [0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]],
+        )
+        with patch.object(tasks_dyn, "XArmRobot", return_value=hw_settled), patch.object(
+            tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
+        ), patch.object(tasks_dyn, "has_ft_sensor", return_value=False), patch(
+            "ufactory_mujoco.calibration.time.sleep", return_value=None
+        ):
+            rep = tasks_dyn.run_hardware_dynamics_validation(
+                "xarm6", mode="sdk-sim", ip="192.0.2.1", calibration="dummy.yaml"
+            )
+        self.assertFalse(rep["success"])
+        self.assertTrue(any("--gripper" in f for f in rep["failures"]), rep["failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

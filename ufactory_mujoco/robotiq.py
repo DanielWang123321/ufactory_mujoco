@@ -21,6 +21,7 @@ from ._gripper_math import (
     four_bar_pad_gap_m,
     four_bar_pad_gap_m_vec,
     four_bar_pad_gap_mm_scalar,
+    normalize_envs_idx,
     validate_env_vector,
     validate_scalar_input,
 )
@@ -283,8 +284,9 @@ class RobotiqForceCurve:
 
     def lookup(self, speed_mm_s: float, force_percent: float) -> RobotiqForceLookup:
         requested_speed = checked(speed_mm_s, 0.0, 1e4, "speed_mm_s")
-        pct = checked(force_percent, 1.0, 100.0, "force_percent")
-        ratio = (pct - 1.0) / 99.0
+        pct = checked(force_percent, 0.0, 100.0, "force_percent")
+        eff_pct = max(1.0, pct)
+        ratio = (eff_pct - 1.0) / 99.0
         force_n = self.force_min_n + ratio * (self.force_max_n - self.force_min_n)
         return RobotiqForceLookup(
             force_n=force_n,
@@ -441,7 +443,8 @@ class RobotiqController:
     def force_n(self) -> np.ndarray:
         lo = self.dtype.type(self.model.spec.force_min_n)
         hi = self.dtype.type(self.model.spec.force_max_n)
-        scaled = lo + ((self.force_percent - self.dtype.type(1.0)) / self.dtype.type(99.0)) * (hi - lo)
+        eff = np.maximum(self.force_percent, self.dtype.type(1.0))
+        scaled = lo + ((eff - self.dtype.type(1.0)) / self.dtype.type(99.0)) * (hi - lo)
         return scaled.astype(self.dtype, copy=False)
 
     def force_lookup(self, env: int = 0) -> RobotiqForceLookup:
@@ -470,11 +473,11 @@ class RobotiqController:
         *,
         envs_idx: Any = None,
     ) -> None:
-        idx = slice(None) if envs_idx is None else envs_idx
+        idx = normalize_envs_idx(envs_idx)
         size = int(self.position_mm[idx].size)
         position = self._vector(position_mm, "position_mm", size=size, bounds=(0.0, self.open_gap_mm))
         speed = self._vector(speed_percent, "speed_percent", size=size, bounds=(0.0, 100.0))
-        force = self._vector(force_percent, "force_percent", size=size, bounds=(1.0, 100.0))
+        force = self._vector(force_percent, "force_percent", size=size, bounds=(0.0, 100.0))
         old_limit = self.torque_limit_nm[idx]
         old_direction = self.position_mm[idx] - self.reference_gap_mm[idx]
         new_direction = position - self.reference_gap_mm[idx]
@@ -504,7 +507,7 @@ class RobotiqController:
         prime: bool = False,
     ) -> None:
         """Reset the reference; optionally seed a saturated pre-held grasp."""
-        idx = slice(None) if envs_idx is None else envs_idx
+        idx = normalize_envs_idx(envs_idx)
         size = int(self.position_mm[idx].size)
         pos_val = self.open_gap_mm if position_mm is None else position_mm
         position = self._vector(pos_val, "position_mm", size=size, bounds=(0.0, self.open_gap_mm))
@@ -562,7 +565,7 @@ class RobotiqController:
             else self._scalar_input(measured_gap_mm, "measured_gap_mm")
         )
         measured = min(self.open_gap_mm, max(0.0, measured))
-        fp = float(self.force_percent[0])
+        fp = max(1.0, float(self.force_percent[0]))
         limit = (
             self._force_min_n + ((fp - 1.0) / 99.0) * (self._force_max_n - self._force_min_n)
         ) * self._ref_jacobian_m_rad

@@ -868,5 +868,28 @@ def test_p2_26_g2_helpers_reject_bool_and_non_finite():
             G2_LINKAGE_GEOMETRY.drive_for_gap_m(bad)
 
 
+@pytest.mark.parametrize("num_envs", [1, 3])
+@pytest.mark.parametrize("scalar_idx", [0, np.int64(0), -1, np.array(0)])
+def test_m07_g2_scalar_envs_idx_numpy2(num_envs, scalar_idx):
+    """M07: G2Controller command()/reset() accept scalar integer envs_idx on NumPy 2.x."""
+    model = G2Model.load()
+    target_i = int(np.asarray(scalar_idx).item()) % num_envs
+    ctrl_scalar = G2Controller(model, num_envs=num_envs)
+    ctrl_list = G2Controller(model, num_envs=num_envs)
+
+    ctrl_scalar.command(25.0, speed_percent=60.0, force_percent=40.0, envs_idx=scalar_idx)
+    ctrl_list.command(25.0, speed_percent=60.0, force_percent=40.0, envs_idx=[target_i])
+    np.testing.assert_array_equal(ctrl_scalar.position_mm, ctrl_list.position_mm)
+    np.testing.assert_array_equal(ctrl_scalar.speed_percent, ctrl_list.speed_percent)
+    np.testing.assert_array_equal(ctrl_scalar.force_percent, ctrl_list.force_percent)
+
+    for prime in (False, True):
+        ctrl_scalar.reset(envs_idx=scalar_idx, position_mm=50.0, target_mm=10.0, prime=prime)
+        ctrl_list.reset(envs_idx=[target_i], position_mm=50.0, target_mm=10.0, prime=prime)
+        np.testing.assert_array_equal(ctrl_scalar.reference_gap_mm, ctrl_list.reference_gap_mm)
+        np.testing.assert_array_equal(ctrl_scalar.position_mm, ctrl_list.position_mm)
+        np.testing.assert_array_equal(ctrl_scalar.integral_torque_nm, ctrl_list.integral_torque_nm)
+
+
 if __name__ == "__main__":
     unittest.main()

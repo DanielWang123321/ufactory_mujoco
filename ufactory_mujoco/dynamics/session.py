@@ -339,7 +339,7 @@ class RealRobotSession:
 
             try:
                 verify_controller_robot(self.arm, robot_key)
-            except Exception:
+            except BaseException:
                 disconnect_xarm_sdk(self.arm)
                 raise
 
@@ -566,7 +566,13 @@ class RealRobotSession:
         sim_collision_active = bool(getattr(self, "_sim_collision_active", False))
         live_err = _read_live_error_code(arm) if (sim_collision_active and not c22_stopped) else None
         if live_err is None:
-            live_err = _strict_int(getattr(arm, "error_code", 0))
+            try:
+                live_err = _strict_int(getattr(arm, "error_code", 0))
+            except Exception as exc:
+                entry_problems.append(
+                    f"reading error_code before cleanup raised {type(exc).__name__}: {exc}"
+                )
+                live_err = None
         expected_c22_stop = bool(
             sim_collision_active
             and (c22_stopped or live_err == 22)
@@ -589,14 +595,25 @@ class RealRobotSession:
                 "controller entered STOP state (4) earlier in session; keeping STOP and skipping ready restore"
             )
 
-        sim_on_entry = read_simulation_robot_flag(arm)
-        sim_lost_before_cleanup = bool(require_sim) and (sim_on_entry is not True)
-        if sim_lost_before_cleanup:
-            raw_sim = getattr(arm, "is_simulation_robot", None)
+        try:
+            sim_on_entry = read_simulation_robot_flag(arm)
+        except Exception as exc:
+            sim_on_entry = None
+            sim_lost_before_cleanup = bool(require_sim)
             entry_problems.append(
-                f"controller lost simulation mode before cleanup (is_simulation_robot={raw_sim!r}); "
-                "keeping STOP and skipping ready restore"
+                f"reading simulation flag before cleanup raised {type(exc).__name__}: {exc}"
             )
+        else:
+            sim_lost_before_cleanup = bool(require_sim) and (sim_on_entry is not True)
+            if sim_lost_before_cleanup:
+                try:
+                    raw_sim = getattr(arm, "is_simulation_robot", None)
+                except Exception as exc:
+                    raw_sim = f"<error: {type(exc).__name__}: {exc}>"
+                entry_problems.append(
+                    f"controller lost simulation mode before cleanup (is_simulation_robot={raw_sim!r}); "
+                    "keeping STOP and skipping ready restore"
+                )
         return was_stopped_before_cleanup, sim_lost_before_cleanup, entry_problems
 
     def finish_simulation_collision_check(
@@ -629,51 +646,65 @@ class RealRobotSession:
 
         do_leave_sim = False
         did_ready_wait = False
+        primary_exc: BaseException | None = None
         if started:
-            require_sim = bool(
-                getattr(self, "_sim_collision_sim_requested", False)
-                or getattr(self, "_sim_collision_active", False)
-            )
-            was_stopped_before_cleanup, sim_lost_before_cleanup, entry_problems = (
-                self._check_sim_cleanup_entry_state(arm, require_sim=require_sim)
-            )
-            problems.extend(entry_problems)
-            do_leave_sim = (
-                bool(leave_simulation)
-                and bool(getattr(self, "_sim_collision_sim_requested", False))
-                and (before.simulation_robot is False)
-            )
+            sim_requested = bool(getattr(self, "_sim_collision_sim_requested", False))
+            sc_requested = bool(getattr(self, "_sim_collision_sc_requested", False))
+            require_sim = bool(sim_requested or getattr(self, "_sim_collision_active", False))
+            do_leave_sim = bool(leave_simulation) and sim_requested and (before.simulation_robot is False)
             did_write_sc = False
-            if do_leave_sim:
-                try:
-                    stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
-                    if stop_code is None or stop_code != 0:
-                        problems.append(f"set_state(4) returned {stop_code!r}")
-                except Exception as exc:
-                    problems.append(f"set_state(4) raised {exc}")
-                try:
-                    _check_config_code("set_simulation_robot(False)", arm.set_simulation_robot(on_off=False))
-                    self.wait_for_simulation_robot(False, timeout_s=simulation_timeout_s)
-                except Exception as exc:
-                    problems.append(f"leaving simulation mode failed: {exc}")
-            if (
-                restore_self_collision
-                and before.self_collision_detection is not None
-                and (bool(getattr(self, "_sim_collision_sc_requested", False)) or do_leave_sim)
-            ):
-                current_sc = read_self_collision_detection_flag(arm)
-                if current_sc != before.self_collision_detection or (
-                    bool(getattr(self, "_sim_collision_sc_requested", False))
-                    and before.self_collision_detection is False
+            was_stopped_before_cleanup = False
+            sim_lost_before_cleanup = False
+            try:
+                was_stopped_before_cleanup, sim_lost_before_cleanup, entry_problems = (
+                    self._check_sim_cleanup_entry_state(arm, require_sim=require_sim)
+                )
+                problems.extend(entry_problems)
+                if do_leave_sim:
+                    try:
+                        stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
+                        if stop_code is None or stop_code != 0:
+                            problems.append(f"set_state(4) returned {stop_code!r}")
+                    except Exception as exc:
+                        problems.append(f"set_state(4) raised {exc}")
+                    try:
+                        _check_config_code("set_simulation_robot(False)", arm.set_simulation_robot(on_off=False))
+                        self.wait_for_simulation_robot(False, timeout_s=simulation_timeout_s)
+                    except Exception as exc:
+                        problems.append(f"leaving simulation mode failed: {exc}")
+            except BaseException as exc:
+                primary_exc = exc
+                raise
+            finally:
+                if (
+                    restore_self_collision
+                    and before.self_collision_detection is not None
+                    and (sc_requested or do_leave_sim)
                 ):
                     try:
-                        _check_config_code(
-                            f"set_self_collision_detection({before.self_collision_detection})",
-                            arm.set_self_collision_detection(before.self_collision_detection),
-                        )
-                        did_write_sc = True
+                        current_sc = read_self_collision_detection_flag(arm)
                     except Exception as exc:
-                        problems.append(f"restoring self-collision detection failed: {exc}")
+                        problems.append(f"reading self_collision_detection before restore raised {exc}")
+                        current_sc = None
+                    if current_sc != before.self_collision_detection or (
+                        sc_requested and before.self_collision_detection is False
+                    ):
+                        try:
+                            _check_config_code(
+                                f"set_self_collision_detection({before.self_collision_detection})",
+                                arm.set_self_collision_detection(before.self_collision_detection),
+                            )
+                            did_write_sc = True
+                        except Exception as exc:
+                            problems.append(f"restoring self-collision detection failed: {exc}")
+                self._sim_collision_active = False
+                self._sim_collision_sim_requested = False
+                self._sim_collision_sc_requested = False
+                self._sim_collision_c22_stopped = False
+                if primary_exc is not None and problems and hasattr(primary_exc, "add_note"):
+                    primary_exc.add_note(
+                        "cleanup problems during finish_simulation_collision_check: " + "; ".join(problems)
+                    )
             if (
                 restore_ready
                 and (do_leave_sim or did_write_sc)
@@ -686,19 +717,19 @@ class RealRobotSession:
                     did_ready_wait = True
                 except Exception as exc:
                     problems.append(f"post-sim ready restore failed: {exc}")
-            self._sim_collision_active = False
-            self._sim_collision_sim_requested = False
-            self._sim_collision_sc_requested = False
-            self._sim_collision_c22_stopped = False
 
         deadline = time.monotonic() + (max(0.0, settle_timeout_s) if started else 0.0)
-        changes = controller_settings_changes(before, read_controller_settings(arm))
-        if started and do_leave_sim and settle_timeout_s > 0.0 and not did_ready_wait and not changes:
-            time.sleep(min(0.2, float(settle_timeout_s)))
+        changes: list[str] = []
+        try:
             changes = controller_settings_changes(before, read_controller_settings(arm))
-        while changes and time.monotonic() < deadline:
-            time.sleep(SETTLE_POLL_S)
-            changes = controller_settings_changes(before, read_controller_settings(arm))
+            if started and do_leave_sim and settle_timeout_s > 0.0 and not did_ready_wait and not changes:
+                time.sleep(min(0.2, float(settle_timeout_s)))
+                changes = controller_settings_changes(before, read_controller_settings(arm))
+            while changes and time.monotonic() < deadline:
+                time.sleep(SETTLE_POLL_S)
+                changes = controller_settings_changes(before, read_controller_settings(arm))
+        except Exception as exc:
+            problems.append(f"reading controller settings after cleanup failed: {exc}")
         return problems + changes
 
     def restore_controller_config(self, *, preserve_stop: bool = False) -> list[str]:
@@ -774,14 +805,17 @@ class RealRobotSession:
             errors.extend(unrestored)
             return errors
 
-        def _try_restore(label: str, fn) -> None:
+        def _try_restore(label: str, fn) -> bool:
             try:
                 code = fn()
                 parsed = _strict_int(code)
                 if parsed is None or parsed != 0:
                     errors.append(f"{label} returned {code}")
+                    return False
+                return True
             except Exception as exc:
                 errors.append(f"{label} raised {exc}")
+                return False
 
         grav_desc = "unreadable" if snap.gravity_direction is None else repr(list(snap.gravity_direction))
         load_desc = "unreadable" if snap.tcp_load is None else repr(snap.tcp_load)
@@ -800,7 +834,7 @@ class RealRobotSession:
             if snap.tcp_offset is None:
                 errors.append("unrestored tcp_offset (original=unreadable)")
             else:
-                _try_restore("restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset)))
+                off_ok = _try_restore("restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset)))
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
@@ -814,15 +848,19 @@ class RealRobotSession:
                             ]
                         )
                     return _abort_after_ready_failure("set_tcp_offset", exc, remaining)
-            self._modified_tcp_offset = False
+                if off_ok:
+                    self._modified_tcp_offset = False
         if mod_dyn:
+            dyn_ok = True
             if snap.gravity_direction is None:
                 errors.append("unrestored gravity_direction (original=unreadable)")
+                dyn_ok = False
             else:
-                _try_restore(
+                if not _try_restore(
                     "restore set_gravity_direction",
                     lambda: arm.set_gravity_direction(list(snap.gravity_direction)),
-                )
+                ):
+                    dyn_ok = False
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
@@ -836,9 +874,11 @@ class RealRobotSession:
                     )
             if snap.tcp_load is None:
                 errors.append("unrestored tcp_load (original=unreadable)")
+                dyn_ok = False
             else:
                 weight, com = snap.tcp_load
-                _try_restore("restore set_tcp_load", lambda: arm.set_tcp_load(weight, list(com)))
+                if not _try_restore("restore set_tcp_load", lambda: arm.set_tcp_load(weight, list(com))):
+                    dyn_ok = False
                 try:
                     self.ensure_ready(MODE_POSITION)
                 except Exception as exc:
@@ -849,12 +889,15 @@ class RealRobotSession:
                     )
             if snap.report_tau_or_i is None:
                 errors.append("unrestored report_tau_or_i (original=unreadable)")
+                dyn_ok = False
             else:
-                _try_restore(
+                if not _try_restore(
                     f"restore set_report_tau_or_i({snap.report_tau_or_i})",
                     lambda: arm.set_report_tau_or_i(snap.report_tau_or_i),
-                )
-            self._modified_dynamics = False
+                ):
+                    dyn_ok = False
+            if dyn_ok:
+                self._modified_dynamics = False
         return errors
 
     def disable_simulation_robot(
@@ -942,18 +985,33 @@ class RealRobotSession:
 
     def print_config(self) -> None:
         arm = self.arm
-        print(f"SDK firmware   : {arm.version}")
-        code, reported_state = arm.get_state()
-        gs = f"{reported_state}" if code == 0 else f"err({code})"
-        print(f"robot state    : {arm.state} (report; 4=stop)  get_state()={gs}")
-        print(f"robot mode     : {arm.mode} (report; 0=position)")
-        print(f"error/warn     : {arm.error_code} / {arm.warn_code}")
-        print(f"tcp_offset     : {list(arm.tcp_offset)}")
-        print(f"tcp_load       : {arm.tcp_load}")
-        print(f"gravity_dir    : {list(arm.gravity_direction)}")
-        code, tau_or_i = arm.get_report_tau_or_i()
-        if code == 0:
-            print(f"report_tau_or_i: {tau_or_i} (0=torque Nm)")
+
+        def _fmt_seq(value: Any) -> Any:
+            return list(value) if isinstance(value, (list, tuple, np.ndarray)) else value
+
+        print(f"SDK firmware   : {getattr(arm, 'version', None)}")
+        state_getter = getattr(arm, "get_state", None)
+        gs = "unavailable"
+        if callable(state_getter):
+            try:
+                code, reported_state = parse_get_state_response(state_getter(), label="print_config get_state()")
+                gs = f"{reported_state}" if code == 0 else f"err({code})"
+            except Exception as exc:
+                gs = f"err({type(exc).__name__})"
+        print(f"robot state    : {getattr(arm, 'state', None)} (report; 4=stop)  get_state()={gs}")
+        print(f"robot mode     : {getattr(arm, 'mode', None)} (report; 0=position)")
+        print(f"error/warn     : {getattr(arm, 'error_code', None)} / {getattr(arm, 'warn_code', None)}")
+        print(f"tcp_offset     : {_fmt_seq(getattr(arm, 'tcp_offset', None))}")
+        print(f"tcp_load       : {getattr(arm, 'tcp_load', None)}")
+        print(f"gravity_dir    : {_fmt_seq(getattr(arm, 'gravity_direction', None))}")
+        tau_getter = getattr(arm, "get_report_tau_or_i", None)
+        if callable(tau_getter):
+            try:
+                res = tau_getter()
+                if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
+                    print(f"report_tau_or_i: {res[1]} (0=torque Nm)")
+            except Exception:
+                pass
 
     def get_joint_states(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         raw = self.arm.get_joint_states(is_radian=True, num=3)
@@ -1158,6 +1216,7 @@ class RealRobotSession:
                     label=f"post-ready joint feedback (waypoint {i}/{len(waypoints)})",
                 )
             except Exception as exc:
+                self.stop()
                 raise PreMotionCheckError(
                     f"post-ready joint feedback invalid before waypoint {i}/{len(waypoints)}: {exc}",
                     step_index=i,
@@ -1172,6 +1231,7 @@ class RealRobotSession:
             for ref_label, ref_q in refs:
                 drift = float(np.max(np.abs(q_live - ref_q)))
                 if not (math.isfinite(drift) and drift <= limit):
+                    self.stop()
                     raise PreMotionCheckError(
                         f"arm drifted during ready wait before waypoint {i}/{len(waypoints)} "
                         f"(vs {ref_label}): max joint drift {math.degrees(drift):.2f} deg "

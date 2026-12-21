@@ -132,37 +132,40 @@ class SimRobot(RobotInterface):
             site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "link_tcp")
         self._site = site_id
 
-        # --- Detect gripper actuator and compute arm/gripper boundaries ---
+        # --- Detect gripper actuator and collect explicit arm joint/actuator indices ---
         self._gripper_actuator_id: int | None = None
         self._gripper_ctrl_range: np.ndarray | None = None
-        self._n_arm_actuators: int = self.model.nu  # default: all actuators are arm
+        arm_act_ids: list[int] = []
+        arm_jnt_ids: list[int] = []
+        arm_qpos_ids: list[int] = []
+        arm_dof_ids: list[int] = []
 
         for i in range(self.model.nu):
             name = self.model.actuator(i).name
-            if name in GRIPPER_ACTUATOR_NAMES:
+            if name in GRIPPER_ACTUATOR_NAMES and self._gripper_actuator_id is None:
                 self._gripper_actuator_id = i
                 self._gripper_ctrl_range = self.model.actuator(i).ctrlrange.copy()
-                self._n_arm_actuators = i  # arm actuators are indices [0, i)
-                break
+                continue
+            if int(self.model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+                jnt_id = int(self.model.actuator_trnid[i, 0])
+                if int(self.model.jnt_type[jnt_id]) in (
+                    int(mujoco.mjtJoint.mjJNT_HINGE),
+                    int(mujoco.mjtJoint.mjJNT_SLIDE),
+                ):
+                    arm_act_ids.append(i)
+                    arm_jnt_ids.append(jnt_id)
+                    arm_qpos_ids.append(int(self.model.jnt_qposadr[jnt_id]))
+                    arm_dof_ids.append(int(self.model.jnt_dofadr[jnt_id]))
 
-        # Compute arm qpos/dof boundary from arm actuator joint targets.
-        # Arm actuators always map to the first N joints in the kinematic tree; scene props
-        # (the task cube's free joint) follow them, also when no gripper actuator exists.
-        self._n_arm_qpos: int = self.model.nq
-        self._n_arm_dof: int = self.model.nv
+        self._arm_act_ids = np.asarray(arm_act_ids, dtype=np.intp)
+        self._arm_jnt_ids = np.asarray(arm_jnt_ids, dtype=np.intp)
+        self._arm_qpos_ids = np.asarray(arm_qpos_ids, dtype=np.intp)
+        self._arm_dof_ids = np.asarray(arm_dof_ids, dtype=np.intp)
+        self._n_arm_actuators: int = int(len(self._arm_act_ids))
+        self._n_arm_qpos: int = int(len(self._arm_qpos_ids))
+        self._n_arm_dof: int = int(len(self._arm_dof_ids))
         self._gripper_open_ctrl: float = 0.0
         self._gripper_close_ctrl: float = 0.0
-        max_qpos = 0
-        max_dof = 0
-        for i in range(self._n_arm_actuators):
-            trntype = self.model.actuator_trntype[i]
-            if trntype == mujoco.mjtTrn.mjTRN_JOINT:
-                jnt_id = self.model.actuator_trnid[i, 0]
-                max_qpos = max(max_qpos, self.model.jnt_qposadr[jnt_id] + 1)
-                max_dof = max(max_dof, self.model.jnt_dofadr[jnt_id] + 1)
-        if self._gripper_actuator_id is not None or max_qpos > 0:
-            self._n_arm_qpos = max_qpos
-            self._n_arm_dof = max_dof
         if self._gripper_actuator_id is not None:
             lo, hi = self._gripper_ctrl_range
             open_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "open")
@@ -202,15 +205,10 @@ class SimRobot(RobotInterface):
 
         self._arm_q_lo = np.full(self._n_arm_qpos, -np.inf, dtype=np.float64)
         self._arm_q_hi = np.full(self._n_arm_qpos, np.inf, dtype=np.float64)
-        for j in range(self.model.njnt):
-            jtype = int(self.model.jnt_type[j])
-            if jtype in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)) and int(
-                self.model.jnt_limited[j]
-            ):
-                adr = int(self.model.jnt_qposadr[j])
-                if 0 <= adr < self._n_arm_qpos:
-                    self._arm_q_lo[adr] = float(self.model.jnt_range[j, 0])
-                    self._arm_q_hi[adr] = float(self.model.jnt_range[j, 1])
+        for idx, j in enumerate(self._arm_jnt_ids):
+            if int(self.model.jnt_limited[j]):
+                self._arm_q_lo[idx] = float(self.model.jnt_range[j, 0])
+                self._arm_q_hi[idx] = float(self.model.jnt_range[j, 1])
 
         # --- Initialise state ---
         self._viewer = None
@@ -226,8 +224,11 @@ class SimRobot(RobotInterface):
                 adr = self.model.jnt_qposadr[j]
                 self.data.qpos[adr:adr + 7] = self.model.qpos0[adr:adr + 7]
         if start is not None:
-            self.data.qpos[:self._n_arm_qpos] = self._start_joints(start)
-        self.data.ctrl[:self._n_arm_actuators] = self.data.qpos[:self._n_arm_qpos]
+            start_q = self._start_joints(start)
+            if self._n_arm_qpos > 0:
+                self.data.qpos[self._arm_qpos_ids] = start_q
+        if self._n_arm_actuators > 0:
+            self.data.ctrl[self._arm_act_ids] = self.data.qpos[self._arm_qpos_ids]
 
         if (
             self._gripper_spec is not None
@@ -285,7 +286,7 @@ class SimRobot(RobotInterface):
         mujoco.mj_forward(self.model, self.data)
         self._torque_monitor = ArmTorqueMonitor(
             self.model,
-            range(self._n_arm_actuators),
+            self._arm_act_ids.tolist(),
             mode=overload_mode,
             min_steps=overload_min_steps,
         )
@@ -296,7 +297,7 @@ class SimRobot(RobotInterface):
         )
         self._collision_monitor = ArmCollisionMonitor(
             self.model,
-            range(self._n_arm_actuators),
+            self._arm_act_ids.tolist(),
             robot_key=arm,
             config=col_cfg,
             dynamics_model=collision_dynamics_model,
@@ -389,12 +390,12 @@ class SimRobot(RobotInterface):
             pos, quat = start
             seed = self.data.qpos.copy()
             ready = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "ready")
-            if ready >= 0:
-                seed[:self._n_arm_qpos] = self.model.key(ready).qpos[:self._n_arm_qpos]
+            if ready >= 0 and self._n_arm_qpos > 0:
+                seed[self._arm_qpos_ids] = self.model.key(ready).qpos[self._arm_qpos_ids]
             q, ok = self.solve_tcp(pos, quat, q_init=seed)
             if not ok:
                 raise ValueError(f"start TCP pose {np.asarray(pos).tolist()} is not reachable")
-            return self._require_arm_q(q[:self._n_arm_qpos], "start")
+            return self._require_arm_q(q[self._arm_qpos_ids], "start")
         return self._require_arm_q(start, "start")
 
     def _require_arm_q(self, q: np.ndarray, name: str) -> np.ndarray:
@@ -414,7 +415,7 @@ class SimRobot(RobotInterface):
 
     def get_joint_positions(self) -> np.ndarray:
         """Arm joint positions only (excludes gripper joints)."""
-        return self.data.qpos[:self._n_arm_qpos].copy()
+        return self.data.qpos[self._arm_qpos_ids].copy()
 
     def get_tcp_pose(self) -> tuple[np.ndarray, np.ndarray]:
         """TCP pose: (position (3,), orientation quaternion wxyz (4,))."""
@@ -484,7 +485,7 @@ class SimRobot(RobotInterface):
         step_with_arm_feedforward(
             self.model,
             self.data,
-            slice(None, self._n_arm_dof),
+            self._arm_dof_ids,
             before_step2=self._update_gripper_controllers,
             torque_monitor=self._torque_monitor,
             capture_snapshot=False,
@@ -509,7 +510,7 @@ class SimRobot(RobotInterface):
         snapshot = step_with_arm_feedforward(
             self.model,
             self.data,
-            slice(None, self._n_arm_dof),
+            self._arm_dof_ids,
             before_step2=self._update_gripper_controllers,
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
@@ -585,7 +586,7 @@ class SimRobot(RobotInterface):
         """Set arm joint targets only (does not affect gripper)."""
         self._assert_no_collision_latch("set_joint_positions")
         q = self._require_arm_q(q, "q")
-        self.data.ctrl[:self.n_arm] = q
+        self.data.ctrl[self._arm_act_ids] = q
 
     def move_joints(self, q_goal: np.ndarray, duration: float, wait: bool = True) -> None:
         """Move the arm to ``q_goal`` with quintic interpolation over ``duration`` s, from the last command."""
@@ -595,14 +596,14 @@ class SimRobot(RobotInterface):
         q_goal = self._require_arm_q(q_goal, "q_goal")
         # Continue the previous position command. Restarting from measured
         # qpos would introduce a target jump whenever the servo still lags.
-        q0 = self.data.ctrl[:self.n_arm].copy()
+        q0 = self.data.ctrl[self._arm_act_ids].copy()
         n_steps = int(np.ceil(duration / self.model.opt.timestep))
         times = np.minimum(np.arange(1, n_steps + 1) * self.model.opt.timestep, duration)
         traj = _quintic(times, q0, q_goal, duration)
         for q in traj:
             if self._viewer is not None and not self._viewer.is_running():
                 return
-            self.data.ctrl[:self.n_arm] = q
+            self.data.ctrl[self._arm_act_ids] = q
             self._step()
             if self._viewer is not None and not self._viewer.is_running():
                 return
@@ -620,6 +621,14 @@ class SimRobot(RobotInterface):
         pos = np.asarray(pos, dtype=float)
         if pos.shape != (3,) or not np.all(np.isfinite(pos)):
             raise ValueError(f"pos must be a finite 3-element vector, got {pos.shape}")
+        if quat is not None:
+            quat_arr = np.asarray(quat, dtype=float)
+            if quat_arr.shape != (4,) or not np.all(np.isfinite(quat_arr)):
+                raise ValueError(f"quat must be a finite 4-element quaternion, got shape {quat_arr.shape}")
+            q_norm = float(np.linalg.norm(quat_arr))
+            if q_norm <= 1e-12:
+                raise ValueError("quat must be a non-zero quaternion")
+            quat = quat_arr / q_norm
         pos0, quat0 = self.get_tcp_pose()
         waypoints, quat_traj = tcp_line_targets(pos0, quat0, pos, quat, steps)
         # solve IK per waypoint on the isolated eval_data (viewer thread never
@@ -635,7 +644,7 @@ class SimRobot(RobotInterface):
             if self._viewer is not None and not self._viewer.is_running():
                 return
             # IK returns full qpos; extract arm portion for move_joints
-            self.move_joints(q[:self.n_arm], seg, wait=False)
+            self.move_joints(q[self._arm_qpos_ids], seg, wait=False)
         if wait:
             self.settle(0.3)
 
@@ -664,14 +673,14 @@ class SimRobot(RobotInterface):
 
         while cur_t <= t_end + 0.5 * dt_sim:
             q_target, _, _ = traj.sample(cur_t)
-            self.data.ctrl[:self.n_arm] = q_target
+            self.data.ctrl[self._arm_act_ids] = q_target
             self._step()
             if self._viewer is not None and not self._viewer.is_running():
                 return
             cur_t += dt_sim
 
         # Ensure exact final configuration
-        self.data.ctrl[:self.n_arm] = traj.q[-1]
+        self.data.ctrl[self._arm_act_ids] = traj.q[-1]
         if wait:
             self.settle(0.3)
 
@@ -691,8 +700,11 @@ class SimRobot(RobotInterface):
         """
         out = np.empty((len(q_traj), 3))
         for i, q in enumerate(q_traj):
-            if len(q) < self.model.nq:
-                # Pad arm-only joint array with current gripper state
+            if len(q) == self._n_arm_qpos:
+                full = self.data.qpos.copy()
+                full[self._arm_qpos_ids] = q
+                self.eval_data.qpos[:] = full
+            elif len(q) < self.model.nq:
                 full = self.data.qpos.copy()
                 full[:len(q)] = q
                 self.eval_data.qpos[:] = full
@@ -709,7 +721,7 @@ class SimRobot(RobotInterface):
         qd_full = solve_joint_velocity(self.model, self.eval_data,
                                        self.model.site(self._site).name, twist, q_full,
                                        damping=damping)
-        return qd_full[:self._n_arm_dof]
+        return qd_full[self._arm_dof_ids]
 
     def tcp_manipulability(self, q: np.ndarray | None = None, *,
                            include_rotation: bool = True) -> float:
@@ -766,11 +778,14 @@ class SimRobot(RobotInterface):
     def _update_ft_sensor(self, *, reset: bool = False, zero: bool = False) -> SensorReading:
         if self._ft_sensor is None:
             raise NotImplementedError("This robot has no force/torque sensor")
-        if self._n_arm_dof > 0:
+        dofs = self._arm_dof_ids
+        prev_applied: np.ndarray | None = None
+        if dofs.size:
             # Match _step()'s gravity-compensated arm state so mj_forward does not
             # evaluate F/T readings as if the arm were free-falling without compensation.
+            prev_applied = np.array(self.data.qfrc_applied[dofs], dtype=np.float64, copy=True)
             mujoco.mj_forward(self.model, self.data)
-            self.data.qfrc_applied[: self._n_arm_dof] = self.data.qfrc_bias[: self._n_arm_dof]
+            self.data.qfrc_applied[dofs] = prev_applied + self.data.qfrc_bias[dofs]
         try:
             if zero:
                 self._ft_sensor.zero()
@@ -778,8 +793,8 @@ class SimRobot(RobotInterface):
                 self._ft_sensor.reset()
             reading = self._ft_sensor.update()
         finally:
-            if self._n_arm_dof > 0:
-                self.data.qfrc_applied[: self._n_arm_dof] = 0.0
+            if dofs.size and prev_applied is not None:
+                self.data.qfrc_applied[dofs] = prev_applied
         self._ft_sensor_last_reading = reading
         return reading
 
@@ -819,7 +834,11 @@ class SimRobot(RobotInterface):
     @property
     def gripper_qpos(self) -> np.ndarray:
         """Non-arm joint positions (e.g. gripper mechanism joints), copied as 1-D array."""
-        return self.data.qpos[self._n_arm_qpos:].copy()
+        if self._n_arm_qpos == 0:
+            return self.data.qpos.copy()
+        mask = np.ones(self.model.nq, dtype=bool)
+        mask[self._arm_qpos_ids] = False
+        return self.data.qpos[mask].copy()
 
     def gripper_wait_duration(self) -> float:
         """Recommended settle duration in seconds for the current gripper command."""
@@ -902,7 +921,8 @@ class SimRobot(RobotInterface):
         if force_percent is None:
             frc = cur_force
         else:
-            frc = checked(force_percent, 1.0, 100.0, "force_percent")
+            frc_min = self._gripper_spec.force_percent_min if self._gripper_spec is not None else 1.0
+            frc = checked(force_percent, frc_min, 100.0, "force_percent")
         return spd, frc
 
     def set_gripper(
@@ -968,13 +988,16 @@ class SimRobot(RobotInterface):
             return measured_robotiq_pad_gap_mm(self.model, self.data, spec.name) / 1000.0
         if self._bio_g2_controller is not None or spec.name == "bio_gripper_g2":
             return measured_bio_g2_gap_m(self.model, self.data)
-        drive_qpos = float(self.data.qpos[self._n_arm_qpos])
         if (
             self._gripper_actuator_id is not None
             and int(self.model.actuator_trntype[self._gripper_actuator_id]) == int(mujoco.mjtTrn.mjTRN_JOINT)
         ):
             jnt_id = int(self.model.actuator_trnid[self._gripper_actuator_id, 0])
             drive_qpos = float(self.data.qpos[int(self.model.jnt_qposadr[jnt_id])])
+        elif self._n_arm_qpos < self.model.nq:
+            drive_qpos = float(self.data.qpos[self._n_arm_qpos])
+        else:
+            drive_qpos = 0.0
         return drive_to_gap(
             spec,
             drive_qpos,
