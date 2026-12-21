@@ -15,7 +15,7 @@ python -m pip install ruff==0.17.1
 
 Dependencies are declared only in `pyproject.toml`.
 
-`requirements-lock.txt` (MuJoCo 4.1.0) pins the versions CI tests with. To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
+`requirements-lock.txt` (MuJoCo 4.2.0) pins the versions CI tests with (upstream MuJoCo 4.2.0 pre-built macOS wheels target Apple Silicon `arm64` only; Intel macOS users can stay on `4.1.x` within `mujoco>=4,<5`). To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
 
 ## Checks
 
@@ -28,7 +28,7 @@ python -m pytest tests                  # full suite (CI runs this on py3.14 and
 
 - Tests that need an optional package are skipped when it is missing.
 - Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
-- On a 28-thread desktop (Python 3.14.6, MuJoCo 4.1.0), `-m "not slow"` takes about 2 minutes and the full suite, which loads every model, about 3.5 minutes (peak RSS ~4.2 GiB). Run one `pytest` process at a time.
+- On a 28-thread desktop (Python 3.14.6, MuJoCo 4.2.0), `-m "not slow"` takes about 3.5 minutes and the full suite, which loads every model, about 5.5 minutes (peak RSS ~5.7 GiB). Run one `pytest` process at a time.
 - While iterating, run the files that cover your change, for example `python -m pytest tests/test_robot_control.py`.
 - Examples must keep running with `--headless`. CI and local release acceptance invoke [scripts/smoke_examples.sh](scripts/smoke_examples.sh).
 

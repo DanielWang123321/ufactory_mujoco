@@ -42,6 +42,44 @@ class MujocoCompatTests(unittest.TestCase):
         self.assertLessEqual({"run_physics_thread", "handle_return"}, set(parameters))
         self.assertTrue(callable(mujoco.viewer._simulate.set_glfw_dlhandle))
 
+    def test_static_mjcf_has_no_deprecated_4_2_attributes(self):
+        xml_files = sorted((ROOT / "ufactory_mujoco" / "models").rglob("*.xml"))
+        self.assertGreater(len(xml_files), 0)
+        deprecated = (
+            ("solmix", re.compile(r"\bsolmix\s*=")),
+            ("sdf_initpoints", re.compile(r"\bsdf_initpoints\s*=")),
+            ("flag ipc", re.compile(r"<flag\b[^>]*\bipc\s*=")),
+        )
+        for path in xml_files:
+            text = path.read_text(encoding="utf-8")
+            for label, pattern in deprecated:
+                self.assertIsNone(pattern.search(text), f"{path}: deprecated MuJoCo 4.2 attribute {label!r}")
+
+    def test_task_scene_xml_stays_compatible_with_mujoco_4_0_and_4_1(self):
+        from ufactory_mujoco.compose import _to_xml, task_scene_spec
+        from ufactory_mujoco.config import load_task_config
+
+        cfg = load_task_config(preset=("pick_place", "xarm6"))
+        spec = task_scene_spec("xarm6", "pick_place", cfg.pick_place)
+        self.assertEqual(spec.option.noslip_iterations, 3)
+        primal_bit = int(getattr(mujoco.mjtEnableBit, "mjENBL_PRIMALNOSLIP", 0))
+        if primal_bit:
+            self.assertEqual(spec.option.enableflags & primal_bit, 0)
+        xml = _to_xml(spec)
+        self.assertNotIn("primalnoslip", xml)
+
+    def test_standalone_filament_import_does_not_load_studio(self):
+        if _version_tuple(mujoco.__version__) < (4, 2):
+            self.skipTest("Standalone mujoco.mjrf decoupling requires MuJoCo >= 4.2.0")
+        res = subprocess.run(
+            [sys.executable, "-c", "import sys, mujoco.mjrf; assert 'mujoco.studio' not in sys.modules"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
 # ==========================================================================
 # Viewer
 # ==========================================================================

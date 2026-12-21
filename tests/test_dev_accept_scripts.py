@@ -28,7 +28,7 @@ import sys
 
 args = sys.argv[1:]
 if len(args) >= 2 and args[0] == "-c" and "mujoco.__version__" in args[1]:
-    print("3.14.0 4.1.0 2.0.0")
+    print("3.14.0 4.2.0 2.0.0")
     sys.exit(0)
 if len(args) >= 2 and args[0] == "-m" and args[1] == "ufactory_mujoco":
     if "--report" in args:

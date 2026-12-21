@@ -66,7 +66,7 @@ Real controllers accept every task gripper the arm carries; each run is gated by
 ## Real-Robot Task Runs
 
 - Combinations run on real arms so far: Gripper G2 `pick-place` and `box-pack` (firmware v2.8.0) and Robotiq 2F-85 `pick-place` (v2.8.2) on xArm 6, Bio Gripper G2 `pick-place` and Gripper G2 `box-pack` (v2.8.2) on xArm 7, and vacuum `pick-place` on xArm 5 (v2.8.2, vacuum hardware version 1; four single-cycle empty-grasp runs, suction switching confirmed on site).
-- **Report reproducibility**: task reports are byte-identical on MuJoCo 4.0.0 and 4.0.1; other MuJoCo versions can change results numerically.
+- **Report reproducibility**: task reports are byte-identical on MuJoCo 4.0.0 and 4.0.1; other MuJoCo versions can change results numerically (for example, between 4.1.0 and 4.2.0, rigid-body mass matrices, free-air RNEA, and box-pad gripper tasks remain bit-identical, while mesh-pad `gripper_g2` task reports shift by sub-millimetre amounts due to MuJoCo 4.2.0 convex-hull contact and noslip fixes).
 
 ## Backend Semantics (`RobotInterface`)
 
