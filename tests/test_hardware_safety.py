@@ -3331,15 +3331,59 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
             )
 
     assert exc_info.value.__cause__ is boom_exc
-    assert fake.is_simulation_robot is False
+    # H01: get_state() raised OSError so STOP (4) could not be confirmed -> refuse to leave simulation.
+    assert fake.is_simulation_robot is True
     assert fake.state == 4
+    assert "STOP state (4) not confirmed" in str(exc_info.value)
+    assert "unrestored simulation_robot" in str(exc_info.value)
     last_servo_idx = max(i for i, c in enumerate(fake.calls) if c[0] == "set_servo_angle_j")
     post_servo_calls = fake.calls[last_servo_idx + 1 :]
     assert ("set_state", (4,)) in post_servo_calls
-    assert ("set_simulation_robot", (False,)) in post_servo_calls
-    assert post_servo_calls.index(("set_state", (4,))) < post_servo_calls.index(("set_simulation_robot", (False,)))
+    assert ("set_simulation_robot", (False,)) not in post_servo_calls
     assert not any(c[0] == "motion_enable" for c in post_servo_calls)
     assert not any(c == ("set_state", (0,)) for c in post_servo_calls)
+
+
+def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
+    """H01: sdk-sim keeps simulation enabled on set_state(4) non-zero, exception, or non-4 readback."""
+    shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
+    checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
+
+    for mode in ("nonzero", "exception", "readback_2"):
+        fake = FakeXArmAPI()
+        orig_set_state = fake.set_state
+
+        def _hook_set_state(state=0, _mode=mode, _fake=fake, _orig=orig_set_state):
+            if state == 4:
+                _fake.calls.append(("set_state", (4,)))
+                if _mode == "nonzero":
+                    return -1
+                if _mode == "exception":
+                    raise RuntimeError("stop rpc down")
+                # readback_2: SDK returns 0 but controller stays in state 2.
+                _fake.state = 2
+                return 0
+            return _orig(state)
+
+        fake.set_state = _hook_set_state  # type: ignore[method-assign]
+        with (
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
+        ):
+            with pytest.raises(SafetyGateError, match="unrestored simulation_robot"):
+                run_sdk_simulation(
+                    fake,
+                    robot="xarm6",
+                    calibration=CALIB_PATH,
+                    shadow_joint_stream_rad=shadow,
+                    checker=checker,
+                    preflight_ok=True,
+                    cycles=1,
+                    step_dt_s=0.0,
+                )
+        assert fake.is_simulation_robot is True
+        assert ("set_simulation_robot", (False,)) not in fake.calls
 
 
 if __name__ == "__main__":

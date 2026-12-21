@@ -705,9 +705,10 @@ def run_hardware_dynamics_validation(
                     "(expect ~2-4 mm kinematic offset).",
                     file=sys.stderr,
                 )
+            settled_tcp_offset = read_tcp_offset_settled(hw_robot._arm)
             state = hw_robot.read_state()
             q_now, _qd_now, tau_real = hw_robot.get_joint_states()
-            load_raw = state["tcp_load"]
+            load_raw = state.get("tcp_load") if isinstance(state, dict) else None
             if not isinstance(load_raw, (list, tuple)) or len(load_raw) < 2:
                 raise SafetyGateError(f"controller tcp_load is unreadable or invalid: {load_raw!r}")
             raw_mass, raw_com = load_raw[0], load_raw[1]
@@ -727,7 +728,6 @@ def run_hardware_dynamics_validation(
             if com_mm_arr.shape != (3,) or not bool(np.all(np.isfinite(com_mm_arr))):
                 raise SafetyGateError(f"controller tcp_load CoM must be 3 finite values: {load_raw!r}")
             com_m = (com_mm_arr / 1000.0).tolist()
-            settled_tcp_offset = read_tcp_offset_settled(hw_robot._arm)
             offset_xyz_norm_mm = float(np.linalg.norm(np.asarray(settled_tcp_offset[:3], dtype=float)))
             ft_enabled = is_hardware_ft_sensor_enabled(hw_robot._arm)
             model_has_ft = has_ft_sensor(hw_robot.model)

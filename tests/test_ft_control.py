@@ -474,3 +474,92 @@ def test_m01_session_and_cli_active_stop_guarantees():
         assert main(["status", "--robot", "xarm6", "--ip", "192.0.2.1"], connect=lambda _ip: arm_ro) == 1
     assert "set_state:4" not in ro_events
     assert "disconnect" in ro_events
+
+
+def test_b01_wrong_controller_model_sends_zero_writes_including_stop():
+    """B01: model/axis mismatch on a motion command must NOT send set_state(4) to the wrong controller."""
+    wrong = FakeFTArm()
+    wrong.axis = 7
+    wrong.device_type = 7
+    assert (
+        main(
+            ["force-test", "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real"],
+            connect=lambda _ip: wrong,
+        )
+        == 1
+    )
+    assert wrong.names() == ["disconnect"]
+
+
+def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failure():
+    """B02: distinguish timeout (3), exception, explicit rejection, and non-zero/raising _safe_stop."""
+    # identify_load_offset: timeout (3) triggers _safe_stop and preserves original error + stop note.
+    arm_tout = FakeFTArm()
+    arm_tout.iden_ft_sensor_load_offset = lambda: (3, [])  # type: ignore[method-assign]
+    arm_tout.set_state = lambda state=0: (arm_tout._log("set_state", state), -7 if state == 4 else 0)[1]  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(SafetyGateError, match="outcome unknown") as ei:
+            XArmFTSensor(arm_tout).identify_load_offset(confirm_real=True)
+    assert ("set_state", 4) in arm_tout.calls
+    assert any("non-zero/invalid code: -7" in n for n in getattr(ei.value, "__notes__", []))
+
+    # identify_load_offset: explicit rejection (code 10) raises without calling STOP.
+    arm_rej = FakeFTArm(iden_code=10)
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(SafetyGateError, match="code 10"):
+            XArmFTSensor(arm_rej).identify_load_offset(confirm_real=True)
+    assert ("set_state", 4) not in arm_rej.calls
+
+    # identify_load_offset: exception triggers _safe_stop and preserves stop note if STOP raises.
+    arm_exc = FakeFTArm()
+
+    def _boom_iden():
+        raise TimeoutError("link dropped")
+
+    def _boom_stop(state=0):
+        arm_exc._log("set_state", state)
+        if state == 4:
+            raise OSError("stop failed")
+        return 0
+
+    arm_exc.iden_ft_sensor_load_offset = _boom_iden  # type: ignore[method-assign]
+    arm_exc.set_state = _boom_stop  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(TimeoutError, match="link dropped") as ei2:
+            XArmFTSensor(arm_exc).identify_load_offset(confirm_real=True)
+    assert ("set_state", 4) in arm_exc.calls
+    assert any("stop failed" in n for n in getattr(ei2.value, "__notes__", []))
+
+    # set_mode(2): timeout (3) stops and attempts revert to mode 0; explicit reject (code 9) does neither.
+    arm_m_tout = FakeFTArm()
+    arm_m_tout.set_ft_sensor_mode = lambda m: (arm_m_tout._log("set_ft_sensor_mode", m), 3 if m == 2 else 0)[1]  # type: ignore[method-assign]
+    arm_m_tout.set_state = lambda state=0: (arm_m_tout._log("set_state", state), 5 if state == 4 else 0)[1]  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(SafetyGateError, match="set_ft_sensor_mode\\(2\\)") as ei3:
+            XArmFTSensor(arm_m_tout).set_mode(FT_MODE_FORCE, confirm_real=True)
+    assert ("set_state", 4) in arm_m_tout.calls
+    assert ("set_ft_sensor_mode", 0) in arm_m_tout.calls
+    assert any("non-zero/invalid code: 5" in n for n in getattr(ei3.value, "__notes__", []))
+
+    arm_m_exc = FakeFTArm()
+
+    def _exc_mode(m):
+        arm_m_exc._log("set_ft_sensor_mode", m)
+        if m == 2:
+            raise RuntimeError("mode boom")
+        return 0
+
+    arm_m_exc.set_ft_sensor_mode = _exc_mode  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(RuntimeError, match="mode boom"):
+            XArmFTSensor(arm_m_exc).set_mode(FT_MODE_FORCE, confirm_real=True)
+    assert ("set_state", 4) in arm_m_exc.calls
+    assert ("set_ft_sensor_mode", 0) in arm_m_exc.calls
+
+    arm_m_rej = FakeFTArm()
+    arm_m_rej.set_ft_sensor_mode = lambda m: (arm_m_rej._log("set_ft_sensor_mode", m), 9)[1]  # type: ignore[method-assign]
+    with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+        with pytest.raises(SafetyGateError, match="set_ft_sensor_mode\\(2\\)"):
+            XArmFTSensor(arm_m_rej).set_mode(FT_MODE_FORCE, confirm_real=True)
+    assert ("set_state", 4) not in arm_m_rej.calls
+    assert ("set_ft_sensor_mode", 0) not in arm_m_rej.calls

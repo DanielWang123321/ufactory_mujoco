@@ -581,6 +581,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             def get_joint_states(self):
                 return np.zeros(6), np.zeros(6), np.zeros(6)
 
+            has_ft_sensor = False
+
         for bad_load in (None, [float("nan"), [0.0, 0.0, 0.0]], [-0.5, [0.0, 0.0, 0.0]], [0.5, [0.0, 0.0]]):
             with patch.object(tasks_dyn, "XArmRobot", return_value=_FakeHW(bad_load, [[0.0] * 6])):
                 rep = tasks_dyn.run_hardware_dynamics_validation(
@@ -604,6 +606,105 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             )
         self.assertFalse(rep["success"])
         self.assertTrue(any("--gripper" in f for f in rep["failures"]), rep["failures"])
+
+    def test_h02_missing_or_delayed_tcp_load_and_missing_offset_not_treated_as_bare(self):
+        from ufactory_mujoco.calibration import CalibrationError, read_tcp_offset_settled
+        from ufactory_mujoco.robots import model_dir
+        from ufactory_mujoco.tasks import dynamics as tasks_dyn
+
+        class _DelayedHW:
+            def __init__(self, offsets, loads, *, reported=True, has_load=True):
+                self._offsets = list(offsets)
+                self._loads = list(loads)
+                self._has_load = has_load
+                self.model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+                self.calibration = None
+                self.serial_number = "TEST"
+                self._arm = type(
+                    "_Arm",
+                    (),
+                    {
+                        "error_code": 0,
+                        "reported": reported,
+                        "get_err_warn_code": lambda _s: (0, (0, 0)),
+                        "tcp_offset": property(
+                            lambda _s: self._offsets.pop(0) if len(self._offsets) > 1 else self._offsets[0]
+                        ),
+                    },
+                )()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                pass
+
+            def read_state(self):
+                load = self._loads.pop(0) if len(self._loads) > 1 else self._loads[0]
+                if not self._has_load:
+                    return {"tcp_load": None, "tcp_offset": [0.0] * 6}
+                return {"tcp_load": load, "tcp_offset": [0.0] * 6}
+
+            def get_joint_states(self):
+                return np.zeros(6), np.zeros(6), np.zeros(6)
+
+            has_ft_sensor = False
+
+        # Missing tcp_offset=None raises CalibrationError instead of returning zero vector.
+        hw_none_off = _DelayedHW([None], [[0.0, [0.0, 0.0, 0.0]]])
+        with self.assertRaises(CalibrationError):
+            read_tcp_offset_settled(hw_none_off._arm, timeout_s=0.0)
+
+        # Unreported stream raises CalibrationError instead of assuming zeros.
+        hw_unrep = _DelayedHW([[0.0] * 6], [[0.0, [0.0, 0.0, 0.0]]], reported=False)
+        with self.assertRaises(CalibrationError):
+            read_tcp_offset_settled(hw_unrep._arm, timeout_s=0.0)
+
+        # Missing tcp_load fails closed (never defaults to bare 0 kg).
+        hw_no_load = _DelayedHW([[0.0] * 6], [None], has_load=False)
+        with patch.object(tasks_dyn, "XArmRobot", return_value=hw_no_load), patch.object(
+            tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
+        ), patch.object(tasks_dyn, "has_ft_sensor", return_value=False):
+            rep = tasks_dyn.run_hardware_dynamics_validation(
+                "xarm6", mode="sdk-sim", ip="192.0.2.1", calibration="dummy.yaml"
+            )
+        self.assertFalse(rep["success"])
+        self.assertTrue(any("tcp_load" in f for f in rep["failures"]), rep["failures"])
+
+        # Delayed tcp_load update from 0 -> 1 kg during offset settling MUST be caught after settling.
+        for mode in ("sdk-sim", "real"):
+            hw_delayed = _DelayedHW([[0.0] * 6], [[0.0, [0.0, 0.0, 0.0]]])
+
+            def _settle_then_update(arm, _hw=hw_delayed, **_kw):
+                _hw._loads[0] = [1.0, [0.0, 0.0, 20.0]]
+                return np.zeros(6)
+
+            with patch.object(tasks_dyn, "XArmRobot", return_value=hw_delayed), patch.object(
+                tasks_dyn, "read_tcp_offset_settled", side_effect=_settle_then_update
+            ), patch.object(
+                tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
+            ), patch.object(tasks_dyn, "has_ft_sensor", return_value=False):
+                rep = tasks_dyn.run_hardware_dynamics_validation(
+                    "xarm6",
+                    mode=mode,
+                    ip="192.0.2.1",
+                    calibration="dummy.yaml",
+                    confirm_real=(mode == "real"),
+                )
+            self.assertFalse(rep["success"])
+            self.assertTrue(any("--gripper" in f for f in rep["failures"]), rep["failures"])
+
+        # Verified zero load + zero offset passes preflight.
+        hw_bare = _DelayedHW([[0.0] * 6], [[0.0, [0.0, 0.0, 0.0]]])
+        with patch.object(tasks_dyn, "XArmRobot", return_value=hw_bare), patch.object(
+            tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
+        ), patch.object(tasks_dyn, "has_ft_sensor", return_value=False), patch(
+            "ufactory_mujoco.calibration.time.sleep", return_value=None
+        ):
+            rep_ok = tasks_dyn.run_hardware_dynamics_validation(
+                "xarm6", mode="real-read-only", ip="192.0.2.1", no_calibration=True
+            )
+        self.assertTrue(rep_ok["success"], rep_ok["failures"])
 
 
 if __name__ == "__main__":

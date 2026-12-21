@@ -252,10 +252,53 @@ def _raise_if_tcp_offset_unreported(arm: object, *, sdk_version: str | None = No
     _raise_if_offset_unreported(arm, field_name="tcp_offset", sdk_version=sdk_version, sync_rpc=sync_rpc)
 
 
+def _report_stream_status(arm: object) -> tuple[bool, bool, str | None]:
+    """Return ``(has_status_fields, ready, disabled_reason)`` for controller report readiness."""
+    inner = getattr(arm, "_arm", None)
+    has_fields = False
+    for obj in (arm, inner):
+        if obj is None:
+            continue
+        if hasattr(obj, "enable_report"):
+            has_fields = True
+            if getattr(obj, "enable_report") is False:
+                return True, False, "controller report stream is disabled (enable_report=False)"
+        if hasattr(obj, "_enable_report"):
+            has_fields = True
+            if getattr(obj, "_enable_report") is False:
+                return True, False, "controller report stream is disabled (_enable_report=False)"
+    for obj in (arm, inner):
+        if obj is None:
+            continue
+        for attr in ("reported", "_first_report_over"):
+            if hasattr(obj, attr):
+                has_fields = True
+                if not bool(getattr(obj, attr)):
+                    return True, False, None
+    return has_fields, True, None
+
+
+def _wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> None:
+    """Wait until controller report flags confirm at least one report packet arrived."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        has_fields, ready, disabled_reason = _report_stream_status(arm)
+        if disabled_reason is not None:
+            raise CalibrationError(disabled_reason)
+        if not has_fields or ready:
+            return
+        if time.monotonic() >= deadline:
+            raise CalibrationError(
+                "controller report stream did not deliver an initial report before timeout; "
+                "refusing to assume zero tcp_offset or tcp_load"
+            )
+        time.sleep(poll_s)
+
+
 def _read_tcp_offset_raw(arm: Any) -> np.ndarray:
     raw = getattr(arm, "tcp_offset", None)
     if raw is None:
-        return np.zeros(6, dtype=np.float64)
+        raise CalibrationError("controller tcp_offset is unreadable or missing")
     arr = np.asarray(raw, dtype=np.float64).reshape(-1)
     if arr.shape != (6,) or not np.all(np.isfinite(arr)):
         raise CalibrationError(f"invalid controller tcp_offset: {raw!r}")
@@ -286,6 +329,7 @@ def read_tcp_offset_settled(
     if float(poll_s) <= 0.0:
         raise ValueError("poll_s must be > 0")
     _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=True)
+    _wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
     deadline = time.monotonic() + float(timeout_s)
     offset = _read_tcp_offset_raw(arm)
     while True:

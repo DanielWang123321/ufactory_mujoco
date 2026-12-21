@@ -549,6 +549,68 @@ def are_motors_enabled(arm: Any, *, dof: int | None = None) -> bool:
     )
 
 
+def confirm_controller_stopped(
+    arm: Any,
+    *,
+    timeout_s: float = 1.0,
+    poll_s: float = 0.05,
+    label: str = "set_state(4)",
+) -> tuple[bool, list[str]]:
+    """Send ``set_state(4)`` and confirm via readback that the controller entered STOP state (4).
+
+    Returns ``(confirmed, errors)``. Callers must NOT leave simulation mode or disable
+    self-collision detection when ``confirmed`` is False.
+    """
+    errors: list[str] = []
+    try:
+        stop_ret = arm.set_state(REPORT_STATE_STOPPING)
+    except Exception as exc:
+        errors.append(f"{label} raised {exc}")
+        return False, errors
+    stop_code = _strict_int(stop_ret)
+    if stop_code is None or stop_code != 0:
+        errors.append(f"{label} returned {stop_ret!r}")
+        return False, errors
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    poll = max(0.001, float(poll_s))
+    state_getter = getattr(arm, "get_state", None)
+    last_desc = "unreadable"
+    while True:
+        if callable(state_getter):
+            try:
+                st_code, st_val = parse_get_state_response(
+                    state_getter(), label=f"{label} readback get_state()"
+                )
+            except SafetyGateError as exc:
+                last_desc = str(exc)
+            except Exception as exc:
+                last_desc = f"get_state() raised {type(exc).__name__}: {exc}"
+            else:
+                if st_code == 0 and st_val == REPORT_STATE_STOPPING:
+                    return True, []
+                last_desc = (
+                    f"get_state() returned SDK code {st_code}"
+                    if st_code != 0
+                    else f"state={st_val}"
+                )
+        else:
+            try:
+                st_val = _strict_int(getattr(arm, "state", None))
+            except Exception as exc:
+                last_desc = f"reading state raised {type(exc).__name__}: {exc}"
+            else:
+                if st_val == REPORT_STATE_STOPPING:
+                    return True, []
+                last_desc = f"state={st_val!r}"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll)
+
+    errors.append(f"{label} STOP state (4) not confirmed ({last_desc})")
+    return False, errors
+
+
 def verify_ready_state(
     arm: Any,
     *,
@@ -1127,52 +1189,55 @@ def run_sdk_simulation(
                                 "controller entered STOP state (4) before cleanup; "
                                 "keeping STOP and skipping ready restore"
                             )
-            # Flush any queued virtual motion commands before leaving simulation mode.
-            try:
-                stop_code = _strict_int(arm.set_state(REPORT_STATE_STOPPING))
-                if stop_code is None or stop_code != 0:
-                    cleanup_errors.append(f"set_state(4) returned {stop_code!r}")
-            except Exception as exc:
-                cleanup_errors.append(f"set_state(4) raised {exc}")
-            try:
-                disable_code = _strict_int(arm.set_simulation_robot(False))
-                if disable_code is None or disable_code != 0:
-                    cleanup_errors.append(f"set_simulation_robot(False) returned {disable_code!r}")
-            except Exception as exc:
-                cleanup_errors.append(f"set_simulation_robot(False) raised {exc}")
-            deadline = time.monotonic() + 2.0
-            sim_after: bool | None = None
-            sim_read_exc: Exception | None = None
-            while time.monotonic() < deadline:
+            # Flush any queued virtual motion commands and confirm STOP before leaving simulation mode.
+            stop_ok, stop_errors = confirm_controller_stopped(
+                arm, timeout_s=1.0, poll_s=0.05, label="sdk-sim set_state(4)"
+            )
+            if not stop_ok:
+                cleanup_errors.extend(stop_errors)
+                cleanup_errors.append(
+                    "unrestored simulation_robot (left enabled because STOP state (4) was not confirmed)"
+                )
+            else:
+                try:
+                    disable_code = _strict_int(arm.set_simulation_robot(False))
+                    if disable_code is None or disable_code != 0:
+                        cleanup_errors.append(f"set_simulation_robot(False) returned {disable_code!r}")
+                except Exception as exc:
+                    cleanup_errors.append(f"set_simulation_robot(False) raised {exc}")
+                deadline = time.monotonic() + 2.0
+                sim_after: bool | None = None
+                sim_read_exc: Exception | None = None
+                while time.monotonic() < deadline:
+                    try:
+                        sim_after = read_simulation_robot_flag(arm)
+                        sim_read_exc = None
+                    except Exception as exc:
+                        sim_after = None
+                        sim_read_exc = exc
+                    if sim_after is False:
+                        break
+                    time.sleep(0.05)
                 try:
                     sim_after = read_simulation_robot_flag(arm)
                     sim_read_exc = None
                 except Exception as exc:
                     sim_after = None
                     sim_read_exc = exc
-                if sim_after is False:
-                    break
-                time.sleep(0.05)
-            try:
-                sim_after = read_simulation_robot_flag(arm)
-                sim_read_exc = None
-            except Exception as exc:
-                sim_after = None
-                sim_read_exc = exc
-            if sim_read_exc is not None:
-                cleanup_entry_exc = cleanup_entry_exc or sim_read_exc
-                cleanup_errors.append(
-                    f"reading simulation flag after cleanup raised {type(sim_read_exc).__name__}: {sim_read_exc}"
-                )
-            elif sim_after is not False:
-                try:
-                    raw_sim_after = getattr(arm, "is_simulation_robot", None)
-                except Exception as exc:
-                    raw_sim_after = f"<error: {type(exc).__name__}: {exc}>"
-                cleanup_errors.append(
-                    "controller simulation mode not confirmed False "
-                    f"(is_simulation_robot={raw_sim_after!r})"
-                )
+                if sim_read_exc is not None:
+                    cleanup_entry_exc = cleanup_entry_exc or sim_read_exc
+                    cleanup_errors.append(
+                        f"reading simulation flag after cleanup raised {type(sim_read_exc).__name__}: {sim_read_exc}"
+                    )
+                elif sim_after is not False:
+                    try:
+                        raw_sim_after = getattr(arm, "is_simulation_robot", None)
+                    except Exception as exc:
+                        raw_sim_after = f"<error: {type(exc).__name__}: {exc}>"
+                    cleanup_errors.append(
+                        "controller simulation mode not confirmed False "
+                        f"(is_simulation_robot={raw_sim_after!r})"
+                    )
             if completed_normally and not cleanup_errors:
                 try:
                     prepare_arm_for_motion(arm, mode=0, dof=dof, label="sdk-sim exit")

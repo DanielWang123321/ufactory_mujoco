@@ -43,6 +43,8 @@ FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE = 0, 1, 2
 FT_MODES = (FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE)
 FT_COORD_BASE, FT_COORD_TOOL = 0, 1
 FT_SENSOR_ARMS = ("xarm5", "xarm6", "xarm7", "uf850")
+# xArm Python SDK 1.18.4: APIState.RES_TIMEOUT == 3 (command outcome unknown).
+_SDK_TIMEOUT_CODE = 3
 
 # xArm Python SDK 1.18.4 parameter bounds.
 ADMITTANCE_M_LINEAR_BOUNDS = (0.02, 1.0)
@@ -113,6 +115,22 @@ def _choice(value: Any, choices: Sequence[int], name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value not in choices:
         raise ValueError(f"{name} must be one of {tuple(choices)}, got {value!r}")
     return int(value)
+
+
+def _extract_sdk_code(result: Any) -> tuple[int | None, Any]:
+    """Extract strict integer SDK code (or ``None`` if empty/malformed) and optional payload."""
+    if isinstance(result, (tuple, list)):
+        if not result:
+            return None, None
+        code = _strict_int(result[0])
+        payload = result[1] if len(result) > 1 else None
+        return code, payload
+    return _strict_int(result), None
+
+
+def _is_uncertain_sdk_code(code: int | None) -> bool:
+    """Return True when an SDK return code indicates an unknown command outcome."""
+    return code is None or code == _SDK_TIMEOUT_CODE or code < 0
 
 
 def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
@@ -223,13 +241,20 @@ def validate_collision_rebound_distance(values: Sequence[Any], *, is_radian: boo
     return _bounded(values, (COLLISION_REBOUND_POS_MM_BOUNDS,) * 3 + (rot,) * 3, "rebound_distance")
 
 
-def _safe_stop(arm: Any, *, primary_exc: BaseException | None = None, label: str = "set_state(4)") -> None:
-    """Best-effort controller STOP (state=4) without masking the primary exception."""
+def _safe_stop(arm: Any, *, primary_exc: BaseException | None = None, label: str = "set_state(4)") -> bool:
+    """Best-effort controller STOP (state=4), checking return code without masking the primary exception."""
     try:
-        arm.set_state(REPORT_STATE_STOPPING)
+        ret = arm.set_state(REPORT_STATE_STOPPING)
     except Exception as exc:
         if primary_exc is not None:
             primary_exc.add_note(f"cleanup {label} failed: {exc}")
+        return False
+    code = _strict_int(ret)
+    if code != 0:
+        if primary_exc is not None:
+            primary_exc.add_note(f"cleanup {label} returned non-zero/invalid code: {ret!r}")
+        return False
+    return True
 
 
 def prepare_arm_for_motion(
@@ -309,16 +334,25 @@ class XArmFTSensor:
         prepare_arm_for_motion(self.arm)
         try:
             raw = self.arm.iden_ft_sensor_load_offset()
+            code, _payload = _extract_sdk_code(raw)
+            if code == 10:
+                raise SafetyGateError(
+                    "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
+                    "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
+                    "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
+                )
+            if _is_uncertain_sdk_code(code):
+                exc = SafetyGateError(
+                    f"iden_ft_sensor_load_offset outcome unknown (response={raw!r}, code={code!r})"
+                )
+                _safe_stop(self.arm, primary_exc=exc)
+                raise exc
+            return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
+        except SafetyGateError:
+            raise
         except BaseException as exc:
             _safe_stop(self.arm, primary_exc=exc)
             raise
-        if isinstance(raw, (tuple, list)) and raw and _strict_int(raw[0]) == 10:
-            raise SafetyGateError(
-                "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
-                "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
-                "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
-            )
-        return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
 
     def set_load_offset(self, offset: FTLoadOffset, *, update_tcp_load: bool = False) -> None:
         """Write an identified load/zero offset. Keep ``update_tcp_load=False`` for the AI1500:
@@ -360,28 +394,37 @@ class XArmFTSensor:
     def set_mode(self, mode: int, *, confirm_real: bool = False) -> None:
         """Switch the F/T mode; modes 1 and 2 let the arm move and need ``confirm_real``."""
         target = _choice(mode, FT_MODES, "mode")
-        if target != FT_MODE_OFF:
-            if not confirm_real:
-                raise SafetyGateError(f"F/T mode {target} lets the arm move; pass confirm_real=True (--confirm-real)")
-            self._assert_healthy_for_active_ft()
-            prepare_arm_for_motion(self.arm)
-        _sdk_code(f"set_ft_sensor_mode({target})", self.arm.set_ft_sensor_mode(target))
-        if target != FT_MODE_OFF:
-            # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
-            try:
-                _sdk_code("set_state(0)", self.arm.set_state(0))
-                verify_ready_state(
-                    self.arm,
-                    label=f"set_ft_sensor_mode({target})/set_state(0)",
-                    allowed_states=REPORT_READY_STATES,
+        if target == FT_MODE_OFF:
+            _sdk_code(f"set_ft_sensor_mode({target})", self.arm.set_ft_sensor_mode(target))
+            return
+        if not confirm_real:
+            raise SafetyGateError(f"F/T mode {target} lets the arm move; pass confirm_real=True (--confirm-real)")
+        self._assert_healthy_for_active_ft()
+        prepare_arm_for_motion(self.arm)
+        explicit_reject = False
+        try:
+            raw_mode = self.arm.set_ft_sensor_mode(target)
+            mode_code, _ = _extract_sdk_code(raw_mode)
+            if mode_code != 0:
+                explicit_reject = not _is_uncertain_sdk_code(mode_code)
+                raise SafetyGateError(
+                    f"set_ft_sensor_mode({target}) failed with SDK code {raw_mode!r}"
                 )
-            except BaseException as exc:
+            # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
+            _sdk_code("set_state(0)", self.arm.set_state(0))
+            verify_ready_state(
+                self.arm,
+                label=f"set_ft_sensor_mode({target})/set_state(0)",
+                allowed_states=REPORT_READY_STATES,
+            )
+        except BaseException as exc:
+            if not explicit_reject:
                 _safe_stop(self.arm, primary_exc=exc)
                 try:
                     _sdk_code("set_ft_sensor_mode(0)", self.arm.set_ft_sensor_mode(FT_MODE_OFF), allow_warning=True)
                 except Exception as revert_exc:
                     exc.add_note(f"cleanup revert set_ft_sensor_mode(0) failed: {revert_exc}")
-                raise
+            raise
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
         """Return to mode 0 (and optionally disable the sensor); always attempts both calls."""
@@ -572,8 +615,10 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
     except Exception as exc:
         print(f"[Failed] {exc}", file=sys.stderr)
         return 1
-    motion_cmd = args.command in _MOTION_COMMANDS
+    motion_cmd = False
     try:
+        verify_controller_robot(arm, args.robot)
+        motion_cmd = args.command in _MOTION_COMMANDS
         result = _run(args, arm)
     except BaseException as exc:
         if motion_cmd:

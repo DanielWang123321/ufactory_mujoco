@@ -79,6 +79,9 @@ from .safety import (
 )
 from .trajectory import JointTrajectory
 
+# xArm Python SDK 1.18.4 parses is_collision_rebound only when rich report packets have >= 574 bytes.
+RICH_REPORT_COLLISION_REBOUND_MIN_BYTES = 574
+
 # Robotiq gFLT 0x09 ("no communication for at least 1 s") is reported by the first status poll
 # after an idle period and clears once polling resumes (2F-85 on xArm 6, ufactory_genesis 0.3.10).
 ROBOTIQ_COMM_TIMEOUT_FAULT = 0x09
@@ -614,7 +617,7 @@ class XArmRobot(RobotInterface):
                 parsed_st = _strict_int(res[1])
                 if parsed_st is not None:
                     state_val = parsed_st
-        load = getattr(self._arm, "tcp_load", [0.0, [0.0, 0.0, 0.0]])
+        load = getattr(self._arm, "tcp_load", None)
         return {
             "robot": self.robot_key,
             "serial_number": self.serial_number,
@@ -703,11 +706,29 @@ class XArmRobot(RobotInterface):
             return iv
         return None
 
+    def _rich_report_rebound_reported(self) -> bool:
+        """True only when a rich report packet confirmed length >= 574 bytes (contains rebound byte)."""
+        if not self._rich_report_available():
+            return False
+        inner = getattr(self._arm, "_arm", None)
+        for obj in (self._arm, inner):
+            if obj is None:
+                continue
+            report_data = getattr(obj, "report_data", None)
+            if report_data is not None:
+                size = _strict_int(getattr(report_data, "data_size", None))
+                return size is not None and size >= RICH_REPORT_COLLISION_REBOUND_MIN_BYTES
+            explicit_size = _strict_int(getattr(obj, "report_data_size", None))
+            if explicit_size is not None:
+                return explicit_size >= RICH_REPORT_COLLISION_REBOUND_MIN_BYTES
+        return False
+
     def get_collision_rebound(self) -> bool | None:
         """Read controller C31 collision rebound switch without modifying hardware state.
 
         Queries ``get_collision_rebound()`` when available; otherwise inspects rich-report
-        attributes ``is_collision_rebound`` / ``collision_rebound``. Returns ``None`` when unavailable.
+        attributes ``is_collision_rebound`` / ``collision_rebound`` only when a report packet
+        of at least 574 bytes has been received. Returns ``None`` when unavailable.
         """
         getter = getattr(self._arm, "get_collision_rebound", None)
         if callable(getter):
@@ -722,7 +743,7 @@ class XArmRobot(RobotInterface):
             if iv in (0, 1):
                 return bool(iv)
             raise SafetyGateError(f"get_collision_rebound returned invalid value {val!r}")
-        if self._rich_report_available():
+        if self._rich_report_rebound_reported():
             for attr_name in ("is_collision_rebound", "collision_rebound"):
                 if hasattr(self._arm, attr_name):
                     raw = getattr(self._arm, attr_name)

@@ -583,13 +583,22 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
         with pytest.raises(SafetyGateError, match="-8"):
             ro_err.get_collision_rebound()
 
-    # Rich-report fallback works only when report_type == "rich".
+    # Rich-report fallback works only when report_type == "rich" and packet length >= 574.
     rich_arm = _MinimalArm(use_rpc=False, report_type="rich")
     rich_arm.collision_sensitivity = 4
     rich_arm.is_collision_rebound = True
+    rich_arm.report_data_size = 574
     with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rich_arm) as ro_rich:
         assert ro_rich.get_collision_sensitivity() == 4
         assert ro_rich.get_collision_rebound() is True
+
+    rich_short = _MinimalArm(use_rpc=False, report_type="rich")
+    rich_short.collision_sensitivity = 3
+    rich_short.is_collision_rebound = False
+    rich_short.report_data_size = 245
+    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rich_short) as ro_short:
+        assert ro_short.get_collision_sensitivity() == 3
+        assert ro_short.get_collision_rebound() is None
 
     normal_arm = _MinimalArm(use_rpc=False, report_type="normal")
     with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=normal_arm) as ro_norm:
@@ -838,6 +847,9 @@ def test_xarm_api_unavailable_report_returns_none(enabled: bool, report_type: st
 
 
 def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
+    import struct
+    from xarm.x3.report import ReportDataStructure
+
     class _ConnectedStream:
         connected = True
 
@@ -851,8 +863,26 @@ def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
     inner._is_collision_rebound = 0
     reader = XArmRobot.__new__(XArmRobot)
     reader._arm = api
+
+    # B09: short packet (245 bytes) has not reported collision rebound -> must return None (not False).
+    short_pkt = bytearray(245)
+    struct.pack_into(">I", short_pkt, 0, 245)
+    rd = ReportDataStructure.create(30002, is_radian=True)
+    rd.update(bytes(short_pkt))
+    inner.report_data = rd
     assert reader.get_collision_sensitivity() == 0
-    assert reader.get_collision_rebound() is False
+    assert reader.get_collision_rebound() is None
+
+    # Full packet (>= 574 bytes) reports byte 573 explicitly as 0 (False) or 1 (True).
+    for byte_val, expected in ((0, False), (1, True)):
+        long_pkt = bytearray(574)
+        struct.pack_into(">I", long_pkt, 0, 574)
+        long_pkt[573] = byte_val
+        rd_long = ReportDataStructure.create(30002, is_radian=True)
+        rd_long.update(bytes(long_pkt))
+        inner.report_data = rd_long
+        inner._is_collision_rebound = byte_val
+        assert reader.get_collision_rebound() is expected
 
 
 @pytest.mark.parametrize(

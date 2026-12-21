@@ -673,6 +673,8 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
         session.move_to(np.full(6, 0.1), speed_rad_s=0.1)
     arm.set_servo_angle.assert_not_called()
 
+    arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+    arm.get_state.side_effect = lambda: (0, arm.state)
     arm.set_simulation_robot.side_effect = (
         lambda on_off=False: setattr(arm, "is_simulation_robot", bool(on_off)) or 0
     )
@@ -1242,6 +1244,8 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     )
     session.unlock_controller_sim(sim_approval)
     settings_before = read_controller_settings(arm)
+    arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+    arm.get_state.side_effect = lambda: (0, arm.state)
     arm.set_simulation_robot.side_effect = (
         lambda on_off=False: setattr(arm, "is_simulation_robot", bool(on_off)) or 0
     )
@@ -1922,7 +1926,8 @@ def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeyp
         sc_arm.self_collision_params = [init_sc, 0, [0] * 6]
         sc_arm.motion_enable.return_value = 0
         sc_arm.set_mode.return_value = 0
-        sc_arm.set_state.return_value = 0
+        sc_arm.set_state.side_effect = lambda st=0, _a=sc_arm: setattr(_a, "state", 2 if st == 0 else st) or 0
+        sc_arm.get_state.side_effect = lambda _a=sc_arm: (0, _a.state)
 
         def sim_switch(on_off=False, _a=sc_arm):
             _a.is_simulation_robot = bool(on_off)
@@ -4451,6 +4456,8 @@ def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monke
             return 0
 
     bad_arm = _ExplodingArm()
+    bad_arm.set_state = lambda s: setattr(bad_arm, "state", 2 if s == 0 else s) or 0  # type: ignore[method-assign]
+    bad_arm.get_state = lambda: (0, bad_arm.state)  # type: ignore[method-assign]
     s = _init_manual_session(bad_arm)
     # Bypass health check error_code property only for unlocking sim.
     ref_arm = make_mock_arm_api()
@@ -4472,15 +4479,18 @@ def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monke
     assert bad_arm.sc_calls == [False]
     assert any("error_code" in p for p in probs)
     assert any("simulation flag" in p for p in probs)
-    assert s._sim_collision_active is False
-    assert s._sim_collision_sim_requested is False
-    assert s._sim_collision_sc_requested is False
+    # H01: because simulation exit could not be confirmed, pending flags stay set.
+    assert s._sim_collision_sim_requested is True
+    assert s._stopped is True
 
     # Secondary KeyboardInterrupt during wait_for_simulation_robot(False) still restores self-collision & resets flags.
     arm_ki = make_mock_arm_api()
     arm_ki.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
-    arm_ki.set_state.return_value = 0
-    arm_ki.set_simulation_robot.return_value = 0
+    arm_ki.set_state.side_effect = lambda st=0: setattr(arm_ki, "state", 2 if st == 0 else st) or 0
+    arm_ki.get_state.side_effect = lambda: (0, arm_ki.state)
+    arm_ki.set_simulation_robot.side_effect = (
+        lambda on_off=False: setattr(arm_ki, "is_simulation_robot", bool(on_off)) or 0
+    )
     arm_ki.set_self_collision_detection.return_value = 0
     arm_ki.is_simulation_robot = False
     arm_ki.self_collision_params = [1, 0]
@@ -4501,6 +4511,142 @@ def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monke
     assert s_ki._sim_collision_active is False
     assert s_ki._sim_collision_sim_requested is False
     assert s_ki._sim_collision_sc_requested is False
+
+
+def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
+    """H01, B10, H03: STOP confirmation gate, STOP between state reads, and uncertain config write tracking."""
+    from ufactory_mujoco.dynamics._session_helpers import ControllerConfigSnapshot, ControllerSettings
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    before = ControllerSettings(
+        tcp_offset=(0.0,) * 6,
+        gravity_direction=(0.0, 0.0, -1.0),
+        tcp_load=(0.0, 0.0, 0.0, 0.0),
+        report_tau_or_i=0,
+        self_collision_detection=False,
+        simulation_robot=False,
+    )
+
+    # H01: finish_simulation_collision_check & disable_simulation_robot refuse to exit sim if STOP unconfirmed.
+    for fail_mode in ("ret_neg", "exc", "readback_2"):
+        arm = make_mock_arm_api()
+        arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm.is_simulation_robot = False
+        arm.self_collision_params = [0, 0]
+        arm.set_simulation_robot.side_effect = (
+            lambda on_off=False, _a=arm: setattr(_a, "is_simulation_robot", bool(on_off)) or 0
+        )
+        arm.set_self_collision_detection.side_effect = (
+            lambda val, _a=arm: setattr(_a, "self_collision_params", [int(bool(val)), 0]) or 0
+        )
+        arm.set_state.side_effect = lambda st=0, _a=arm: setattr(_a, "state", 2 if st == 0 else st) or 0
+        arm.get_state.side_effect = lambda _a=arm: (0, _a.state)
+        arm.motion_enable.return_value = 0
+        arm.set_mode.return_value = 0
+
+        s = _init_manual_session(arm)
+        s.unlock_controller_sim(authorize_controller_sim(arm, robot="xarm6", confirm_controller_sim=True)[0])
+        s.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+        arm.set_simulation_robot.reset_mock()
+        arm.set_self_collision_detection.reset_mock()
+        arm.motion_enable.reset_mock()
+
+        def _bad_stop(st=0, _m=fail_mode, _a=arm):
+            if st == 4:
+                if _m == "ret_neg":
+                    return -1
+                if _m == "exc":
+                    raise RuntimeError("stop failed")
+                _a.state = 2
+                return 0
+            return 0
+
+        arm.set_state.side_effect = _bad_stop
+        probs = s.finish_simulation_collision_check(before, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+        assert any("unrestored simulation_robot" in p for p in probs)
+        assert any("unrestored self_collision_detection" in p for p in probs)
+        arm.set_simulation_robot.assert_not_called()
+        arm.set_self_collision_detection.assert_not_called()
+        arm.motion_enable.assert_not_called()
+        assert s._sim_collision_sim_requested is True
+        assert s._sim_collision_sc_requested is True
+        assert s._stopped is True
+
+        d_errs = s.disable_simulation_robot(simulation_timeout_s=0.0)
+        assert any("unrestored simulation_robot" in e for e in d_errs)
+        arm.set_simulation_robot.assert_not_called()
+        assert s._sim_collision_sim_requested is True
+
+    # B10: STOP occurring before restore write aborts with zero writes and lists all unrestored fields.
+    arm_b10 = make_mock_arm_api()
+    arm_b10.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    states = iter([(0, 4)])
+    arm_b10.get_state.side_effect = lambda: next(states, (0, 4))
+    s_b10 = _init_manual_session(arm_b10)
+    s_b10._config_snapshot = ControllerConfigSnapshot(
+        tcp_load=(0.5, [0.0, 0.0, 20.0]),
+        tcp_offset=[0.0, 0.0, 80.0, 0.0, 0.0, 0.0],
+        gravity_direction=[0.0, 0.0, -1.0],
+        report_tau_or_i=1,
+    )
+    s_b10._modified_tcp_offset = True
+    s_b10._modified_dynamics = True
+    b10_errs = s_b10.restore_controller_config(preserve_stop=False)
+    assert any("STOP state" in e for e in b10_errs)
+    assert any("unrestored tcp_offset" in e for e in b10_errs)
+    arm_b10.set_tcp_offset.assert_not_called()
+    arm_b10.set_gravity_direction.assert_not_called()
+    assert s_b10._stopped is True
+
+    # H03: timeout after controller actually applied tcp_offset=0 still marks uncertain & restores on cleanup.
+    arm_h03 = make_mock_arm_api()
+    arm_h03.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_h03.tcp_offset = [0.0, 0.0, 80.0, 0.0, 0.0, 0.0]
+    arm_h03.tcp_load = [0.5, [0.0, 0.0, 20.0]]
+    arm_h03.gravity_direction = [0.0, 0.0, 1.0]
+    arm_h03.get_report_tau_or_i.return_value = (0, 1)
+    arm_h03.motion_enable.return_value = 0
+    arm_h03.set_mode.return_value = 0
+    arm_h03.set_state.side_effect = lambda st=0: setattr(arm_h03, "state", 2 if st == 0 else st) or 0
+    arm_h03.get_state.side_effect = lambda: (0, arm_h03.state)
+
+    def _timeout_offset(vals, **_kw):
+        arm_h03.tcp_offset = list(vals)
+        raise TimeoutError("tcp_offset ack lost")
+
+    arm_h03.set_tcp_offset.side_effect = _timeout_offset
+    s_h03 = _init_manual_session(arm_h03)
+    s_h03.unlock_motion(authorize_dynamics_hardware_check(arm_h03, robot="xarm6", confirm_real=True))
+    with pytest.raises(TimeoutError):
+        s_h03.configure_for_dynamics(clear_tcp_offset=True)
+    assert s_h03._modified_tcp_offset is True
+    assert "tcp_offset" in s_h03._uncertain_config_fields
+    arm_h03.set_tcp_offset.side_effect = lambda vals, **_kw: setattr(arm_h03, "tcp_offset", list(vals)) or 0
+    errs_h03 = s_h03.restore_controller_config(preserve_stop=False)
+    assert errs_h03 == []
+    assert arm_h03.tcp_offset == [0.0, 0.0, 80.0, 0.0, 0.0, 0.0]
+
+    # H03: gravity_direction timeout with STOP state reports manual check instead of returning [].
+    arm_h03g = make_mock_arm_api()
+    arm_h03g.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_h03g.gravity_direction = [0.0, 0.0, 1.0]
+    arm_h03g.tcp_load = [0.5, [0.0, 0.0, 20.0]]
+    arm_h03g.get_report_tau_or_i.return_value = (0, 1)
+    arm_h03g.motion_enable.return_value = 0
+    arm_h03g.set_mode.return_value = 0
+    arm_h03g.set_state.side_effect = lambda st=0: setattr(arm_h03g, "state", 2 if st == 0 else st) or 0
+    arm_h03g.get_state.side_effect = lambda: (0, arm_h03g.state)
+    arm_h03g.set_gravity_direction.side_effect = TimeoutError("gravity ack lost")
+    s_h03g = _init_manual_session(arm_h03g)
+    s_h03g.unlock_motion(authorize_dynamics_hardware_check(arm_h03g, robot="xarm6", confirm_real=True))
+    with pytest.raises(TimeoutError):
+        s_h03g.configure_for_dynamics(clear_tcp_offset=False)
+    arm_h03g.state = 4
+    g_errs = s_h03g.restore_controller_config(preserve_stop=False)
+    assert any("gravity_direction" in e for e in g_errs)
 
 
 def test_m05_jsonable_and_jsonl_sanitize_numpy_non_finite(tmp_path):
