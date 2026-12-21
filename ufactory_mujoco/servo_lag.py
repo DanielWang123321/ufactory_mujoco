@@ -217,12 +217,10 @@ def resolve_servo_lag_config(
             if lpf_tau_ms is None:
                 lpf_tau_ms = preset.lpf_tau_ms
         else:
-            if dof is None or dof < 1:
-                raise ValueError("robot_key or explicit delay_ms/lpf_tau_ms is required when servo_lag is enabled")
-            if delay_ms is None:
-                delay_ms = (0.0,) * dof
-            if lpf_tau_ms is None:
-                lpf_tau_ms = (0.0,) * dof
+            raise ValueError(
+                "cannot infer servo lag preset for unrecognized robot model; "
+                "pass explicit delay_ms and lpf_tau_ms in ServoLagConfig"
+            )
 
     resolved_dof = len(delay_ms)
     if len(lpf_tau_ms) != resolved_dof:
@@ -425,7 +423,19 @@ class ServoLagFilter:
             idx = slice(None)
             count = self.num_envs
         else:
-            idx_arr = np.asarray(normalize_envs_idx(envs_idx), dtype=np.intp)
+            if isinstance(envs_idx, (bool, np.bool_)):
+                raise ValueError("envs_idx must be a 1-D integer index array or boolean mask, not a scalar bool")
+            raw_idx = np.asarray(normalize_envs_idx(envs_idx))
+            if raw_idx.dtype == np.bool_:
+                if raw_idx.shape != (self.num_envs,):
+                    raise ValueError(
+                        f"boolean envs_idx mask must have shape ({self.num_envs},), got {raw_idx.shape}"
+                    )
+                idx_arr = np.flatnonzero(raw_idx).astype(np.intp, copy=False)
+            else:
+                if raw_idx.ndim != 1 or not np.issubdtype(raw_idx.dtype, np.integer):
+                    raise ValueError("envs_idx must be a 1-D integer index array or boolean mask")
+                idx_arr = raw_idx.astype(np.intp, copy=False)
             count = len(idx_arr)
             if count == 0:
                 return

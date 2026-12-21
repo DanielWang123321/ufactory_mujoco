@@ -1168,3 +1168,84 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
                 assert rebound_impulse <= hold_impulse
             assert rebound_forces[-1] <= normal_before
             assert rebound_forces[-1] <= hold_forces[-1]
+
+
+def test_b03_rk4_free_space_no_false_positive_and_real_contact_triggers() -> None:
+    """B03: RK4 stage-0 sampling eliminates false C31 on free-space motion while catching real disturbances/contacts."""
+    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source="finite_diff")
+    with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
+        robot.model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
+        peak = 0.0
+        for k in range(220):
+            u = min(1.0, k / 212.0)
+            s = u**3 * (10.0 + u * (-15.0 + 6.0 * u))
+            q = np.zeros(6)
+            q[4] = 1.25 * s
+            robot.set_joint_positions(q)
+            robot.step()
+            last = robot.collision_monitor.last_result
+            if last is not None:
+                peak = max(peak, float(np.max(last.tau_diff_nm)))
+        assert not robot.collision_monitor.is_latched
+        assert peak < 1e-6
+
+    # Real external torque disturbance triggers C31 under RK4 just as under IMPLICITFAST.
+    times: dict[str, float] = {}
+    for label, integ in (
+        ("implicitfast", mujoco.mjtIntegrator.mjINT_IMPLICITFAST),
+        ("rk4", mujoco.mjtIntegrator.mjINT_RK4),
+    ):
+        with SimRobot("xarm6", timestep=0.002, collision_sensitivity=5, overload_mode="ignore") as robot:
+            robot.model.opt.integrator = integ
+            _disturb_link1(robot)
+            q = robot.get_joint_positions().copy()
+            q[0] -= 0.4
+            with pytest.raises(CollisionMonitorError) as exc_info:
+                robot.move_joints(q, duration=0.5)
+            times[label] = exc_info.value.sim_time
+    assert abs(times["rk4"] - times["implicitfast"]) <= 0.004
+
+    # Real obstacle contact triggers C31 under RK4.
+    spec = _xarm6_with_obstacle_spec()
+    model = load_model(spec)
+    model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
+    q_start = np.array([0.0, 0.3, -0.8, 0.0, 0.0, 0.0])
+    with SimRobot(model, start=q_start, timestep=0.002, collision_sensitivity=3, overload_mode="ignore") as robot:
+        with pytest.raises(CollisionMonitorError) as exc_info:
+            robot.move_joints(q_start + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 0.0]), duration=1.0)
+        assert exc_info.value.error_code == ERROR_COLLISION
+
+
+def test_b04_overload_raise_does_not_skip_c31_update_on_arm() -> None:
+    """B04: overload_mode='raise' updates C31 credit and latch for the completed step."""
+    q0 = np.array([0.0, 0.3, -0.8, 0.0, 0.0, 0.0])
+    q_tgt = np.array([0.0, -0.2, -0.8, 0.0, 0.0, 0.0])
+    results: dict[str, tuple[float, bool]] = {}
+    for ov_mode in ("ignore", "raise"):
+        cfg = ArmCollisionMonitorConfig(sensitivity=5, mode="record")
+        with SimRobot(
+            "xarm6",
+            start=q0,
+            timestep=0.002,
+            collision_monitor_config=cfg,
+            overload_mode=ov_mode,  # type: ignore[arg-type]
+            overload_min_steps=75,
+        ) as robot:
+            robot.set_joint_positions(q_tgt)
+            robot.data.qfrc_applied[1] = 250.0
+            caught = False
+            for _ in range(75):
+                try:
+                    robot.step()
+                except Exception as exc:
+                    if type(exc).__name__ == "TorqueOverloadError":
+                        caught = True
+                    else:
+                        raise
+            if ov_mode == "raise":
+                assert caught
+            last = robot.collision_monitor.last_result
+            assert last is not None
+            results[ov_mode] = (float(np.max(last.credits)), robot.collision_monitor.is_latched)
+    assert results["raise"][1] is True and results["ignore"][1] is True
+    assert results["raise"][0] == pytest.approx(results["ignore"][0], abs=1e-9)

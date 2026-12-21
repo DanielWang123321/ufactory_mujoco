@@ -512,3 +512,30 @@ def test_l03_torque_overload_warning_points_to_caller() -> None:
             warnings.simplefilter("always", TorqueOverloadWarning)
             rail.step()
         assert caught_rail and caught_rail[0].filename == this_file
+
+
+def test_b05_reordered_actuators_use_explicit_dof_order() -> None:
+    """B05: feedforward torques map by DOF id when actuators are reordered relative to DOFs."""
+    from ufactory_mujoco._sim_step import step_with_arm_feedforward
+    xml = """<mujoco model="reorder">
+      <option timestep="0.002" gravity="0 0 -9.81"/>
+      <worldbody>
+        <body name="b1"><joint name="jz" type="slide" axis="0 0 1"/><geom type="sphere" size="0.05" mass="1"/></body>
+        <body name="b2"><joint name="jx" type="slide" axis="1 0 0"/><geom type="sphere" size="0.05" mass="1"/></body>
+      </worldbody>
+      <actuator>
+        <position name="ax" joint="jx" kp="100" kv="10" forcelimited="true" forcerange="-1 1"/>
+        <position name="az" joint="jz" kp="100" kv="10" forcelimited="true" forcerange="-20 20"/>
+      </actuator>
+    </mujoco>"""
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    mon = ArmTorqueMonitor(m, [0, 1], mode="ignore")
+    step_with_arm_feedforward(m, d, np.array([0, 1]), torque_monitor=mon)
+    summary = mon.summary()
+    assert summary.overload_steps == 0
+    assert summary.max_feedforward_utilization == pytest.approx(9.81 / 20.0, abs=1e-6)
+
+    with pytest.raises(ValueError, match="ambiguous tau_ff order"):
+        mon.check_step(d, tau_ff=np.array([9.81, 0.0]))
+    assert mon.check_step(d, tau_ff=np.array([0.0, 9.81]), tau_ff_order="actuator") is None

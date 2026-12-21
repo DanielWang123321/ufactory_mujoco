@@ -4580,10 +4580,10 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
         arm.set_simulation_robot.assert_not_called()
         assert s._sim_collision_sim_requested is True
 
-    # B10: STOP occurring before restore write aborts with zero writes and lists all unrestored fields.
+    # B10: STOP occurring between two state reads (first 2, then 4) aborts with zero writes.
     arm_b10 = make_mock_arm_api()
     arm_b10.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
-    states = iter([(0, 4)])
+    states = iter([(0, 2), (0, 4)])
     arm_b10.get_state.side_effect = lambda: next(states, (0, 4))
     s_b10 = _init_manual_session(arm_b10)
     s_b10._config_snapshot = ControllerConfigSnapshot(

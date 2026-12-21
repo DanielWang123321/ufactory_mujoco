@@ -332,26 +332,27 @@ class XArmFTSensor:
             raise SafetyGateError("identify_load_offset moves the arm; pass confirm_real=True (--confirm-real)")
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
+        explicit_reject = False
         try:
             raw = self.arm.iden_ft_sensor_load_offset()
             code, _payload = _extract_sdk_code(raw)
             if code == 10:
+                explicit_reject = True
                 raise SafetyGateError(
                     "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
                     "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
                     "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
                 )
             if _is_uncertain_sdk_code(code):
-                exc = SafetyGateError(
+                raise SafetyGateError(
                     f"iden_ft_sensor_load_offset outcome unknown (response={raw!r}, code={code!r})"
                 )
-                _safe_stop(self.arm, primary_exc=exc)
-                raise exc
+            if code != 0:
+                explicit_reject = True
             return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
-        except SafetyGateError:
-            raise
         except BaseException as exc:
-            _safe_stop(self.arm, primary_exc=exc)
+            if not explicit_reject:
+                _safe_stop(self.arm, primary_exc=exc)
             raise
 
     def set_load_offset(self, offset: FTLoadOffset, *, update_tcp_load: bool = False) -> None:

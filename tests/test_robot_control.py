@@ -382,6 +382,20 @@ class StartPoseTests(unittest.TestCase):
             self.assertEqual(qd.shape, (6,))
             traj, ok_cart = robot.plan_cartesian_trajectory(pos, quat)
             self.assertTrue(ok_cart)
+            # B06: verify Cartesian velocity/acceleration columns align with arm qpos after a leading freejoint.
+            pos_y = pos + np.array([0.0, 0.02, 0.0])
+            traj_y, ok_y = robot.plan_cartesian_trajectory(pos_y, quat)
+            self.assertTrue(ok_y)
+            dt = float(robot.model.opt.timestep)
+            expected_qd = np.gradient(traj_y.q, dt, axis=0)
+            expected_qd[0] = 0.0
+            expected_qd[-1] = 0.0
+            expected_qdd = np.gradient(expected_qd, dt, axis=0)
+            expected_qdd[0] = 0.0
+            expected_qdd[-1] = 0.0
+            np.testing.assert_allclose(traj_y.qd, expected_qd, atol=1e-12)
+            np.testing.assert_allclose(traj_y.qdd, expected_qdd, atol=1e-12)
+            self.assertGreater(float(np.max(np.abs(traj_y.qd[:, 0]))), 0.1)
             robot.execute_trajectory(traj, wait=False)
             robot.move_tcp(pos, quat, duration=0.1, wait=False, steps=2)
             self.assertIsNone(robot.last_collision_event)

@@ -647,21 +647,33 @@ class RailSimulation:
         self._collision_monitor.assert_not_latched(self.data, phase="rail.step")
         self.rail.update()
         capture = self._collision_monitor.active
+        torque_errors: list[BaseException] = []
         snapshot = step_with_arm_feedforward(
             self.model,
             self.data,
             self._arm_dofs,
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
+            out_torque_error=torque_errors,
         )
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
+        collision_exc: Exception | None = None
         if snapshot is not None:
-            self._collision_monitor.observe_and_handle(
-                snapshot, self.data, step_fn=self._step_rebound, phase="rail.step"
-            )
+            try:
+                self._collision_monitor.observe_and_handle(
+                    snapshot, self.data, step_fn=self._step_rebound, phase="rail.step"
+                )
+            except Exception as exc:
+                collision_exc = exc
+        if collision_exc is not None:
+            if torque_errors:
+                collision_exc.add_note(f"concurrent torque overload: {torque_errors[0]}")
+            raise collision_exc
+        if torque_errors:
+            raise torque_errors[0]
         if self.ft_sensor is not None:
             if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
                 self.ft_sensor.reset()

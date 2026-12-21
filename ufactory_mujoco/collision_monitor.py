@@ -647,7 +647,10 @@ class ArmCollisionMonitor:
         assert self._dyn_model is not None and self._dyn_data is not None
         use_invdiscrete = self._sync_dyn_model_options(dt_s=snapshot.dt_s)
 
-        if self._config.qdd_source == "finite_diff":
+        use_stage0 = bool(snapshot.rk4_stage0) or (
+            int(self._model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
+        )
+        if self._config.qdd_source == "finite_diff" and not use_stage0:
             if snapshot.qd_pre.shape[0] > int(np.max(self._dof_ids)):
                 raw_qdd = (snapshot.qd_post - snapshot.qd_pre[self._dof_ids]) / snapshot.dt_s
             elif self._prev_qd is not None:
@@ -669,14 +672,15 @@ class ArmCollisionMonitor:
             d.qpos[:] = snapshot.q_pre
             d.qvel[:] = snapshot.qd_pre
             if (
-                use_invdiscrete
+                not use_stage0
+                and use_invdiscrete
                 and snapshot.qvel_post is not None
                 and snapshot.qvel_post.shape == snapshot.qd_pre.shape
             ):
                 d.qacc[:] = (snapshot.qvel_post - snapshot.qd_pre) / snapshot.dt_s
             else:
                 d.qacc[:] = snapshot.qacc
-            if self._config.qdd_source == "finite_diff":
+            if self._config.qdd_source == "finite_diff" and not use_stage0:
                 d.qacc[self._dyn_dof_ids] = qdd_arm
         else:
             d.qpos[:] = self._dyn_model.qpos0

@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -784,6 +785,24 @@ class BatchedCurrentCollisionDetector:
         )
         self._last_result = result
         return result
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize credit integrators as pure NumPy arrays."""
+        return {"credits": self._credits.copy()}
+
+    def load_state_dict(self, payload: Mapping[str, Any]) -> None:
+        """Restore validated credit integrators and clear ``last_result``."""
+        if not isinstance(payload, Mapping) or "credits" not in payload:
+            raise ValueError("collision detector state_dict must contain 'credits'")
+        credits = np.asarray(payload["credits"], dtype=np.float64)
+        if credits.shape != (self._num_envs, self._dof):
+            raise ValueError(
+                f"credits must have shape ({self._num_envs}, {self._dof}), got {credits.shape}"
+            )
+        if not np.all(np.isfinite(credits)) or np.any(credits < 0.0):
+            raise ValueError("credits must be finite and non-negative")
+        self._credits[:] = credits
+        self._last_result = None
 
 
 __all__ = [

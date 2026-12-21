@@ -83,6 +83,26 @@ jobs:
           name: core-logs-${{ matrix.python-version }}-mujoco4
           path: build/ci/
 
+  compat-mujoco-401:
+    name: compat (py3.12, mujoco 4.0.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install MuJoCo 4.0.1 + package
+        run: |
+          python -m pip install --upgrade pip
+          pip install "mujoco==4.0.1" -e ".[test]"
+          python -c "import mujoco; print('MuJoCo', mujoco.__version__); assert mujoco.__version__ == '4.0.1'"
+      - name: Run C31, servo lag, and compatibility checks
+        run: |
+          python -m pytest tests/test_servo_lag.py tests/test_collision_detection.py tests/test_collision_monitor.py -v
+
   build:
     runs-on: ubuntu-latest
     steps:

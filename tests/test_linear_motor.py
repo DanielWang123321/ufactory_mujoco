@@ -748,3 +748,39 @@ def test_h05_rail_ft_sensor_preserves_actuator_force_and_supports_gravity_tared_
         sim_plain.zero_ft_sensor()
     with pytest.raises(ValueError, match="AI1500"):
         sim_plain.reset_ft_sensor()
+
+
+def test_b04_rail_overload_raise_does_not_skip_c31_update() -> None:
+    """B04: RailSimulation with overload_mode='raise' still records C31 credit and latch."""
+    from ufactory_mujoco.collision_monitor import ArmCollisionMonitorConfig
+    from ufactory_mujoco.torque_monitor import TorqueOverloadError
+
+    results: dict[str, tuple[float, bool]] = {}
+    for ov_mode in ("ignore", "raise"):
+        cfg = ArmCollisionMonitorConfig(sensitivity=5, mode="record")
+        with RailSimulation(
+            arm="xarm6",
+            collision_monitor_config=cfg,
+            overload_mode=ov_mode,  # type: ignore[arg-type]
+            overload_min_steps=1,
+        ) as sim:
+            sim.model.opt.timestep = 0.002
+            j2_aid = int(sim.torque_monitor._act_ids[1])
+            j2_dof = int(sim.torque_monitor._dof_ids[1])
+            sim.model.actuator_forcerange[j2_aid] = [-1.0, 1.0]
+            sim.set_arm_target_rad("joint2", -0.5)
+            sim.data.qfrc_applied[j2_dof] = 250.0
+            caught = False
+            for _ in range(75):
+                try:
+                    sim.step()
+                except TorqueOverloadError:
+                    caught = True
+                    break
+            if ov_mode == "raise":
+                assert caught
+            last = sim.collision_monitor.last_result
+            assert last is not None
+            results[ov_mode] = (float(np.max(last.credits)), sim.collision_monitor.is_latched)
+            assert sim.collision_monitor._step_count >= 1
+    assert results["raise"][0] > 0.0

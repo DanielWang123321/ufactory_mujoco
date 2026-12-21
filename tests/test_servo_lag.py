@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import mujoco
@@ -25,7 +26,7 @@ from ufactory_mujoco import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-GENESIS_RUNS = REPO_ROOT / "dev" / "dyn" / "genesis_runs"
+_LOCAL_RECORDING_ENV = "UFACTORY_SERVO_LAG_RECORDING_DIR"
 
 
 def test_presets_and_config_validation() -> None:
@@ -180,10 +181,87 @@ def test_sim_robot_servo_lag_modes() -> None:
         SimRobot(r_off.model, servo_lag="mujoco_delay")
 
 
-@pytest.mark.skipif(not (GENESIS_RUNS / "dyn_exc_xarm6_1305_XI130505L56A01_20261130_181950").exists(),
-                    reason="local xArm6 real recording unavailable")
-def test_xarm6_real_replay_improves_tracking_with_lead_compensation() -> None:
-    run = GENESIS_RUNS / "dyn_exc_xarm6_1305_XI130505L56A01_20261130_181950"
+def test_synthetic_tracking_improves_with_pd_lead_compensation() -> None:
+    """T01: self-contained step + multi-sine test (no private recordings or device serials)."""
+    dt = 0.002
+    t = np.arange(0.0, 2.0, dt)
+    cmd = np.zeros((len(t), 6), dtype=np.float64)
+    cmd[:, 0] = 0.25 * (t >= 0.1) + 0.15 * np.sin(2.0 * np.pi * 0.8 * t)
+    cmd[:, 1] = -0.20 * np.sin(2.0 * np.pi * 0.5 * t)
+    cmd[:, 4] = 0.18 * np.sin(2.0 * np.pi * 1.2 * t)
+
+    # Generate reference response from the identified delay + LPF plant directly.
+    preset = resolve_servo_lag_preset("xarm6")
+    ref_flt = ServoLagFilter(
+        ServoLagConfig(mode="delay_lpf", delay_ms=preset.delay_ms, lpf_tau_ms=preset.lpf_tau_ms,
+                       compensate_pd_lag=False),
+        dof=6, num_envs=1, dt_s=dt,
+    )
+    ref_flt.reset(initial_q=cmd[0])
+    ref_q = np.stack([ref_flt.step(cmd[k], dt_s=dt).ctrl_q for k in range(len(t))], axis=0)
+
+    def replay_rmse(lag_mode: str | None, compensate: bool = True) -> float:
+        robot = SimRobot("xarm6", timestep=dt, servo_lag=None if lag_mode is None else ServoLagConfig(
+            mode=lag_mode,  # type: ignore[arg-type]
+            compensate_pd_lag=compensate,
+        ))
+        robot.set_joint_positions(cmd[0])
+        robot.data.qpos[:6] = cmd[0]
+        robot.data.ctrl[:6] = cmd[0]
+        if robot.servo_lag_filter is not None:
+            robot.servo_lag_filter.reset(initial_q=cmd[0])
+        mujoco.mj_forward(robot.model, robot.data)
+        qs = np.empty_like(cmd)
+        for k in range(len(cmd)):
+            robot.set_joint_positions(cmd[k])
+            robot.step()
+            qs[k] = robot.get_joint_positions()
+        trim = int(0.25 / dt)
+        return float(np.degrees(np.sqrt(np.mean((qs[trim:] - ref_q[trim:]) ** 2))))
+
+    rmse_bare = replay_rmse(None)
+    rmse_stacked = replay_rmse("delay_lpf", compensate=False)
+    rmse_lead = replay_rmse("delay_lpf", compensate=True)
+    rmse_mj_lead = replay_rmse("mujoco_delay", compensate=True)
+    assert rmse_stacked > rmse_bare
+    assert rmse_lead < rmse_stacked * 0.5
+    assert rmse_mj_lead < rmse_stacked * 0.5
+
+
+def test_b07_bool_mask_reset_and_b08_unrecognized_model_guard() -> None:
+    """B07: boolean mask resets only masked envs & rejects floats. B08: unknown model requires explicit lag."""
+    flt = ServoLagFilter(
+        ServoLagConfig(mode="delay_lpf", delay_ms=(4.0,), lpf_tau_ms=(0.0,), compensate_pd_lag=False),
+        dof=1, num_envs=4, dt_s=0.002,
+    )
+    flt.reset(initial_q=np.array([[0.0], [1.0], [2.0], [3.0]]))
+    flt.reset(envs_idx=np.array([False, False, False, True]), initial_q=np.array([9.0]))
+    np.testing.assert_allclose(flt._lpf_q.ravel(), [0.0, 1.0, 2.0, 9.0])
+    with pytest.raises(ValueError, match="boolean"):
+        flt.reset(envs_idx=np.array([True, False]), initial_q=np.array([0.0]))
+    with pytest.raises(ValueError, match="integer"):
+        flt.reset(envs_idx=np.array([0.5]), initial_q=np.array([0.0]))
+    with pytest.raises(ValueError, match="scalar bool"):
+        flt.reset(envs_idx=True, initial_q=np.array([0.0]))
+
+    spec = mujoco.MjSpec.from_file(str(resolve_model_path("xarm6", scene=False)))
+    spec.modelname = "custom"
+    with pytest.raises(ValueError, match="explicit delay_ms and lpf_tau_ms"):
+        SimRobot(spec, timestep=0.002, servo_lag="mujoco_delay")
+
+    explicit_zero = ServoLagConfig(
+        mode="mujoco_delay", delay_ms=(0.0,) * 6, lpf_tau_ms=(0.0,) * 6, compensate_pd_lag=False
+    )
+    with SimRobot(spec, timestep=0.002, servo_lag=explicit_zero) as r_zero:
+        assert r_zero.model.nhistory == 0
+        assert r_zero.servo_lag_filter is not None
+
+
+@pytest.mark.skipif(not os.environ.get(_LOCAL_RECORDING_ENV), reason="optional local recording env unset")
+def test_optional_local_recording_replay_improves_tracking_with_lead_compensation() -> None:
+    run = Path(os.environ[_LOCAL_RECORDING_ENV])
+    if not (run / "raw_timeseries.npz").is_file():
+        pytest.skip(f"recording missing raw_timeseries.npz: {run}")
     _ = json.loads((run / "manifest.json").read_text())
     z = np.load(run / "raw_timeseries.npz")
     ts = (z["timestamp_us"] - z["timestamp_us"][0]) * 1e-6
@@ -214,7 +292,6 @@ def test_xarm6_real_replay_improves_tracking_with_lead_compensation() -> None:
     rmse_bare = replay_rmse(None)
     rmse_stacked = replay_rmse("delay_lpf", compensate=False)
     rmse_lead = replay_rmse("delay_lpf", compensate=True)
-    # Stacking lag on PD without lead compensation degrades tracking; lead compensation beats bare PD.
     assert rmse_stacked > rmse_bare * 2.0
     assert rmse_lead < rmse_bare * 0.65
 

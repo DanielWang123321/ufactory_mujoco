@@ -306,3 +306,27 @@ def test_batched_detector_parity_with_single_and_partial_reset() -> None:
     # time_scale=2.0 -> reaches half credit (15.0) in 0.15 s
     np.testing.assert_allclose(out.credits, 15.0, rtol=0.0, atol=1e-12)
     assert not np.any(out.triggered)
+
+
+def test_batched_detector_state_dict_roundtrip_and_validation() -> None:
+    det = BatchedCurrentCollisionDetector(2, "xarm6", 6, sensitivity=5)
+    det.update(np.zeros((2, 6)), qd_rad_s=np.full((2, 6), 0.2), dt_s=0.04, tau_measured_nm=np.full((2, 6), 20.0))
+    snap = det.state_dict()
+    assert det.last_result is not None
+    saved_credits = snap["credits"].copy()
+    assert float(np.max(saved_credits)) > 0.0
+
+    # Mutate further, then restore and verify exact credit equality and cleared last_result.
+    det.update(np.zeros((2, 6)), qd_rad_s=np.full((2, 6), 0.2), dt_s=0.04, tau_measured_nm=np.full((2, 6), 20.0))
+    det.load_state_dict(snap)
+    assert det.last_result is None
+    np.testing.assert_allclose(det.credits, saved_credits, rtol=0.0, atol=0.0)
+
+    for bad in (
+        {},
+        {"credits": np.zeros((3, 6))},
+        {"credits": np.full((2, 6), -1.0)},
+        {"credits": np.full((2, 6), np.nan)},
+    ):
+        with pytest.raises(ValueError):
+            det.load_state_dict(bad)

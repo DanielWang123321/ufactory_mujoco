@@ -168,16 +168,21 @@ class ArmTorqueMonitor:
         data: mujoco.MjData,
         *,
         tau_ff: np.ndarray | None = None,
+        tau_ff_order: Literal["actuator", "dof"] | None = None,
     ) -> TorqueOverloadEvent | None:
         """Inspect one completed physics step and enforce ``self.mode``.
 
         Must be called after ``mj_step`` while feedforward remains in ``data.qfrc_applied``
-        (or passed explicitly via ``tau_ff``). Reads live ``actuator_forcerange`` and
-        ``actuator_gear`` from ``model`` and rejects non-finite torques before updating state.
+        (or passed explicitly via ``tau_ff`` with optional ``tau_ff_order`` in
+        ``{"actuator", "dof"}``). Reads live ``actuator_forcerange`` and ``actuator_gear``
+        from ``model`` and rejects non-finite torques before updating state.
         """
         if len(self._act_ids) == 0:
             self._steps += 1
             return None
+
+        if tau_ff_order not in (None, "actuator", "dof"):
+            raise ValueError(f"tau_ff_order must be 'actuator', 'dof', or None; got {tau_ff_order!r}")
 
         if tau_ff is None:
             ff = np.asarray(data.qfrc_applied[self._dof_ids], dtype=np.float64)
@@ -185,15 +190,39 @@ class ArmTorqueMonitor:
             ff_arr = np.asarray(tau_ff, dtype=np.float64)
             if ff_arr.ndim != 1:
                 raise ValueError(f"tau_ff must be 1-D, got shape {ff_arr.shape}")
-            if ff_arr.shape == (len(self._act_ids),):
-                ff = ff_arr
-            elif ff_arr.shape == (int(self._model.nv),):
+            if tau_ff_order == "dof":
+                if ff_arr.shape != (int(self._model.nv),):
+                    raise ValueError(
+                        f"tau_ff length mismatch for tau_ff_order='dof': "
+                        f"expected {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
+                    )
                 ff = ff_arr[self._dof_ids]
+            elif tau_ff_order == "actuator":
+                if ff_arr.shape != (len(self._act_ids),):
+                    raise ValueError(
+                        f"tau_ff length mismatch for tau_ff_order='actuator': "
+                        f"expected {len(self._act_ids)} (arm actuators), got {ff_arr.shape[0]}"
+                    )
+                ff = ff_arr
             else:
-                raise ValueError(
-                    f"tau_ff length mismatch: expected {len(self._act_ids)} (arm actuators) "
-                    f"or {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
-                )
+                if (
+                    ff_arr.shape == (len(self._act_ids),)
+                    and len(self._act_ids) == int(self._model.nv)
+                    and not np.array_equal(self._dof_ids, np.arange(len(self._act_ids), dtype=np.intp))
+                ):
+                    raise ValueError(
+                        "ambiguous tau_ff order when actuators are reordered relative to DOFs; "
+                        "pass tau_ff_order='dof' or tau_ff_order='actuator'"
+                    )
+                if ff_arr.shape == (len(self._act_ids),):
+                    ff = ff_arr
+                elif ff_arr.shape == (int(self._model.nv),):
+                    ff = ff_arr[self._dof_ids]
+                else:
+                    raise ValueError(
+                        f"tau_ff length mismatch: expected {len(self._act_ids)} (arm actuators) "
+                        f"or {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
+                    )
 
         forcelimited = self._model.actuator_forcelimited
         forcerange = self._model.actuator_forcerange

@@ -626,6 +626,7 @@ class SimRobot(RobotInterface):
             lag_out = self._servo_lag_filter.step(self._arm_cmd_q, dt_s=float(self.model.opt.timestep))
             self.data.ctrl[self._arm_act_ids] = lag_out.ctrl_q
         capture = self._collision_monitor.active
+        torque_errors: list[BaseException] = []
         snapshot = step_with_arm_feedforward(
             self.model,
             self.data,
@@ -633,7 +634,9 @@ class SimRobot(RobotInterface):
             before_step2=self._update_gripper_controllers,
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
+            out_torque_error=torque_errors,
         )
+        collision_exc: CollisionMonitorError | None = None
         if (
             snapshot is not None
             and np.all(np.isfinite(self.data.qpos))
@@ -646,9 +649,15 @@ class SimRobot(RobotInterface):
                     step_fn=self._step_rebound,
                     phase=self._collision_phase,
                 )
-            except CollisionMonitorError:
+            except CollisionMonitorError as exc:
                 self._sync(force=True)
-                raise
+                collision_exc = exc
+        if collision_exc is not None:
+            if torque_errors:
+                collision_exc.add_note(f"concurrent torque overload: {torque_errors[0]}")
+            raise collision_exc
+        if torque_errors:
+            raise torque_errors[0]
         if self._ft_sensor is not None:
             needs_reset = ft_sensor_needs_reset(
                 self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)
