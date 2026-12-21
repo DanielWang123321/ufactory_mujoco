@@ -15,7 +15,7 @@ python -m pip install ruff==0.17.1
 
 Dependencies are declared only in `pyproject.toml`.
 
-`requirements-lock.txt` (MuJoCo 4.2.0) pins the versions CI tests with (upstream MuJoCo 4.2.0 pre-built macOS wheels target Apple Silicon `arm64` only; Intel macOS users can stay on `4.1.x` within `mujoco>=4,<5`). To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
+`requirements-lock.txt` (MuJoCo 4.2.0) pins the versions CI tests with (upstream PyPI MuJoCo 4.x pre-built macOS wheels target Apple Silicon `arm64` only). To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
 
 ## Checks
 

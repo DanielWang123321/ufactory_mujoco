@@ -55,18 +55,20 @@ class MujocoCompatTests(unittest.TestCase):
             for label, pattern in deprecated:
                 self.assertIsNone(pattern.search(text), f"{path}: deprecated MuJoCo 4.2 attribute {label!r}")
 
-    def test_task_scene_xml_stays_compatible_with_mujoco_4_0_and_4_1(self):
+    def test_task_scene_uses_default_dual_noslip(self):
         from ufactory_mujoco.compose import _to_xml, task_scene_spec
         from ufactory_mujoco.config import load_task_config
 
-        cfg = load_task_config(preset=("pick_place", "xarm6"))
-        spec = task_scene_spec("xarm6", "pick_place", cfg.pick_place)
-        self.assertEqual(spec.option.noslip_iterations, 3)
         primal_bit = int(getattr(mujoco.mjtEnableBit, "mjENBL_PRIMALNOSLIP", 0))
-        if primal_bit:
-            self.assertEqual(spec.option.enableflags & primal_bit, 0)
-        xml = _to_xml(spec)
-        self.assertNotIn("primalnoslip", xml)
+        for task in ("pick_place", "box_pack"):
+            with self.subTest(task=task):
+                cfg = load_task_config(preset=(task, "xarm6"))
+                spec = task_scene_spec("xarm6", task, getattr(cfg, task))
+                self.assertEqual(spec.option.noslip_iterations, 3)
+                if primal_bit:
+                    self.assertEqual(spec.option.enableflags & primal_bit, 0)
+                xml = _to_xml(spec)
+                self.assertNotIn("primalnoslip", xml)
 
     def test_standalone_filament_import_does_not_load_studio(self):
         if _version_tuple(mujoco.__version__) < (4, 2):

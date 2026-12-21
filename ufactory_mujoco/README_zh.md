@@ -66,7 +66,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ## 真机任务运行
 
 - 已在真机上跑过的组合：xArm 6 的 Gripper G2 `pick-place`/`box-pack`（固件 v2.8.0）与 Robotiq 2F-85 `pick-place`（v2.8.2），xArm 7 的 Bio Gripper G2 `pick-place` 与 Gripper G2 `box-pack`（v2.8.2），以及 xArm 5 的吸盘 `pick-place`（v2.8.2，吸盘硬件版本 1，4 次单周期空抓，现场确认吸放切换）。
-- **报告可复现性**：任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同（例如 4.1.0 与 4.2.0 之间，刚体质量矩阵、无接触 RNEA 及原语盒指垫夹爪任务保持逐位一致，而网格凸包指垫 `gripper_g2` 任务报告会因 MuJoCo 4.2.0 凸包碰撞与 `noslip` 修复产生亚毫米级数值变化）。
+- **报告可复现性**：任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同（例如 4.1.0 与 4.2.0 之间，刚体质量矩阵、无接触 RNEA 及原语盒指垫夹爪任务保持逐位一致，而网格凸包指垫 `gripper_g2` 任务报告会因 MuJoCo 4.2.0 凸包碰撞修复产生亚毫米级数值变化；由于预检以零安全裕量（`dist < 0`）判定碰撞，网格接触距离的亚毫米变化可能使临界姿态在 4.1.0 与 4.2.0 之间翻转碰撞与预检结果）。
 
 ## 跨后端语义（RobotInterface）
 
