@@ -84,6 +84,10 @@ ufactory_mujoco/           Package CLI, tasks, safety gates, and backend docs (`
   kinematics_validation.py Read-only FK/IK comparison with the controller
   ft_sensor.py             AI1500 6-axis F/T sensor 200 Hz reader and local wrench helper
   linear_motor.py          AL0700 700 mm linear motor controller, drag-chain deformation, and RailSimulation/RailViewer
+  torque_monitor.py        Runtime arm joint torque overload monitor
+  collision_detection.py   Firmware-aligned C31 current-dynamics collision detector (single and batched)
+  collision_monitor.py     Closed-loop MuJoCo C31 collision monitor with latch and single-shot rebound
+  servo_lag.py             Opt-in arm servo lag layer (delay + LPF or native MuJoCo delay/nsample)
   g2.py                    Gripper G2 linkage model, force table, and vectorized position/force servo
   bio_g2.py                Bio Gripper G2 calibrated model and rate-limited position/force servo
   robotiq.py               Robotiq 2F-85 / 2F-140 linkage model, datasheet curve, and position/force servo

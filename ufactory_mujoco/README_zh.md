@@ -12,7 +12,7 @@
 | [dynamics/](dynamics/README_zh.md) | 运行时关节动力学注入（`joint_dynamics.yaml`）、`dynamics-*` 验证命令与真机力矩验证记录 |
 | `tasks/` | 脚本化 `pick-place`、`box-pack` 与 `dynamics` 任务运行器（`_common.py`，与仿真示例 `05`、`08`、`10` 共用） |
 | `configs/` | 任务预设（`default.yaml`）、验证姿态（`dynamics_validation_pose.yaml`）与关节动力学参数（`joint_dynamics.yaml`） |
-| 核心模块 | `SimRobot`（`sim_robot.py`）、`XArmRobot`（`xarm_robot.py`）、`RobotInterface`（`robot_interface.py`）、`compose.py`、`calibration.py`、`kinematics.py`、`planning.py`、`trajectory.py`、`preflight.py`、`safety.py`、`ft_sensor.py`、`linear_motor.py` |
+| 核心模块 | `SimRobot`（`sim_robot.py`）、`XArmRobot`（`xarm_robot.py`）、`RobotInterface`（`robot_interface.py`）、`compose.py`、`calibration.py`、`kinematics.py`、`planning.py`、`trajectory.py`、`preflight.py`、`safety.py`、`ft_sensor.py`、`linear_motor.py`、`torque_monitor.py`、`collision_detection.py`、`collision_monitor.py`、`servo_lag.py` |
 
 ## 命令行
 

@@ -110,6 +110,19 @@ if TYPE_CHECKING:
         model_dir,
     )
     from .safety import MotionApproval, SafetyGateError
+    from .servo_lag import (
+        SERVO_LAG_MODES,
+        SERVO_LAG_PRESETS,
+        ServoLagConfig,
+        ServoLagFilter,
+        ServoLagOutput,
+        ServoLagPreset,
+        apply_mujoco_actuator_delay,
+        extract_pd_tau_s,
+        resolve_servo_lag_config,
+        resolve_servo_lag_preset,
+        seed_mujoco_actuator_history,
+    )
     from .sim_robot import SimRobot
     from .torque_monitor import (
         ArmTorqueMonitor,
@@ -233,6 +246,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "create_rail_viewer": (".linear_motor", "create_rail_viewer"),
     "has_linear_motor": (".linear_motor", "has_linear_motor"),
     "move_to_rail_position": (".linear_motor", "move_to_rail_position"),
+    "SERVO_LAG_MODES": (".servo_lag", "SERVO_LAG_MODES"),
+    "SERVO_LAG_PRESETS": (".servo_lag", "SERVO_LAG_PRESETS"),
+    "ServoLagConfig": (".servo_lag", "ServoLagConfig"),
+    "ServoLagFilter": (".servo_lag", "ServoLagFilter"),
+    "ServoLagOutput": (".servo_lag", "ServoLagOutput"),
+    "ServoLagPreset": (".servo_lag", "ServoLagPreset"),
+    "apply_mujoco_actuator_delay": (".servo_lag", "apply_mujoco_actuator_delay"),
+    "extract_pd_tau_s": (".servo_lag", "extract_pd_tau_s"),
+    "resolve_servo_lag_config": (".servo_lag", "resolve_servo_lag_config"),
+    "resolve_servo_lag_preset": (".servo_lag", "resolve_servo_lag_preset"),
+    "seed_mujoco_actuator_history": (".servo_lag", "seed_mujoco_actuator_history"),
 }
 
 
@@ -316,6 +340,18 @@ __all__ = [
     "CollisionMonitorError",
     "CollisionWarning",
     "collision_result_to_event_dict",
+    # servo lag
+    "SERVO_LAG_MODES",
+    "SERVO_LAG_PRESETS",
+    "ServoLagConfig",
+    "ServoLagFilter",
+    "ServoLagOutput",
+    "ServoLagPreset",
+    "apply_mujoco_actuator_delay",
+    "extract_pd_tau_s",
+    "resolve_servo_lag_config",
+    "resolve_servo_lag_preset",
+    "seed_mujoco_actuator_history",
     "JointDynamicsSelection",
     "JointDynamicsValues",
     "DynamicsCalibration",

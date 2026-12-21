@@ -59,11 +59,19 @@ from .robotiq import (
     robotiq_sim_drive_to_gap_m,
 )
 from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocity, tcp_line_targets
-from .compose import initial_keyframe, load_model
+from .compose import initial_keyframe, load_model, load_spec
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_for_model_name, model_name
-from .linear_motor import has_linear_motor
+from .linear_motor import AL0700_SLIDE_JOINT, has_linear_motor
 from .robots import model_dir
 from .robot_interface import RobotInterface
+from .servo_lag import (
+    ServoLagConfig,
+    ServoLagFilter,
+    apply_mujoco_actuator_delay,
+    extract_pd_tau_s,
+    resolve_servo_lag_config,
+    seed_mujoco_actuator_history,
+)
 from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
 from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
@@ -94,6 +102,10 @@ class SimRobot(RobotInterface):
     ``joint_dynamics`` selects the arm joint dynamics profile and optional per-unit calibration
     (default: ``compensated``; see ``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint
     values. It is not applied to an ``MjModel``.
+
+    ``servo_lag`` optionally enables the arm servo lag layer (default ``None`` / disabled with
+    zero overhead; accepts ``"off"``, ``"delay_lpf"``, ``"mujoco_delay"``, or a
+    :class:`~ufactory_mujoco.servo_lag.ServoLagConfig`).
     """
     def __init__(self, model_path: str | Path | mujoco.MjSpec | mujoco.MjModel = _MODEL_PATH,
                  timestep: float | None = None,
@@ -106,12 +118,48 @@ class SimRobot(RobotInterface):
                  collision_sensitivity: int = 0,
                  collision_rebound: bool = False,
                  collision_monitor_config: ArmCollisionMonitorConfig | None = None,
-                 collision_dynamics_model: Any | None = None):
+                 collision_dynamics_model: Any | None = None,
+                 servo_lag: ServoLagConfig | str | None = None):
         if not np.isfinite(viewer_hz) or viewer_hz <= 0:
             raise ValueError("viewer_hz must be finite and positive")
-        loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
-        self.model = copy.deepcopy(loaded_model) if isinstance(model_path, mujoco.MjModel) else loaded_model
-        arm = arm_for_model_name(model_name(self.model))
+        lag_requested: ServoLagConfig | None
+        if servo_lag is None:
+            lag_requested = None
+        elif isinstance(servo_lag, str):
+            lag_requested = ServoLagConfig(mode=servo_lag)  # type: ignore[arg-type]
+        elif isinstance(servo_lag, ServoLagConfig):
+            lag_requested = servo_lag
+        else:
+            raise TypeError(
+                f"servo_lag must be None, mode string, or ServoLagConfig; got {type(servo_lag).__name__}"
+            )
+        if lag_requested is not None and lag_requested.mode == "mujoco_delay":
+            if isinstance(model_path, mujoco.MjModel):
+                raise ValueError("servo_lag mode='mujoco_delay' requires a model name, path, or MjSpec (not MjModel)")
+            spec = load_spec(model_path)
+            if any(j.name == AL0700_SLIDE_JOINT for j in spec.joints):
+                raise ValueError(
+                    "Models with the AL0700 linear motor are not supported by SimRobot; "
+                    "use ufactory_mujoco.RailSimulation / RailController instead."
+                )
+            if timestep is not None:
+                spec.option.timestep = float(timestep)
+            arm_guess = arm_for_model_name(spec.modelname)
+            arm_acts = [
+                a.name
+                for a in spec.actuators
+                if int(a.trntype) == int(mujoco.mjtTrn.mjTRN_JOINT) and a.name not in GRIPPER_ACTUATOR_NAMES
+            ]
+            if arm_acts:
+                lag_pre = resolve_servo_lag_config(lag_requested, robot_key=arm_guess, dof=len(arm_acts))
+                apply_mujoco_actuator_delay(spec, arm_acts, lag_pre, dt_s=float(spec.option.timestep))
+            loaded_model = load_model(spec, joint_dynamics=joint_dynamics)
+            arm = arm_for_model_name(model_name(loaded_model))
+            self.model = loaded_model
+        else:
+            loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
+            self.model = copy.deepcopy(loaded_model) if isinstance(model_path, mujoco.MjModel) else loaded_model
+            arm = arm_for_model_name(model_name(self.model))
         injected = joint_dynamics is not None and not isinstance(model_path, mujoco.MjModel)
         #: JSON-ready record of the injected joint dynamics, None when the MJCF values are used
         self.joint_dynamics_record = joint_dynamics.record(arm) if injected and arm is not None else None
@@ -230,6 +278,27 @@ class SimRobot(RobotInterface):
                 self.data.qpos[self._arm_qpos_ids] = start_q
         if self._n_arm_actuators > 0:
             self.data.ctrl[self._arm_act_ids] = self.data.qpos[self._arm_qpos_ids]
+        self._servo_lag_filter: ServoLagFilter | None = None
+        self._arm_cmd_q: np.ndarray | None = None
+        if lag_requested is not None and lag_requested.enabled and self._n_arm_actuators > 0:
+            pd_taus = extract_pd_tau_s(self.model, self._arm_act_ids.tolist())
+            lag_cfg = resolve_servo_lag_config(
+                lag_requested,
+                robot_key=arm,
+                dof=self._n_arm_actuators,
+                pd_tau_s=pd_taus,
+            )
+            self._servo_lag_filter = ServoLagFilter(
+                lag_cfg,
+                dof=self._n_arm_actuators,
+                num_envs=1,
+                dt_s=float(self.model.opt.timestep),
+            )
+            init_q = self.data.qpos[self._arm_qpos_ids].copy()
+            self._arm_cmd_q = init_q.copy()
+            self._servo_lag_filter.reset(initial_q=init_q)
+            if lag_cfg.mode == "mujoco_delay":
+                seed_mujoco_actuator_history(self.model, self.data, self._arm_act_ids.tolist(), init_q)
 
         if (
             self._gripper_spec is not None
@@ -302,6 +371,7 @@ class SimRobot(RobotInterface):
             robot_key=arm,
             config=col_cfg,
             dynamics_model=collision_dynamics_model,
+            on_hold=self._on_collision_hold,
         )
         self._ft_sensor: AI1500Reader | None = None
         self._ft_sensor_last_reading: SensorReading | None = None
@@ -338,6 +408,11 @@ class SimRobot(RobotInterface):
     def reset_torque_monitor(self) -> None:
         """Reset accumulated torque overload statistics and episode state."""
         self._torque_monitor.reset()
+
+    @property
+    def servo_lag_filter(self) -> ServoLagFilter | None:
+        """Optional servo lag filter instance, or ``None`` when disabled."""
+        return self._servo_lag_filter
 
     @property
     def collision_monitor(self) -> ArmCollisionMonitor:
@@ -491,8 +566,27 @@ class SimRobot(RobotInterface):
             dt = float(self.model.opt.timestep)
             self._bio_g2_last_output = self._bio_g2_controller.apply(dt)
 
+    def _on_collision_hold(self, data: mujoco.MjData) -> None:
+        if self._servo_lag_filter is None or self._n_arm_actuators == 0:
+            return
+        q_hold = np.array(data.ctrl[self._arm_act_ids], dtype=np.float64, copy=True)
+        if not np.all(np.isfinite(q_hold)):
+            return
+        self._arm_cmd_q = q_hold.copy()
+        self._servo_lag_filter.reset(initial_q=q_hold)
+        if self._servo_lag_filter.config.mode == "mujoco_delay":
+            seed_mujoco_actuator_history(self.model, data, self._arm_act_ids.tolist(), q_hold)
+
     def _step_rebound(self) -> None:
         """One physics step during C31 rebound without re-entering collision checks."""
+        if (
+            self._servo_lag_filter is not None
+            and self._servo_lag_filter.config.mode == "mujoco_delay"
+            and self._n_arm_actuators > 0
+        ):
+            q_rebound = np.array(self.data.ctrl[self._arm_act_ids], dtype=np.float64, copy=True)
+            if np.all(np.isfinite(q_rebound)):
+                seed_mujoco_actuator_history(self.model, self.data, self._arm_act_ids.tolist(), q_rebound)
         step_with_arm_feedforward(
             self.model,
             self.data,
@@ -513,10 +607,24 @@ class SimRobot(RobotInterface):
                 time.sleep(sim_ahead)
         self._sync()
 
+    def _write_arm_target(self, q: np.ndarray) -> None:
+        if self._servo_lag_filter is not None:
+            self._arm_cmd_q = np.asarray(q, dtype=np.float64).copy()
+        else:
+            self.data.ctrl[self._arm_act_ids] = q
+
+    def _current_arm_target(self) -> np.ndarray:
+        if self._servo_lag_filter is not None and self._arm_cmd_q is not None:
+            return self._arm_cmd_q.copy()
+        return self.data.ctrl[self._arm_act_ids].copy()
+
     def _step(self) -> None:
         """One physics step with current-step gravity-compensation feedforward (like real
         xArm position mode, which has model-based compensation built in)."""
         self._assert_no_collision_latch("step")
+        if self._servo_lag_filter is not None and self._arm_cmd_q is not None:
+            lag_out = self._servo_lag_filter.step(self._arm_cmd_q, dt_s=float(self.model.opt.timestep))
+            self.data.ctrl[self._arm_act_ids] = lag_out.ctrl_q
         capture = self._collision_monitor.active
         snapshot = step_with_arm_feedforward(
             self.model,
@@ -604,7 +712,7 @@ class SimRobot(RobotInterface):
         """Set arm joint targets only (does not affect gripper)."""
         self._assert_no_collision_latch("set_joint_positions")
         q = self._require_arm_q(q, "q")
-        self.data.ctrl[self._arm_act_ids] = q
+        self._write_arm_target(q)
 
     def move_joints(self, q_goal: np.ndarray, duration: float, wait: bool = True) -> None:
         """Move the arm to ``q_goal`` with quintic interpolation over ``duration`` s, from the last command."""
@@ -614,14 +722,14 @@ class SimRobot(RobotInterface):
         q_goal = self._require_arm_q(q_goal, "q_goal")
         # Continue the previous position command. Restarting from measured
         # qpos would introduce a target jump whenever the servo still lags.
-        q0 = self.data.ctrl[self._arm_act_ids].copy()
+        q0 = self._current_arm_target()
         n_steps = int(np.ceil(duration / self.model.opt.timestep))
         times = np.minimum(np.arange(1, n_steps + 1) * self.model.opt.timestep, duration)
         traj = _quintic(times, q0, q_goal, duration)
         for q in traj:
             if self._viewer is not None and not self._viewer.is_running():
                 return
-            self.data.ctrl[self._arm_act_ids] = q
+            self._write_arm_target(q)
             self._step()
             if self._viewer is not None and not self._viewer.is_running():
                 return
@@ -691,14 +799,14 @@ class SimRobot(RobotInterface):
 
         while cur_t <= t_end + 0.5 * dt_sim:
             q_target, _, _ = traj.sample(cur_t)
-            self.data.ctrl[self._arm_act_ids] = q_target
+            self._write_arm_target(q_target)
             self._step()
             if self._viewer is not None and not self._viewer.is_running():
                 return
             cur_t += dt_sim
 
         # Ensure exact final configuration
-        self.data.ctrl[self._arm_act_ids] = traj.q[-1]
+        self._write_arm_target(traj.q[-1])
         if wait:
             self.settle(0.3)
 

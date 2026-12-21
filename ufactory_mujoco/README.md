@@ -12,7 +12,7 @@ Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning
 | [dynamics/](dynamics/README.md) | Runtime joint dynamics injection (`joint_dynamics.yaml`), `dynamics-*` verification CLIs, and hardware torque validation records |
 | `tasks/` | Scripted `pick-place`, `box-pack`, and `dynamics` task runners (`_common.py`, shared with simulation examples `05`, `08`, and `10`) |
 | `configs/` | Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), and arm joint dynamics (`joint_dynamics.yaml`) |
-| Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `preflight.py`, `safety.py`, `ft_sensor.py`, `linear_motor.py` |
+| Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `preflight.py`, `safety.py`, `ft_sensor.py`, `linear_motor.py`, `torque_monitor.py`, `collision_detection.py`, `collision_monitor.py`, `servo_lag.py` |
 
 ## Command-Line Interface
 
