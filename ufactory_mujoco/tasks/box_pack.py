@@ -87,6 +87,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
     n_arm = robot.n_arm
 
     results = []
+    active_phase = ""
     try:
         for i in range(cycles):
             tag = f"#{i + 1}"
@@ -113,22 +114,28 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                 raise RuntimeError(f"IK failed for the deployment pose above {feed}")
 
             print("  Open gripper and deploy above the feed cube ...")
-            robot.open_gripper(wait=False)
-            robot.settle(_wait(task, 0.5))
+            active_phase = f"open_gripper{tag}"
+            with robot.collision_phase(active_phase):
+                robot.open_gripper(wait=False)
+                robot.settle(_wait(task, 0.5))
             deploy_seg = report.segments.get(f"approach_deploy{tag}")
+            active_phase = f"approach_deploy{tag}"
             if deploy_seg is not None and deploy_seg.detour:
                 q_seed = mover.segment(f"approach_deploy{tag}", home, _wait(task, 3.0), q_home, report)
             else:
-                robot.move_joints(q_home[:n_arm], duration=_wait(task, 3.0))
+                with robot.collision_phase(active_phase):
+                    robot.move_joints(q_home[:n_arm], duration=_wait(task, 3.0))
                 q_seed = robot.data.qpos.copy()
             if _common.viewer_closed(robot):
                 break
             print("  Approach pre-grasp and descend ...")
+            active_phase = f"approach_pre{tag}"
             q_seed = mover.segment(f"approach_pre{tag}", pre_grasp,
                                    mover.duration(abs(h["lift_z"] - h["pre_grasp_z"])),
                                    q_seed, report)
             if _common.viewer_closed(robot):
                 break
+            active_phase = f"approach_grasp{tag}"
             q_seed = mover.segment(f"approach_grasp{tag}", grasp,
                                    mover.duration(abs(h["pre_grasp_z"] - h["grasp_z"])),
                                    q_seed, report)
@@ -136,11 +143,14 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                 break
 
             print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
-            gap = _close_until_contact(robot, cube, task.grasp_gap_m)
+            active_phase = f"grasp{tag}"
+            with robot.collision_phase(active_phase):
+                gap = _close_until_contact(robot, cube, task.grasp_gap_m)
             if _common.viewer_closed(robot):
                 break
             print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")
 
+            active_phase = f"抬起{tag}"
             lifted = _common.run_lift_and_transport(
                 mover,
                 robot,
@@ -159,18 +169,22 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
             cube_lifted = cube_lift_z > cube_z0 + 0.05
 
             print(f"  Release {task.release_above_rim_m * 1000:.0f} mm above the rim ...")
+            active_phase = f"释放{tag}"
             q_seed = mover.segment(f"释放{tag}", release,
                                    mover.duration(abs(h["lift_z"] - h["release_z"])),
                                    q_seed, report)
             if _common.viewer_closed(robot):
                 break
             released_z = float(robot.data.body(cube_id).xpos[2])
-            robot.open_gripper(wait=False)
-            rested = _settle_cube(robot, cube, task.settle_timeout_s)
+            active_phase = f"release{tag}"
+            with robot.collision_phase(active_phase):
+                robot.open_gripper(wait=False)
+                rested = _settle_cube(robot, cube, task.settle_timeout_s)
             if _common.viewer_closed(robot):
                 break
 
             print("  Retreat and return home ...")
+            active_phase = f"return_up{tag}"
             if (
                 _common.run_retreat_home(
                     mover,
@@ -216,6 +230,9 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                   f"in_box={in_box} (margin={result['bounds_margin_mm']:.1f} mm)  "
                   f"home_drift={home_drift_mm:.1f} mm")
     except CollisionMonitorError as exc:
+        event = exc.event_dict()
+        if not event.get("phase") and active_phase:
+            event["phase"] = active_phase
         write_report(
             report_path,
             task_report(
@@ -227,7 +244,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                 task="box-pack",
                 joint_dynamics=getattr(robot, "joint_dynamics_record", None),
                 table_z=scene_table_z(robot.model),
-                collision_event=exc.event_dict(),
+                collision_event=event,
                 error_code=exc.error_code,
                 error=str(exc),
             ),

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import math
 from pathlib import Path
 from unittest.mock import patch
 import warnings
@@ -25,8 +27,10 @@ from ufactory_mujoco import (
     XArmRobot,
     attach_payload,
     compose_spec,
+    load_model,
     load_task_config,
 )
+from ufactory_mujoco._sim_step import step_with_arm_feedforward
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.joint_dynamics import (
     PROFILE_COMPENSATED,
@@ -34,6 +38,7 @@ from ufactory_mujoco.joint_dynamics import (
     JointDynamicsSelection,
 )
 from ufactory_mujoco.safety import authorize_real_motion
+from ufactory_mujoco.tasks import _common as tasks_common
 from ufactory_mujoco.tasks import dynamics as dynamics_task
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import run_pick_place
@@ -612,3 +617,524 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
         ]
         assert rw.get_collision_sensitivity() == 5
         assert rw.get_collision_rebound() is True
+
+
+def _disturb_link1(robot: SimRobot | RailSimulation) -> None:
+    robot.data.xfrc_applied[robot.model.body("link1").id, 5] = -20.0
+
+
+def _trip_arm_disturbance(robot: SimRobot) -> CollisionMonitorError:
+    _disturb_link1(robot)
+    q = robot.get_joint_positions().copy()
+    q[0] -= 0.4
+    with pytest.raises(CollisionMonitorError) as exc_info:
+        robot.move_joints(q, duration=1.0)
+    robot.data.xfrc_applied[:] = 0.0
+    assert exc_info.value.error_code == ERROR_COLLISION
+    return exc_info.value
+
+
+def _trip_rail_disturbance(sim: RailSimulation) -> CollisionMonitorError:
+    _disturb_link1(sim)
+    with pytest.raises(CollisionMonitorError) as exc_info:
+        for k in range(1, 500):
+            sim.set_arm_target_rad("joint1", -k * 0.0004)
+            sim.step()
+    sim.data.xfrc_applied[:] = 0.0
+    assert exc_info.value.error_code == ERROR_COLLISION
+    return exc_info.value
+
+
+def _lspb_joint_positions(
+    q_start: np.ndarray,
+    q_end: np.ndarray,
+    *,
+    rate_hz: float,
+    v_max: float,
+    a_max: float,
+) -> np.ndarray:
+    delta = np.asarray(q_end, dtype=np.float64) - np.asarray(q_start, dtype=np.float64)
+    dist = float(np.max(np.abs(delta)))
+    if dist == 0.0:
+        return np.asarray(q_start, dtype=np.float64)[None, :]
+    if dist >= v_max * v_max / a_max:
+        t_acc = v_max / a_max
+        t_flat = (dist - v_max * v_max / a_max) / v_max
+        total = 2.0 * t_acc + t_flat
+    else:
+        t_acc = math.sqrt(dist / a_max)
+        t_flat = 0.0
+        total = 2.0 * t_acc
+    n = int(math.ceil(total * rate_hz))
+    times = np.arange(n, dtype=np.float64) / rate_hz
+    s = np.empty(n, dtype=np.float64)
+    for i, t in enumerate(times):
+        if t <= t_acc:
+            s[i] = 0.5 * a_max * t * t
+        elif t <= t_acc + t_flat:
+            s[i] = 0.5 * a_max * t_acc * t_acc + v_max * (t - t_acc)
+        elif t < total:
+            tr = total - t
+            s[i] = dist - 0.5 * a_max * tr * tr
+        else:
+            s[i] = dist
+    return np.asarray(q_start, dtype=np.float64)[None, :] + (s / dist)[:, None] * delta[None, :]
+
+
+def _arm_obstacle_normal_force(model: mujoco.MjModel, data: mujoco.MjData, obstacle_geom: int) -> float:
+    wrench = np.empty(6, dtype=np.float64)
+    normal = 0.0
+    for idx in range(int(data.ncon)):
+        contact = data.contact[idx]
+        g1, g2 = int(contact.geom1), int(contact.geom2)
+        if g1 != obstacle_geom and g2 != obstacle_geom:
+            continue
+        other = g2 if g1 == obstacle_geom else g1
+        if int(model.geom_bodyid[other]) == 0:
+            continue
+        mujoco.mj_contactForce(model, data, idx, wrench)
+        normal += float(wrench[0])
+    return normal
+
+
+def test_rejected_rail_and_gripper_commands_do_not_queue() -> None:
+    with RailSimulation(arm="xarm6", gripper="gripper_g2", collision_sensitivity=3) as sim:
+        _trip_rail_disturbance(sim)
+        old_target = sim.rail.target_mm
+        old_grip = float(sim.data.ctrl[sim.gripper_actuator_id])
+        for fn in (
+            lambda: sim.move_to(500.0, speed_mm_s=500.0),
+            lambda: sim.rail.set_target_mm(500.0, speed_mm_s=500.0),
+            lambda: sim.set_gripper_ctrl(old_grip + 0.2),
+        ):
+            with pytest.raises(CollisionMonitorError):
+                fn()
+        assert sim.rail.target_mm == old_target
+        assert float(sim.data.ctrl[sim.gripper_actuator_id]) == old_grip
+        sim.clean_collision_error()
+        for _ in range(500):
+            sim.step()
+        assert sim.rail.target_mm == old_target
+
+    scene = load_task_config(preset=("pick_place", "xarm6")).scene_spec()
+    with SimRobot(scene, start=TASK_START, collision_sensitivity=3) as robot:
+        _trip_arm_disturbance(robot)
+        initial_gap = robot.get_gripper_gap()
+        for fn in (
+            lambda: robot.close_gripper(wait=True),
+            lambda: robot.close_gripper(wait=False),
+            lambda: robot.open_gripper(wait=False),
+            lambda: robot.set_gripper(1.0),
+            lambda: robot.set_gripper_gap(0.01),
+        ):
+            with pytest.raises(CollisionMonitorError):
+                fn()
+            assert robot.get_gripper_gap() == initial_gap
+        robot.clean_collision_error()
+        robot.settle(0.2)
+        assert robot.get_gripper_gap() == initial_gap
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+def test_rail_command_continuity_after_c31_and_replan(rebound: bool) -> None:
+    with RailSimulation(arm="xarm6", collision_sensitivity=3, collision_rebound=rebound) as sim:
+        sim.rail.set_target_mm(650.0, 800.0)
+        for _ in range(2000):
+            sim.step()
+        _trip_rail_disturbance(sim)
+        cmd_after_latch = float(sim.data.ctrl[sim.rail.actuator_id] * 1000.0)
+        max_step_mm = float(sim.rail.config.max_speed_mm_s * sim.model.opt.timestep)
+        sim.clean_collision_error()
+        sim.step()
+        delta = abs(float(sim.data.ctrl[sim.rail.actuator_id] * 1000.0) - cmd_after_latch)
+        assert delta <= max_step_mm
+
+        prev_cmd = float(sim.data.ctrl[sim.rail.actuator_id] * 1000.0)
+        sim.rail.set_target_mm(prev_cmd + 120.0, 400.0)
+        for _ in range(300):
+            sim.step()
+            cur_cmd = float(sim.data.ctrl[sim.rail.actuator_id] * 1000.0)
+            assert abs(cur_cmd - prev_cmd) <= max_step_mm + 1e-9
+            prev_cmd = cur_cmd
+
+
+def test_post_step_hook_and_rebound_failures_preserve_c31_and_reports(tmp_path: Path) -> None:
+    # Trigger step hook exception cannot skip C31 latch (both raise and record modes).
+    for mode in ("raise", "record"):
+        cfg = ArmCollisionMonitorConfig(sensitivity=3, mode=mode)
+        with SimRobot("xarm6", collision_monitor_config=cfg) as robot:
+            _disturb_link1(robot)
+
+            def _fail_on_trigger() -> None:
+                if robot.data.time >= 0.15:
+                    raise RuntimeError("telemetry failed")
+
+            with robot.step_hook(_fail_on_trigger):
+                expected_exc = CollisionMonitorError if mode == "raise" else RuntimeError
+                with pytest.raises(expected_exc):
+                    robot.move_joints([-0.4, 0.0, 0.0, 0.0, 0.0, 0.0], 1.0)
+            assert robot.collision_monitor.is_latched
+
+    # Rebound step exception preserves latch, holds finite pose, prevents retry, and keeps C31.
+    with SimRobot("xarm6", collision_sensitivity=3, collision_rebound=True) as robot:
+        rebound_calls = 0
+
+        def _fail_rebound() -> None:
+            nonlocal rebound_calls
+            rebound_calls += 1
+            raise RuntimeError("rebound step failed")
+
+        with patch.object(robot, "_step_rebound", side_effect=_fail_rebound):
+            err = _trip_arm_disturbance(robot)
+        assert isinstance(err.rebound_error, RuntimeError)
+        assert isinstance(err.__cause__, RuntimeError)
+        assert rebound_calls == 1
+        assert robot.collision_monitor.is_latched
+        np.testing.assert_allclose(robot.data.ctrl[:6], robot.data.qpos[:6], atol=1e-12)
+        robot.collision_monitor.execute_rebound(
+            robot.data, step_fn=_fail_rebound, dt_s=float(robot.model.opt.timestep)
+        )
+        assert rebound_calls == 1
+
+    # pick-place and box-pack keep error_code=31, preflight_ok=True, non-empty phase on rebound failure.
+    class _MismatchFailedRebound(SimRobot):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.collision_monitor.set_tcp_load(5.0, [0.0, 0.0, 0.021])
+
+        def _step_rebound(self) -> None:
+            raise RuntimeError("injected rebound failure")
+
+    for cmd in ("pick-place", "box-pack"):
+        report_path = tmp_path / f"{cmd}-rebound-fail.json"
+        mod = f"ufactory_mujoco.tasks.{cmd.replace('-', '_')}.SimRobot"
+        with patch(mod, _MismatchFailedRebound):
+            with pytest.raises(SystemExit) as sys_exc:
+                cli_main([
+                    cmd, "--collision-sensitivity", "5", "--collision-rebound",
+                    "--headless", "--report", str(report_path),
+                ])
+        assert sys_exc.value.code == 1
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        assert data["completed"] is False
+        assert data["preflight_ok"] is True
+        assert data["error_code"] == ERROR_COLLISION
+        assert data["collision_event"]["error_code"] == ERROR_COLLISION
+        assert data["collision_event"]["phase"]
+        assert "injected rebound failure" in data["error"]
+
+
+@pytest.mark.parametrize(
+    "enabled,report_type",
+    [(False, "rich"), (True, "normal"), (True, "real"), (True, "rich")],
+)
+def test_xarm_api_unavailable_report_returns_none(enabled: bool, report_type: str) -> None:
+    sdk = pytest.importorskip("xarm.wrapper")
+    api = sdk.XArmAPI(do_not_open=True, enable_report=enabled, report_type=report_type)
+    reader = XArmRobot.__new__(XArmRobot)
+    reader._arm = api
+    assert not api.connected
+    assert (reader.get_collision_sensitivity(), reader.get_collision_rebound()) == (None, None)
+
+
+def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
+    class _ConnectedStream:
+        connected = True
+
+    sdk = pytest.importorskip("xarm.wrapper")
+    api = sdk.XArmAPI(do_not_open=True, enable_report=True, report_type="rich")
+    inner = api._arm
+    inner._stream = _ConnectedStream()
+    inner._stream_report = _ConnectedStream()
+    inner._first_report_over = True
+    inner._collision_sensitivity = 0
+    inner._is_collision_rebound = 0
+    reader = XArmRobot.__new__(XArmRobot)
+    reader._arm = api
+    assert reader.get_collision_sensitivity() == 0
+    assert reader.get_collision_rebound() is False
+
+
+@pytest.mark.parametrize(
+    "integrator",
+    [
+        mujoco.mjtIntegrator.mjINT_EULER,
+        mujoco.mjtIntegrator.mjINT_IMPLICIT,
+        mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+    ],
+)
+@pytest.mark.parametrize("source", ["qacc", "finite_diff"])
+def test_free_space_j5_has_no_false_positive_across_integrators(
+    integrator: mujoco.mjtIntegrator, source: str
+) -> None:
+    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source=source)
+    with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
+        robot.model.opt.integrator = integrator
+        robot.move_joints([0.0, 0.0, 0.0, 0.0, 1.25, 0.0], duration=0.85)
+        assert not robot.collision_monitor.is_latched
+        last = robot.collision_monitor.last_result
+        assert last is not None
+        assert float(np.max(last.credits)) == 0.0
+
+
+def test_finite_diff_rail_multi_dof_and_rk4_safety() -> None:
+    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source="finite_diff")
+    with RailSimulation(arm="xarm6", collision_monitor_config=cfg) as sim:
+        sim.model.opt.timestep = 0.004
+        sim.rail.set_target_mm(500.0, 800.0)
+        peak = 0.0
+        for k in range(220):
+            u = min(1.0, k / 212.0)
+            s = u**3 * (10.0 + u * (-15.0 + 6.0 * u))
+            sim.set_arm_target_rad("joint5", 1.25 * s)
+            sim.step()
+            last = sim.collision_monitor.last_result
+            if last is not None:
+                peak = max(peak, float(np.max(last.tau_diff_nm)))
+        assert not sim.collision_monitor.is_latched
+        assert peak < 1e-6
+
+    # RK4 must never enable mjENBL_INVDISCRETE (MuJoCo raises FatalError on RK4 + invdiscrete).
+    with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
+        robot.model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
+        robot.step()
+        dyn_model = robot.collision_monitor._dyn_model
+        assert dyn_model is not None
+        assert not (dyn_model.opt.enableflags & int(mujoco.mjtEnableBit.mjENBL_INVDISCRETE))
+
+
+def test_event_snapshot_is_frozen_and_reset_revokes_pending_rebound() -> None:
+    with SimRobot("xarm6", collision_sensitivity=3, collision_rebound=False) as robot:
+        event = _trip_arm_disturbance(robot).event_dict()
+        t_latched = float(robot.data.time)
+        robot.set_collision_rebound(True)
+        assert robot.last_collision_event == event
+        robot.collision_monitor.reset()
+        assert robot.collision_monitor.is_latched
+        robot.collision_monitor.execute_rebound(
+            robot.data, dt_s=float(robot.model.opt.timestep), step_fn=robot._step_rebound
+        )
+        assert float(robot.data.time) == t_latched
+
+    # Pending rebound created in record mode must also be revoked by reset().
+    cfg_rec = ArmCollisionMonitorConfig(sensitivity=3, mode="record", rebound_enabled=True)
+    with SimRobot("xarm6", collision_monitor_config=cfg_rec) as robot_r:
+        _disturb_link1(robot_r)
+        robot_r.move_joints([-0.4, 0.0, 0.0, 0.0, 0.0, 0.0], duration=0.4)
+        assert robot_r.collision_monitor.is_latched
+        t_before = float(robot_r.data.time)
+        robot_r.collision_monitor.reset()
+        robot_r.collision_monitor.execute_rebound(
+            robot_r.data, dt_s=float(robot_r.model.opt.timestep), step_fn=robot_r._step_rebound
+        )
+        assert float(robot_r.data.time) == t_before
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+def test_dynamics_report_counts_trigger_step_and_separates_rebound_time(rebound: bool) -> None:
+    from ufactory_mujoco.config import resolve_arm_scene
+
+    scene = resolve_arm_scene("xarm6", None, "scene")
+    with dynamics_task.MonitoredSimRobot(
+        scene,
+        dynamics_task.make_checker(scene),
+        collision_sensitivity=3,
+        collision_rebound=rebound,
+    ) as robot:
+        _disturb_link1(robot)
+        segment = dynamics_task.MotionSegment("J1", np.array([-0.4, 0.0, 0.0, 0.0, 0.0, 0.0]), 1.0)
+        report = dynamics_task.execute_motion(robot, [segment])
+        event = report["collision_event"]
+        assert report["error_code"] == ERROR_COLLISION
+        assert event["phase"] == "J1"
+        assert (report["steps"], report["simulated_seconds"]) == (event["step"], event["time_s"])
+        if rebound:
+            assert report["rebound_steps"] > 0
+            assert report["rebound_seconds"] == pytest.approx(0.1)
+
+
+def test_non_sim_modes_reject_explicit_zero_sensitivity_before_dispatch() -> None:
+    for cmd in ("pick-place", "box-pack", "dynamics"):
+        modes = ["sdk-sim", "real", "real-read-only" if cmd == "dynamics" else "dry-run"]
+        for mode in modes:
+            for extra in (
+                ["--collision-sensitivity", "0"],
+                ["--collision-sensitivity", "3"],
+                ["--collision-rebound"],
+            ):
+                with (
+                    patch.object(tasks_common, "_run_hardware_manipulation") as arm_mock,
+                    patch.object(dynamics_task, "run_hardware_dynamics_validation") as dyn_mock,
+                ):
+                    with pytest.raises(SystemExit) as sys_exc:
+                        cli_main([cmd, "--mode", mode, "--headless", *extra])
+                assert sys_exc.value.code == 2
+                arm_mock.assert_not_called()
+                dyn_mock.assert_not_called()
+
+
+def test_genesis_reference_4kg_trajectory_metrics() -> None:
+    """Record Genesis reference 4 kg LSPB trajectory diagnostics without tuning thresholds."""
+    raw = JointDynamicsSelection(profile=PROFILE_RAW)
+    start = np.array([0.0, 0.15, -0.50, 0.0, 0.35, 0.0])
+    end = start.copy()
+    end[1] = 0.45
+    commands = _lspb_joint_positions(start, end, rate_hz=250.0, v_max=0.5, a_max=3.0)
+    payload = attach_payload("xarm6", 4.0, [0.0, 0.0, 0.021], joint_dynamics=raw)
+    ixx = 4.0 * (3.0 * 0.055**2 + 0.042**2) / 12.0
+    payload.body("tcp_payload").inertia[:] = [ixx, ixx, 0.5 * 4.0 * 0.055**2]
+    mujoco.mj_setConst(payload, mujoco.MjData(payload))
+
+    # Modeled 4 kg payload produces zero contacts, zero residual, and zero credits.
+    with SimRobot(
+        payload, start=start, timestep=0.002, collision_sensitivity=3, overload_mode="ignore"
+    ) as matched:
+        for target in commands:
+            matched.set_joint_positions(target)
+            matched.step()
+            matched.step()
+            assert matched.data.ncon == 0
+        assert not matched.collision_monitor.is_latched
+        assert float(np.max(matched.collision_monitor.detector.credits)) == 0.0
+
+    # Bare-arm monitor stays below Lv1 (15 Nm) and below 30 credits on MuJoCo's trajectory.
+    dt = 0.002
+    with SimRobot(
+        payload,
+        start=start,
+        timestep=dt,
+        collision_sensitivity=3,
+        collision_dynamics_model="xarm6",
+        overload_mode="ignore",
+    ) as bare:
+        qds: list[float] = []
+        diffs: list[float] = []
+        levels: list[int] = []
+        credits_j2: list[float] = []
+        for target in commands:
+            bare.set_joint_positions(target)
+            for _ in range(2):
+                bare.step()
+                assert bare.data.ncon == 0
+                res = bare.collision_monitor.last_result
+                assert res is not None
+                qds.append(float(bare.data.qvel[1]))
+                diffs.append(float(res.tau_diff_nm[1]))
+                levels.append(int(res.active_levels[1]))
+                credits_j2.append(float(res.credits[1]))
+        assert not bare.collision_monitor.is_latched
+        qd_arr = np.asarray(qds)
+        diff_arr = np.asarray(diffs)
+        lvl_arr = np.asarray(levels)
+        assert float(np.max(np.abs(qd_arr))) == pytest.approx(0.5, abs=0.03)
+        assert float(np.max(diff_arr)) < 15.0
+        assert int(np.sum(lvl_arr == 1)) == 0
+        assert int(np.sum(lvl_arr == 2)) > 0
+        assert int(np.sum(lvl_arr == 3)) * dt > 0.5
+        assert max(credits_j2) < 30.0
+        # Quantify Coulomb dry-friction vs Genesis tanh(qd / 0.05) mismatch at low speed.
+        low_speed = (np.abs(qd_arr) > 0.01) & (np.abs(qd_arr) < 0.25)
+        assert np.any(low_speed)
+        fl2 = float(bare.model.dof_frictionloss[1])
+        max_tanh_gap = float(np.max(fl2 * (1.0 - np.tanh(np.abs(qd_arr[low_speed]) / 0.05))))
+        assert max_tanh_gap > 2.0
+
+
+def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
+    """Compare rebound vs hold-at-trigger normal contact impulse via mj_contactForce."""
+    raw = JointDynamicsSelection(profile=PROFILE_RAW)
+    # 1) Genesis reference sliding obstacle scenario.
+    start = np.array([0.0, 0.35, -0.55, 0.0, 0.2, 0.0])
+    end = start.copy()
+    end[0] = 0.85
+    hit = start.copy()
+    hit[0] = 0.45
+    commands = _lspb_joint_positions(start, end, rate_hz=250.0, v_max=0.6, a_max=4.0)
+    fk_model = load_model("xarm6", joint_dynamics=raw)
+    fk_data = mujoco.MjData(fk_model)
+    fk_data.qpos[:6] = hit
+    mujoco.mj_forward(fk_model, fk_data)
+    p = fk_data.body("link6").xpos.copy()
+    h = float(p[2]) + 0.15
+    ref_spec = compose_spec("xarm6")
+    box = ref_spec.worldbody.add_body(name="obs_body", pos=[float(p[0]), float(p[1]), h / 2.0])
+    box.add_freejoint()
+    geom = box.add_geom(name="obs_box", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.07, 0.07, h / 2.0])
+    geom.density = 10000.0
+    geom.friction = [0.8, 0.005, 0.0001]
+    ref_model = load_model(ref_spec, joint_dynamics=raw)
+    with SimRobot(
+        ref_model,
+        start=start,
+        timestep=0.002,
+        collision_sensitivity=3,
+        collision_rebound=True,
+        overload_mode="ignore",
+    ) as robot:
+        obs_gid = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_GEOM, "obs_box")
+        first_contact_t: float | None = None
+        with pytest.raises(CollisionMonitorError) as exc_info:
+            for target in commands:
+                robot.set_joint_positions(target)
+                for _ in range(2):
+                    robot.step()
+                    if first_contact_t is None and _arm_obstacle_normal_force(
+                        robot.model, robot.data, obs_gid
+                    ) > 0.0:
+                        first_contact_t = float(robot.data.time)
+        assert first_contact_t is not None
+        assert exc_info.value.error_code == ERROR_COLLISION
+        assert exc_info.value.result.rebound_joint is not None
+        assert exc_info.value.sim_time > first_contact_t
+
+    # 2) Same-state 100 ms normal contact impulse comparison (rebound vs hold at trigger).
+    q_start = np.array([0.0, 0.3, -0.8, 0.0, 0.0, 0.0])
+    q_goal = q_start + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+    for fixed in (True, False):
+        spec = (
+            _xarm6_with_obstacle_spec()
+            if fixed
+            else _xarm6_with_obstacle_spec(pos=(0.35, 0.20, 0.20), size=(0.08, 0.08, 0.20), fixed=False)
+        )
+        model = load_model(spec, joint_dynamics=raw)
+        with SimRobot(
+            model,
+            start=q_start,
+            overload_mode="ignore",
+            collision_sensitivity=3,
+            collision_rebound=True,
+        ) as robot:
+            obs_gid = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_GEOM, "obs_box")
+            dt = float(robot.model.opt.timestep)
+            rebound_forces: list[float] = []
+            hold_forces: list[float] = []
+            normal_before = 0.0
+            orig_step_rebound = robot._step_rebound
+
+            def _measure_rebound() -> None:
+                orig_step_rebound()
+                rebound_forces.append(_arm_obstacle_normal_force(robot.model, robot.data, obs_gid))
+
+            def _on_trigger(_res) -> None:
+                nonlocal normal_before
+                normal_before = _arm_obstacle_normal_force(robot.model, robot.data, obs_gid)
+                hold = copy.copy(robot.data)
+                hold.ctrl[:6] = hold.qpos[:6]
+                for _ in range(int(round(0.1 / dt))):
+                    step_with_arm_feedforward(robot.model, hold, slice(0, 6))
+                    hold_forces.append(_arm_obstacle_normal_force(robot.model, hold, obs_gid))
+
+            robot._step_rebound = _measure_rebound  # type: ignore[method-assign]
+            robot.collision_monitor._on_trigger = _on_trigger
+            with pytest.raises(CollisionMonitorError):
+                robot.move_joints(q_goal, duration=1.0)
+
+            assert len(rebound_forces) == len(hold_forces) == int(round(0.1 / dt))
+            rebound_impulse = sum(rebound_forces) * dt
+            hold_impulse = sum(hold_forces) * dt
+            if fixed:
+                assert rebound_impulse < hold_impulse
+            else:
+                assert rebound_impulse <= hold_impulse
+            assert rebound_forces[-1] <= normal_before
+            assert rebound_forces[-1] <= hold_forces[-1]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 import math
@@ -186,10 +187,18 @@ def has_linear_motor(model: mujoco.MjModel) -> bool:
 class RailController:
     """Write only the named AL0700 rail actuator; the caller owns physics stepping."""
 
-    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, config: RailConfig | None = None):
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        data: mujoco.MjData,
+        config: RailConfig | None = None,
+        *,
+        guard: Callable[[str], None] | None = None,
+    ):
         self.model = model
         self.data = data
         self.config = RailConfig() if config is None else config
+        self._guard = guard
         self.joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, AL0700_SLIDE_JOINT)
         self.actuator_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, AL0700_ACTUATOR)
         if not has_linear_motor(model):
@@ -197,6 +206,20 @@ class RailController:
         self.qpos_address = int(model.jnt_qposadr[self.joint_id])
         self.dof_address = int(model.jnt_dofadr[self.joint_id])
         self.reset()
+
+    def hold_current(self) -> float:
+        """Cancel any active trajectory and command the rail to hold its current finite position."""
+        pos_m = float(self.data.qpos[self.qpos_address])
+        if not math.isfinite(pos_m):
+            return float(self.target_mm)
+        hold_mm = float(np.clip(pos_m * 1000.0, 0.0, AL0700_STROKE_MM))
+        hold_m = hold_mm / 1000.0
+        self._start_m = hold_m
+        self.target_mm = hold_mm
+        self._start_time = float(self.data.time)
+        self.duration_s = 0.0
+        self.data.ctrl[self.actuator_id] = hold_m
+        return hold_mm
 
     def reset(self) -> None:
         """Reset trajectory state to hold the current rail position."""
@@ -215,6 +238,8 @@ class RailController:
 
     def set_target_mm(self, position_mm: float, speed_mm_s: float | None = None) -> None:
         """Start a rest-to-rest quintic command; ``speed_mm_s`` is its peak, not average."""
+        if self._guard is not None:
+            self._guard("rail.set_target_mm")
         target = _finite(position_mm, "position_mm")
         speed = _finite(
             self.config.default_speed_mm_s if speed_mm_s is None else speed_mm_s,
@@ -440,7 +465,9 @@ class RailSimulation:
             ordered_arm_actuators,
             config=col_cfg,
             dynamics_model=collision_dynamics_model,
+            on_hold=lambda _data: self.rail.hold_current(),
         )
+        self.rail._guard = lambda action: self._collision_monitor.assert_not_latched(self.data, phase=action)
 
         self.gripper_spec: GripperSpec | None = identify_gripper(self.model)
         self.ft_sensor: AI1500Reader | None = None
@@ -539,6 +566,7 @@ class RailSimulation:
         """Set the mounted jaw gripper actuator command within its MJCF ctrlrange."""
         if self.gripper_actuator_id is None:
             raise ValueError("Model has no gripper actuator")
+        self._collision_monitor.assert_not_latched(self.data, phase="rail.set_gripper_ctrl")
         target = _finite(value, "gripper ctrl")
         low, high = self.model.actuator_ctrlrange[self.gripper_actuator_id]
         if not low <= target <= high:
@@ -630,14 +658,14 @@ class RailSimulation:
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
-        if self.ft_sensor is not None:
-            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
-                self.ft_sensor.reset()
-            self._ft_reading = self._read_ft_sensor()
         if snapshot is not None:
             self._collision_monitor.observe_and_handle(
                 snapshot, self.data, step_fn=self._step_rebound, phase="rail.step"
             )
+        if self.ft_sensor is not None:
+            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
+                self.ft_sensor.reset()
+            self._ft_reading = self._read_ft_sensor()
 
     def refresh_visuals(self) -> bool:
         """Run forward kinematics and update the drag-chain mesh vertices for current rail travel."""
@@ -691,6 +719,7 @@ def move_to_rail_position(
 ) -> dict[str, float | bool]:
     """Run one bounded AL0700 move, validating settling, travel limits, force, saturation, tracking, and contacts."""
     rail = simulation.rail
+    simulation.collision_monitor.assert_not_latched(simulation.data, phase="rail.move_to")
     aid = rail.actuator_id
     if bool(simulation.model.actuator_forcelimited[aid]):
         lo_f, hi_f = simulation.model.actuator_forcerange[aid]

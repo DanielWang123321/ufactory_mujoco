@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib
 import json
@@ -274,7 +275,11 @@ def run_retreat_home(
         q_seed,
         report,
     )
-    robot.settle(settle_s)
+    phase_ctx = (
+        robot.collision_phase(home_seg) if hasattr(robot, "collision_phase") else nullcontext()
+    )
+    with phase_ctx:
+        robot.settle(settle_s)
     if viewer_closed(robot):
         return None
     return q_seed
@@ -343,13 +348,19 @@ class Mover:
                 report, *, wait: bool = True) -> np.ndarray:
         """Run preflight segment ``name``: a joint-space detour when preflight planned one, else ``move``."""
         segment = report.segments.get(name)
-        if segment is not None and segment.detour:
-            traj = plan_joint_waypoints(
-                segment.waypoints, max_vel=self.detour_max_vel, max_acc=self.detour_max_acc,
-                dt=self.robot.model.opt.timestep)
-            self.robot.execute_trajectory(traj, wait=wait)
-            return self.robot.data.qpos.copy()
-        return self.move(pos, duration, q_seed, wait=wait)
+        phase_ctx = (
+            self.robot.collision_phase(name)
+            if hasattr(self.robot, "collision_phase")
+            else nullcontext()
+        )
+        with phase_ctx:
+            if segment is not None and segment.detour:
+                traj = plan_joint_waypoints(
+                    segment.waypoints, max_vel=self.detour_max_vel, max_acc=self.detour_max_acc,
+                    dt=self.robot.model.opt.timestep)
+                self.robot.execute_trajectory(traj, wait=wait)
+                return self.robot.data.qpos.copy()
+            return self.move(pos, duration, q_seed, wait=wait)
 
 
 def print_phases(report) -> None:
@@ -573,7 +584,7 @@ def manipulation_main(command, argv=None):
                         help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration",
                         help="sim/dry-run per-unit schema-v1 joint dynamics YAML for this robot model")
-    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=0,
+    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=None,
                         help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
     parser.add_argument("--collision-rebound", action="store_true",
                         help="sim: execute post-collision joint rebound when C31 triggers")
@@ -626,13 +637,21 @@ def manipulation_main(command, argv=None):
                 "--dynamics-profile and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
                 f"{effective_mode} runs on the controller"
             )
-        if effective_mode in ("sdk-sim", "real") and (
-            args.collision_sensitivity != 0 or args.collision_rebound
+        if effective_mode != "sim" and (
+            args.collision_sensitivity is not None or args.collision_rebound
         ):
+            if effective_mode == "dry-run":
+                raise ConfigError(
+                    "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation "
+                    "(--mode sim); dry-run only runs preflight without physics steps"
+                )
             raise ConfigError(
-                "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation (sim); "
-                f"{effective_mode} does not modify controller collision settings"
+                "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation "
+                f"(--mode sim); {effective_mode} does not modify controller collision settings"
             )
+        resolved_collision_sensitivity = (
+            0 if args.collision_sensitivity is None else args.collision_sensitivity
+        )
         joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration,
                                              robot=config.robot)
     except ModelResourceError as exc:
@@ -660,7 +679,7 @@ def manipulation_main(command, argv=None):
                     viewer=not args.headless and not args.dry_run,
                     start=TASK_START,
                     joint_dynamics=joint_dynamics,
-                    collision_sensitivity=0 if args.dry_run else args.collision_sensitivity,
+                    collision_sensitivity=resolved_collision_sensitivity,
                     collision_rebound=bool(args.collision_rebound),
                 ) as robot:
                     run = task.run_pick_place if command == "pick-place" else task.run_box_pack

@@ -68,6 +68,7 @@ class CollisionMonitorError(RuntimeError):
         phase: str = "",
         rebound_enabled: bool = False,
         on_trigger_error: Exception | None = None,
+        rebound_error: Exception | None = None,
     ) -> None:
         self.result = result
         self.error_code = int(result.error_code) if result.error_code else ERROR_COLLISION
@@ -76,8 +77,14 @@ class CollisionMonitorError(RuntimeError):
         self.phase = str(phase)
         self.rebound_enabled = bool(rebound_enabled)
         self.on_trigger_error = on_trigger_error
+        self.rebound_error = rebound_error
         prefix = f"[{self.phase} step={self.step}] " if self.phase else ""
-        super().__init__(f"{prefix}{result.message}")
+        suffix = (
+            f" (rebound failed: {type(rebound_error).__name__}: {rebound_error})"
+            if rebound_error is not None
+            else ""
+        )
+        super().__init__(f"{prefix}{result.message}{suffix}")
 
     def event_dict(self) -> dict[str, Any]:
         """Return a strict JSON-serializable event dictionary for this collision."""
@@ -298,11 +305,13 @@ class ArmCollisionMonitor:
         dynamics_model: Any | None = None,
         tcp_load: tuple[float, Sequence[float]] | None = None,
         on_trigger: Callable[[CollisionCheckResult], None] | None = None,
+        on_hold: Callable[[mujoco.MjData], None] | None = None,
     ) -> None:
         self._model = model
         self._config = config or ArmCollisionMonitorConfig()
         self._dynamics_source = dynamics_model
         self._on_trigger = on_trigger
+        self._on_hold = on_hold
 
         inferred_robot = robot_key if robot_key is not None else arm_for_model_name(model_name(model))
         self._robot_key = str(inferred_robot) if inferred_robot is not None else (model_name(model) or "arm")
@@ -394,8 +403,11 @@ class ArmCollisionMonitor:
         self._error_code = 0
         self._latched_collision: CollisionCheckResult | None = None
         self._rebounded_collision: CollisionCheckResult | None = None
+        self._pending_rebound_collision: CollisionCheckResult | None = None
+        self._latched_rebound_enabled = False
         self._latched_step = 0
         self._latched_time = 0.0
+        self._latched_phase = ""
         self._warned_for_latch = False
         self._last_result: CollisionCheckResult | None = None
 
@@ -468,7 +480,8 @@ class ArmCollisionMonitor:
             return None
         return collision_result_to_event_dict(
             res,
-            rebound_enabled=self._rebound_enabled,
+            rebound_enabled=self._latched_rebound_enabled if self.is_latched else self._rebound_enabled,
+            phase=self._latched_phase if self.is_latched else "",
             step=self._latched_step if self.is_latched else self._step_count,
             time_s=self._latched_time if self.is_latched else None,
         )
@@ -554,8 +567,26 @@ class ArmCollisionMonitor:
         self._dyn_site_id = None
         self._dyn_site_body_id = None
         self._dyn_base_inertial = None
+        self._sync_dyn_model_options()
         if self._tcp_load is not None:
             self._apply_tcp_load_to_dyn_model()
+
+    def _sync_dyn_model_options(self, dt_s: float | None = None) -> bool:
+        """Sync clone timestep/integrator and enable ``mjENBL_INVDISCRETE`` only for non-RK4 ``finite_diff``."""
+        assert self._dyn_model is not None
+        self._dyn_model.opt.timestep = float(self._model.opt.timestep if dt_s is None else dt_s)
+        integrator = int(self._model.opt.integrator)
+        self._dyn_model.opt.integrator = integrator
+        flag = int(mujoco.mjtEnableBit.mjENBL_INVDISCRETE)
+        use_invdiscrete = (
+            self._config.qdd_source == "finite_diff"
+            and integrator != int(mujoco.mjtIntegrator.mjINT_RK4)
+        )
+        if use_invdiscrete:
+            self._dyn_model.opt.enableflags |= flag
+        else:
+            self._dyn_model.opt.enableflags &= ~flag
+        return use_invdiscrete
 
     def _apply_tcp_load_to_dyn_model(self) -> None:
         assert self._dyn_model is not None and self._dyn_data is not None
@@ -590,18 +621,22 @@ class ArmCollisionMonitor:
 
     # -- lifecycle ----------------------------------------------------------
     def reset(self) -> None:
-        """Clear credit integrators and velocity filter WITHOUT releasing an active latch."""
+        """Clear credit integrators, velocity filter, and pending rebound WITHOUT releasing an active latch."""
         self._detector.reset()
         self._prev_qd = None
         self._qdd_filt.fill(0.0)
+        self._pending_rebound_collision = None
 
     def clean_error(self) -> None:
         """Clear any latched C31 collision error, rebound lock, and credit integrators."""
         self._error_code = 0
         self._latched_collision = None
         self._rebounded_collision = None
+        self._pending_rebound_collision = None
+        self._latched_rebound_enabled = False
         self._latched_step = 0
         self._latched_time = 0.0
+        self._latched_phase = ""
         self._warned_for_latch = False
         self._last_result = None
         self.reset()
@@ -610,18 +645,21 @@ class ArmCollisionMonitor:
     def _compute_tau_theory(self, snapshot: ArmStepSnapshot) -> np.ndarray:
         self._ensure_dynamics_model()
         assert self._dyn_model is not None and self._dyn_data is not None
+        use_invdiscrete = self._sync_dyn_model_options(dt_s=snapshot.dt_s)
 
         if self._config.qdd_source == "finite_diff":
-            if self._prev_qd is None:
-                qdd_arm = np.zeros(self._dof, dtype=np.float64)
-            else:
+            if snapshot.qd_pre.shape[0] > int(np.max(self._dof_ids)):
+                raw_qdd = (snapshot.qd_post - snapshot.qd_pre[self._dof_ids]) / snapshot.dt_s
+            elif self._prev_qd is not None:
                 raw_qdd = (snapshot.qd_post - self._prev_qd) / snapshot.dt_s
-                if self._config.qdd_lpf_tau_s > 0.0:
-                    alpha = snapshot.dt_s / (self._config.qdd_lpf_tau_s + snapshot.dt_s)
-                    self._qdd_filt = self._qdd_filt + alpha * (raw_qdd - self._qdd_filt)
-                    qdd_arm = self._qdd_filt.copy()
-                else:
-                    qdd_arm = raw_qdd
+            else:
+                raw_qdd = np.zeros(self._dof, dtype=np.float64)
+            if self._config.qdd_lpf_tau_s > 0.0:
+                alpha = snapshot.dt_s / (self._config.qdd_lpf_tau_s + snapshot.dt_s)
+                self._qdd_filt = self._qdd_filt + alpha * (raw_qdd - self._qdd_filt)
+                qdd_arm = self._qdd_filt.copy()
+            else:
+                qdd_arm = raw_qdd
         else:
             qdd_arm = snapshot.qacc[self._dof_ids]
         self._prev_qd = snapshot.qd_post.copy()
@@ -630,7 +668,14 @@ class ArmCollisionMonitor:
         if self._dyn_same_layout:
             d.qpos[:] = snapshot.q_pre
             d.qvel[:] = snapshot.qd_pre
-            d.qacc[:] = snapshot.qacc
+            if (
+                use_invdiscrete
+                and snapshot.qvel_post is not None
+                and snapshot.qvel_post.shape == snapshot.qd_pre.shape
+            ):
+                d.qacc[:] = (snapshot.qvel_post - snapshot.qd_pre) / snapshot.dt_s
+            else:
+                d.qacc[:] = snapshot.qacc
             if self._config.qdd_source == "finite_diff":
                 d.qacc[self._dyn_dof_ids] = qdd_arm
         else:
@@ -645,7 +690,7 @@ class ArmCollisionMonitor:
         mujoco.mj_inverse(self._dyn_model, d)
         return np.array(d.qfrc_inverse[self._dyn_dof_ids], dtype=np.float64, copy=True)
 
-    def observe_snapshot(self, snapshot: ArmStepSnapshot) -> CollisionCheckResult:
+    def observe_snapshot(self, snapshot: ArmStepSnapshot, *, phase: str = "") -> CollisionCheckResult:
         """Evaluate one captured physics step against inverse dynamics (does not raise)."""
         if self._dof == 0:
             raise RuntimeError("ArmCollisionMonitor has no monitored arm joint actuators")
@@ -677,8 +722,11 @@ class ArmCollisionMonitor:
             self._error_code = ERROR_COLLISION
             self._latched_collision = result
             self._rebounded_collision = None
+            self._latched_rebound_enabled = bool(self._rebound_enabled)
+            self._pending_rebound_collision = result if self._rebound_enabled else None
             self._latched_step = self._step_count
             self._latched_time = snapshot.sim_time
+            self._latched_phase = str(phase)
             self._warned_for_latch = False
         return result
 
@@ -692,7 +740,11 @@ class ArmCollisionMonitor:
             q_target = np.asarray(q_hold, dtype=np.float64).reshape(-1).copy()
             if q_target.shape != (self._dof,):
                 raise ValueError(f"q_hold must have shape ({self._dof},), got {q_target.shape}")
+        if not np.all(np.isfinite(q_target)):
+            return q_target
         data.ctrl[self._act_ids] = q_target
+        if self._on_hold is not None:
+            self._on_hold(data)
         return q_target
 
     def execute_rebound(
@@ -711,6 +763,7 @@ class ArmCollisionMonitor:
         active = self._latched_collision
         if (
             active is None
+            or self._pending_rebound_collision is not active
             or (result is not None and result is not active)
             or self._rebounded_collision is active
             or not active.triggered
@@ -720,7 +773,10 @@ class ArmCollisionMonitor:
             return self.hold_stopped(data, q_now)
 
         # Atomically bind rebound consumption to this exact latched event before stepping.
+        self._pending_rebound_collision = None
         self._rebounded_collision = active
+        if self._on_hold is not None:
+            self._on_hold(data)
         j = int(active.rebound_joint)
         direction = float(active.rebound_direction)
         q_target = q_now.copy()
@@ -735,6 +791,10 @@ class ArmCollisionMonitor:
                 alpha = float(step_idx) / float(n_steps)
                 data.ctrl[self._act_ids] = q_now + alpha * (q_target - q_now)
                 step_fn()
+        except Exception:
+            if np.all(np.isfinite(data.qpos[self._qpos_ids])):
+                self.hold_stopped(data)
+            raise
         finally:
             self._in_rebound = False
         return self.hold_stopped(data, q_target)
@@ -749,8 +809,8 @@ class ArmCollisionMonitor:
             self._latched_collision,
             step=self._latched_step,
             sim_time=self._latched_time,
-            phase=phase,
-            rebound_enabled=self._rebound_enabled,
+            phase=phase or self._latched_phase,
+            rebound_enabled=self._latched_rebound_enabled,
         )
 
     def observe_and_handle(
@@ -771,12 +831,12 @@ class ArmCollisionMonitor:
                     self._latched_collision,
                     step=self._latched_step,
                     sim_time=self._latched_time,
-                    phase=phase,
-                    rebound_enabled=self._rebound_enabled,
+                    phase=phase or self._latched_phase,
+                    rebound_enabled=self._latched_rebound_enabled,
                 )
             return self._latched_collision
 
-        result = self.observe_snapshot(snapshot)
+        result = self.observe_snapshot(snapshot, phase=phase)
         if not result.triggered:
             return result
 
@@ -803,18 +863,31 @@ class ArmCollisionMonitor:
             return result
 
         # mode == "raise"
+        rebound_error: Exception | None = None
         if self._rebound_enabled and step_fn is not None:
-            self.execute_rebound(data, step_fn=step_fn, dt_s=snapshot.dt_s, result=result)
+            try:
+                self.execute_rebound(data, step_fn=step_fn, dt_s=snapshot.dt_s, result=result)
+            except Exception as exc:
+                rebound_error = exc
+                logger.warning(
+                    "ArmCollisionMonitor rebound failed; preserving C31 latch: %s",
+                    exc,
+                    exc_info=True,
+                )
         else:
             self.hold_stopped(data)
-        raise CollisionMonitorError(
+        err = CollisionMonitorError(
             result,
             step=self._latched_step,
             sim_time=self._latched_time,
-            phase=phase,
-            rebound_enabled=self._rebound_enabled,
+            phase=self._latched_phase,
+            rebound_enabled=self._latched_rebound_enabled,
             on_trigger_error=trigger_hook_error,
+            rebound_error=rebound_error,
         )
+        if rebound_error is not None:
+            raise err from rebound_error
+        raise err
 
     def collision_event_dict(
         self,
@@ -824,11 +897,14 @@ class ArmCollisionMonitor:
         step: int | None = None,
         time_s: float | None = None,
     ) -> dict[str, Any]:
-        """Serialize ``result`` using this monitor's rebound setting."""
+        """Serialize ``result`` using this monitor's rebound setting (frozen when latched)."""
+        is_latched_result = result is self._latched_collision
+        rebound_flag = self._latched_rebound_enabled if is_latched_result else self._rebound_enabled
+        resolved_phase = phase or (self._latched_phase if is_latched_result else "")
         return collision_result_to_event_dict(
             result,
-            rebound_enabled=self._rebound_enabled,
-            phase=phase,
+            rebound_enabled=rebound_flag,
+            phase=resolved_phase,
             step=step,
             time_s=time_s,
         )

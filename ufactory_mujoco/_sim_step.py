@@ -22,6 +22,7 @@ class ArmStepSnapshot:
     tau_fb: np.ndarray
     sim_time: float
     dt_s: float
+    qvel_post: np.ndarray | None = None
 
 
 def ft_sensor_needs_reset(ft_sensor: Any, sim_time: float, timestep: float) -> bool:
@@ -101,6 +102,7 @@ def step_with_arm_feedforward(
                 tau_fb=tau_fb,
                 sim_time=float(data.time),
                 dt_s=float(model.opt.timestep),
+                qvel_post=np.array(data.qvel, dtype=np.float64, copy=True),
             )
         if torque_monitor is not None:
             tau_ff_full = np.zeros(int(model.nv), dtype=np.float64)

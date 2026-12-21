@@ -385,7 +385,9 @@ class DynamicsCliTest(unittest.TestCase):
         report["robots"] = [by_robot()["xarm6"]]
         with patch.object(validation, "run_validation", return_value=report) as run:
             self.assertEqual(main_exit(["--headless"]), 0)
-        run.assert_called_once_with("xarm6", 32, 0, headless=True)
+        run.assert_called_once_with(
+            "xarm6", 32, 0, headless=True, collision_sensitivity=0, collision_rebound=False
+        )
 
     def test_all_cli_writes_complete_strict_report(self):
         expected = five_arm_report()
@@ -394,9 +396,37 @@ class DynamicsCliTest(unittest.TestCase):
             with patch.object(validation, "run_validation", return_value=expected) as run:
                 code = main_exit(["--robot", "all", "--headless", "--report", str(path)])
             self.assertEqual(code, 0)
-            run.assert_called_once_with("all", 32, 0, headless=True)
+            run.assert_called_once_with(
+                "all", 32, 0, headless=True, collision_sensitivity=0, collision_rebound=False
+            )
             actual = json.loads(path.read_text(), parse_constant=lambda s: self.fail(s))
             self.assertEqual(actual, expected)
+
+    def test_collision_options_forward_non_default_values(self):
+        report = deepcopy(five_arm_report())
+        report["robots"] = [by_robot()["xarm6"]]
+        with patch.object(validation, "run_validation", return_value=report) as run:
+            code = main_exit(
+                ["--headless", "--collision-sensitivity", "3", "--collision-rebound"]
+            )
+        self.assertEqual(code, 0)
+        run.assert_called_once_with(
+            "xarm6", 32, 0, headless=True, collision_sensitivity=3, collision_rebound=True
+        )
+
+    def test_hardware_modes_reject_explicit_collision_flags_before_dispatch(self):
+        for mode in ("real-read-only", "sdk-sim", "real"):
+            for extra in (
+                ["--collision-sensitivity", "0"],
+                ["--collision-sensitivity", "3"],
+                ["--collision-rebound"],
+            ):
+                with (
+                    self.subTest(mode=mode, extra=extra),
+                    patch.object(validation, "run_hardware_dynamics_validation") as hw_run,
+                ):
+                    self.assertEqual(main_exit(["--mode", mode, *extra]), 2)
+                    hw_run.assert_not_called()
 
     def test_single_cli_runs_without_xarm_sdk(self):
         # A fresh interpreter blocks all xarm SDK imports before loading the entry point.

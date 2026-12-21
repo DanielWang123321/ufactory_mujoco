@@ -202,6 +202,7 @@ class SimRobot(RobotInterface):
         self._robotiq_last_output: ControlOutput | None = None
         self._last_active_gripper_speed_percent: float = 100.0
         self._step_hooks: list[Callable[[], None]] = []
+        self._collision_phase: str = ""
 
         self._arm_q_lo = np.full(self._n_arm_qpos, -np.inf, dtype=np.float64)
         self._arm_q_hi = np.full(self._n_arm_qpos, np.inf, dtype=np.float64)
@@ -368,6 +369,16 @@ class SimRobot(RobotInterface):
     def _assert_no_collision_latch(self, action: str) -> None:
         self._collision_monitor.assert_not_latched(self.data, phase=action)
 
+    @contextmanager
+    def collision_phase(self, phase: str):
+        """Temporarily label the active task phase recorded on C31 collision events."""
+        previous = self._collision_phase
+        self._collision_phase = str(phase)
+        try:
+            yield
+        finally:
+            self._collision_phase = previous
+
     @property
     def has_viewer(self) -> bool:
         """Whether an interactive viewer window was opened for this session."""
@@ -515,6 +526,21 @@ class SimRobot(RobotInterface):
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
         )
+        if (
+            snapshot is not None
+            and np.all(np.isfinite(self.data.qpos))
+            and np.all(np.isfinite(self.data.qvel))
+        ):
+            try:
+                self._collision_monitor.observe_and_handle(
+                    snapshot,
+                    self.data,
+                    step_fn=self._step_rebound,
+                    phase=self._collision_phase,
+                )
+            except CollisionMonitorError:
+                self._sync(force=True)
+                raise
         if self._ft_sensor is not None:
             needs_reset = ft_sensor_needs_reset(
                 self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)
@@ -522,14 +548,6 @@ class SimRobot(RobotInterface):
             self._update_ft_sensor(reset=needs_reset)
         for hook in tuple(self._step_hooks):
             hook()
-        if snapshot is not None:
-            try:
-                self._collision_monitor.observe_and_handle(
-                    snapshot, self.data, step_fn=self._step_rebound
-                )
-            except CollisionMonitorError:
-                self._sync(force=True)
-                raise
         # real-time sync: sleep until wall-clock catches up with sim time
         if self._viewer is not None:
             wall_elapsed = time.monotonic() - self._wall_start
@@ -940,6 +958,7 @@ class SimRobot(RobotInterface):
         """
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
+        self._assert_no_collision_latch("set_gripper")
         pos_f = checked(pos, -math.inf, math.inf, "pos")
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
         if (
@@ -1020,8 +1039,9 @@ class SimRobot(RobotInterface):
         """
         if self.gripper_kind == "vacuum":
             raise NotImplementedError("vacuum gripper has no jaw gap")
-        gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         spec = self._require_jaw()
+        self._assert_no_collision_latch("set_gripper_gap")
+        gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         norm_pos = gap_to_position(spec, gap_f)
         if self._g2_controller is not None and self._gripper_actuator_id is not None:
             self._command_four_bar_servo(
@@ -1104,6 +1124,9 @@ class SimRobot(RobotInterface):
         force_percent: float | None = None,
     ) -> None:
         """Fully open the gripper."""
+        if not self.has_gripper:
+            raise NotImplementedError("This robot has no gripper")
+        self._assert_no_collision_latch("open_gripper")
         if speed_percent is None and force_percent is None:
             self.set_gripper(0.0)
         else:
@@ -1119,6 +1142,9 @@ class SimRobot(RobotInterface):
         force_percent: float | None = None,
     ) -> None:
         """Fully close the gripper."""
+        if not self.has_gripper:
+            raise NotImplementedError("This robot has no gripper")
+        self._assert_no_collision_latch("close_gripper")
         if speed_percent is None and force_percent is None:
             self.set_gripper(1.0)
         else:

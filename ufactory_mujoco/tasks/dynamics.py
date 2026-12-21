@@ -9,6 +9,7 @@ The xArm6 additionally retains the historical 3 kg payload checks.
 """
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -322,6 +323,14 @@ class MonitoredSimRobot(SimRobot):
         self.motion_report = empty_motion_report()
         self._start_time = float(self.data.time)
         self.phase = None
+        self._rebound_steps = 0
+        self._rebound_seconds = 0.0
+
+    def _step_rebound(self):
+        previous_time = float(self.data.time)
+        super()._step_rebound()
+        self._rebound_steps += 1
+        self._rebound_seconds += float(self.data.time) - previous_time
 
     def _check_state(self):
         for name in ("qpos", "qvel", "qacc", "act", "ctrl", "qfrc_bias", "qfrc_actuator"):
@@ -364,8 +373,21 @@ class MonitoredSimRobot(SimRobot):
     def _step(self):
         self._check_state()  # Detect invalid input before MuJoCo can auto-reset it.
         previous_time = float(self.data.time)
-        super()._step()
+        self._rebound_steps = 0
+        self._rebound_seconds = 0.0
         report = self.motion_report
+        try:
+            super()._step()
+        except CollisionMonitorError as exc:
+            if float(self.data.time) > previous_time + 1e-12:
+                report["steps"] += 1
+                report["simulated_seconds"] = float(exc.sim_time) - self._start_time
+                if self.phase is not None:
+                    self.phase["steps"] += 1
+            if self._rebound_steps > 0 or self._rebound_seconds > 0.0:
+                report["rebound_steps"] = report.get("rebound_steps", 0) + self._rebound_steps
+                report["rebound_seconds"] = report.get("rebound_seconds", 0.0) + self._rebound_seconds
+            raise
         report["steps"] += 1
         report["simulated_seconds"] = float(self.data.time) - self._start_time
         if self.phase is not None:
@@ -390,10 +412,16 @@ def execute_motion(robot: MonitoredSimRobot, segments) -> dict:
                 report["phases"].append(phase)
                 robot.phase = phase
                 start_time = float(robot.data.time)
-                if settle:
-                    robot.settle(duration)
-                else:
-                    robot.move_joints(segment.goal, duration, wait=False)
+                phase_ctx = (
+                    robot.collision_phase(name)
+                    if hasattr(robot, "collision_phase")
+                    else nullcontext()
+                )
+                with phase_ctx:
+                    if settle:
+                        robot.settle(duration)
+                    else:
+                        robot.move_joints(segment.goal, duration, wait=False)
                 robot._check_state()
                 elapsed = float(robot.data.time) - start_time
                 minimum_steps = int(np.ceil(duration / robot.model.opt.timestep))
@@ -894,15 +922,18 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
-    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=0,
+    parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=None,
                         help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
     parser.add_argument("--collision-rebound", action="store_true",
                         help="sim: execute post-collision joint rebound when C31 triggers")
     args = parser.parse_args(argv)
-    if args.mode != "sim" and (args.collision_sensitivity != 0 or args.collision_rebound):
+    if args.mode != "sim" and (args.collision_sensitivity is not None or args.collision_rebound):
         parser.error(
             "--collision-sensitivity and --collision-rebound are only supported in --mode sim"
         )
+    resolved_collision_sensitivity = (
+        0 if args.collision_sensitivity is None else args.collision_sensitivity
+    )
     if args.no_calibration and args.mode != "real-read-only":
         parser.error(
             "--no-calibration is only supported in --mode real-read-only (sdk-sim and real require --calibration)"
@@ -940,7 +971,7 @@ def main(argv=None) -> None:
         args.samples,
         args.seed,
         headless=args.headless,
-        collision_sensitivity=args.collision_sensitivity,
+        collision_sensitivity=resolved_collision_sensitivity,
         collision_rebound=args.collision_rebound,
     )
     for result in report["robots"]:

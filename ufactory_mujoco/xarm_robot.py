@@ -633,10 +633,32 @@ class XArmRobot(RobotInterface):
         }
 
     def _rich_report_available(self) -> bool:
-        report_type = getattr(self._arm, "report_type", None)
-        if report_type is None:
+        if hasattr(self._arm, "connected") and not bool(getattr(self._arm, "connected")):
+            return False
+        inner = getattr(self._arm, "_arm", None)
+        if inner is not None:
+            enable_report = getattr(self._arm, "enable_report", getattr(inner, "_enable_report", None))
+            if enable_report is False:
+                return False
+            report_type = getattr(self._arm, "report_type", getattr(inner, "_report_type", None))
+            if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
+                return False
+            if hasattr(inner, "reported") and not bool(getattr(inner, "reported")):
+                return False
+            if hasattr(inner, "_first_report_over") and not bool(getattr(inner, "_first_report_over")):
+                return False
             return True
-        return str(report_type).strip().lower() == "rich"
+        enable_report = getattr(self._arm, "enable_report", getattr(self._arm, "_enable_report", True))
+        if not bool(enable_report):
+            return False
+        report_type = getattr(self._arm, "report_type", getattr(self._arm, "_report_type", None))
+        if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
+            return False
+        if hasattr(self._arm, "reported") and not bool(getattr(self._arm, "reported")):
+            return False
+        if hasattr(self._arm, "_first_report_over") and not bool(getattr(self._arm, "_first_report_over")):
+            return False
+        return True
 
     @staticmethod
     def _unpack_sdk_get_reply(reply: Any) -> tuple[int, Any]:
