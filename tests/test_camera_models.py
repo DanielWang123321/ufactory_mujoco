@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
 import importlib
 import io
-from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
 import pytest
-
-from ufactory_mujoco.compose import compose_model, initial_keyframe
-from ufactory_mujoco import model_dir, resolve_model_path
 from _helpers import body_inertia_tensor, read_binary_stl, read_msh
+
+from ufactory_mujoco import model_dir, resolve_model_path
+from ufactory_mujoco.compose import compose_model, initial_keyframe
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CAMERAS = ("d405", "d435", "gemini_305", "zed_x_nano")

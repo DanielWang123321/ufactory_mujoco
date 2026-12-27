@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
 import dataclasses
 import importlib
 import io
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import mujoco
 import numpy as np
 import pytest
+from _helpers import SYNTHETIC_XARM6_SN, read_binary_stl, synthetic_calibration_path
 
 from ufactory_mujoco import (
     RobotiqController,
@@ -46,7 +47,6 @@ from ufactory_mujoco.robotiq import (
 )
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
 from ufactory_mujoco.safety import SafetyGateError, authorize_real_motion
-from _helpers import SYNTHETIC_XARM6_SN, read_binary_stl, synthetic_calibration_path
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
@@ -272,7 +272,8 @@ def test_robotiq_controller_unit(variant):
     assert low_lookup.force_n == pytest.approx(spec.force_min_n)
     assert high_lookup.force_n == pytest.approx(spec.force_max_n)
     assert rmodel.torque_limit_nm(high_lookup) == pytest.approx(spec.force_max_n * rmodel.reference_jacobian_m_rad)
-    assert rmodel.motor_torque_estimate_nm(rmodel.torque_limit_nm(high_lookup)) == pytest.approx(1.0)
+    assert rmodel.torque_utilization(rmodel.torque_limit_nm(high_lookup)) == pytest.approx(1.0)
+    assert not hasattr(rmodel, "motor_torque_estimate_nm")
 
     for dtype, atol in ((np.float64, 1e-10), (np.float32, 2e-4)):
         batch = RobotiqController(rmodel, num_envs=4, dtype=dtype)
@@ -375,7 +376,7 @@ def test_robotiq_scalar_fast_path_matches_vectorized_and_validates(variant):
         assert_step_matches(q_arg, v_arg, 0.02, m_arg)
 
     issue_cmd(spec.open_gap_mm, 80.0, 60.0)  # triggers _reverse_pending
-    for step_idx in range(6):
+    for _ in range(6):
         q_cur = float(rng.uniform(q_open, q_closed))
         assert_step_matches(q_cur, -0.35, 0.02, np.array([spec.open_gap_mm * 0.7]))
 
@@ -717,7 +718,7 @@ def test_p2_26_robotiq_validation_zero_speed_and_torque_utilization():
     high = rmodel.curve.lookup(spec.speed_max_mm_s, 100.0)
     t_lim = rmodel.torque_limit_nm(high)
     assert rmodel.torque_utilization(t_lim) == pytest.approx(1.0)
-    assert rmodel.motor_torque_estimate_nm(t_lim) == pytest.approx(rmodel.torque_utilization(t_lim))
+    assert not hasattr(rmodel, "motor_torque_estimate_nm")
     for bad in (True, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             rmodel.torque_utilization(bad)

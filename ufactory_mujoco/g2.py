@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import lru_cache
-import math
 from typing import Any
 
 import numpy as np
@@ -471,9 +471,6 @@ def sdk_position_mm(raw_position: float) -> float:
     return math.sin(math.radians(numeric / 18.28 - 8.33)) * 110 + 16
 
 
-REFERENCE_GAP_MM = sdk_position_mm(REFERENCE_RAW_POSITION)
-
-
 def speed_mm_s(speed_percent: float) -> float:
     """Map speed percent (0..100) to jaw speed in mm/s (0 stays 0, otherwise at least 15 mm/s)."""
     speed = checked(speed_percent, 0, 100, "speed_percent")
@@ -607,6 +604,9 @@ class G2Model:
     def motor_torque_estimate_nm(self, drive_torque_nm: float) -> float:
         """Estimate motor torque (N*m) from a drive-joint torque."""
         return float(drive_torque_nm) / self.effective_torque_gain
+
+
+REFERENCE_GAP_MM = G2Model.load().reference_gap_mm
 
 
 # ----------------------------------------------------------------------

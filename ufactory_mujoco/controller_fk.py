@@ -22,12 +22,12 @@ identification itself takes ``flange_fk(q) -> 4x4`` (metres, base frame) and imp
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 import math
-from pathlib import Path
 import sys
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import mujoco
@@ -385,7 +385,7 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
     SDK returns the TCP pose ``T_flange @ T_offset``.
     """
     remove_offset = np.linalg.inv(pose_mm_rad_to_matrix(tcp_offset))
-    get_fk = getattr(arm, "get_forward_kinematics")
+    get_fk = arm.get_forward_kinematics
 
     def flange_fk(q: np.ndarray) -> np.ndarray:
         code, pose = get_fk([float(v) for v in q], input_is_radian=True, return_is_radian=True)

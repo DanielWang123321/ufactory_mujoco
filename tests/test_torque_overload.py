@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import warnings
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -397,6 +397,7 @@ def test_raise_mode_continues_raising_and_asymmetric_utilization() -> None:
 def test_m08_forcelimited_degenerate_limits_validation_and_external_qfrc() -> None:
     """M08: honor actuator_forcelimited, enforce [0,0], reject bad configs/tau_ff, preserve external qfrc_applied."""
     import math
+
     from ufactory_mujoco._sim_step import step_with_arm_feedforward
 
     model = mujoco.MjModel.from_xml_path(str(resolve_arm_scene("xarm6", None, "scene")))

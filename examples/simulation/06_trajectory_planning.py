@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import numpy as np
 
 from ufactory_mujoco import (
-    model_dir,
     SimRobot,
+    model_dir,
     plan_joint_waypoints,
 )
 from ufactory_mujoco.dynamics import ArmDynamics

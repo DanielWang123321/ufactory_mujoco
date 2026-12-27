@@ -26,7 +26,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3.6"]
 
 [project.scripts]
 ufactory-mujoco = "ufactory_mujoco.cli:main"
@@ -71,10 +71,17 @@ markers = [
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W"]
+select = ["E", "F", "W", "B", "I"]
 
 [tool.ruff.lint.per-file-ignores]
 # configure_backend() must run before mujoco is imported.
 "ufactory_mujoco/__init__.py" = ["E402"]
 # Examples put the source checkout on sys.path before importing the package.
 "examples/**/*.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+follow_imports = "silent"

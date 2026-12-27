@@ -15,9 +15,9 @@ Disabled by default (``mode="off"``) with zero runtime overhead.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any, Literal
 
 import numpy as np
@@ -309,7 +309,7 @@ def seed_mujoco_actuator_history(
         raise ValueError("initial_q must contain only finite values")
     if not hasattr(model, "actuator_history") or int(getattr(model, "nhistory", 0)) == 0:
         return
-    import mujoco  # type: ignore[import-untyped]
+    import mujoco
 
     t_now = float(data.time)
     dt = float(model.opt.timestep)

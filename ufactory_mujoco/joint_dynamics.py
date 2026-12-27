@@ -22,11 +22,12 @@ be anywhere within +-frictionloss.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import functools
 import hashlib
 import math
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,12 @@ TORQUE_SOURCE_CURRENT = "current"
 TORQUE_SOURCES = (TORQUE_SOURCE_ESTIMATED, TORQUE_SOURCE_CURRENT)
 JOINT_DYNAMICS_YAML = CONFIGS_ROOT / "joint_dynamics.yaml"
 STANDSTILL_TOL_RAD_S = 1e-3
+DYNAMICS_CALIBRATION_ENV = "XARM_DYNAMICS_CALIBRATION"
+DYNAMICS_CALIBRATION_DIR_ENV = "XARM_DYNAMICS_CALIBRATION_DIR"
+DYNAMICS_CALIBRATION_AUTO = "auto"
+DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
+# Local per-unit calibrations at the repository root (source checkouts only, gitignored).
+REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[1] / "calibrations"
 
 _FIELDS = ("armature", "damping", "frictionloss")
 _CONFIG_ROOT_KEYS = frozenset({"schema_version", "source", "arms"})
@@ -384,20 +391,124 @@ class JointDynamicsSelection:
 DEFAULT_JOINT_DYNAMICS = JointDynamicsSelection()
 
 
+def _dynamics_calibration_search_dirs(calibration_dir: str | Path | None = None) -> list[Path]:
+    raw_dirs: list[Path] = []
+    if calibration_dir is not None and str(calibration_dir).strip():
+        raw_dirs.append(Path(calibration_dir).expanduser())
+    env_dir = (os.environ.get(DYNAMICS_CALIBRATION_DIR_ENV) or "").strip()
+    if env_dir:
+        raw_dirs.append(Path(env_dir).expanduser())
+    raw_dirs.extend((DEFAULT_CALIBRATIONS_DIR, REPO_CALIBRATIONS_DIR))
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root in raw_dirs:
+        resolved = root.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def find_dynamics_calibration_yaml(
+    robot: str,
+    *,
+    serial_number: str | None = None,
+    calibration_dir: str | Path | None = None,
+) -> Path | None:
+    """Locate a per-unit dynamics calibration YAML by full serial number, or return None.
+
+    Searches ``calibration_dir``, ``XARM_DYNAMICS_CALIBRATION_DIR``, ``./calibrations`` and
+    ``<repo>/calibrations`` for ``dynamics_calibration_<SN>.yaml``, ``<arm>_dynamics_<SN>.yaml``,
+    or ``<arm>_dynamics_<SN[-6:]>.yaml``. Returns None without a valid serial number.
+    """
+    key = canonical_arm_key(robot)
+    sn = (serial_number or "").strip()
+    if len(sn) < 8:
+        return None
+    filenames = (
+        f"dynamics_calibration_{sn}.yaml",
+        f"{key}_dynamics_{sn}.yaml",
+        f"{key}_dynamics_{sn[-6:]}.yaml",
+    )
+    for root in _dynamics_calibration_search_dirs(calibration_dir):
+        for name in filenames:
+            candidate = root / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def resolve_dynamics_calibration_path(
+    calibration_path: str | Path | None = None,
+    *,
+    robot: str | None = None,
+    serial_number: str | None = None,
+    calibration_dir: str | Path | None = None,
+) -> Path | None:
+    """Resolve an explicit path, ``"auto"``, or ``XARM_DYNAMICS_CALIBRATION`` into a file path.
+
+    Never auto-loads implicitly when neither ``calibration_path`` nor ``XARM_DYNAMICS_CALIBRATION``
+    is set: returns ``None`` so callers stay on the reproducible model-level ``joint_dynamics.yaml``.
+    """
+    raw: str | Path | None = calibration_path
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        env_val = (os.environ.get(DYNAMICS_CALIBRATION_ENV) or "").strip()
+        raw = env_val or None
+    if raw is None:
+        return None
+
+    text = str(raw).strip()
+    if text.lower() == DYNAMICS_CALIBRATION_AUTO:
+        if robot is None:
+            raise JointDynamicsError("--dynamics-calibration auto needs a known robot")
+        key = canonical_arm_key(robot)
+        sn = (serial_number or "").strip()
+        if len(sn) < 8:
+            raise JointDynamicsError(
+                "--dynamics-calibration auto requires a known robot serial number "
+                "(connect with --ip, supply a kinematic calibration YAML, or pass an explicit file path)"
+            )
+        found = find_dynamics_calibration_yaml(key, serial_number=sn, calibration_dir=calibration_dir)
+        if found is None:
+            searched = ", ".join(str(d) for d in _dynamics_calibration_search_dirs(calibration_dir))
+            raise JointDynamicsError(
+                f"cannot find per-unit dynamics calibration for {key} SN {sn!r} "
+                f"(searched: {searched}; expected dynamics_calibration_{sn}.yaml)"
+            )
+        return found
+
+    candidate = Path(text).expanduser()
+    if candidate.is_file():
+        return candidate.resolve()
+    if not candidate.is_absolute() and len(candidate.parts) == 1:
+        for root in _dynamics_calibration_search_dirs(calibration_dir):
+            alt = root / candidate.name
+            if alt.is_file():
+                return alt.resolve()
+    return candidate.resolve()
+
+
 def selection_from_args(
     profile: str | None,
     calibration_path: str | Path | None,
     *,
     robot: str | None,
     serial_number: str | None = None,
+    calibration_dir: str | Path | None = None,
     zero_frictionloss: bool = False,
 ) -> JointDynamicsSelection:
     """Build a selection from CLI values; the calibration needs the robot it is checked against."""
+    resolved_path = resolve_dynamics_calibration_path(
+        calibration_path,
+        robot=robot,
+        serial_number=serial_number,
+        calibration_dir=calibration_dir,
+    )
     calibration = None
-    if calibration_path:
+    if resolved_path is not None:
         if robot is None:
             raise JointDynamicsError("--dynamics-calibration needs a known robot")
-        calibration = load_dynamics_calibration(calibration_path, robot=robot, serial_number=serial_number)
+        calibration = load_dynamics_calibration(resolved_path, robot=robot, serial_number=serial_number)
     return JointDynamicsSelection(
         profile=profile or PROFILE_COMPENSATED, calibration=calibration, zero_frictionloss=zero_frictionloss
     )

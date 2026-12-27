@@ -8,6 +8,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import pytest
+from _helpers import SYNTHETIC_XARM6_SN, write_synthetic_calibration_yaml
 
 from ufactory_mujoco import load_kinematics_calibration
 from ufactory_mujoco.calibration import (
@@ -34,7 +35,6 @@ from ufactory_mujoco.controller_fk import (
 )
 from ufactory_mujoco.kinematics import fk_pose
 from ufactory_mujoco.robots import model_dir
-from _helpers import SYNTHETIC_XARM6_SN, write_synthetic_calibration_yaml
 
 ROBOTS = ("xarm5", "xarm6", "xarm7", "uf850", "lite6")
 
@@ -46,7 +46,10 @@ def _flange(offset_m: float, tilt_rad: float) -> np.ndarray:
     return flange
 
 
-def _controller(chain, *, seed=1, offset_m=200e-6, tilt_rad=math.radians(0.02), perturb=True):
+_DEFAULT_TILT_RAD = math.radians(0.02)
+
+
+def _controller(chain, *, seed=1, offset_m=200e-6, tilt_rad=_DEFAULT_TILT_RAD, perturb=True):
     """Rigid controller chain: perturbed joint origins and a flange off the last axis."""
     rng = np.random.default_rng(seed)
     origins = chain.origins.copy()
@@ -223,9 +226,16 @@ def test_export_refuses_world_offset_and_unknown_models_without_fk_queries(tmp_p
     assert unknown.calls == 0
 
 
-def test_register8_source_must_be_requested_explicitly():
+def test_register8_online_source_is_rejected_without_fallback():
+    from ufactory_mujoco.dynamics import cli as dyn_cli
+
+    with pytest.raises(ValueError, match="register8"):
+        export_kinematics_calibration("192.0.2.1", "unused", source="register8")
     with pytest.raises(ValueError, match="source"):
         export_kinematics_calibration("192.0.2.1", "unused", source="bogus")
+    with pytest.raises(SystemExit) as exc:
+        dyn_cli.cli_export_calibration(["192.0.2.1", "--source", "register8"])
+    assert exc.value.code == 2
 
 
 def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
@@ -256,6 +266,7 @@ def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
 
 def test_p2_20_calibration_fetch_reconstructs_fragments_and_setconst_preserves_qpos(monkeypatch, tmp_path):
     from unittest.mock import patch
+
     from ufactory_mujoco.calibration import fetch_kinematics_bytes
 
     # Fragmented TCP payload totaling 179 bytes (MBAP length = 173 -> 6 + 173 = 179)

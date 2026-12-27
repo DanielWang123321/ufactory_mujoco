@@ -17,12 +17,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+import mujoco
+
 from ufactory_mujoco import ModelResourceError, load_model, resolve_model_path
 from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.viewer import launch
-
-import mujoco
-
 
 
 def main() -> None:
@@ -63,7 +62,7 @@ def main() -> None:
 
     print(f"model: {model_path.name} ({args.model})  nq={model.nq} nu={model.nu} nbody={model.nbody}")
     print("joints:", [f"{model.joint(i).name} [{lo:+.3f},{hi:+.3f}]"
-                      for i, (lo, hi) in zip(range(model.njnt), model.jnt_range)])
+                      for i, (lo, hi) in zip(range(model.njnt), model.jnt_range, strict=True)])
     print("keyframes:", [model.key(i).name for i in range(model.nkey)])
     site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
     if site_id >= 0:

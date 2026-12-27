@@ -10,7 +10,7 @@ Python 3.12–3.14. The meshes are large, so clone with `--depth 1`.
 git clone --depth 1 https://github.com/DanielWang123321/ufactory_mujoco.git && cd ufactory_mujoco
 python3.13 -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
 python -m pip install -e ".[test]"
-python -m pip install ruff==0.17.1
+python -m pip install ruff==0.17.1 "mypy>=1.14"
 ```
 
 Dependencies are declared only in `pyproject.toml`.
@@ -20,27 +20,30 @@ Dependencies are declared only in `pyproject.toml`.
 ## Checks
 
 ```bash
-ruff check .
-python scripts/check_links.py          # Markdown link, image, and #anchor hygiene
-python -m pytest tests -m "not slow"   # day to day
-python -m pytest tests                  # full suite (CI runs this on py3.14 and on v* tags; local release acceptance runs it)
+python scripts/quality_check.py --mode static               # Ruff E/F/W/B/I, core mypy, AST layering, links, CLI docs
+python scripts/quality_check.py --mode fast --workers 2     # static gates + pytest -m "not slow" -n 2 --dist=loadfile
+python -m pytest tests -m "not slow" -n 2 --dist=loadfile   # day to day (parallel via pytest-xdist)
+python -m pytest tests -n 2 --dist=loadfile                 # full suite (CI runs this on py3.14 and on v* tags)
 ```
 
+- Individual static gates can also be invoked directly: `ruff check .`, `python scripts/check_architecture.py`, `python scripts/check_links.py`, and `python scripts/check_cli_docs.py`.
 - Tests that need an optional package are skipped when it is missing.
 - Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
-- On a 28-thread desktop (Python 3.14.6, MuJoCo 4.2.0), `-m "not slow"` takes about 3.5 minutes and the full suite, which loads every model, about 5.5 minutes (peak RSS ~5.7 GiB). Run one `pytest` process at a time.
+- `tests/conftest.py` scales MuJoCo's asset cache budget automatically when `pytest-xdist` runs multiple workers (`PYTEST_XDIST_WORKER_COUNT`), and `scripts/quality_check.py` defaults `MALLOC_ARENA_MAX=2`. Always pair `-n` with `--dist=loadfile` so module-level `gc.collect()` / `malloc_trim(0)` boundaries stay intact and heavy asset modules (e.g. `test_linear_motor.py`, ~8.1 GiB single-worker peak) are not duplicated across workers. Measured on Python 3.14.6 + MuJoCo 4.2.0 (`-m "not slow"`, 917 passed): serial ~243 s, `-n 2` ~144 s (`1.69x`), `-n 4` ~95 s (`2.56x`). Run one `pytest` invocation at a time.
 - While iterating, run the files that cover your change, for example `python -m pytest tests/test_robot_control.py`.
 - Examples must keep running with `--headless`. CI and local release acceptance invoke [scripts/smoke_examples.sh](scripts/smoke_examples.sh).
 
-CI runs these jobs on every pull request:
+CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 
 | Job | Checks |
 | :--- | :--- |
-| `lint` | `ruff check .` with ruff 0.17.1 and `python scripts/check_links.py` |
-| `test` | full `pytest` on Python 3.14 and `-m "not slow"` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus headless example smoke checks via `scripts/smoke_examples.sh` |
+| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 26-module core-domain `mypy`, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
+| `test` | full `pytest -n 2 --dist=loadfile` on Python 3.14 and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus headless example smoke checks via `scripts/smoke_examples.sh` |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
 | `release` | `v*` tag pushes only: after all checks pass, verifies tag parity with `pyproject.toml`, writes `SHA256SUMS.txt`, and creates/updates a Draft GitHub Release with wheel, sdist, checksums, and extracted changelog notes |
+
+PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.yml` via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish@release/v1`, `id-token: write`, no long-lived API tokens): publishing a GitHub Release automatically builds, verifies, smoke-tests, and publishes to the `pypi` environment; manual `workflow_dispatch` supports targeting `testpypi` (default) or `pypi`.
 
 ### Release Acceptance
 
@@ -91,7 +94,8 @@ ufactory_mujoco/           Package CLI, tasks, safety gates, and backend docs (`
   g2.py                    Gripper G2 linkage model, force table, and vectorized position/force servo
   bio_g2.py                Bio Gripper G2 calibrated model and rate-limited position/force servo
   robotiq.py               Robotiq 2F-85 / 2F-140 linkage model, datasheet curve, and position/force servo
-  grippers.py              Gripper specs, gap mapping, finger contact checks and forces
+  grippers.py              Gripper capability registry (`GripperActuationKind`, `GRIPPER_SPECS`), gap mapping, finger contact checks and forces
+  gripper_protocol.py      Lightweight `SimGripperProtocol` and MuJoCo end-effector backend adapters
   preflight.py             Grasp geometry and pick-place/box-pack preflight with RRT-Connect detours
   kinematics.py            FK, Jacobians, manipulability, and DLS IK
   trajectory.py            JointTrajectory, quintic/LSPB, spline, Cartesian line
@@ -101,7 +105,7 @@ ufactory_mujoco/           Package CLI, tasks, safety gates, and backend docs (`
   cli.py, __main__.py      `ufactory-mujoco` / `python -m ufactory_mujoco` entry point
   viewer.py                Passive viewer with Linux GLFW/X11 handling
 examples/simulation/       Examples 01–12
-scripts/                   Verification and smoke scripts (`accept_installed.py`, `check_links.py`, `smoke_examples.sh`)
+scripts/                   Verification, quality gate, and smoke scripts (`quality_check.py`, `check_architecture.py`, `check_cli_docs.py`, `check_links.py`, `accept_installed.py`, `smoke_examples.sh`)
 tests/                     Test suite (pytest)
 ```
 

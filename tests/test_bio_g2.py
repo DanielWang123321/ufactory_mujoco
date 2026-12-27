@@ -2,27 +2,24 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import copy
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
 import mujoco
 import numpy as np
+from _helpers import read_msh
 from scipy.spatial.transform import Rotation
+
 from ufactory_mujoco import compose_model, model_dir, resolve_model_path
-import copy
 from ufactory_mujoco.bio_g2 import (
-    BioGripperG2Controller,
-    MuJoCoBioG2Adapter,
-)
-from ufactory_mujoco.bio_g2 import (
-    BASE_INERTIA_SCALE,
+    BASE_MASS_KG,
     DEFAULT_SPEED_MM_S,
-    GLB_FINGER_VISUAL_Y_OFFSET_M,
-    LEFT_JOINT as LEFT,
     MAX_SPEED_MM_S,
     MIN_SPEED_MM_S,
-    RIGHT_JOINT as RIGHT,
-    SPEEDS_MM_S,
+    BioGripperG2Controller,
+    MuJoCoBioG2Adapter,
     bio_g2_speed_mm_s_from_percent,
     bio_g2_speed_percent_from_mm_s,
     drive_limit_n,
@@ -30,9 +27,23 @@ from ufactory_mujoco.bio_g2 import (
     gap_to_q,
     q_to_gap,
 )
+from ufactory_mujoco.bio_g2 import (
+    LEFT_JOINT as LEFT,
+)
+from ufactory_mujoco.bio_g2 import (
+    RIGHT_JOINT as RIGHT,
+)
 from ufactory_mujoco.grippers import GripperSpec, gripper_object_contact_forces_n
 from ufactory_mujoco.sim_robot import SimRobot
-from _helpers import read_msh
+
+# Test-only reference constants from ufactory_genesis bio_g2_calibrated_v1 asset build.
+BASE_INERTIA_SCALE = BASE_MASS_KG / 0.38837
+SPEEDS_MM_S: tuple[float, ...] = tuple(rpm * 5.0 / 60.0 for rpm in (500, 1000, 2000, 3000, 4000))
+# Y-axis visual offsets aligning vendor GLB/OBJ finger inner gripping planes to +/-35.5 mm (71 mm closed gap).
+GLB_FINGER_VISUAL_Y_OFFSET_M: dict[str, float] = {
+    "bio_gripper_g2_left_finger": 0.0069565922021865845,
+    "bio_gripper_g2_right_finger": -0.008117303252220154,
+}
 
 # ==========================================================================
 # Bio Gripper G2 model
@@ -117,7 +128,7 @@ class BioModelTest(unittest.TestCase):
                     element = xml.find(f".//body[@name='{link_name}']")
                     col_geoms = [g for g in element.findall("geom") if "collision" in g.get("class", "")]
                     self.assertEqual(len(col_geoms), len(collisions))
-                    for col_node, geom in zip(collisions, col_geoms):
+                    for col_node, geom in zip(collisions, col_geoms, strict=True):
                         expected = np.fromstring(col_node.find("origin").get("xyz", "0 0 0"), sep=" ")
                         np.testing.assert_allclose(
                             np.fromstring(geom.get("pos", "0 0 0"), sep=" "),

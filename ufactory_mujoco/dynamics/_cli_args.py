@@ -8,13 +8,6 @@ from typing import Any
 
 import numpy as np
 
-from .analysis import parse_strict_static_layers
-from .backends import read_joint_armature, read_joint_damping, read_joint_frictionloss
-from .profiles import (
-    get_robot_runtime_profile,
-    robot_runtime_cli_choices,
-    validate_dynamics_move_speed,
-)
 from ..calibration import validate_ipv4_address
 from ..joint_dynamics import (
     PROFILE_COMPENSATED,
@@ -27,6 +20,13 @@ from ..joint_dynamics import (
     selection_from_args,
 )
 from ..safety import resolve_xarm_ip
+from .analysis import parse_strict_static_layers
+from .backends import read_joint_armature, read_joint_damping, read_joint_frictionloss
+from .profiles import (
+    get_robot_runtime_profile,
+    robot_runtime_cli_choices,
+    validate_dynamics_move_speed,
+)
 
 _PD_HOLD_TORQUE_DEF = (
     "In MuJoCo simulation, joint torques computed by the PD actuator to hold target joint angles."
@@ -59,7 +59,6 @@ def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-calibration",
         "--nominal-model",
-        "--nominal-urdf",
         dest="nominal_model",
         action="store_true",
         help="Skip per-unit kinematics YAML and use the standard uncalibrated MJCF model",
@@ -88,7 +87,15 @@ def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
         "--dynamics-calibration",
         type=str,
         default=None,
-        help="Per-unit schema-v1 joint dynamics YAML (checked against the robot and the controller SN)",
+        help="Per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' (checked against robot and SN; "
+        "falls back to XARM_DYNAMICS_CALIBRATION)",
+    )
+    parser.add_argument(
+        "--dynamics-calibration-dir",
+        type=str,
+        default=None,
+        help="Directory searched for --dynamics-calibration auto / bare filenames "
+        "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)",
     )
     parser.add_argument("--strict-static", action="store_true", help="Treat L2/L3 warnings as FAIL")
     parser.add_argument("--strict-static-layers", type=str, default=None, help="l2a,l2b,l3a,l3b or l2,l3,all")
@@ -104,6 +111,7 @@ def _joint_dynamics_selection(
         args.dynamics_calibration,
         robot=runtime.model.robot_name,
         serial_number=serial_number,
+        calibration_dir=getattr(args, "dynamics_calibration_dir", None),
     )
 
 

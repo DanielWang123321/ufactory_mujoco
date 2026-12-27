@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-import time
 from typing import Any
 
 import mujoco
@@ -13,7 +13,6 @@ import numpy as np
 TIMESTEP_S = 0.001
 SAMPLE_STEPS = 5
 ACCURACY_SPEC = np.array([0.4, 0.4, 0.4, 0.01, 0.01, 0.01], dtype=float)
-RESOLUTION = ACCURACY_SPEC  # backwards-compatible alias for datasheet accuracy spec
 RAW_NOISE_STD = np.array([0.065029, 0.065496, 0.048908, 0.001037, 0.001056, 0.001398], dtype=float)
 EXT_NOISE_STD = np.array([0.030548, 0.028681, 0.024360, 0.000480, 0.000512, 0.000649], dtype=float)
 RANGE = np.array([400.0, 400.0, 400.0, 20.0, 20.0, 20.0], dtype=float)

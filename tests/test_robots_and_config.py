@@ -1,15 +1,16 @@
 """Arm registry, task YAML configs, runtime MjSpec composition, and export CLI."""
 
-import unittest
-from unittest.mock import patch
-import xml.etree.ElementTree as ET
-import mujoco
-from ufactory_mujoco import robots as robots_mod
-from ufactory_mujoco.config import ConfigError
-from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene
 import tempfile
+import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from ufactory_mujoco.config import _canonical_json_sha256, load_task_config
+from unittest.mock import patch
+
+import mujoco
+
+from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene
+from ufactory_mujoco import robots as robots_mod
+from ufactory_mujoco.config import ConfigError, _canonical_json_sha256, load_task_config
 
 # ==========================================================================
 # Robot registry
@@ -243,8 +244,9 @@ class ComposeAndExportTests(unittest.TestCase):
             compose_model(arm="xarm6", linear_motor=True, base_plate=True)
 
     def test_export_model_cli_and_portable_copy(self):
-        from contextlib import redirect_stdout
         import io
+        from contextlib import redirect_stdout
+
         from ufactory_mujoco import export_model
         from ufactory_mujoco.cli import main as cli_main
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import importlib
-from pathlib import Path
 import sys
+from pathlib import Path
 
 _TASK_COMMANDS = {
     "pick-place": ("ufactory_mujoco.tasks.pick_place", "main"),
@@ -57,7 +57,12 @@ def _export_model_cli(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--dynamics-calibration", default=None,
-        help="per-unit schema-v1 joint dynamics YAML written to the export (must match the arm)",
+        help="per-unit schema-v1 joint dynamics YAML path or filename (falls back to XARM_DYNAMICS_CALIBRATION)",
+    )
+    parser.add_argument(
+        "--dynamics-calibration-dir", default=None,
+        help="directory searched for bare --dynamics-calibration filenames "
+        "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)",
     )
     args = parser.parse_args(argv)
 
@@ -85,7 +90,12 @@ def _export_model_cli(argv: list[str]) -> int:
     out_dir = args.out_dir or Path(default_dir)
     try:
         arm = args.arm or (arm_for_model_name(args.model) if args.model else None)
-        joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration, robot=arm)
+        joint_dynamics = selection_from_args(
+            args.dynamics_profile,
+            args.dynamics_calibration,
+            robot=arm,
+            calibration_dir=args.dynamics_calibration_dir,
+        )
         scene_path = export_model(
             args.model,
             out_dir,

@@ -1,21 +1,24 @@
 """Collision queries, RRT-Connect path planning, and obstacle-avoidance integration tests."""
 
+import importlib
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
 import mujoco
 import numpy as np
-from ufactory_mujoco.planning import CollisionChecker, arm_joint_limits
+
+from ufactory_mujoco import model_dir
 from ufactory_mujoco.planning import (
+    CollisionChecker,
     PlanningError,
+    arm_joint_limits,
     plan_collision_free,
     shortcut_path,
 )
-from ufactory_mujoco.trajectory import plan_joint_waypoints
-import importlib
-import sys
-from unittest.mock import patch
 from ufactory_mujoco.sim_robot import SimRobot
-from ufactory_mujoco import model_dir
+from ufactory_mujoco.trajectory import plan_joint_waypoints
 
 # ==========================================================================
 # Collision checking
@@ -158,7 +161,7 @@ FREE_C = np.array([2.6, 0.5])
 
 def _segments_free(checker: CollisionChecker, waypoints: np.ndarray,
                    res: float = 0.02) -> bool:
-    for qa, qb in zip(waypoints[:-1], waypoints[1:]):
+    for qa, qb in zip(waypoints[:-1], waypoints[1:], strict=True):
         n = max(int(np.ceil(np.linalg.norm(qb - qa) / res)), 1)
         for t in np.linspace(0.0, 1.0, n + 1):
             if checker.in_collision(qa + t * (qb - qa)):
@@ -319,7 +322,7 @@ class AvoidancePlanningTests(unittest.TestCase):
         np.testing.assert_allclose(path[0], self.q0)
         np.testing.assert_allclose(path[-1], self.q1)
         self.assertGreaterEqual(len(path), 3)
-        for qa, qb in zip(path[:-1], path[1:]):
+        for qa, qb in zip(path[:-1], path[1:], strict=True):
             for t in np.linspace(0.0, 1.0, 21):
                 self.assertFalse(self.checker.in_collision(qa + t * (qb - qa)))
 

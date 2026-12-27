@@ -19,14 +19,14 @@ Friction handling:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import copy
-from dataclasses import dataclass
 import logging
 import math
+import warnings
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-import warnings
 
 import mujoco
 import numpy as np
@@ -34,11 +34,11 @@ import numpy as np
 from ._sim_step import ArmStepSnapshot
 from .collision_detection import (
     C31_MIN_JOINT_SPEED_RAD_S,
-    CollisionCheckResult,
-    CurrentCollisionDetector,
     ERROR_COLLISION,
     MAX_COLLISION_SENSITIVITY,
     MIN_COLLISION_SENSITIVITY,
+    CollisionCheckResult,
+    CurrentCollisionDetector,
 )
 from .compose import load_model
 from .joint_dynamics import arm_for_model_name, kt_output, model_name, profile_values

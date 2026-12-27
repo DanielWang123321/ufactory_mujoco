@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
+from _helpers import body_inertia_tensor, read_binary_stl, read_msh
 from scipy.optimize import least_squares
 
 from ufactory_mujoco import model_dir, resolve_model_path
-from _helpers import body_inertia_tensor, read_binary_stl, read_msh
-
 
 PLATES: dict[str, dict] = {
     "xarm": {"thickness_mm": 8.0, "extent_mm": (136.0, 185.0), "collision_count": 2, "solid_xy_mm": (0.0, 75.0)},

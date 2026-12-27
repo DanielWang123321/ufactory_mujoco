@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
 import socket
 import struct
 import threading
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -179,7 +179,7 @@ class RT30000Recording:
         if self.cmd_num is not None:
             payload["cmd_num"] = self.cmd_num
         with out_path.open("wb") as fh:
-            np.savez_compressed(fh, **payload)
+            np.savez_compressed(fh, **payload)  # type: ignore[arg-type]
         return out_path
 
 

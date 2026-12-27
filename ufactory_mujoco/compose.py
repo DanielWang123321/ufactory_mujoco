@@ -8,21 +8,20 @@ in-memory loads, exported files and cached paths all come from that XML.
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Sequence
-
 import contextlib
 import dataclasses
 import functools
 import hashlib
 import math
 import os
-from pathlib import Path
 import shutil
 import tempfile
 import threading
-from typing import Any
 import warnings
+from collections import OrderedDict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
 import mujoco
 import numpy as np

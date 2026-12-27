@@ -28,9 +28,8 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot, plan_joint_waypoints
-from ufactory_mujoco.planning import CollisionChecker
+from ufactory_mujoco.planning import CollisionChecker, plan_collision_free, shortcut_path
 from ufactory_mujoco.robots import model_dir
-from ufactory_mujoco.planning import plan_collision_free, shortcut_path
 
 SCENE = model_dir("xarm6") / "scene_obstacles.xml"
 START_KEY, GOAL_KEY = "start", "goal"

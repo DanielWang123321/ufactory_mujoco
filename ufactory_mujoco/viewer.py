@@ -14,6 +14,7 @@ def configure_backend() -> None:
         if (os.environ.get("PYGLFW_LIBRARY_VARIANT", "").lower() == "x11"
                 and "glfw" in sys.modules):
             import importlib
+
             import glfw
             import glfw.library
 

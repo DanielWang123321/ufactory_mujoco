@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.signal import butter, filtfilt
 
-from .arm import ArmDynamics
-from .rt30000 import RT30000Recording
 from ..compose import load_model
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
@@ -20,6 +18,8 @@ from ..joint_dynamics import (
     canonical_arm_key,
     kt_output,
 )
+from .arm import ArmDynamics
+from .rt30000 import RT30000Recording
 
 DEFAULT_MOVE_VEL_TOL_RAD_S = 0.05
 DEFAULT_QDD_LOWPASS_HZ = 20.0
@@ -221,7 +221,7 @@ def analyze_motion_current(
 
     notes: list[str] = []
     ts_us = np.asarray(recording.timestamp_us, dtype=np.int64)
-    t_s = np.zeros(n_total, dtype=np.float64)
+    t_s: np.ndarray = np.zeros(n_total, dtype=np.float64)
     sample_rate_hz: float | None = None
     lag_mode = "frame"
     if n_total >= 2:
@@ -299,6 +299,7 @@ def analyze_motion_current(
                 best_score = key
                 best_lag_ms = float(lag_ms)
                 meas_best = meas_cand
+        assert sample_rate_hz is not None and max_lag_ms is not None
         best_lag_frames = best_lag_ms * 1e-3 * float(sample_rate_hz)
         if abs(abs(best_lag_ms) - float(max_lag_ms)) <= 0.5 * step:
             notes.append(f"best lag ({best_lag_ms:+.1f} ms) hit the +-{max_lag_ms:g} ms scan boundary")

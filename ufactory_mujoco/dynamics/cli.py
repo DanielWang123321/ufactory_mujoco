@@ -3,90 +3,19 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 import csv
-from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from ._cli_args import (
-    _PD_HOLD_TORQUE_DEF as _PD_HOLD_TORQUE_DEF,
-    _add_shared_model_args as _add_shared_model_args,
-    _joint_dynamics_selection as _joint_dynamics_selection,
-    _parse_hardware_check_args as _parse_hardware_check_args,
-    _parse_ipv4 as _parse_ipv4,
-    _record_joint_dynamics as _record_joint_dynamics,
-    _resolve_strict_static_layers as _resolve_strict_static_layers,
-    _select_poses as _select_poses,
-)
-from ._cli_format import (
-    _display_float as _display_float,
-    _emit_hardware_check_reports as _emit_hardware_check_reports,
-    _static_analyses_from_results as _static_analyses_from_results,
-    print_compare_table as print_compare_table,
-    print_motion_current_summary as print_motion_current_summary,
-    print_safe_pose_table as print_safe_pose_table,
-    print_static_layer_summary as print_static_layer_summary,
-)
-from .arm import ArmDynamics
-from .analysis import (
-    build_dynamics_sample,
-    build_static_pose_analysis,
-    evaluate_pd_hold_gate,
-    format_torque_row,
-    sim_sample_for_torque_compare,
-    validate_mjcf_dynamics,
-)
-from .profiles import (
-    check_joint_limit_path,
-    dynamics_default_configs,
-    filter_safe_configs,
-    merge_test_configs,
-    parse_joint_limits,
-)
-from .backends import (
-    load_reference_backend,
-    build_mujoco_scene,
-    check_mujoco_path_safety,
-    compute_ee_z_table_from_sim,
-    find_colliding_configs,
-    mujoco_pd_hold_torque_at_q,
-)
-from .plotting import write_torque_plot
-from .report import (
-    DEFAULT_REPORT_ROOT,
-    DynamicsSample,
-    SafePose,
-    ValidationStatus,
-    compare_report_records,
-    dynamics_report_paths,
-    make_run_config,
-    now_stamp,
-    read_report_records,
-    torque_summary,
-    write_csv_report,
-    write_jsonl_report,
-)
-from .motion import (
-    MotionCurrentAnalysis,
-    analyze_motion_current,
-    unavailable_motion_analysis,
-)
-from .profiles import (
-    RobotRuntimeProfile,
-    get_robot_runtime_profile,
-    robot_runtime_cli_choices,
-    validate_dynamics_move_speed,
-)
-from .rt30000 import RT30000Client, RT30000Recording
-from .session import read_controller_settings
 from ..calibration import (
     KinematicsCalibration,
     export_kinematics_calibration,
@@ -107,7 +36,6 @@ from ..joint_dynamics import (
     kt_output,
     measured_torque_model,
 )
-
 from ..safety import (
     SafetyGateError,
     authorize_controller_sim,
@@ -115,6 +43,101 @@ from ..safety import (
     read_err_warn_code,
     resolve_xarm_ip,
 )
+from ._cli_args import (
+    _PD_HOLD_TORQUE_DEF as _PD_HOLD_TORQUE_DEF,
+)
+from ._cli_args import (
+    _add_shared_model_args as _add_shared_model_args,
+)
+from ._cli_args import (
+    _joint_dynamics_selection as _joint_dynamics_selection,
+)
+from ._cli_args import (
+    _parse_hardware_check_args as _parse_hardware_check_args,
+)
+from ._cli_args import (
+    _parse_ipv4 as _parse_ipv4,
+)
+from ._cli_args import (
+    _record_joint_dynamics as _record_joint_dynamics,
+)
+from ._cli_args import (
+    _resolve_strict_static_layers as _resolve_strict_static_layers,
+)
+from ._cli_args import (
+    _select_poses as _select_poses,
+)
+from ._cli_format import (
+    _display_float as _display_float,
+)
+from ._cli_format import (
+    _emit_hardware_check_reports as _emit_hardware_check_reports,
+)
+from ._cli_format import (
+    _static_analyses_from_results as _static_analyses_from_results,
+)
+from ._cli_format import (
+    print_compare_table as print_compare_table,
+)
+from ._cli_format import (
+    print_motion_current_summary as print_motion_current_summary,
+)
+from ._cli_format import (
+    print_safe_pose_table as print_safe_pose_table,
+)
+from ._cli_format import (
+    print_static_layer_summary as print_static_layer_summary,
+)
+from .analysis import (
+    build_dynamics_sample,
+    build_static_pose_analysis,
+    evaluate_pd_hold_gate,
+    format_torque_row,
+    sim_sample_for_torque_compare,
+    validate_mjcf_dynamics,
+)
+from .arm import ArmDynamics
+from .backends import (
+    build_mujoco_scene,
+    check_mujoco_path_safety,
+    compute_ee_z_table_from_sim,
+    find_colliding_configs,
+    load_reference_backend,
+    mujoco_pd_hold_torque_at_q,
+)
+from .motion import (
+    MotionCurrentAnalysis,
+    analyze_motion_current,
+    unavailable_motion_analysis,
+)
+from .plotting import write_torque_plot
+from .profiles import (
+    RobotRuntimeProfile,
+    check_joint_limit_path,
+    dynamics_default_configs,
+    filter_safe_configs,
+    get_robot_runtime_profile,
+    merge_test_configs,
+    parse_joint_limits,
+    robot_runtime_cli_choices,
+    validate_dynamics_move_speed,
+)
+from .report import (
+    DEFAULT_REPORT_ROOT,
+    DynamicsSample,
+    SafePose,
+    ValidationStatus,
+    compare_report_records,
+    dynamics_report_paths,
+    make_run_config,
+    now_stamp,
+    read_report_records,
+    torque_summary,
+    write_csv_report,
+    write_jsonl_report,
+)
+from .rt30000 import RT30000Client, RT30000Recording
+from .session import read_controller_settings
 
 DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 # Local per-unit calibrations at the repository root (source checkouts only, gitignored).
@@ -893,7 +916,8 @@ def _prepare_hardware_check_scene(
     print(f"Scene: {runtime.model.scene_path}")
     if kinematics_yaml_path:
         print(f"Calib: {kinematics_yaml_path}")
-    selection = _joint_dynamics_selection(args, runtime, serial_number)
+    effective_sn = serial_number or (calibration.serial_number if calibration is not None else None)
+    selection = _joint_dynamics_selection(args, runtime, effective_sn)
     if selection.calibration is not None:
         print(f"DynCl: {selection.calibration.source_path} (SN={selection.calibration.serial_number})")
     print(
@@ -1227,12 +1251,13 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         force_kinematics=args.force_kinematics,
     )
 
+    effective_sn = resolved_sn or (calibration.serial_number if calibration is not None else None)
     ctx = build_mujoco_scene(
         runtime.model.robot_name,
         runtime_profile=runtime,
         calibration=calibration,
         zero_joint_frictionloss=args.zero_joint_frictionloss,
-        joint_dynamics=_joint_dynamics_selection(args, runtime, resolved_sn),
+        joint_dynamics=_joint_dynamics_selection(args, runtime, effective_sn),
     )
     issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
     errors = [i for i in issues if i.severity == "ERROR"]
@@ -1659,7 +1684,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
                 "inspect before motion"
             )
             try:
-                setattr(primary_exc, "cleanup_errors", list(cleanup_errors))
+                primary_exc.cleanup_errors = list(cleanup_errors)
             except Exception:
                 pass
             if hasattr(primary_exc, "add_note"):
@@ -1746,9 +1771,8 @@ def cli_export_calibration(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", default=str(DEFAULT_CALIBRATIONS_DIR), help="Target directory")
     parser.add_argument("--force", action="store_true", help="Export even if SN has nominal kinematics")
     parser.add_argument(
-        "--source", choices=("fk", "register8"), default="fk",
-        help="fk (default): identify joint origins from controller forward kinematics; "
-             "register8: copy the port-502 register block (wrong on xArm 5, UF850 and Lite 6)",
+        "--source", choices=("fk",), default="fk",
+        help="fk (default): identify joint origins from controller forward kinematics",
     )
     args = parser.parse_args(argv)
     return export_kinematics_calibration(

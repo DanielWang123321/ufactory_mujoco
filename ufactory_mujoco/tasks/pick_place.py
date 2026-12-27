@@ -28,6 +28,7 @@ from ufactory_mujoco.preflight import (
     scene_table_z,
     tcp_task_heights,
 )
+
 from . import _common
 from ._common import manipulation_main, task_report, write_report
 
@@ -142,8 +143,8 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             # Close as soon as the lagging arm reaches the grasp height, not after a fixed settle.
             # The PD lag is mostly along the descent (<= 0.2 mm sideways when this fires on all five
             # arms) and decays to zero; there is no static offset. The 3 mm sideways window is margin.
-            def at_grasp() -> bool:
-                err = robot.get_tcp_pose()[0] - grasp
+            def at_grasp(_grasp: np.ndarray = grasp) -> bool:
+                err = robot.get_tcp_pose()[0] - _grasp
                 return abs(float(err[2])) < 1e-3 and float(np.linalg.norm(err[:2])) < 3e-3
 
             active_phase = "approach_grasp"

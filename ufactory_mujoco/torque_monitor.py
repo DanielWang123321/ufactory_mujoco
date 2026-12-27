@@ -10,12 +10,12 @@ clamping. ``ArmTorqueMonitor`` detects and summarizes those exceedances.
 
 from __future__ import annotations
 
+import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-import math
 from pathlib import Path
 from typing import Literal
-import warnings
 
 import mujoco
 import numpy as np

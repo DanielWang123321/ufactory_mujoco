@@ -30,10 +30,10 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
 - **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `05`、`08`、`10` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`05`）与 `box-pack`（`10`）支持 `--dry-run`（只做预检、不步进物理）；`dynamics`（`08`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
-- **关节动力学配置**：`--dynamics-profile {compensated,raw}` 与 `--dynamics-calibration <YAML>` 适用于 `pick-place` / `box-pack` 仿真及 `export-model`；`ufactory-mujoco dynamics` 不接收这两个参数（见 [models/README_zh.md](models/README_zh.md#模型说明)）。
+- **关节动力学配置**：`--dynamics-profile {compensated,raw}`、`--dynamics-calibration <YAML|auto>` 与 `--dynamics-calibration-dir <目录>` 适用于 `pick-place` / `box-pack` / `dynamics` 仿真及 `export-model`（默认不隐式加载；可由 `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR` 显式指定，任务非 `sim` 模式拒绝传入；详见 [models/README_zh.md](models/README_zh.md#模型说明) 与 [dynamics/README_zh.md](dynamics/README_zh.md#运行时关节动力学注入)）。
 - **C31 碰撞检测（仅仿真）**：`pick-place`、`box-pack` 与 `dynamics` 仅在 `--mode sim` 下接收 `--collision-sensitivity {0..5}`（`sim` 默认 `0` 关闭）与 `--collision-rebound`；在非 `sim` 模式（`dry-run`、`sdk-sim`、`real`、`real-read-only`）显式传入任一参数（含 `--collision-sensitivity 0`）直接报退出码 `2`（详见 [models/README_zh.md](models/README_zh.md#模型说明)）。触发 C31 中断时仍保留含 `error_code: 31` 与 `collision_event` 的完整 JSON 报告。
 - **`export-model`**：为命名模型或自定义组合（`--arm`、`--linear-motor`、`--base-plate`、`--ft-sensor`、`--gripper`、`--camera`、`--camera-stand`）导出独立 MJCF 与 `scene.xml`；`--list` 列出全部模型名。默认写入本机绝对 `<compiler meshdir>` / 网格路径，跨机器复制需加 `--copy-meshes`。
-- **`export-calibration` 与 `kinematics-check`**：`export-calibration` 按控制器自身的正运动学识别单机关节原点（只读，约 140 次 FK 查询，机械臂不动），在 100 个留出姿态上校验（1 mm / 0.5°），并写出 `calibrations/<arm>_kinematics_<后缀>.yaml`（`calibrations/` 已被 `.gitignore` 忽略且不随仓库/发行包分发；后缀默认取序列号后 6 位，可用 `--suffix` 覆盖，YAML 内保存完整序列号）。`--source register8` 改为复制 502 端口寄存器块，该数据在 xArm 5、UF850 与 Lite 6 上有误。只读检查（`kinematics-check`、`dynamics --mode real-read-only`）也支持传入 `--no-calibration`（兼容别名 `--nominal-model`）改用标准未标定 MJCF 模型。
+- **`export-calibration` 与 `kinematics-check`**：`export-calibration` 按控制器自身的正运动学识别单机关节原点（`--source fk`，只读，约 140 次 FK 查询，机械臂不动），在 100 个留出姿态上校验（1 mm / 0.5°），并写出 `calibrations/<arm>_kinematics_<后缀>.yaml`（`calibrations/` 已被 `.gitignore` 忽略且不随仓库/发行包分发；后缀默认取序列号后 6 位，可用 `--suffix` 覆盖，YAML 内保存完整序列号；在线 502 端口 `register8` 导出已在 0.3.0 下线，因该数据在 xArm 5、UF850 与 Lite 6 上有误）。只读检查（`kinematics-check`、`dynamics --mode real-read-only`）也支持传入 `--no-calibration`（兼容别名 `--nominal-model`）改用标准未标定 MJCF 模型。
 - **`ft-sensor`**：读取并控制真机 AI1500：`status` 只读；`enable`、`disable`、`zero` 无需 `--confirm-real` 即会写入控制器状态；会让机械臂运动的 `identify-load`、`admittance-test`、`force-test` 须加 `--confirm-real`（不经过单机运动学标定与 `sdk-sim` 重放）。导纳和力控的控制回路在控制器里运行，仅 `disable`、`admittance-test` 与 `force-test` 在结束时切回传感器 mode 0（`enable`、`zero` 与 `identify-load` 保持当前模式）。`force-test --fz` 是机械臂沿工具 Z 向外施加的力：默认 −2 N 时工具在空中向法兰方向后退，正值时压向前方表面。
 
 ## 任务夹爪
@@ -82,6 +82,8 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | `UFACTORY_MUJOCO_MODELS` | 使用指定的模型目录，替代包内或仓库中的模型 |
 | `XARM_IP` | 真机模式的默认控制器 IP |
 | `XARM_KINEMATICS_SUFFIX` | 未传 `--kinematics-yaml` 与 `--kinematics-suffix` 时供 `dynamics-*-check` 使用的默认标定文件名后缀 |
+| `XARM_DYNAMICS_CALIBRATION` | 未传 `--dynamics-calibration` 时显式指定的单机动力学标定路径、文件名或 `auto`（未设置时绝不隐式加载） |
+| `XARM_DYNAMICS_CALIBRATION_DIR` | 解析 `--dynamics-calibration auto` 或纯文件名时的默认检索目录（优先于 `./calibrations`） |
 | `MUJOCO_GL` | Linux OpenGL 后端（`egl`、`osmesa`）；`--headless` 不需要 |
 
 退出码：`0` 成功；`1` 运行、预检、安全门、模型资源缺失（`UFACTORY_MUJOCO_MODELS`）或报告失败；`2` 参数或配置非法（含任务与场景类型不匹配）。

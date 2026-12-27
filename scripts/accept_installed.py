@@ -14,12 +14,12 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
 import tarfile
 import zipfile
+from pathlib import Path
 
 
 def digest(path):
@@ -43,6 +43,7 @@ def _is_excluded_model_rel(rel_posix: str, excluded_cameras: tuple[str, ...]) ->
 def resource_reference(*, licenses=False, include_excluded=False):
     import mujoco
     import numpy as np
+
     from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model
     from ufactory_mujoco.config import list_task_presets, load_task_config
     from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODELS_ROOT, RECIPES, WHEEL_EXCLUDED_CAMERAS
@@ -220,6 +221,7 @@ def strict_json(path):
 
 def accept(args, summary):
     import numpy as np
+
     import ufactory_mujoco
     from ufactory_mujoco import MODELS_ROOT, resolve_arm_scene, resolve_model_path
 
@@ -322,6 +324,7 @@ def accept(args, summary):
 def _run_installed_command_checks(args, summary):
     import mujoco
     import yaml
+
     from ufactory_mujoco.config import get_task_preset
 
     out = args.out_dir.resolve()

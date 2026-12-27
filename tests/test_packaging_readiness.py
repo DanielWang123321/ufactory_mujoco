@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -99,6 +99,7 @@ def test_export_model_failure_creates_no_empty_dir_and_release_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import importlib.metadata
+
     import ufactory_mujoco
     from ufactory_mujoco import export_model
 

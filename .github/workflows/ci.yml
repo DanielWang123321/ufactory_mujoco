@@ -33,11 +33,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Ruff and Markdown link checks
+          cache: pip
+      - name: Static quality gates (Ruff B/I, core mypy, AST architecture, links, CLI docs)
         run: |
-          python -m pip install ruff==0.17.1
-          ruff check .
-          python scripts/check_links.py
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt -e .
+          pip install ruff==0.17.1 "mypy>=1.14"
+          python scripts/quality_check.py --mode static
 
   test:
     name: test (py${{ matrix.python-version }}, mujoco 4)
@@ -65,9 +67,9 @@ jobs:
         run: |
           mkdir -p build/ci
           if [ "$FULL_PYTEST" = "true" ]; then
-            python -m pytest tests -v 2>&1 | tee build/ci/pytest.log
+            python -m pytest tests -n 2 --dist=loadfile -v 2>&1 | tee build/ci/pytest.log
           else
-            python -m pytest tests -m "not slow" -v 2>&1 | tee build/ci/pytest.log
+            python -m pytest tests -m "not slow" -n 2 --dist=loadfile -v 2>&1 | tee build/ci/pytest.log
           fi
       - name: Example smoke tests (headless)
         # pytest already runs examples 01, 04 (camera combos), 06, 07, 09, 11, 12 and the 05/08/10 tasks;

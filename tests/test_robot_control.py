@@ -1,14 +1,15 @@
 """Joint and Cartesian control regressions for SimRobot."""
 
+import importlib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
+
 import mujoco
 import numpy as np
 import pytest
-from ufactory_mujoco import SimRobot
-import importlib
-from types import SimpleNamespace
-from ufactory_mujoco import resolve_model_path
+
+from ufactory_mujoco import SimRobot, resolve_model_path
 from ufactory_mujoco.robots import ARMS
 from ufactory_mujoco.viewer import configure_low_power_rendering
 
@@ -412,9 +413,9 @@ class StartPoseTests(unittest.TestCase):
             self.assertEqual(empty_bot.get_joint_positions().shape, (0,))
 
     def test_m09_02_joint_control_rejects_no_arm_model(self):
-        from pathlib import Path
         import subprocess
         import sys
+        from pathlib import Path
 
         root = Path(__file__).resolve().parent.parent
         res = subprocess.run(

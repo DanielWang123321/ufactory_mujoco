@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import csv
 import json
-from pathlib import Path
+import math
 import unittest
+from dataclasses import asdict
+from pathlib import Path
+
 import mujoco
 import numpy as np
 import pytest
 from _helpers import read_binary_stl, read_msh
-from ufactory_mujoco.g2 import gripper_g2_gap_m_to_sim_drive
-from ufactory_mujoco.grippers import gripper_object_contact_forces_n, identify_gripper, measured_g2_pad_gap_mm
-from ufactory_mujoco.sim_robot import SimRobot
+
 from ufactory_mujoco import compose_model, compose_spec
-from dataclasses import asdict
-import math
-from ufactory_mujoco.g2 import G2Controller
 from ufactory_mujoco.g2 import (
     G2_KP,
     G2_KV,
@@ -25,15 +23,19 @@ from ufactory_mujoco.g2 import (
     GRIPPER_G2_SIM_OPEN_DRIVE,
     REFERENCE_GAP_MM,
     REFERENCE_RAW_POSITION,
+    G2Controller,
     G2Model,
+    gripper_g2_gap_m_to_sim_drive,
     gripper_g2_sim_drive_to_gap_m,
     sdk_position_counts,
     sdk_position_mm,
     sdk_speed_rpm,
     speed_mm_s,
 )
-from ufactory_mujoco.robots import model_dir
+from ufactory_mujoco.grippers import gripper_object_contact_forces_n, identify_gripper, measured_g2_pad_gap_mm
 from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
+from ufactory_mujoco.robots import model_dir
+from ufactory_mujoco.sim_robot import SimRobot
 
 # ==========================================================================
 # Gripper G2 assets
@@ -448,7 +450,7 @@ def test_public_scalar_conversion_matches_pad_geometry(gap_mm):
 def test_scalar_conversion_is_monotonic_and_clamps_to_nominal_stroke():
     gaps = (0, 10, REFERENCE_GAP_MM, 30, 60, 84)
     angles = [gripper_g2_gap_m_to_sim_drive(gap / 1000) for gap in gaps]
-    assert all(a > b for a, b in zip(angles, angles[1:]))
+    assert all(a > b for a, b in zip(angles, angles[1:], strict=False))
     assert gripper_g2_gap_m_to_sim_drive(-0.01) == pytest.approx(GRIPPER_G2_SIM_CLOSE_DRIVE)
     assert gripper_g2_gap_m_to_sim_drive(0.1) == pytest.approx(GRIPPER_G2_SIM_OPEN_DRIVE)
     assert gripper_g2_sim_drive_to_gap_m(0) == pytest.approx(0.084)

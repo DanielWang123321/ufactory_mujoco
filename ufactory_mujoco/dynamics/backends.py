@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import os
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-import os
 from pathlib import Path
 from typing import Any
-import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 
+from ..calibration import KinematicsCalibration, apply_calibration_to_model
+from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, apply_joint_dynamics
+from ..planning import CollisionChecker
+from ..robots import model_dir
 from .arm import ArmDynamics
 from .profiles import RobotRuntimeProfile, canonical_robot_name, get_robot_runtime_profile
 from .report import (
@@ -22,10 +26,6 @@ from .report import (
     SimDynamicsSample,
     _effort_limits,
 )
-from ..calibration import KinematicsCalibration, apply_calibration_to_model
-from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, apply_joint_dynamics
-from ..planning import CollisionChecker
-from ..robots import model_dir
 
 DEFAULT_GRAVITY_VECTOR = (0.0, 0.0, -9.81)
 

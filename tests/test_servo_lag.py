@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 
 import mujoco
-from mujoco import rollout
 import numpy as np
 import pytest
+from mujoco import rollout
 
 from ufactory_mujoco import (
     SERVO_LAG_PRESETS,

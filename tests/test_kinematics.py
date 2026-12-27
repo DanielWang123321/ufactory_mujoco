@@ -10,13 +10,13 @@ import numpy as np
 
 from ufactory_mujoco import SimRobot, model_dir
 from ufactory_mujoco.config import arm_scene_spec
-from ufactory_mujoco.kinematics import solve_ik
 from ufactory_mujoco.kinematics import (
     fk_pose,
     manipulability,
     pose_jacobian,
     quat_error,
     site_jacobian,
+    solve_ik,
     solve_joint_velocity,
 )
 

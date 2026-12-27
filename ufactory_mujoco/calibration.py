@@ -13,25 +13,26 @@ Schema v1 YAML format (aligned with ufactory_genesis):
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
-from importlib import metadata
 import ipaddress
 import math
-from pathlib import Path
 import re
 import socket
 import struct
 import sys
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
 from typing import Any
 
 import mujoco
 import numpy as np
 import yaml
 
-from ._rotations import matrix_to_rpy as matrix_to_rpy, rpy_to_matrix as rpy_to_matrix
+from ._rotations import matrix_to_rpy as matrix_to_rpy
+from ._rotations import rpy_to_matrix as rpy_to_matrix
 from ._sdk import open_xarm_sdk
 from .robots import ARMS, ConfigError, resolve_robot_alias
 
@@ -228,7 +229,7 @@ def _raise_if_offset_unreported(
     if parsed is not None and parsed >= _SDK_FIXED_TCP_OFFSET_VERSION:
         return
     if hasattr(arm, "error_code"):
-        raw_err = getattr(arm, "error_code")
+        raw_err = arm.error_code
         if raw_err is not None and _strict_int(raw_err) is None:
             raise CalibrationError(
                 f"unreadable controller error_code {raw_err!r} before reading {field_name} "
@@ -261,11 +262,11 @@ def _report_stream_status(arm: object) -> tuple[bool, bool, str | None]:
             continue
         if hasattr(obj, "enable_report"):
             has_fields = True
-            if getattr(obj, "enable_report") is False:
+            if obj.enable_report is False:
                 return True, False, "controller report stream is disabled (enable_report=False)"
         if hasattr(obj, "_enable_report"):
             has_fields = True
-            if getattr(obj, "_enable_report") is False:
+            if obj._enable_report is False:
                 return True, False, "controller report stream is disabled (_enable_report=False)"
     for obj in (arm, inner):
         if obj is None:
@@ -691,70 +692,21 @@ def export_kinematics_calibration(
 ) -> int:
     """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
 
-    ``source="fk"`` (default) identifies the joint origins from the controller's own forward
-    kinematics (``ufactory_mujoco.controller_fk``). ``source="register8"`` copies the port-502
-    register-8 block, which is wrong on xArm 5, UF850 and Lite 6.
+    ``source="fk"`` (default and only online source) identifies the joint origins from the
+    controller's own forward kinematics (``ufactory_mujoco.controller_fk``). Online
+    ``source="register8"`` is rejected (never silently falls back to FK) because port-502
+    register-8 is wrong on xArm 5, UF850, and Lite 6; offline decoding remains available via
+    :func:`decode_kinematics_payload`.
     """
     if source == "fk":
         from .controller_fk import export_controller_fk_calibration
 
         fk_kwargs = {"settle_timeout_s": timeout} if timeout is not None else {}
         return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force, **fk_kwargs)
-    if source != "register8":
-        raise ValueError(f"source must be 'fk' or 'register8', got {source!r}")
-    eff_timeout = 10.0 if timeout is None else timeout
-    try:
-        sn = fetch_robot_sn_from_ip(robot_ip)
-    except Exception as exc:
-        print(f"[Failed] cannot connect to {robot_ip}: {exc}", file=sys.stderr)
-        return 1
-
-    resolved_suffix = suffix or kinematics_suffix_from_sn(sn)
-    print(f"serial_number    : {sn}")
-    print(f"kinematics_suffix: {resolved_suffix}")
-
-    try:
-        recv_data = fetch_kinematics_bytes(robot_ip, timeout=eff_timeout)
-    except OSError as exc:
-        print(f"[Failed] cannot read kinematics from {robot_ip}:502: {exc}", file=sys.stderr)
-        return 1
-
-    if len(recv_data) != 179 or not recv_data[8]:
-        valid = 0 if len(recv_data) < 9 else recv_data[8]
-        print(
-            f"[Failed] invalid port-502 kinematics response: recv_len={len(recv_data)}, valid={valid}",
-            file=sys.stderr,
+    if source == "register8":
+        raise ValueError(
+            "online source='register8' was removed because port-502 register 0x08 is inaccurate on "
+            "xArm 5, UF850, and Lite 6; use source='fk' (default) instead"
         )
-        return 1
-    try:
-        robot_name = robot_name_from_firmware(int(recv_data[9]), int(recv_data[10]))
-    except ValueError as exc:
-        print(f"[Failed] {exc}", file=sys.stderr)
-        return 1
-
-    print(f"robot_name       : {robot_name}")
-    if not force and not has_per_unit_kinematics_calibration(sn, robot_name):
-        code = parse_sn_model_code(sn)
-        print(
-            f"[Skipped] SN model code {code} has no per-unit compensation. Pass --force to override.",
-            file=sys.stderr,
-        )
-        return 2
-
-    try:
-        _, payload = decode_kinematics_payload(recv_data, serial_number=sn)
-    except DegenerateCalibrationError as exc:
-        print(f"[Skipped] {exc}", file=sys.stderr)
-        return 2
-    except (CalibrationError, ValueError) as exc:
-        print(f"[Failed] {exc}", file=sys.stderr)
-        return 1
-
-    out_dir = Path(output_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / f"{robot_name}_kinematics_{resolved_suffix}.yaml"
-    with out_file.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(payload, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    print(f"[Success] saved to {out_file}")
-    return 0
+    raise ValueError(f"source must be 'fk', got {source!r}")
 

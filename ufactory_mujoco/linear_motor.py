@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import copy
+import math
+import re
+import time
+import weakref
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
-import math
 from pathlib import Path
-import re
-import time
 from typing import Any
-import weakref
 
 import mujoco
 import numpy as np
@@ -25,8 +25,8 @@ from .collision_monitor import (
 )
 from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
-from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
 from .grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, identify_gripper
+from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
 from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
 
 AL0700_STROKE_MM = 700.0
@@ -36,7 +36,6 @@ AL0700_DRAG_CHAIN_MESH = "al0700_part_35"
 
 AL0700_ROTATION = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=float)
 AL0700_ORIGIN = np.array([0.3435, -0.03824, 0.042], dtype=float)
-AL0700_MOUNT_ROTATION = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=float)
 
 # CAD-frame drag chain landmarks from ufactory_robot_viewer/src/rail-drag-chain.ts (metres).
 _BEND_END_Z = 0.12437742

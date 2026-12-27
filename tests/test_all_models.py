@@ -5,12 +5,10 @@ import unittest
 import warnings
 import xml.etree.ElementTree as ET
 
+import mujoco
 import numpy as np
 import pytest
 
-import mujoco
-
-from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, compose_spec, initial_keyframe, is_composed_model
 from ufactory_mujoco import (
     MODEL_CATEGORIES,
     MODELS_ROOT,
@@ -19,6 +17,7 @@ from ufactory_mujoco import (
     resolve_arm_scene,
     resolve_model_path,
 )
+from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, compose_spec, initial_keyframe, is_composed_model
 from ufactory_mujoco.robots import RECIPES, TASK_GRIPPERS, needs_combo_init
 
 ALL_MODELS = [

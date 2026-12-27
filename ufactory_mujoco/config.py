@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import copy
-from dataclasses import asdict, dataclass
 import functools
 import hashlib
 import json
 import math
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -166,7 +166,7 @@ def _gripper_overlay(task: str, robot: str, entry: Mapping[str, Any], gripper: s
 
 def task_gripper_mode_error(task: str, robot: str, gripper: str | None, mode: str) -> str | None:
     """Why ``mode`` is not available for ``robot`` + ``gripper`` in ``task``, or ``None``."""
-    modes = TASK_GRIPPER_MODES.get((task, gripper))
+    modes = TASK_GRIPPER_MODES.get((task, gripper)) if gripper is not None else None
     if modes is None:
         return f"{task} has no task scene for {robot} + {gripper}"
     if mode not in modes:
@@ -405,6 +405,8 @@ def resolve_arm_scene(robot: str, gripper: str | None, scene: str,
             return task_scene_path(robot, scene, preset, gripper=gripper, base_plate=base_plate)
         tag = _canonical_json_sha256(asdict(params))[:12]
         return task_scene_path(robot, scene, params, gripper=gripper, tag=tag, base_plate=base_plate)
+    if name is None:
+        raise ConfigError(f"no scene named {scene!r} for robot={robot!r}, gripper={gripper!r}")
     return resolve_model_path(name, scene=True)
 
 

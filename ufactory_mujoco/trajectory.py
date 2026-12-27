@@ -12,8 +12,8 @@ Zero heavy dependencies (uses NumPy, SciPy, and MuJoCo).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import mujoco
 import numpy as np
@@ -55,24 +55,32 @@ class JointTrajectory:
         self.q = np.asarray(self.q, dtype=np.float64)
         self.qd = np.asarray(self.qd, dtype=np.float64)
         self.qdd = np.asarray(self.qdd, dtype=np.float64)
+        self.validate()
 
-        if not (self.times.ndim == 1 and self.q.ndim == 2 and self.qd.ndim == 2 and self.qdd.ndim == 2):
-            raise ValueError(f"Shape mismatch: times {self.times.shape}, q {self.q.shape}")
-        n = len(self.times)
+    def validate(self) -> None:
+        """Validate non-empty shapes, finiteness, and monotonic timestamps."""
+        times = np.asarray(self.times, dtype=np.float64)
+        q = np.asarray(self.q, dtype=np.float64)
+        qd = np.asarray(self.qd, dtype=np.float64)
+        qdd = np.asarray(self.qdd, dtype=np.float64)
+
+        if not (times.ndim == 1 and q.ndim == 2 and qd.ndim == 2 and qdd.ndim == 2):
+            raise ValueError(f"Shape mismatch: times {times.shape}, q {q.shape}")
+        n = len(times)
         if n == 0:
             raise ValueError("JointTrajectory times must not be empty")
-        if self.q.shape[0] != n or self.qd.shape != self.q.shape or self.qdd.shape != self.q.shape:
+        if q.shape[0] != n or qd.shape != q.shape or qdd.shape != q.shape:
             raise ValueError(
-                f"Shape mismatch: times({n}), q{self.q.shape}, qd{self.qd.shape}, qdd{self.qdd.shape}"
+                f"Shape mismatch: times({n}), q{q.shape}, qd{qd.shape}, qdd{qdd.shape}"
             )
         if not (
-            np.all(np.isfinite(self.times))
-            and np.all(np.isfinite(self.q))
-            and np.all(np.isfinite(self.qd))
-            and np.all(np.isfinite(self.qdd))
+            np.all(np.isfinite(times))
+            and np.all(np.isfinite(q))
+            and np.all(np.isfinite(qd))
+            and np.all(np.isfinite(qdd))
         ):
             raise ValueError("JointTrajectory arrays must contain only finite values")
-        if n > 1 and np.any(np.diff(self.times) < -_EPS):
+        if n > 1 and np.any(np.diff(times) < -_EPS):
             raise ValueError("JointTrajectory times must be monotonically non-decreasing")
 
     @property

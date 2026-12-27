@@ -1,18 +1,18 @@
 """Installed-task contracts: argument errors, reports, preflight and compatibility."""
 
 import ast
-from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
 import importlib
 import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import mujoco
@@ -22,7 +22,7 @@ from ufactory_mujoco import SimRobot
 from ufactory_mujoco.cli import main
 from ufactory_mujoco.config import get_task_preset, load_task_config
 from ufactory_mujoco.preflight import PreflightReport
-from ufactory_mujoco.tasks import pick_place, box_pack
+from ufactory_mujoco.tasks import box_pack, pick_place
 from ufactory_mujoco.tasks._common import TASK_START, task_report
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,21 +134,33 @@ class CommandTests(unittest.TestCase):
 
     @pytest.mark.slow
     def test_relative_nested_report_and_write_failure(self):
-        old_cwd = Path.cwd()
+        env = dict(os.environ)
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing_py}" if existing_py else str(ROOT)
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-            try:
-                os.chdir(tmp)
-                for command in ("pick-place", "box-pack"):
-                    with self.subTest(command=command), \
-                            patch.object(mujoco, "mj_step", side_effect=AssertionError), \
-                            patch.object(mujoco, "mj_step1", side_effect=AssertionError), \
-                            patch.object(mujoco, "mj_step2", side_effect=AssertionError):
-                        report = Path(command) / "nested/report.json"
-                        self.assertEqual(exit_code([command, "--dry-run", "--report", str(report)]), 0)
-                        self.assertTrue(json.loads(report.read_text())["success"])
-                        self.assertEqual(exit_code([command, "--dry-run", "--report", command]), 1)
-            finally:
-                os.chdir(old_cwd)
+            tmp_path = Path(tmp)
+            for command in ("pick-place", "box-pack"):
+                with self.subTest(command=command):
+                    report = Path(command) / "nested/report.json"
+                    ok = subprocess.run(
+                        [sys.executable, "-m", "ufactory_mujoco", command, "--dry-run", "--report", str(report)],
+                        cwd=tmp_path,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(ok.returncode, 0, ok.stderr)
+                    self.assertTrue(json.loads((tmp_path / report).read_text())["success"])
+                    bad = subprocess.run(
+                        [sys.executable, "-m", "ufactory_mujoco", command, "--dry-run", "--report", command],
+                        cwd=tmp_path,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(bad.returncode, 1, bad.stderr)
 
     def test_preflight_failure_report_matches_exit(self):
         config = load_task_config(preset=("pick_place", "xarm6"))

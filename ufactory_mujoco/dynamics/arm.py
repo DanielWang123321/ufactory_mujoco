@@ -41,7 +41,6 @@ import numpy as np
 
 from ..compose import compose_spec, load_model
 from ..grippers import GRIPPER_ACTUATOR_NAMES
-from ..robots import ARMS
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
     TORQUE_SOURCE_CURRENT,
@@ -53,6 +52,7 @@ from ..joint_dynamics import (
     measured_torque_model,
     model_name,
 )
+from ..robots import ARMS
 
 
 def attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com,

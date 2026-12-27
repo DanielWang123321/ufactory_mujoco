@@ -1,0 +1,192 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target index (OIDC Trusted Publisher)"
+        type: choice
+        required: true
+        default: testpypi
+        options:
+          - testpypi
+          - pypi
+      ref:
+        description: "Optional git tag or branch to build and publish (defaults to workflow ref)"
+        type: string
+        required: false
+        default: ""
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.inputs.target || 'pypi' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref != '' && inputs.ref || '' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Verify version parity and CHANGELOG entry
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          INPUT_REF: ${{ github.event.inputs.ref || '' }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          TARGET_INDEX: ${{ github.event_name == 'release' && 'pypi' || inputs.target }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          print(f"pyproject.toml version: {pkg_version}")
+
+          expected_tag = ""
+          if os.environ["EVENT_NAME"] == "release":
+              expected_tag = os.environ["RELEASE_TAG"]
+          elif os.environ["INPUT_REF"].startswith("v"):
+              expected_tag = os.environ["INPUT_REF"]
+          elif os.environ["GITHUB_REF_NAME"].startswith("v"):
+              expected_tag = os.environ["GITHUB_REF_NAME"]
+
+          if os.environ["TARGET_INDEX"] == "pypi":
+              if not expected_tag.startswith("v"):
+                  raise SystemExit(
+                      f"Publishing to PyPI requires a 'v<version>' release tag, got {expected_tag!r}"
+                  )
+              tag_version = expected_tag[1:]
+              if pkg_version != tag_version:
+                  raise SystemExit(
+                      f"Tag version {tag_version!r} does not match pyproject.toml version {pkg_version!r}"
+                  )
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading_re = re.compile(rf"^## \[{re.escape(pkg_version)}\](?:\s*-.*)?$", re.MULTILINE)
+          if heading_re.search(changelog) is None and os.environ["TARGET_INDEX"] == "pypi":
+              raise SystemExit(f"Missing CHANGELOG.md section for version {pkg_version!r}")
+          print("Version and CHANGELOG verification passed.")
+          PY
+
+      - name: Install build and verification tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+          pip install -r requirements-lock.txt -e .
+
+      - name: Build sdist and wheel
+        run: |
+          mkdir -p build/publish
+          python scripts/accept_installed.py --record-reference build/publish/reference.json
+          python -m build
+
+      - name: Validate distributions and generate checksums
+        run: |
+          python -m twine check --strict dist/*
+          python scripts/accept_installed.py \
+            --check-dist dist \
+            --reference build/publish/reference.json \
+            --report build/publish/distribution.json
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import tomllib
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          dist_dir = Path("dist")
+          expected = sorted([
+              f"ufactory_mujoco-{version}-py3-none-any.whl",
+              f"ufactory_mujoco-{version}.tar.gz",
+          ])
+          actual = sorted(
+              p.name
+              for p in dist_dir.iterdir()
+              if p.is_file() and (p.name.endswith(".whl") or p.name.endswith(".tar.gz"))
+          )
+          if actual != expected:
+              raise SystemExit(f"Unexpected dist archives: expected {expected}, found {actual}")
+          lines = [
+              f"{hashlib.sha256((dist_dir / name).read_bytes()).hexdigest()}  {name}\n"
+              for name in expected
+          ]
+          (dist_dir / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          print("".join(lines), end="")
+          PY
+
+      - name: Clean-venv wheel install smoke check
+        run: |
+          python -m venv /tmp/publish-smoke-venv
+          /tmp/publish-smoke-venv/bin/python -m pip install -q --upgrade pip
+          /tmp/publish-smoke-venv/bin/pip install -q dist/*.whl
+          /tmp/publish-smoke-venv/bin/ufactory-mujoco --help >/dev/null
+          /tmp/publish-smoke-venv/bin/python -c "import ufactory_mujoco as um; m = um.load_model('xarm6'); assert m.nq == 6; print('Installed smoke OK:', um.__version__)"
+
+      - name: Upload verified distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          compression-level: 0
+
+  publish-testpypi:
+    needs: [build-and-verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/ufactory-mujoco
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: publish-dist
+          path: dist
+      - name: Publish to TestPyPI via OIDC Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          verify-metadata: true
+
+  publish-pypi:
+    needs: [build-and-verify]
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ufactory-mujoco
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: publish-dist
+          path: dist
+      - name: Publish to PyPI via OIDC Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          verify-metadata: true

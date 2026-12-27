@@ -6,8 +6,11 @@ for Gripper G2, Bio Gripper G2, and Robotiq 2F-85 / 2F-140.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from types import MappingProxyType
 
 import mujoco
 import numpy as np
@@ -15,10 +18,16 @@ import numpy as np
 from .bio_g2 import (
     BIO_G2_CLOSED_GAP_M,
     BIO_G2_OPEN_GAP_M,
-    LEFT_JOINT as BIO_G2_LEFT_JOINT,
-    RIGHT_JOINT as BIO_G2_RIGHT_JOINT,
-    STROKE_PER_FINGER_M as BIO_G2_STROKE_M,
     bio_g2_sim_drive_to_gap_m,
+)
+from .bio_g2 import (
+    LEFT_JOINT as BIO_G2_LEFT_JOINT,
+)
+from .bio_g2 import (
+    RIGHT_JOINT as BIO_G2_RIGHT_JOINT,
+)
+from .bio_g2 import (
+    STROKE_PER_FINGER_M as BIO_G2_STROKE_M,
 )
 from .g2 import (
     G2_LINKAGE_GEOMETRY,
@@ -36,7 +45,6 @@ from .robotiq import (
     ROBOTIQ_2F_140_SIM_OPEN_DRIVE,
     ROBOTIQ_ADAPTERS,
     get_robotiq_spec,
-    robotiq_sim_drive_to_gap_m,
 )
 
 _CONTACT_DIST_M = 0.0
@@ -65,6 +73,15 @@ GRIPPER_ACTUATOR_NAMES = (
 )
 
 
+class GripperActuationKind(StrEnum):
+    """Actuation taxonomy shared by the gripper capability registry and simulation backends."""
+
+    LINKAGE_SERVO = "linkage_servo"
+    LEAD_SCREW_PARALLEL = "lead_screw_parallel"
+    PNEUMATIC_BINARY = "pneumatic_binary"
+    PNEUMATIC_SUCTION = "pneumatic_suction"
+
+
 class GraspError(RuntimeError):
     """The gripper is not holding the object, so the arm must not lift."""
 
@@ -87,6 +104,14 @@ class GripperSpec:
     has_calibrated_sim_servo: bool = False
     drive_joint_name: str = ""
     force_percent_min: float = 0.0
+    actuation_kind: GripperActuationKind = GripperActuationKind.PNEUMATIC_BINARY
+    supports_grasp_sim: bool = False
+    actuator_names: tuple[str, ...] = ()
+
+    @property
+    def supports_gap_control(self) -> bool:
+        """Whether this end effector accepts jaw gap commands in meters."""
+        return self.kind == "jaw"
 
 
 _JAWS = (
@@ -104,6 +129,9 @@ _JAWS = (
         has_calibrated_sim_servo=True,
         drive_joint_name="left_driver_joint",
         force_percent_min=1.0,
+        actuation_kind=GripperActuationKind.LINKAGE_SERVO,
+        supports_grasp_sim=True,
+        actuator_names=("gripper", "gripper_motor"),
     ),
     GripperSpec(
         "jaw",
@@ -118,6 +146,9 @@ _JAWS = (
         supports_speed_force=True,
         has_calibrated_sim_servo=True,
         force_percent_min=1.0,
+        actuation_kind=GripperActuationKind.LEAD_SCREW_PARALLEL,
+        supports_grasp_sim=False,
+        actuator_names=("finger_actuator",),
     ),
     GripperSpec(
         "jaw",
@@ -133,6 +164,9 @@ _JAWS = (
         supports_speed_force=False,
         has_calibrated_sim_servo=False,
         force_percent_min=0.0,
+        actuation_kind=GripperActuationKind.PNEUMATIC_BINARY,
+        supports_grasp_sim=True,
+        actuator_names=("finger_actuator",),
     ),
     GripperSpec(
         "jaw",
@@ -148,6 +182,9 @@ _JAWS = (
         has_calibrated_sim_servo=True,
         drive_joint_name="robotiq_2f_85_drive_joint",
         force_percent_min=0.0,
+        actuation_kind=GripperActuationKind.LINKAGE_SERVO,
+        supports_grasp_sim=True,
+        actuator_names=("robotiq_2f_85_motor",),
     ),
     GripperSpec(
         "jaw",
@@ -163,12 +200,64 @@ _JAWS = (
         has_calibrated_sim_servo=True,
         drive_joint_name="robotiq_2f_140_drive_joint",
         force_percent_min=0.0,
+        actuation_kind=GripperActuationKind.LINKAGE_SERVO,
+        supports_grasp_sim=True,
+        actuator_names=("robotiq_2f_140_motor",),
     ),
 )
 _VACUUMS = (
-    GripperSpec("vacuum", "lite6_vacuum_gripper", cup_body="uflite_vacuum_gripper_link"),
-    GripperSpec("vacuum", "vacuum_gripper", cup_body="xarm_vacuum_gripper_link"),
+    GripperSpec(
+        "vacuum",
+        "lite6_vacuum_gripper",
+        cup_body="uflite_vacuum_gripper_link",
+        actuation_kind=GripperActuationKind.PNEUMATIC_SUCTION,
+        supports_grasp_sim=False,
+    ),
+    GripperSpec(
+        "vacuum",
+        "vacuum_gripper",
+        cup_body="xarm_vacuum_gripper_link",
+        actuation_kind=GripperActuationKind.PNEUMATIC_SUCTION,
+        supports_grasp_sim=False,
+    ),
 )
+
+GRIPPER_SPECS: Mapping[str, GripperSpec] = MappingProxyType(
+    {spec.name: spec for spec in (*_JAWS, *_VACUUMS)}
+)
+
+
+def get_gripper_spec(name: str) -> GripperSpec:
+    """Return the registered :class:`GripperSpec` for end effector ``name``."""
+    if not isinstance(name, str) or name not in GRIPPER_SPECS:
+        expected = ", ".join(sorted(GRIPPER_SPECS))
+        raise ValueError(f"unknown gripper {name!r}; expected one of: {expected}")
+    return GRIPPER_SPECS[name]
+
+
+def list_grippers(
+    *,
+    kind: str | None = None,
+    actuation_kind: GripperActuationKind | str | None = None,
+) -> tuple[str, ...]:
+    """Return sorted registered gripper names, optionally filtered by kind or actuation kind."""
+    if kind is not None and kind not in ("jaw", "vacuum"):
+        raise ValueError(f"kind must be 'jaw', 'vacuum', or None; got {kind!r}")
+    act_filter: GripperActuationKind | None = None
+    if actuation_kind is not None:
+        try:
+            act_filter = GripperActuationKind(actuation_kind)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in GripperActuationKind)
+            raise ValueError(
+                f"actuation_kind must be one of ({valid}) or None; got {actuation_kind!r}"
+            ) from exc
+    return tuple(
+        name
+        for name in sorted(GRIPPER_SPECS)
+        if (kind is None or GRIPPER_SPECS[name].kind == kind)
+        and (act_filter is None or GRIPPER_SPECS[name].actuation_kind is act_filter)
+    )
 
 
 def _body_names(model: mujoco.MjModel) -> set[str]:
@@ -228,7 +317,7 @@ def drive_to_gap(
     if spec.name == "bio_gripper_g2":
         return bio_g2_sim_drive_to_gap_m(float(drive_qpos))
     if spec.name in ROBOTIQ_ADAPTERS:
-        return robotiq_sim_drive_to_gap_m(spec.name, float(drive_qpos))
+        return get_robotiq_spec(spec.name).sim_drive_to_gap_m(float(drive_qpos))
     lo = spec.drive_range_rad[0] if open_ctrl is None else float(open_ctrl)
     hi = spec.drive_range_rad[1] if close_ctrl is None else float(close_ctrl)
     span = hi - lo

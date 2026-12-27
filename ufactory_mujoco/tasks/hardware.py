@@ -8,10 +8,10 @@ the path the checks see is the path the arm moves.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import mujoco

@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import mujoco
@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             robot=args.robot,
             calibration=None if args.no_calibration else args.calibration,
         )
-        for fk_row, ik_row in zip(report["fk"], report["ik"]):
+        for fk_row, ik_row in zip(report["fk"], report["ik"], strict=True):
             print(
                 f"  [{fk_row['pose']:<7}] FK err: {fk_row['pos_error_mm']:.4f} mm / "
                 f"{fk_row['rpy_error_deg']:.4f} deg | "

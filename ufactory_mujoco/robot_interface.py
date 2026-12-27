@@ -6,7 +6,7 @@ Task code programs against ``RobotInterface`` so the same sequence runs in simul
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -30,6 +30,12 @@ class RobotInterface(ABC):
     Joint commands use this arm's ``n_arm`` length (5, 6, or 7). A vector of
     any other length is rejected.
     """
+
+    model: Any
+    data: Any
+    eval_data: Any
+    _site: int
+    _gripper_spec: GripperSpec | None
 
     @property
     @abstractmethod
@@ -168,6 +174,8 @@ class RobotInterface(ABC):
 
     def settle(self, duration: float = 1.0) -> None:
         """Step physics for a while (default no-op; overridden by sim)."""
+        del duration
+        return None
 
     # -- force/torque sensor -----------------------------------------------
     @property
@@ -182,6 +190,7 @@ class RobotInterface(ABC):
     # -- shared helpers on the backend's MuJoCo model (model, data, eval_data) -------
     def _sync_qpos(self) -> None:
         """Refresh ``data.qpos`` from the robot (hardware backends read the controller)."""
+        return None
 
     def _tcp_site_name(self) -> str:
         return self.model.site(self._site).name
@@ -271,3 +280,4 @@ class RobotInterface(ABC):
     # -- lifecycle ----------------------------------------------------------
     def close(self) -> None:
         """Release backend resources (optional)."""
+        return None

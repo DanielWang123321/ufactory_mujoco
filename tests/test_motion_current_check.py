@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import socket
 import struct
 import threading
 import time
+from pathlib import Path
 from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
+from _helpers import fake_hardware_session, synthetic_dynamics_calibration_path
 
 from ufactory_mujoco import joint_dynamics as jd
 from ufactory_mujoco.calibration import load_kinematics_calibration
@@ -31,11 +32,8 @@ from ufactory_mujoco.dynamics.rt30000 import (
     RT30000Recording,
     decode_rt30000_frame,
 )
-from _helpers import fake_hardware_session
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
-UNIT_FILE = FIXTURES / "dynamics_calibration_XS130510D43A04.yaml"
 REAL_NPZ = ROOT / "dev" / "torque_current" / "runs" / "full_rt30000.npz"
 REAL_CALIB = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
 
@@ -398,7 +396,8 @@ def test_analyze_motion_current_all_arms(robot):
 
 
 def test_analyze_motion_current_honors_per_unit_dynamics_calibration():
-    calib = jd.load_dynamics_calibration(UNIT_FILE, robot="xarm7")
+    unit_file = synthetic_dynamics_calibration_path("xarm7")
+    calib = jd.load_dynamics_calibration(unit_file, robot="xarm7")
     selection = jd.JointDynamicsSelection(calibration=calib)
     rec = _synthetic_motion_recording("xarm7", duration_s=3.0, lead_ms=12.0, joint_dynamics=selection)
     ctx = build_mujoco_scene("xarm7", joint_dynamics=selection)
@@ -409,8 +408,8 @@ def test_analyze_motion_current_honors_per_unit_dynamics_calibration():
         joint_dynamics=ctx.joint_dynamics,
     )
     assert analysis.status == "ok"
-    assert analysis.joints[0].damping_model_nm_s_rad == pytest.approx(10.4697)
-    assert analysis.joints[0].frictionloss_model_nm == pytest.approx(3.7272)
+    assert analysis.joints[0].damping_model_nm_s_rad == pytest.approx(calib.joints["joint1"].damping)
+    assert analysis.joints[0].frictionloss_model_nm == pytest.approx(calib.joints["joint1"].frictionloss)
     assert all(jm.rms_full_nm is not None and jm.rms_full_nm < 0.08 for jm in analysis.joints)
 
 

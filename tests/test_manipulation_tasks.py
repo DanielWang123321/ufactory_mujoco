@@ -1,30 +1,33 @@
 """Pick-and-place, box-packing, and preflight collision/detour tests."""
 
+import importlib
+import tempfile
+import unittest
 from functools import lru_cache
 from pathlib import Path
-import unittest
-import importlib
+
 import mujoco
 import numpy as np
 import pytest
+
+from ufactory_mujoco import model_dir
 from ufactory_mujoco.config import ConfigError, load_task_config, resolve_arm_scene
 from ufactory_mujoco.kinematics import fk_pose
-from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
-import tempfile
 from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.preflight import (
-    PHASES,
     _CHECK_RES,
+    GRIP_DOWN_QUAT,
+    PHASES,
+    box_task_heights,
     make_checker,
     plan_line_segment,
     plan_segment,
     preflight_box_pack,
     preflight_pick_place,
     tcp_line_path,
+    tcp_task_heights,
 )
 from ufactory_mujoco.sim_robot import SimRobot
-from ufactory_mujoco.preflight import box_task_heights
-from ufactory_mujoco import model_dir
 from ufactory_mujoco.tasks._common import TASK_START
 
 # ==========================================================================
@@ -306,6 +309,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
         """Each arm descends from the task start to the grasp in one straight motion, lifts
         within 1 s of the jaw starting to close, and places the cube."""
         from unittest import mock
+
         from ufactory_mujoco.preflight import _close_until_contact
 
         for robot_name in self.ARMS:
@@ -315,18 +319,18 @@ class MultiArmPickPlaceTests(unittest.TestCase):
                     config = self._config(robot_name, executor)
                     times, tcp, marks = [], [], {}
 
-                    def timed_close(robot, obj, gap):
-                        marks["close"] = robot.data.time
+                    def timed_close(robot, obj, gap, _marks=marks):
+                        _marks["close"] = robot.data.time
                         gap = _close_until_contact(robot, obj, gap)
-                        marks["lift"] = robot.data.time
+                        _marks["lift"] = robot.data.time
                         return gap
 
                     with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
                         h, _ = tcp_task_heights(robot, config.pick_place)
 
-                        def record():
-                            times.append(robot.data.time)
-                            tcp.append(robot.get_tcp_pose()[0])
+                        def record(_times=times, _tcp=tcp, _robot=robot):
+                            _times.append(_robot.data.time)
+                            _tcp.append(_robot.get_tcp_pose()[0])
 
                         with robot.step_hook(record), \
                                 mock.patch.object(pick_place, "_close_until_contact", timed_close):
@@ -1077,6 +1081,7 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
 
         # Unreadable is_simulation_robot (None) fails closed in tasks._common real motion guard.
         from contextlib import nullcontext
+
         from ufactory_mujoco import load_model
 
         fake_hw_robot = SimpleNamespace(
@@ -1154,6 +1159,7 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
 
     def test_z15_mover_servo_j_passes_planned_trajectory_and_validates_dim(self):
         from types import SimpleNamespace
+
         from ufactory_mujoco.tasks import _common
         from ufactory_mujoco.trajectory import JointTrajectory
 

@@ -15,14 +15,14 @@ CLI: ``ufactory-mujoco ft-sensor {status,enable,disable,zero,identify-load,admit
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import sys
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-import json
-import math
 from pathlib import Path
-import sys
-import time
 from typing import Any
 
 from ._sdk import connect_xarm_sdk
@@ -33,10 +33,12 @@ from .safety import (
     SafetyGateError,
     _strict_int,
     assert_controller_healthy,
-    prepare_arm_for_motion as _prepare_arm_for_motion,
     resolve_xarm_ip,
     verify_controller_robot,
     verify_ready_state,
+)
+from .safety import (
+    prepare_arm_for_motion as _prepare_arm_for_motion,
 )
 
 FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE = 0, 1, 2

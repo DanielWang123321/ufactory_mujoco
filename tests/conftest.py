@@ -32,7 +32,16 @@ def _default_cache_mib() -> int:
             raise ValueError(f"UFACTORY_MUJOCO_CACHE_MIB must be positive, got {override!r}")
         return mib
     ver = tuple(int(part) for part in mujoco.__version__.split(".")[:2])
-    return 1536 if ver >= (4, 1) else 2560
+    base_mib = 1536 if ver >= (4, 1) else 2560
+    raw_workers = os.environ.get("PYTEST_XDIST_WORKER_COUNT")
+    if raw_workers:
+        try:
+            workers = max(1, int(raw_workers))
+        except ValueError:
+            workers = 1
+        if workers > 1:
+            return max(256, base_mib // workers)
+    return base_mib
 
 
 def pytest_configure(config) -> None:

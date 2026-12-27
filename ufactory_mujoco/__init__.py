@@ -66,14 +66,25 @@ if TYPE_CHECKING:
         read_hardware_ft_sensor_config,
     )
     from .g2 import G2Controller
-    from .grippers import GraspError, GripperSpec, identify_gripper
+    from .gripper_protocol import SimGripperProtocol, create_sim_gripper
+    from .grippers import (
+        GRIPPER_SPECS,
+        GraspError,
+        GripperActuationKind,
+        GripperSpec,
+        get_gripper_spec,
+        identify_gripper,
+        list_grippers,
+    )
     from .joint_dynamics import (
         DynamicsCalibration,
         JointDynamicsSelection,
         JointDynamicsValues,
+        find_dynamics_calibration_yaml,
         inject_joint_dynamics,
         kt_output,
         load_dynamics_calibration,
+        resolve_dynamics_calibration_path,
         resolve_joint_dynamics,
     )
     from .kinematics import (
@@ -206,7 +217,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "JointDynamicsSelection": (".joint_dynamics", "JointDynamicsSelection"),
     "JointDynamicsValues": (".joint_dynamics", "JointDynamicsValues"),
     "DynamicsCalibration": (".joint_dynamics", "DynamicsCalibration"),
+    "find_dynamics_calibration_yaml": (".joint_dynamics", "find_dynamics_calibration_yaml"),
     "load_dynamics_calibration": (".joint_dynamics", "load_dynamics_calibration"),
+    "resolve_dynamics_calibration_path": (".joint_dynamics", "resolve_dynamics_calibration_path"),
     "resolve_joint_dynamics": (".joint_dynamics", "resolve_joint_dynamics"),
     "inject_joint_dynamics": (".joint_dynamics", "inject_joint_dynamics"),
     "kt_output": (".joint_dynamics", "kt_output"),
@@ -225,8 +238,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "G2Controller": (".g2", "G2Controller"),
     "BioGripperG2Controller": (".bio_g2", "BioGripperG2Controller"),
     "RobotiqController": (".robotiq", "RobotiqController"),
+    "GripperActuationKind": (".grippers", "GripperActuationKind"),
+    "GRIPPER_SPECS": (".grippers", "GRIPPER_SPECS"),
     "GripperSpec": (".grippers", "GripperSpec"),
+    "get_gripper_spec": (".grippers", "get_gripper_spec"),
+    "list_grippers": (".grippers", "list_grippers"),
     "identify_gripper": (".grippers", "identify_gripper"),
+    "SimGripperProtocol": (".gripper_protocol", "SimGripperProtocol"),
+    "create_sim_gripper": (".gripper_protocol", "create_sim_gripper"),
     "GraspError": (".grippers", "GraspError"),
     "TaskConfig": (".config", "TaskConfig"),
     "load_task_config": (".config", "load_task_config"),
@@ -355,7 +374,9 @@ __all__ = [
     "JointDynamicsSelection",
     "JointDynamicsValues",
     "DynamicsCalibration",
+    "find_dynamics_calibration_yaml",
     "load_dynamics_calibration",
+    "resolve_dynamics_calibration_path",
     "resolve_joint_dynamics",
     "inject_joint_dynamics",
     "kt_output",
@@ -377,8 +398,14 @@ __all__ = [
     "G2Controller",
     "BioGripperG2Controller",
     "RobotiqController",
+    "GripperActuationKind",
+    "GRIPPER_SPECS",
     "GripperSpec",
+    "get_gripper_spec",
+    "list_grippers",
     "identify_gripper",
+    "SimGripperProtocol",
+    "create_sim_gripper",
     "GraspError",
     # task configuration
     "TaskConfig",

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
-from dataclasses import dataclass
 import importlib
 import json
 import math
-from pathlib import Path
 import sys
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import mujoco
@@ -25,6 +25,7 @@ from ..config import (
     load_task_config,
     task_gripper_mode_error,
 )
+from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
 from ..preflight import (
     GRIP_DOWN_QUAT,
     make_box_pack_checker,
@@ -33,14 +34,13 @@ from ..preflight import (
     preflight_pick_place,
     scene_table_z,
 )
-from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
 from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
-    resolve_xarm_ip,
     SafetyGateError,
     check_controller_tcp_offset,
     enforce_single_cycle,
     prepare_verified_real_motion,
+    resolve_xarm_ip,
     run_sdk_simulation,
 )
 from ..trajectory import plan_joint_waypoints
@@ -583,7 +583,11 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration",
-                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML for this robot model")
+                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML path or filename "
+                             "(falls back to XARM_DYNAMICS_CALIBRATION)")
+    parser.add_argument("--dynamics-calibration-dir",
+                        help="directory searched for bare --dynamics-calibration filenames "
+                             "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)")
     parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=None,
                         help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
     parser.add_argument("--collision-rebound", action="store_true",
@@ -631,7 +635,9 @@ def manipulation_main(command, argv=None):
         if mode_error is not None:
             raise ConfigError(mode_error)
         if effective_mode in ("sdk-sim", "real") and (
-            args.dynamics_calibration or args.dynamics_profile not in (None, PROFILE_COMPENSATED)
+            args.dynamics_calibration
+            or args.dynamics_calibration_dir
+            or args.dynamics_profile not in (None, PROFILE_COMPENSATED)
         ):
             raise ConfigError(
                 "--dynamics-profile and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
@@ -652,8 +658,16 @@ def manipulation_main(command, argv=None):
         resolved_collision_sensitivity = (
             0 if args.collision_sensitivity is None else args.collision_sensitivity
         )
-        joint_dynamics = selection_from_args(args.dynamics_profile, args.dynamics_calibration,
-                                             robot=config.robot)
+        joint_dynamics = (
+            None
+            if effective_mode in ("sdk-sim", "real")
+            else selection_from_args(
+                args.dynamics_profile,
+                args.dynamics_calibration,
+                robot=config.robot,
+                calibration_dir=args.dynamics_calibration_dir,
+            )
+        )
     except ModelResourceError as exc:
         payload = {"error": str(exc)}
     except (ConfigError, ValueError, TypeError, KeyError) as exc:

@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any
 import mujoco
 import numpy as np
 
+from ..joint_dynamics import band_excess
 from .backends import armature_aligned_mass
+from .profiles import get_robot_runtime_profile
 from .report import (
     L2_ERR_LIMIT,
     POS_ERR_TOL,
@@ -25,8 +27,6 @@ from .report import (
     _abs_err_limits,
     _effort_limits,
 )
-from .profiles import get_robot_runtime_profile
-from ..joint_dynamics import band_excess
 
 if TYPE_CHECKING:
     from .profiles import RobotRuntimeProfile

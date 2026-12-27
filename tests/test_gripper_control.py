@@ -3,12 +3,11 @@
 import importlib
 import unittest
 from unittest.mock import patch
+
 import numpy as np
 
+from ufactory_mujoco import model_dir, resolve_model_path
 from ufactory_mujoco.sim_robot import SimRobot
-
-from ufactory_mujoco import resolve_model_path
-from ufactory_mujoco import model_dir
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
@@ -277,6 +276,7 @@ class GripperControlTest(unittest.TestCase):
 
     def test_p2_27_bodies_in_contact_force_gate_and_speed_zero_ctrl(self):
         import mujoco
+
         from ufactory_mujoco.grippers import bodies_in_contact
 
         xml = """<mujoco>

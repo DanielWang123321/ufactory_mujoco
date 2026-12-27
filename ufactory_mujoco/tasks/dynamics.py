@@ -9,12 +9,12 @@ The xArm6 additionally retains the historical 3 kg payload checks.
 """
 
 import argparse
-from contextlib import nullcontext
-from dataclasses import dataclass
 import hashlib
 import json
 import platform
 import sys
+from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco
@@ -26,10 +26,17 @@ from ufactory_mujoco.calibration import (
     read_tcp_offset_settled,
 )
 from ufactory_mujoco.collision_monitor import CollisionMonitorError
-from ufactory_mujoco.dynamics import ArmDynamics, MAX_DYNAMICS_MOVE_SPEED_RAD_S
-from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
-from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.config import arm_scene_spec, resolve_arm_scene
+from ufactory_mujoco.dynamics import MAX_DYNAMICS_MOVE_SPEED_RAD_S, ArmDynamics
+from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
+from ufactory_mujoco.joint_dynamics import (
+    DEFAULT_JOINT_DYNAMICS,
+    PROFILES,
+    JointDynamicsError,
+    JointDynamicsSelection,
+    selection_from_args,
+)
+from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.safety import (
     SafetyGateError,
@@ -43,6 +50,7 @@ from ufactory_mujoco.safety import (
 from ufactory_mujoco.sim_robot import SimRobot, _quintic
 from ufactory_mujoco.trajectory import plan_ptp_quintic
 from ufactory_mujoco.xarm_robot import XArmRobot
+
 from ._common import write_report
 
 # Report format identifier written to every JSON report; kept stable for report consumers.
@@ -311,10 +319,12 @@ class MonitoredSimRobot(SimRobot):
     """
 
     def __init__(self, scene, checker, *, viewer=False,
+                 joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
                  collision_sensitivity: int = 0, collision_rebound: bool = False):
         super().__init__(
             scene,
             viewer=viewer,
+            joint_dynamics=joint_dynamics,
             overload_mode="ignore",
             collision_sensitivity=collision_sensitivity,
             collision_rebound=collision_rebound,
@@ -450,9 +460,12 @@ def execute_motion(robot: MonitoredSimRobot, segments) -> dict:
     return report
 
 
-def check_payload_regression() -> dict:
+def check_payload_regression(
+    *,
+    joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+) -> dict:
     """Compare the xArm6 3 kg payload gravity torques at the ready pose with the frozen baseline."""
-    dyn = ArmDynamics(XARM6, payload=PAYLOAD, site=ARMS["xarm6"].tcp_site)
+    dyn = ArmDynamics(XARM6, payload=PAYLOAD, site=ARMS["xarm6"].tcp_site, joint_dynamics=joint_dynamics)
     gravity = finite_array(dyn.gravity(READY), (6,), "payload gravity")
     baseline = np.asarray(PAYLOAD_GRAVITY_BASELINE)
     error = float(np.max(np.abs(gravity - baseline)))
@@ -495,6 +508,7 @@ def empty_robot_report(robot) -> dict:
 
 
 def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
+               joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
                collision_sensitivity: int = 0, collision_rebound: bool = False) -> dict:
     """One independent, reproducible validation, including actual motion."""
     report = empty_robot_report(robot)
@@ -506,7 +520,9 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
                       model_path=str(model_path), scene_path=str(scene),
                       sampling={"samples": samples, "seed": seed})
         checker = make_checker(scene)
-        dyn = ArmDynamics(model_path, site=arm.tcp_site)
+        dyn = ArmDynamics(model_path, site=arm.tcp_site, joint_dynamics=joint_dynamics)
+        if joint_dynamics is not None:
+            report["joint_dynamics"] = joint_dynamics.record(arm.key)
         report.update(timestep_s=float(checker.model.opt.timestep),
                       joint_limits_rad=np.column_stack((checker.q_lo, checker.q_hi)).tolist())
         if (dyn.n_arm != arm.dof or checker.n_arm_qpos != arm.dof
@@ -528,7 +544,7 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
             home, segments, checker.model.opt.timestep))])
         report["feedforward"] = check_feedforward(dyn, commands, checker.model.opt.timestep)
         if robot == "xarm6":
-            report["payload"] = check_payload_regression()
+            report["payload"] = check_payload_regression(joint_dynamics=joint_dynamics)
         for name in ("dynamics", "collision", "preflight", "feedforward", "payload"):
             section = report[name]
             if section is not None:
@@ -540,6 +556,7 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
             scene,
             checker,
             viewer=viewer,
+            joint_dynamics=joint_dynamics,
             collision_sensitivity=collision_sensitivity,
             collision_rebound=collision_rebound,
         ) as simulation:
@@ -566,10 +583,13 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
 
 
 def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True,
+                   joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
                    collision_sensitivity: int = 0, collision_rebound: bool = False) -> dict:
     """Validate one robot or ``all``; returns the full JSON-serializable report."""
     if robot not in (*ARMS, "all"):
         raise ValueError(f"unknown robot: {robot}")
+    if robot == "all" and joint_dynamics is not None and joint_dynamics.calibration is not None:
+        raise ValueError("a per-unit dynamics calibration cannot be combined with robot='all'")
     if not isinstance(samples, int) or isinstance(samples, bool) or samples <= 0:
         raise ValueError("samples must be a positive integer")
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
@@ -598,6 +618,7 @@ def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True,
                     samples,
                     seed,
                     viewer=not headless,
+                    joint_dynamics=joint_dynamics,
                     collision_sensitivity=collision_sensitivity,
                     collision_rebound=collision_rebound,
                 )
@@ -922,6 +943,14 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
+    parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
+                        help="sim: arm joint dynamics profile: compensated (default) or raw (Coulomb friction)")
+    parser.add_argument("--dynamics-calibration", default=None,
+                        help="sim: per-unit schema-v1 joint dynamics YAML path or filename "
+                             "(falls back to XARM_DYNAMICS_CALIBRATION)")
+    parser.add_argument("--dynamics-calibration-dir", default=None,
+                        help="sim: directory searched for bare --dynamics-calibration filenames "
+                             "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)")
     parser.add_argument("--collision-sensitivity", type=int, choices=range(0, 6), default=None,
                         help="sim: enable C31 current-dynamics collision detection (0=off, 1..5=sensitivity)")
     parser.add_argument("--collision-rebound", action="store_true",
@@ -930,6 +959,14 @@ def main(argv=None) -> None:
     if args.mode != "sim" and (args.collision_sensitivity is not None or args.collision_rebound):
         parser.error(
             "--collision-sensitivity and --collision-rebound are only supported in --mode sim"
+        )
+    if args.mode != "sim" and (
+        args.dynamics_profile is not None
+        or args.dynamics_calibration is not None
+        or args.dynamics_calibration_dir is not None
+    ):
+        parser.error(
+            "--dynamics-profile and --dynamics-calibration are only supported in --mode sim"
         )
     resolved_collision_sensitivity = (
         0 if args.collision_sensitivity is None else args.collision_sensitivity
@@ -966,13 +1003,28 @@ def main(argv=None) -> None:
                 raise SystemExit(1) from exc
         raise SystemExit(0 if report["success"] and report["completed"] else 1)
 
+    try:
+        joint_dynamics = selection_from_args(
+            args.dynamics_profile,
+            args.dynamics_calibration,
+            robot=None if args.robot == "all" else args.robot,
+            calibration_dir=args.dynamics_calibration_dir,
+        )
+    except JointDynamicsError as exc:
+        parser.error(str(exc))
+
+    run_kwargs: dict[str, object] = {
+        "headless": args.headless,
+        "collision_sensitivity": resolved_collision_sensitivity,
+        "collision_rebound": args.collision_rebound,
+    }
+    if not joint_dynamics.is_default:
+        run_kwargs["joint_dynamics"] = joint_dynamics
     report = run_validation(
         args.robot,
         args.samples,
         args.seed,
-        headless=args.headless,
-        collision_sensitivity=resolved_collision_sensitivity,
-        collision_rebound=args.collision_rebound,
+        **run_kwargs,
     )
     for result in report["robots"]:
         motion = result["motion"]

@@ -1,25 +1,25 @@
 """Five-arm dynamics acceptance and monitored failure paths, offline."""
 
-from contextlib import redirect_stderr, redirect_stdout
-from copy import deepcopy
-from functools import lru_cache
 import importlib
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 from unittest.mock import create_autospec, patch
 
 import mujoco
 import numpy as np
 import pytest
 
-from ufactory_mujoco.planning import CollisionChecker
-from ufactory_mujoco.dynamics import ArmDynamics
 from ufactory_mujoco import ARMS, resolve_arm_scene
+from ufactory_mujoco.dynamics import ArmDynamics
+from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.viewer import PassiveViewer
 
@@ -427,6 +427,72 @@ class DynamicsCliTest(unittest.TestCase):
                 ):
                     self.assertEqual(main_exit(["--mode", mode, *extra]), 2)
                     hw_run.assert_not_called()
+
+    def test_dynamics_profile_and_calibration_options_forward_and_guard(self):
+        from _helpers import synthetic_dynamics_calibration_path
+
+        from ufactory_mujoco.joint_dynamics import JointDynamicsSelection, load_dynamics_calibration
+
+        calib_path = synthetic_dynamics_calibration_path("xarm6")
+        expected_sel = JointDynamicsSelection(
+            profile="raw",
+            calibration=load_dynamics_calibration(calib_path, robot="xarm6"),
+        )
+        report = deepcopy(five_arm_report())
+        report["robots"] = [by_robot()["xarm6"]]
+        with patch.object(validation, "run_validation", return_value=report) as run:
+            code = main_exit([
+                "--robot", "xarm6", "--headless", "--dynamics-profile", "raw",
+                "--dynamics-calibration", calib_path.name,
+                "--dynamics-calibration-dir", str(calib_path.parent),
+            ])
+        self.assertEqual(code, 0)
+        run.assert_called_once_with(
+            "xarm6", 32, 0, headless=True, collision_sensitivity=0, collision_rebound=False,
+            joint_dynamics=expected_sel,
+        )
+
+        # --robot all accepts --dynamics-profile but rejects per-unit --dynamics-calibration
+        with patch.object(validation, "run_validation", return_value=five_arm_report()) as run:
+            self.assertEqual(main_exit(["--robot", "all", "--headless", "--dynamics-profile", "raw"]), 0)
+            run.assert_called_once_with(
+                "all", 32, 0, headless=True, collision_sensitivity=0, collision_rebound=False,
+                joint_dynamics=JointDynamicsSelection(profile="raw"),
+            )
+        with patch.object(validation, "run_validation") as run:
+            self.assertEqual(
+                main_exit(["--robot", "all", "--headless", "--dynamics-calibration", str(calib_path)]),
+                2,
+            )
+            run.assert_not_called()
+
+        # Hardware modes reject dynamics profile/calibration flags before dispatch
+        for mode in ("real-read-only", "sdk-sim", "real"):
+            for extra in (
+                ["--dynamics-profile", "raw"],
+                ["--dynamics-calibration", str(calib_path)],
+                ["--dynamics-calibration-dir", str(calib_path.parent)],
+            ):
+                with (
+                    self.subTest(mode=mode, extra=extra),
+                    patch.object(validation, "run_hardware_dynamics_validation") as hw_run,
+                ):
+                    self.assertEqual(main_exit(["--mode", mode, *extra]), 2)
+                    hw_run.assert_not_called()
+
+    def test_run_checks_records_and_applies_joint_dynamics_selection(self):
+        from _helpers import synthetic_dynamics_calibration_path
+
+        from ufactory_mujoco.joint_dynamics import JointDynamicsSelection, load_dynamics_calibration
+
+        calib_path = synthetic_dynamics_calibration_path("xarm6")
+        calib = load_dynamics_calibration(calib_path, robot="xarm6")
+        sel = JointDynamicsSelection(profile="raw", calibration=calib)
+        report = validation.run_checks("xarm6", samples=2, seed=1, viewer=False, joint_dynamics=sel)
+        self.assertTrue(report["success"], report["failures"])
+        self.assertEqual(report["joint_dynamics"]["profile"], "raw")
+        self.assertEqual(report["joint_dynamics"]["calibration"]["serial_number"], calib.serial_number)
+        self.assertEqual(report["joint_dynamics"]["calibration"]["sha256"], calib.sha256)
 
     def test_single_cli_runs_without_xarm_sdk(self):
         # A fresh interpreter blocks all xarm SDK imports before loading the entry point.

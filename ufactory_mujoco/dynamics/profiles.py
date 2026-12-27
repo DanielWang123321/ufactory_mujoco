@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-import math
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +13,8 @@ import mujoco
 import numpy as np
 import yaml
 
-from .report import SafePose
 from ..robots import ARMS, CONFIGS_ROOT, ROBOT_KEY_ALIASES, model_dir, resolve_robot_alias
+from .report import SafePose
 
 DYNAMICS_VALIDATION_POSES_YAML = CONFIGS_ROOT / "dynamics_validation_pose.yaml"
 SEGMENTS_PER_LEG = 5
@@ -285,7 +285,6 @@ class DynamicsValidationParams:
     rel_err_limit: float = 0.15
     default_z_min_mm: float = 50.0
     default_move_speed_rad_s: float = DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S
-    supports_hardware_validation: bool = True
     sim_internal_abs_limits: FloatTuple = ()
     sim_internal_l2_limit: float = 0.8
     pd_vs_ref_abs_limits: FloatTuple = ()
@@ -371,7 +370,6 @@ def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
         rel_err_limit=0.15,
         default_z_min_mm=50.0,
         default_move_speed_rad_s=DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S,
-        supports_hardware_validation=True,
         sim_internal_abs_limits=tuple(0.5 for _ in arm.effort_limits),
         sim_internal_l2_limit=0.8,
         pd_vs_ref_abs_limits=abs_limits,

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
 import sys
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import mujoco
@@ -26,8 +26,8 @@ from .calibration import (
     read_tcp_offset_settled,
     rpy_to_matrix,
 )
-from .planning import CollisionChecker
 from .kinematics import fk_pose
+from .planning import CollisionChecker
 from .robots import ARMS, CONTROLLER_DEVICE_TYPES, FT_SENSOR_LIFT, STAND_FLANGE_LIFT, TOOL_TCP_OFFSET_MM_DEG
 
 _ISSUER = object()
@@ -711,7 +711,7 @@ def prepare_arm_for_motion(
             except Exception:
                 pass
         try:
-            setattr(exc, "_prepare_motion_stopped", True)
+            exc._prepare_motion_stopped = True
         except Exception:
             pass
         raise
@@ -1327,7 +1327,7 @@ def evaluate_sdk_sim_replay(
     rot_errors: list[float] = []
     distances: list[float] = []
     if firmware.shape == shadow.shape:
-        for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware)):
+        for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware, strict=True)):
             fk_data.qpos[:dof] = q_sh
             pos_sh, quat_sh = fk_pose(fk_model, fk_data, site_name)
             fk_data.qpos[:dof] = q_fw

@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import importlib
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
 import pytest
+from _helpers import read_msh
 
 from ufactory_mujoco import (
-    model_dir,
     DragChain,
     RailConfig,
     RailSimulation,
@@ -28,12 +28,14 @@ from ufactory_mujoco import (
     compose_model,
     create_rail_viewer,
     has_linear_motor,
+    model_dir,
     move_to_rail_position,
     resolve_model_path,
 )
-from ufactory_mujoco.linear_motor import AL0700_MOUNT_ROTATION
 from ufactory_mujoco.robots import RAIL_ARMS, RECIPES, needs_combo_init
-from _helpers import read_msh
+
+# Expected yaw -90 deg rotation of an arm mounted on al0700_carriage (matches AL0700_ARM_MOUNT quaternion).
+AL0700_MOUNT_ROTATION = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=float)
 
 ROOT = Path(__file__).resolve().parents[1]
 AL0700_DIR = model_dir("al0700")
@@ -640,6 +642,7 @@ def test_example_12_cli_and_export_model_roundtrip() -> None:
 def test_p2_23_config_injection_model_isolation_drag_chain_and_reset() -> None:
     """P2-23: RailConfig physical fields, MjModel isolation, DragChain CAD cache, reset(), and two-phase step."""
     import copy
+
     from ufactory_mujoco import load_model
 
     for bad_cfg in (

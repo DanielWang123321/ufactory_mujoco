@@ -28,6 +28,7 @@ from ufactory_mujoco.preflight import (
     preflight_box_pack,
     scene_table_z,
 )
+
 from . import _common
 from ._common import manipulation_main, task_report, write_report
 

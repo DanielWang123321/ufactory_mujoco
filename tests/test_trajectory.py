@@ -10,14 +10,14 @@ from ufactory_mujoco import (
     JointTrajectory,
     SimRobot,
     fk_pose,
+    model_dir,
     plan_cartesian_line,
     plan_joint_waypoints,
     plan_ptp_lspb,
     plan_ptp_quintic,
+    resolve_model_path,
 )
 from ufactory_mujoco.kinematics import quat_error
-from ufactory_mujoco import resolve_model_path
-from ufactory_mujoco import model_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 XARM6_XML = model_dir("xarm6") / "xarm6.xml"
@@ -397,6 +397,18 @@ class SimRobotExecuteTrajectoryTests(unittest.TestCase):
         self.assertTrue(ok1 and ok2)
         self.assertEqual(t_fast_acc.n_joints, 6)
         self.assertGreater(t_slow_acc.duration, t_fast_acc.duration)
+
+    def test_z06_mutated_empty_trajectory_rejected_by_sim_robot(self):
+        traj = plan_ptp_quintic(np.zeros(6), np.full(6, 0.1), max_vel=1.0, max_acc=2.0)
+        traj.times = np.empty(0, dtype=np.float64)
+        traj.q = np.empty((0, 6), dtype=np.float64)
+        traj.qd = np.empty((0, 6), dtype=np.float64)
+        traj.qdd = np.empty((0, 6), dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            traj.validate()
+        with SimRobot(XARM6_XML, viewer=False) as robot:
+            with self.assertRaisesRegex(ValueError, "empty"):
+                robot.execute_trajectory(traj, wait=False)
 
 
 if __name__ == "__main__":

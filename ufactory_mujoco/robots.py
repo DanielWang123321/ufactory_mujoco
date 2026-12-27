@@ -6,8 +6,8 @@ models from it with ``MjSpec.attach``; ``config`` resolves task scenes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 _PACKAGE = Path(__file__).resolve().parent
@@ -264,8 +264,10 @@ COMBO_INIT_ARMS = frozenset({"xarm5", "xarm6", "xarm7"})
 
 def needs_combo_init(recipe: Recipe | None) -> bool:
     """True when a mounted composite reaches below the floor at all-zero joints (adds ``init``)."""
-    mounted = recipe is not None and (recipe.tool is not None or recipe.camera is not None or recipe.ft_sensor)
-    if not mounted or recipe.arm not in COMBO_READY:
+    if recipe is None:
+        return False
+    mounted = recipe.tool is not None or recipe.camera is not None or recipe.ft_sensor
+    if not mounted or recipe.arm is None or recipe.arm not in COMBO_READY:
         return False
     # UF850+robotiq_2f_140+11 mm adapter reaches 246.1 mm down vs 238 mm home flange height.
     return recipe.arm in COMBO_INIT_ARMS or (recipe.arm == "uf850" and recipe.tool == "robotiq_2f_140")

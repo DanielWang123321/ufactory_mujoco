@@ -5,21 +5,21 @@ from __future__ import annotations
 import copy
 import json
 import math
+import warnings
 from pathlib import Path
 from unittest.mock import patch
-import warnings
 
 import mujoco
 import numpy as np
 import pytest
-
 from _helpers import SYNTHETIC_XARM6_SN, synthetic_calibration_path
+
 from ufactory_mujoco import (
+    ERROR_COLLISION,
     ArmCollisionMonitorConfig,
     ArmDynamics,
     CollisionMonitorError,
     CollisionWarning,
-    ERROR_COLLISION,
     RailSimulation,
     SafetyGateError,
     SimRobot,
@@ -848,6 +848,7 @@ def test_xarm_api_unavailable_report_returns_none(enabled: bool, report_type: st
 
 def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
     import struct
+
     from xarm.x3.report import ReportDataStructure
 
     class _ConnectedStream:
@@ -1141,18 +1142,27 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
             normal_before = 0.0
             orig_step_rebound = robot._step_rebound
 
-            def _measure_rebound() -> None:
-                orig_step_rebound()
-                rebound_forces.append(_arm_obstacle_normal_force(robot.model, robot.data, obs_gid))
+            def _measure_rebound(
+                _orig=orig_step_rebound,
+                _rebound_forces=rebound_forces,
+                _obs_gid=obs_gid,
+            ) -> None:
+                _orig()
+                _rebound_forces.append(_arm_obstacle_normal_force(robot.model, robot.data, _obs_gid))
 
-            def _on_trigger(_res) -> None:
+            def _on_trigger(
+                _res,
+                _obs_gid=obs_gid,
+                _dt=dt,
+                _hold_forces=hold_forces,
+            ) -> None:
                 nonlocal normal_before
-                normal_before = _arm_obstacle_normal_force(robot.model, robot.data, obs_gid)
+                normal_before = _arm_obstacle_normal_force(robot.model, robot.data, _obs_gid)
                 hold = copy.copy(robot.data)
                 hold.ctrl[:6] = hold.qpos[:6]
-                for _ in range(int(round(0.1 / dt))):
+                for _ in range(int(round(0.1 / _dt))):
                     step_with_arm_feedforward(robot.model, hold, slice(0, 6))
-                    hold_forces.append(_arm_obstacle_normal_force(robot.model, hold, obs_gid))
+                    _hold_forces.append(_arm_obstacle_normal_force(robot.model, hold, _obs_gid))
 
             robot._step_rebound = _measure_rebound  # type: ignore[method-assign]
             robot.collision_monitor._on_trigger = _on_trigger

@@ -27,9 +27,9 @@ Provides both :class:`CurrentCollisionDetector` (single arm) and
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from types import MappingProxyType
 from typing import Any
 

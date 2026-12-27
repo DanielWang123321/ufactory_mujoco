@@ -5,9 +5,8 @@ Pure Python/NumPy port of ``ufactory_genesis`` ``bio_g2_model`` (profile ``bio_g
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import math
+from dataclasses import dataclass
 from typing import Protocol
 
 import mujoco
@@ -19,7 +18,6 @@ BIO_G2_KV = 40.0
 BIO_G2_KI = 4000.0
 
 BASE_MASS_KG = 0.765827
-BASE_INERTIA_SCALE = BASE_MASS_KG / 0.38837
 
 MIN_GAP_MM = 71.0
 MAX_GAP_MM = 150.0
@@ -34,19 +32,12 @@ DEFAULT_SPEED_RPM = 2000.0
 MIN_SPEED_MM_S = MIN_SPEED_RPM * 5.0 / 60.0  # 41.67 mm/s per finger
 MAX_SPEED_MM_S = MAX_SPEED_RPM * 5.0 / 60.0  # 333.33 mm/s per finger
 DEFAULT_SPEED_MM_S = DEFAULT_SPEED_RPM * 5.0 / 60.0  # 166.67 mm/s per finger
-SPEEDS_MM_S: tuple[float, ...] = tuple(rpm * 5.0 / 60.0 for rpm in (500, 1000, 2000, 3000, 4000))
 
 MIN_FORCE_N = 4.0
 MAX_FORCE_N = 20.0
 
 RIGHT_JOINT = "bio_gripper_g2_right_finger_joint"
 LEFT_JOINT = "bio_gripper_g2_left_finger_joint"
-
-# Y-axis visual offsets aligning the vendor GLB/OBJ finger inner gripping planes to +/-35.5 mm (71 mm closed gap).
-GLB_FINGER_VISUAL_Y_OFFSET_M: dict[str, float] = {
-    "bio_gripper_g2_left_finger": 0.0069565922021865845,
-    "bio_gripper_g2_right_finger": -0.008117303252220154,
-}
 
 
 def gap_to_q(position_mm: float) -> float:
@@ -136,6 +127,9 @@ class Adapter(Protocol):
     def initialize(self, q_m: float) -> None: ...
 
 
+_DEFAULT_SERVO_PARAMETERS = ServoParameters()
+
+
 class MuJoCoBioG2Adapter:
     """MuJoCo adapter driving ``bio_gripper_g2_right_finger_joint`` with velocity feedforward bias."""
 
@@ -144,7 +138,7 @@ class MuJoCoBioG2Adapter:
         model: mujoco.MjModel,
         data: mujoco.MjData,
         actuator_id: int,
-        parameters: ServoParameters = ServoParameters(),
+        parameters: ServoParameters = _DEFAULT_SERVO_PARAMETERS,
     ) -> None:
         self.model = model
         self.data = data
@@ -195,7 +189,7 @@ class MuJoCoBioG2Adapter:
 class BioGripperG2Controller:
     """Calibrated Bio Gripper G2 servo controller."""
 
-    def __init__(self, adapter: Adapter, parameters: ServoParameters = ServoParameters()) -> None:
+    def __init__(self, adapter: Adapter, parameters: ServoParameters = _DEFAULT_SERVO_PARAMETERS) -> None:
         self.adapter, self.parameters = adapter, parameters
         self.position_mm = 150.0
         self.speed_mm_s = DEFAULT_SPEED_MM_S

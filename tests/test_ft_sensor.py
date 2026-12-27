@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
 import importlib
 import io
 import itertools
-from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import patch
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
@@ -23,12 +23,13 @@ from ufactory_mujoco import (
     SimRobot,
     apply_ft_sensor_wrench,
     is_hardware_ft_sensor_enabled,
+    model_dir,
     read_hardware_ft_sensor,
     read_hardware_ft_sensor_config,
+    resolve_model_path,
 )
 from ufactory_mujoco.compose import initial_keyframe
 from ufactory_mujoco.ft_sensor import EXT_NOISE_STD, RAW_NOISE_STD
-from ufactory_mujoco import model_dir, resolve_model_path
 from ufactory_mujoco.robots import FT_SENSOR_TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -580,3 +581,11 @@ def test_p2_25_latches_1khz_transient_overrange_and_overload():
             data.time = i * 0.001
             r_cur = reader.update()
         assert not bool(r_cur.overrange[0]) and not bool(r_cur.overload[0])
+
+
+def test_f4_legacy_resolution_alias_removed():
+    from ufactory_mujoco import ft_sensor
+
+    assert hasattr(ft_sensor, "ACCURACY_SPEC")
+    assert not hasattr(ft_sensor, "RESOLUTION")
+    assert FTSensorReader is AI1500Reader

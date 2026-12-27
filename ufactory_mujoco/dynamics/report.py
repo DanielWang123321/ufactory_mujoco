@@ -71,9 +71,6 @@ class ModelDynamicsIssue:
     value: Any = None
 
 
-UrdfDynamicsIssue = ModelDynamicsIssue
-
-
 @dataclass
 class DynamicsRunConfig:
     """Metadata header for a Schema v4 JSONL dynamics report."""
@@ -123,9 +120,6 @@ class SimDynamicsSample:
     armature: np.ndarray | None = None
     joint_frictionloss: np.ndarray | None = None
     self_contacts: list[dict[str, Any]] | None = None
-
-
-GenesisDynamicsSample = SimDynamicsSample
 
 
 @dataclass
@@ -236,8 +230,13 @@ def dynamics_report_paths(
 ) -> tuple[Path, Path, Path]:
     """Resolve CSV/JSONL/plot paths for one dynamics validation run."""
     if report is not None or jsonl_report is not None:
-        csv_path = Path(report) if report is not None else Path(jsonl_report).with_suffix(".csv")
-        jsonl_path = Path(jsonl_report) if jsonl_report is not None else csv_path.with_suffix(".jsonl")
+        if report is not None:
+            csv_path = Path(report)
+            jsonl_path = Path(jsonl_report) if jsonl_report is not None else csv_path.with_suffix(".jsonl")
+        else:
+            assert jsonl_report is not None
+            jsonl_path = Path(jsonl_report)
+            csv_path = jsonl_path.with_suffix(".csv")
         plot_path = csv_path.with_name(f"{csv_path.stem}_torque.png")
         return csv_path, jsonl_path, plot_path
 
@@ -499,7 +498,7 @@ def sample_json_record(
 def _jsonable(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return _jsonable(asdict(value))
     if isinstance(value, np.ndarray):
         return _jsonable(value.tolist())

@@ -6,9 +6,9 @@ Pure Python/NumPy port of ``ufactory_genesis`` Robotiq modules (``robotiq.py``,
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
-import math
 from typing import Any
 
 import numpy as np
@@ -335,10 +335,6 @@ class RobotiqModel:
         if peak_nm <= 0.0 or not math.isfinite(peak_nm):
             return torque
         return torque / peak_nm
-
-    def motor_torque_estimate_nm(self, drive_torque_nm: float) -> float:
-        """Backwards-compatible alias of :meth:`torque_utilization` returning normalized ratio."""
-        return self.torque_utilization(drive_torque_nm)
 
 
 # ----------------------------------------------------------------------

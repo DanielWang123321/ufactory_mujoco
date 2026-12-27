@@ -1,17 +1,19 @@
 """MuJoCo compatibility guards and passive viewer regressions."""
 
 import inspect
-from pathlib import Path
-import re
-import tomllib
-import unittest
-import mujoco
 import os
+import re
 import subprocess
 import sys
 import threading
+import tomllib
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import mujoco
+
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco.viewer import PassiveViewer, _prepare_viewer, configure_backend
 
@@ -210,6 +212,7 @@ class ViewerTests(unittest.TestCase):
 
     def test_top_level_lazy_exports_and_import_isolation(self):
         import json
+
         import ufactory_mujoco
 
         self.assertEqual(

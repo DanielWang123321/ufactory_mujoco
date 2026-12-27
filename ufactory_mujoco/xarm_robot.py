@@ -10,11 +10,11 @@ By default, XArmRobot opens a strictly read-only session:
 
 from __future__ import annotations
 
+import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
-import math
 from pathlib import Path
-import time
 from typing import Any
 
 import mujoco
@@ -23,8 +23,14 @@ import numpy as np
 from ._sdk import connect_xarm_sdk
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
+)
+from .bio_g2 import (
     MIN_SPEED_RPM as BIO_G2_MIN_SPEED_RPM,
+)
+from .bio_g2 import (
     bio_g2_speed_mm_s_from_percent,
+)
+from .bio_g2 import (
     speed_rpm_from_mm_s as bio_g2_speed_rpm_from_mm_s,
 )
 from .calibration import (
@@ -36,13 +42,16 @@ from .calibration import (
     read_tcp_offset,
 )
 from .collision_detection import MAX_COLLISION_SENSITIVITY, MIN_COLLISION_SENSITIVITY
-from .planning import arm_joint_limits
+from .compose import load_model
+from .config import arm_scene_spec
 from .ft_sensor import (
     SensorReading,
-    has_ft_sensor as model_has_ft_sensor,
     is_hardware_ft_sensor_enabled,
     read_hardware_ft_sensor,
     read_hardware_ft_sensor_config,
+)
+from .ft_sensor import (
+    has_ft_sensor as model_has_ft_sensor,
 )
 from .g2 import checked, sdk_position_counts, sdk_position_mm, sdk_speed_rpm, speed_mm_s
 from .grippers import (
@@ -53,18 +62,17 @@ from .grippers import (
     position_to_gap,
     vacuum_io_pins,
 )
+from .planning import arm_joint_limits
 from .robot_interface import RobotInterface
 from .robotiq import ROBOTIQ_ADAPTERS, get_robotiq_spec, robotiq_percent_to_register
-from .compose import load_model
-from .config import arm_scene_spec
 from .robots import ARMS
 from .safety import (
-    MotionApproval,
     REPORT_READY_STATES,
     REPORT_STATE_DECEL_STOP,
     REPORT_STATE_IN_MOTION,
     REPORT_STATE_PAUSED,
     REPORT_STATE_STOPPING,
+    MotionApproval,
     SafetyGateError,
     _strict_int,
     _wait_for_servo_ready,
@@ -636,7 +644,7 @@ class XArmRobot(RobotInterface):
         }
 
     def _rich_report_available(self) -> bool:
-        if hasattr(self._arm, "connected") and not bool(getattr(self._arm, "connected")):
+        if hasattr(self._arm, "connected") and not bool(self._arm.connected):
             return False
         inner = getattr(self._arm, "_arm", None)
         if inner is not None:
@@ -646,9 +654,9 @@ class XArmRobot(RobotInterface):
             report_type = getattr(self._arm, "report_type", getattr(inner, "_report_type", None))
             if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
                 return False
-            if hasattr(inner, "reported") and not bool(getattr(inner, "reported")):
+            if hasattr(inner, "reported") and not bool(inner.reported):
                 return False
-            if hasattr(inner, "_first_report_over") and not bool(getattr(inner, "_first_report_over")):
+            if hasattr(inner, "_first_report_over") and not bool(inner._first_report_over):
                 return False
             return True
         enable_report = getattr(self._arm, "enable_report", getattr(self._arm, "_enable_report", True))
@@ -657,9 +665,9 @@ class XArmRobot(RobotInterface):
         report_type = getattr(self._arm, "report_type", getattr(self._arm, "_report_type", None))
         if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
             return False
-        if hasattr(self._arm, "reported") and not bool(getattr(self._arm, "reported")):
+        if hasattr(self._arm, "reported") and not bool(self._arm.reported):
             return False
-        if hasattr(self._arm, "_first_report_over") and not bool(getattr(self._arm, "_first_report_over")):
+        if hasattr(self._arm, "_first_report_over") and not bool(self._arm._first_report_over):
             return False
         return True
 
@@ -697,7 +705,7 @@ class XArmRobot(RobotInterface):
                 raise SafetyGateError(f"get_collision_sensitivity returned invalid value {val!r}")
             return iv
         if self._rich_report_available() and hasattr(self._arm, "collision_sensitivity"):
-            raw = getattr(self._arm, "collision_sensitivity")
+            raw = self._arm.collision_sensitivity
             if raw is None:
                 return None
             iv = _strict_int(raw)
@@ -871,12 +879,9 @@ class XArmRobot(RobotInterface):
         """Stream ``traj`` over ``stream_joint_positions`` at <= 50 Hz and return to position mode."""
         del wait
         self._require_motion_unlocked("execute_trajectory")
+        traj.validate()
         if traj.n_joints != self.n_arm:
             raise ValueError(f"trajectory n_joints must be {self.n_arm}, got {traj.n_joints}")
-        if traj.n_steps == 0:
-            return
-        if not np.all(np.isfinite(traj.times)) or not np.all(np.isfinite(traj.q)):
-            raise ValueError("trajectory times and joint positions must be finite")
         if traj.n_steps > 1:
             dts = np.diff(traj.times)
             if np.any(dts <= 0.0):
@@ -1108,7 +1113,7 @@ class XArmRobot(RobotInterface):
                     disable_baud = getattr(self._arm, "set_baud_checkset_enable", None)
                     inner = getattr(self._arm, "_arm", None)
                     if inner is not None and hasattr(inner, "_baud_checkset"):
-                        prev_baud_raw = getattr(inner, "_baud_checkset")
+                        prev_baud_raw = inner._baud_checkset
                     else:
                         prev_baud_raw = getattr(self._arm, "_baud_checkset", True)
                     prev_baud_enabled = True if prev_baud_raw is None else bool(prev_baud_raw)

@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import re
 import unittest
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
-from scipy.spatial import ConvexHull
-from ufactory_mujoco import MODELS_ROOT, model_dir
 from _helpers import read_binary_stl, read_msh
+from scipy.spatial import ConvexHull
+
+from ufactory_mujoco import MODELS_ROOT, model_dir
 
 MODELS_DIR = MODELS_ROOT
 

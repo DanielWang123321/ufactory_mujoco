@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 import mujoco
 import numpy as np
 import pytest
 import yaml
+from _helpers import (
+    SYNTHETIC_XARM6_SN,
+    SYNTHETIC_XARM7_SN,
+    fake_hardware_session,
+    make_mock_real_session,
+    synthetic_dynamics_calibration_path,
+    write_synthetic_calibration_yaml,
+    write_synthetic_dynamics_calibration_yaml,
+)
 
 from ufactory_mujoco import joint_dynamics as jd
 from ufactory_mujoco.compose import compose_model, compose_spec, export_model, load_model
@@ -25,10 +34,12 @@ from ufactory_mujoco.linear_motor import RailSimulation
 from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.sim_robot import SimRobot
 from ufactory_mujoco.tasks.pick_place import _load as pick_place_load
-from _helpers import fake_hardware_session, make_mock_real_session
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-UNIT_FILE = FIXTURES / "dynamics_calibration_XS130510D43A04.yaml"
+
+
+def _unit_file() -> Path:
+    return synthetic_dynamics_calibration_path("xarm7")
 
 # ufactory_genesis 07b6d83, assets/configs/runtime/robots/*.yaml
 GENESIS_07B6D83 = {
@@ -83,7 +94,7 @@ def _write_yaml(path: Path, data) -> Path:
 
 
 def _unit_data() -> dict:
-    return yaml.safe_load(UNIT_FILE.read_text(encoding="utf-8"))
+    return yaml.safe_load(_unit_file().read_text(encoding="utf-8"))
 
 
 # -- model-level configuration ---------------------------------------------
@@ -140,17 +151,22 @@ def test_config_validation_rejects_bad_files(tmp_path, mutate):
 # -- per-unit calibration ----------------------------------------------------
 
 
-def test_genesis_unit_file_loads_with_robot_and_serial_checks():
-    calib = jd.load_dynamics_calibration(UNIT_FILE, robot="xarm7", serial_number="XS130510D43A04")
+def test_synthetic_unit_file_loads_with_robot_and_serial_checks():
+    unit_file = _unit_file()
+    raw = yaml.safe_load(unit_file.read_text(encoding="utf-8"))
+    calib = jd.load_dynamics_calibration(unit_file, robot="xarm7", serial_number=SYNTHETIC_XARM7_SN)
     assert calib.robot_key == "xarm7" and calib.raw_robot_key == "xarm7_1305"
-    assert calib.serial_number == "XS130510D43A04"
-    assert calib.source == "friction_sweep_4tier"
-    assert calib.temperatures_c_ref == (30.0, 33.0, 34.0, 34.0, 33.0, 37.0, 37.0)
-    assert calib.joints["joint1"] == jd.JointDynamicsOverride(damping=10.4697, frictionloss=3.7272)
-    calib.validate_serial("XS130510D43A04")
+    assert calib.serial_number == SYNTHETIC_XARM7_SN
+    assert calib.source == "synthetic_unit_test"
+    assert calib.temperatures_c_ref == (30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0)
+    assert calib.joints["joint1"] == jd.JointDynamicsOverride(
+        damping=raw["joints"]["joint1"]["damping"],
+        frictionloss=raw["joints"]["joint1"]["frictionloss"],
+    )
+    calib.validate_serial(SYNTHETIC_XARM7_SN)
     calib.validate_serial(None)
     with pytest.raises(jd.JointDynamicsError, match="SN"):
-        calib.validate_serial("XS130502F56A0C")
+        calib.validate_serial("XS130500OTHER9")
 
 
 @pytest.mark.parametrize(
@@ -177,25 +193,28 @@ def test_unit_file_rejections(tmp_path, mutate, match):
 
 
 def test_unit_file_serial_and_robot_mismatch():
+    unit_file = _unit_file()
     with pytest.raises(jd.JointDynamicsError, match="serial_number mismatch"):
-        jd.load_dynamics_calibration(UNIT_FILE, robot="xarm7", serial_number="XS130502F56A0C")
+        jd.load_dynamics_calibration(unit_file, robot="xarm7", serial_number="XS130500OTHER9")
     with pytest.raises(jd.JointDynamicsError, match="robot_key mismatch"):
-        jd.load_dynamics_calibration(UNIT_FILE, robot="xarm6")
+        jd.load_dynamics_calibration(unit_file, robot="xarm6")
     with pytest.raises(jd.JointDynamicsError, match="cannot read"):
-        jd.load_dynamics_calibration(UNIT_FILE.with_name("missing.yaml"), robot="xarm7")
+        jd.load_dynamics_calibration(unit_file.with_name("missing.yaml"), robot="xarm7")
 
 
 def test_calibration_overrides_damping_always_and_friction_only_raw(tmp_path):
     data = _unit_data()
+    expected_d1 = data["joints"]["joint1"]["damping"]
+    expected_f1 = data["joints"]["joint1"]["frictionloss"]
     data["joints"]["joint2"]["armature"] = 0.9
     calib = jd.load_dynamics_calibration(_write_yaml(tmp_path / "unit.yaml", data), robot="xarm7")
     nominal = jd.profile_values("xarm7", "compensated")
     comp = jd.resolve_joint_dynamics("xarm7", "compensated", calib)
     raw = jd.resolve_joint_dynamics("xarm7", "raw", calib)
-    assert comp.damping[0] == pytest.approx(10.4697) and raw.damping[0] == pytest.approx(10.4697)
+    assert comp.damping[0] == pytest.approx(expected_d1) and raw.damping[0] == pytest.approx(expected_d1)
     assert comp.armature[1] == pytest.approx(0.9) and comp.armature[0] == nominal.armature[0]
     assert comp.frictionloss == (0.0,) * 7
-    assert raw.frictionloss[0] == pytest.approx(3.7272)
+    assert raw.frictionloss[0] == pytest.approx(expected_f1)
     zeroed = jd.resolve_joint_dynamics("xarm7", "raw", calib, zero_frictionloss=True)
     assert zeroed.frictionloss == (0.0,) * 7 and zeroed.damping == raw.damping
     with pytest.raises(jd.JointDynamicsError):
@@ -203,18 +222,78 @@ def test_calibration_overrides_damping_always_and_friction_only_raw(tmp_path):
     selection = jd.JointDynamicsSelection(calibration=calib)
     assert selection.physical_values("xarm7") == raw
     record = selection.record("xarm7")
-    assert record["calibration"]["serial_number"] == "XS130510D43A04"
+    assert record["calibration"]["serial_number"] == SYNTHETIC_XARM7_SN
     assert record["values"]["frictionloss"] == [0.0] * 7
     json.dumps(record)
 
 
-def test_selection_from_args_needs_robot_for_a_calibration():
+def test_selection_from_args_needs_robot_for_a_calibration(monkeypatch):
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_ENV, raising=False)
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_DIR_ENV, raising=False)
     assert jd.selection_from_args(None, None, robot=None) == jd.DEFAULT_JOINT_DYNAMICS
     assert jd.selection_from_args("raw", None, robot=None).profile == "raw"
     with pytest.raises(jd.JointDynamicsError):
-        jd.selection_from_args(None, UNIT_FILE, robot=None)
+        jd.selection_from_args(None, _unit_file(), robot=None)
     with pytest.raises(jd.JointDynamicsError):
         jd.JointDynamicsSelection(profile="stiff")
+
+
+def test_dynamics_calibration_reference_lookup_env_and_auto(monkeypatch, tmp_path):
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_ENV, raising=False)
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_DIR_ENV, raising=False)
+    # Default: never auto-loads implicitly even when a matching file exists in calibration_dir
+    dyn_dir = tmp_path / "dyn_calibs"
+    unit_full = write_synthetic_dynamics_calibration_yaml(dyn_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    assert (
+        jd.resolve_dynamics_calibration_path(
+            None, robot="xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=dyn_dir
+        )
+        is None
+    )
+    assert jd.find_dynamics_calibration_yaml("xarm6", serial_number=None, calibration_dir=dyn_dir) is None
+    assert (
+        jd.find_dynamics_calibration_yaml("xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=dyn_dir)
+        == unit_full.resolve()
+    )
+
+    # Explicit 'auto' resolves by SN inside calibration_dir and supports suffix naming fallback
+    sel_auto = jd.selection_from_args(
+        "raw", "auto", robot="xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=dyn_dir
+    )
+    assert sel_auto.calibration is not None
+    assert Path(sel_auto.calibration.source_path) == unit_full.resolve()
+    assert sel_auto.calibration.serial_number == SYNTHETIC_XARM6_SN
+
+    suffix_dir = tmp_path / "suffix_calibs"
+    unit_suffix = write_synthetic_dynamics_calibration_yaml(
+        suffix_dir,
+        "xarm6",
+        serial_number=SYNTHETIC_XARM6_SN,
+        filename=f"xarm6_dynamics_{SYNTHETIC_XARM6_SN[-6:]}.yaml",
+    )
+    assert (
+        jd.find_dynamics_calibration_yaml("xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=suffix_dir)
+        == unit_suffix.resolve()
+    )
+
+    # 'auto' fails closed when SN is unknown or no matching file exists
+    with pytest.raises(jd.JointDynamicsError, match="serial number"):
+        jd.selection_from_args(None, "auto", robot="xarm6", serial_number=None, calibration_dir=dyn_dir)
+    with pytest.raises(jd.JointDynamicsError, match="cannot find per-unit dynamics calibration"):
+        jd.selection_from_args(None, "auto", robot="xarm6", serial_number="XI130500MISS99", calibration_dir=dyn_dir)
+
+    # Bare filename resolves via calibration_dir and XARM_DYNAMICS_CALIBRATION_DIR
+    sel_bare = jd.selection_from_args(None, unit_full.name, robot="xarm6", calibration_dir=dyn_dir)
+    assert sel_bare.calibration is not None and Path(sel_bare.calibration.source_path) == unit_full.resolve()
+
+    monkeypatch.setenv(jd.DYNAMICS_CALIBRATION_DIR_ENV, str(dyn_dir))
+    monkeypatch.setenv(jd.DYNAMICS_CALIBRATION_ENV, "auto")
+    sel_env = jd.selection_from_args(None, None, robot="xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    assert sel_env.calibration is not None and Path(sel_env.calibration.source_path) == unit_full.resolve()
+
+    monkeypatch.setenv(jd.DYNAMICS_CALIBRATION_ENV, unit_full.name)
+    sel_env_file = jd.selection_from_args(None, None, robot="xarm6")
+    assert sel_env_file.calibration is not None and Path(sel_env_file.calibration.source_path) == unit_full.resolve()
 
 
 # -- arm inference and injection coverage ------------------------------------
@@ -274,12 +353,14 @@ def test_unknown_models_are_left_alone_unless_a_selection_is_requested():
 
 
 def test_calibration_must_match_the_model_arm():
-    calib = jd.load_dynamics_calibration(UNIT_FILE, robot="xarm7")
+    unit_file = _unit_file()
+    raw = yaml.safe_load(unit_file.read_text(encoding="utf-8"))
+    calib = jd.load_dynamics_calibration(unit_file, robot="xarm7")
     with pytest.raises(jd.JointDynamicsError, match="model arm"):
         load_model("xarm6", joint_dynamics=jd.JointDynamicsSelection(calibration=calib))
     model = load_model("xarm7", joint_dynamics=jd.JointDynamicsSelection(profile="raw", calibration=calib))
-    assert _arm_values(model, "xarm7")[1][0] == pytest.approx(10.4697)
-    assert _arm_values(model, "xarm7")[2][0] == pytest.approx(3.7272)
+    assert _arm_values(model, "xarm7")[1][0] == pytest.approx(raw["joints"]["joint1"]["damping"])
+    assert _arm_values(model, "xarm7")[2][0] == pytest.approx(raw["joints"]["joint1"]["frictionloss"])
 
 
 def test_runtime_injection_equals_compiling_the_values():
@@ -534,17 +615,50 @@ def test_hold_current_only_prints_the_current_based_torque(capsys):
 def test_export_model_cli_profile_and_calibration(tmp_path):
     from ufactory_mujoco.cli import main
 
+    unit_file = _unit_file()
+    raw = yaml.safe_load(unit_file.read_text(encoding="utf-8"))
     out = tmp_path / "x7"
     assert main(["export-model", "xarm7_with_gripper", "--out-dir", str(out), "--dynamics-profile", "raw",
-                 "--dynamics-calibration", str(UNIT_FILE)]) == 0
+                 "--dynamics-calibration", str(unit_file)]) == 0
     model = mujoco.MjModel.from_xml_path(str(out / "scene.xml"))
-    assert _arm_values(model, "xarm7")[1][0] == pytest.approx(10.4697)
-    assert _arm_values(model, "xarm7")[2][0] == pytest.approx(3.7272)
+    assert _arm_values(model, "xarm7")[1][0] == pytest.approx(raw["joints"]["joint1"]["damping"])
+    assert _arm_values(model, "xarm7")[2][0] == pytest.approx(raw["joints"]["joint1"]["frictionloss"])
     assert main(["export-model", "xarm6_with_gripper", "--out-dir", str(tmp_path / "x6"),
-                 "--dynamics-calibration", str(UNIT_FILE)]) == 2
+                 "--dynamics-calibration", str(unit_file)]) == 2
+
+    out_dir_lookup = tmp_path / "x7_dir"
+    assert main([
+        "export-model", "xarm7_with_gripper", "--out-dir", str(out_dir_lookup), "--dynamics-profile", "raw",
+        "--dynamics-calibration", unit_file.name, "--dynamics-calibration-dir", str(unit_file.parent),
+    ]) == 0
 
 
-def test_task_cli_rejects_dynamics_options_on_the_controller(tmp_path):
+def test_dynamics_cli_auto_resolves_from_kinematics_calibration_sn(tmp_path):
+    kin_dir = tmp_path / "calibs"
+    kin_path = write_synthetic_calibration_yaml(kin_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    dyn_path = write_synthetic_dynamics_calibration_yaml(kin_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    jsonl = tmp_path / "dry.jsonl"
+    rc = dyn_cli.cli_hardware_check([
+        "--robot", "xarm6", "--dry-run", "--kinematics-yaml", str(kin_path),
+        "--dynamics-profile", "raw", "--dynamics-calibration", "auto",
+        "--dynamics-calibration-dir", str(kin_dir), "--poses", "0",
+        "--report", str(tmp_path / "dry.csv"), "--jsonl-report", str(jsonl),
+    ])
+    assert rc == 0
+    records = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    run_config = next(r["data"] for r in records if r["type"] == "run_config")
+    assert Path(run_config["dynamics_calibration_path"]) == dyn_path.resolve()
+
+    other_dyn = write_synthetic_dynamics_calibration_yaml(tmp_path / "other", "xarm6", serial_number="XI130500OTHER9")
+    with pytest.raises(jd.JointDynamicsError, match="serial_number mismatch"):
+        dyn_cli.cli_hardware_check([
+            "--robot", "xarm6", "--dry-run", "--kinematics-yaml", str(kin_path),
+            "--dynamics-calibration", str(other_dyn), "--poses", "0",
+            "--report", str(tmp_path / "bad.csv"), "--jsonl-report", str(tmp_path / "bad.jsonl"),
+        ])
+
+
+def test_task_cli_rejects_dynamics_options_on_the_controller(monkeypatch, tmp_path):
     from ufactory_mujoco.tasks._common import manipulation_main
 
     report = tmp_path / "r.json"
@@ -552,3 +666,11 @@ def test_task_cli_rejects_dynamics_options_on_the_controller(tmp_path):
                                           "--headless", "--report", str(report)])
     assert rc == 2
     assert "runs on the controller" in json.loads(report.read_text(encoding="utf-8"))["error"]
+
+    # Setting XARM_DYNAMICS_CALIBRATION in the shell does not silently hijack non-sim runs either
+    monkeypatch.setenv(jd.DYNAMICS_CALIBRATION_ENV, str(_unit_file()))
+    rc_dir = manipulation_main("pick-place", [
+        "--robot", "xarm6", "--mode", "real", "--dynamics-calibration-dir", str(tmp_path),
+        "--headless", "--report", str(tmp_path / "r2.json"),
+    ])
+    assert rc_dir == 2
