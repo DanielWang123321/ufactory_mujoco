@@ -203,6 +203,31 @@ class PlanJointWaypointsTests(unittest.TestCase):
         np.testing.assert_allclose(traj.q[0], waypoints[0], atol=1e-7)
         np.testing.assert_allclose(traj.q[-1], waypoints[-1], atol=1e-7)
 
+    def test_clamped_cubic_spline_c2_continuity_and_edge_knot_counts(self):
+        from ufactory_mujoco.trajectory import _ClampedCubicSpline
+
+        rng = np.random.default_rng(123)
+        for m_knots in (2, 3, 6, 12):
+            knots = np.concatenate([[0.0], np.cumsum(rng.uniform(0.1, 1.2, size=m_knots - 1))])
+            vals = rng.uniform(-1.5, 1.5, size=(m_knots, 4))
+            cs = _ClampedCubicSpline(knots, vals)
+
+            # Exact interpolation at all knots and zero clamped endpoint velocities
+            np.testing.assert_allclose(cs(knots, 0), vals, atol=1e-12)
+            np.testing.assert_allclose(cs(np.array([knots[0], knots[-1]]), 1), 0.0, atol=1e-12)
+
+            # C0, C1, C2 continuity across every interior knot (left-hand vs right-hand segment limits)
+            h = np.diff(knots)[:, None]
+            c0, c1, c2, c3 = cs.c[0], cs.c[1], cs.c[2], cs.c[3]
+            for k in range(m_knots - 2):
+                hk = h[k]
+                left_q = ((c0[k] * hk + c1[k]) * hk + c2[k]) * hk + c3[k]
+                left_qd = (3.0 * c0[k] * hk + 2.0 * c1[k]) * hk + c2[k]
+                left_qdd = 6.0 * c0[k] * hk + 2.0 * c1[k]
+                np.testing.assert_allclose(left_q, c3[k + 1], atol=1e-12)
+                np.testing.assert_allclose(left_qd, c2[k + 1], atol=1e-12)
+                np.testing.assert_allclose(left_qdd, 2.0 * c1[k + 1], atol=1e-12)
+
 
 class PlanCartesianLineTests(unittest.TestCase):
     def test_cartesian_straight_line(self):

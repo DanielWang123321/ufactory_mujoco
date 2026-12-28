@@ -13,7 +13,6 @@ import mujoco
 import numpy as np
 import pytest
 from _helpers import body_inertia_tensor, read_binary_stl, read_msh
-from scipy.optimize import least_squares
 
 from ufactory_mujoco import model_dir, resolve_model_path
 
@@ -262,6 +261,30 @@ def _nominal_robot_holes_mm(arm: str) -> tuple[np.ndarray, np.ndarray, float]:
     return np.array([[x, y] for x in (-57.0, 57.0) for y in (-57.0, 57.0)]), np.array([-3.0, 0.0]), 2.6
 
 
+def _fit_circle_soft_l1(
+    samples: np.ndarray,
+    guess: np.ndarray,
+    radius: float,
+    *,
+    f_scale: float = 0.03,
+    max_iter: int = 50,
+) -> np.ndarray:
+    """Robust 2D circle fit minimizing soft_l1 loss via damped IRLS Gauss-Newton."""
+    p = np.array([float(guess[0]), float(guess[1]), float(radius)], dtype=np.float64)
+    eye = 1e-12 * np.eye(3, dtype=np.float64)
+    for _ in range(max_iter):
+        diff = samples - p[:2]
+        dist = np.maximum(np.linalg.norm(diff, axis=1), 1e-12)
+        res = dist - p[2]
+        w = 1.0 / np.sqrt(1.0 + (res / f_scale) ** 2)
+        jac = np.column_stack([-diff / dist[:, None], -np.ones(len(samples), dtype=np.float64)])
+        step = np.linalg.solve((jac.T * w) @ jac + eye, -((jac.T * w) @ res))
+        p += step
+        if float(np.linalg.norm(step)) < 1e-12:
+            break
+    return p
+
+
 @pytest.mark.parametrize("arm", tuple(ARM_ASSEMBLY))
 def test_fitted_robot_mounting_holes_and_z0_plane(arm):
     """Verify upstream link_base holes align within <0.01 mm and lowest visual plane sits at z=0."""
@@ -280,12 +303,7 @@ def test_fitted_robot_mounting_holes_and_z0_plane(arm):
         guess = nominal + shift
         candidates = bottom[np.abs(np.linalg.norm(bottom - guess, axis=1) - radius) < 1.0]
         assert len(candidates) > 50
-        fit = least_squares(
-            lambda p, samples=candidates: np.linalg.norm(samples - p[:2], axis=1) - p[2],
-            [*guess, radius],
-            loss="soft_l1",
-            f_scale=0.03,
-        ).x
+        fit = _fit_circle_soft_l1(candidates, guess, radius)
         transformed = rot @ fit[:2] + np.asarray(position[:2]) * 1000.0
         assert transformed == pytest.approx(nominal, abs=0.01)
 

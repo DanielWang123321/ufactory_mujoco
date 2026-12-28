@@ -24,7 +24,6 @@ from pathlib import Path
 import mujoco
 import numpy as np
 from _helpers import read_binary_stl, read_msh
-from scipy.spatial import ConvexHull
 
 from ufactory_mujoco import MODELS_ROOT, model_dir
 
@@ -375,7 +374,16 @@ class ConvertedAssetsTest(unittest.TestCase):
         """Every collision STL must be a closed, outward-oriented, strictly convex hull <= 480 faces."""
         col_stls = sorted(MODELS_DIR.glob("*/*/assets/*/collision/*.stl"))
         self.assertGreater(len(col_stls), 180)
-        for stl_path in col_stls:
+        spec = mujoco.MjSpec()
+        for idx, stl_path in enumerate(col_stls):
+            mesh_name = f"col_{idx}"
+            mesh = spec.add_mesh(name=mesh_name, file=str(stl_path))
+            mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+            body = spec.worldbody.add_body(name=f"hull_{idx}")
+            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh_name, density=1.0)
+        self.assertEqual(float(spec.compiler.boundmass), 0.0)
+        hull_model = spec.compile()
+        for idx, stl_path in enumerate(col_stls):
             tris = read_binary_stl(stl_path).astype(np.float64)
             n_faces = len(tris)
             rel = stl_path.relative_to(MODELS_DIR)
@@ -401,8 +409,8 @@ class ConvertedAssetsTest(unittest.TestCase):
 
             vol = float(np.sum(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))) / 6.0)
             self.assertGreater(vol, 0.0, f"{rel}: non-positive signed volume {vol}")
-            hull = ConvexHull(tris.reshape(-1, 3))
-            conv_err = abs(1.0 - vol / hull.volume)
+            hull_vol = float(hull_model.body(f"hull_{idx}").mass[0])
+            conv_err = abs(1.0 - vol / hull_vol)
             self.assertLessEqual(conv_err, 1e-5, f"{rel}: non-convex mesh (rel_err={conv_err:.2e})")
 
 if __name__ == "__main__":

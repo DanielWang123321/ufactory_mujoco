@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Removed `scipy` dependency** (`pyproject.toml`, `requirements-lock.txt`): replaced `scipy.interpolate.CubicSpline` in `ufactory_mujoco.trajectory` with a pure-NumPy clamped C2 cubic spline (`_ClampedCubicSpline`), replaced `scipy.signal.butter` + `filtfilt` in `ufactory_mujoco.dynamics.motion` with a pure-NumPy zero-phase Butterworth SOS cascade (`_butter_lowpass_sos` / `_sosfiltfilt_2d`), replaced test-suite `scipy` and `trimesh` usages with native NumPy / MuJoCo Qhull / `_rotations.rpy_to_matrix`, and added anti-regression guards forbidding `scipy` in `scripts/check_architecture.py` and `scripts/accept_installed.py`. Core dependencies are now `mujoco`, `numpy`, and `pyyaml`.
+
 ## [0.2.3] - 2026-12-18
 
 Hardened real-robot safety gates and controller state machines (non-initial-state readiness, live `get_state()` / `get_err_warn_code()` fail-closed enforcement, mid-session STOP separation, post-servo-ready encoder re-check, uncertain-motion STOP preservation, no tool/dynamics config writes in `dynamics-sim-collision-check`, virtual vs. physical `RealRobotSession` read separation, and preposition collision/limit validation), synced 13 convex collision hull groups with `ufactory_genesis`, added runtime arm joint torque overload monitoring (`ArmTorqueMonitor`) and `--no-calibration` support for read-only/dynamics checks, fixed `RailSimulation` bias-force feedforward and hardware F/T `raw` overload detection, switched `ufactory_mujoco` top-level exports to PEP 562 lazy loading, completed PyPI packaging compliance (`py.typed`, `MANIFEST.in`, excluded camera fallbacks, and absolute GitHub README links), and consolidated documentation from `docs/` into root and subdirectory READMEs.

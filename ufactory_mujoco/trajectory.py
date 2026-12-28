@@ -7,7 +7,7 @@ Provides:
 - plan_joint_waypoints: Smooth multi-waypoint via-point planning (C2 clamped cubic spline).
 - plan_cartesian_line: Cartesian straight-line planning with SLERP/rotation integration and IK.
 
-Zero heavy dependencies (uses NumPy, SciPy, and MuJoCo).
+Zero heavy dependencies (uses NumPy and MuJoCo).
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
-from scipy.interpolate import CubicSpline
 
 from ._arm_mapping import detect_arm_joint_indices
 from .joint_dynamics import arm_for_model_name, model_name
@@ -356,8 +355,60 @@ def plan_ptp_lspb(
     return JointTrajectory(times=t, q=q, qd=qd, qdd=qdd)
 
 
+class _ClampedCubicSpline:
+    """C2 cubic spline with zero endpoint first derivatives (clamped)."""
+
+    def __init__(self, x: np.ndarray, y: np.ndarray) -> None:
+        knots = np.asarray(x, dtype=np.float64)
+        vals = np.asarray(y, dtype=np.float64)
+        h = np.diff(knots)
+        if knots.ndim != 1 or knots.size < 2 or not np.all(h > 0.0):
+            raise ValueError("knot times must be 1D, strictly increasing, with len >= 2")
+        if vals.ndim != 2 or vals.shape[0] != knots.size:
+            raise ValueError(f"values must have shape ({knots.size}, n_joints), got {vals.shape}")
+        n = h.size
+        delta = np.diff(vals, axis=0) / h[:, None]
+        slopes = np.zeros_like(vals)
+        if n > 1:
+            # Solve strictly diagonally dominant tridiagonal system for interior slopes s[1..n-1].
+            lower = h[1:]
+            diag = 2.0 * (h[:-1] + h[1:])
+            upper = h[:-1]
+            rhs = 3.0 * (h[1:, None] * delta[:-1] + h[:-1, None] * delta[1:])
+            c_prime = np.empty(n - 1, dtype=np.float64)
+            d_prime = np.empty((n - 1, vals.shape[1]), dtype=np.float64)
+            c_prime[0] = upper[0] / diag[0]
+            d_prime[0] = rhs[0] / diag[0]
+            for i in range(1, n - 1):
+                denom = diag[i] - lower[i] * c_prime[i - 1]
+                c_prime[i] = upper[i] / denom
+                d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) / denom
+            slopes[n - 1] = d_prime[n - 2]
+            for i in range(n - 3, -1, -1):
+                slopes[i + 1] = d_prime[i] - c_prime[i] * slopes[i + 2]
+        c3 = vals[:-1]
+        c2 = slopes[:-1]
+        c1 = (3.0 * delta - 2.0 * slopes[:-1] - slopes[1:]) / h[:, None]
+        c0 = (slopes[:-1] + slopes[1:] - 2.0 * delta) / (h[:, None] ** 2)
+        self.x: np.ndarray = knots
+        self.c: np.ndarray = np.stack([c0, c1, c2, c3], axis=0)
+
+    def __call__(self, t: np.ndarray, nu: int = 0) -> np.ndarray:
+        tq = np.asarray(t, dtype=np.float64)
+        idx = np.clip(np.searchsorted(self.x, tq, side="right") - 1, 0, self.x.size - 2)
+        u = (tq - self.x[idx])[:, None]
+        c0, c1, c2, c3 = self.c[0, idx], self.c[1, idx], self.c[2, idx], self.c[3, idx]
+        if nu == 0:
+            return ((c0 * u + c1) * u + c2) * u + c3
+        if nu == 1:
+            return (3.0 * c0 * u + 2.0 * c1) * u + c2
+        if nu == 2:
+            return 6.0 * c0 * u + 2.0 * c1
+        raise ValueError(f"Unsupported derivative order: {nu}")
+
+
 def _spline_peak_ratios(
-    cs: CubicSpline,
+    cs: _ClampedCubicSpline,
     knot_times: np.ndarray,
     v_lim: np.ndarray,
     a_lim: np.ndarray,
@@ -456,7 +507,7 @@ def plan_joint_waypoints(
     knot_times = np.concatenate([[0.0], np.cumsum(seg_durations)])
 
     # Clamped cubic spline with zero velocity at start and end
-    cs = CubicSpline(knot_times, w_sp, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints))))
+    cs = _ClampedCubicSpline(knot_times, w_sp)
 
     # Check exact analytical peak velocity and acceleration across knots & interior extrema
     v_ratio, a_ratio = _spline_peak_ratios(cs, knot_times, v_lim, a_lim)
@@ -470,9 +521,7 @@ def plan_joint_waypoints(
     if total_dur > _EPS:
         knot_times = knot_times * (final_time / total_dur)
 
-    cs_scaled = CubicSpline(
-        knot_times, w_sp, axis=0, bc_type=((1, np.zeros(n_joints)), (1, np.zeros(n_joints)))
-    )
+    cs_scaled = _ClampedCubicSpline(knot_times, w_sp)
 
     t = np.linspace(0.0, final_time, n_steps + 1)
     q = cs_scaled(t, 0)

@@ -6,7 +6,6 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import butter, filtfilt
 
 from ..compose import load_model
 from ..joint_dynamics import (
@@ -77,6 +76,63 @@ class MotionCurrentAnalysis:
     notes: tuple[str, ...] = ()
 
 
+def _butter_lowpass_sos(order: int, wn: float) -> list[tuple[float, float, float, float, float]]:
+    """Digital low-pass Butterworth second-order sections ``(b0, b1, b2, a1, a2)`` with unit DC gain."""
+    warped = 4.0 * math.tan(math.pi * wn / 2.0)
+    sections: list[tuple[float, float, float, float, float]] = []
+    for k in range(order // 2):
+        theta = math.pi * (2 * k + 1) / (2.0 * order)
+        pa = warped * complex(-math.sin(theta), math.cos(theta))
+        pd = (4.0 + pa) / (4.0 - pa)
+        a1 = -2.0 * pd.real
+        a2 = pd.real * pd.real + pd.imag * pd.imag
+        gain = (1.0 + a1 + a2) / 4.0
+        sections.append((gain, 2.0 * gain, gain, a1, a2))
+    if order % 2 == 1:
+        pd_real = (4.0 - warped) / (4.0 + warped)
+        a1 = -pd_real
+        gain = (1.0 + a1) / 2.0
+        sections.append((gain, gain, 0.0, a1, 0.0))
+    return sections
+
+
+def _sosfilt_2d(sections: list[tuple[float, float, float, float, float]], x: np.ndarray) -> np.ndarray:
+    """Direct Form II Transposed SOS cascade along axis 0 with unit-DC steady-state initialization."""
+    n_samples, n_cols = x.shape
+    out = np.empty((n_samples, n_cols), dtype=np.float64)
+    for col in range(n_cols):
+        sig: list[float] = x[:, col].tolist()
+        for b0, b1, b2, a1, a2 in sections:
+            x0 = sig[0]
+            z0 = (1.0 - b0) * x0
+            z1 = (b2 - a2) * x0
+            buf = [0.0] * n_samples
+            for i in range(n_samples):
+                xi = sig[i]
+                yi = b0 * xi + z0
+                buf[i] = yi
+                z0 = b1 * xi + z1 - a1 * yi
+                z1 = b2 * xi - a2 * yi
+            sig = buf
+        out[:, col] = sig
+    return out
+
+
+def _sosfiltfilt_2d(
+    sections: list[tuple[float, float, float, float, float]],
+    x: np.ndarray,
+    *,
+    padlen: int,
+) -> np.ndarray:
+    """Zero-phase forward-backward SOS filtering along axis 0 with odd-reflection edge padding."""
+    left = 2.0 * x[0:1] - x[1 : padlen + 1][::-1]
+    right = 2.0 * x[-1:] - x[-padlen - 1 : -1][::-1]
+    ext = np.concatenate([left, x, right], axis=0)
+    fwd = _sosfilt_2d(sections, ext)
+    bwd = _sosfilt_2d(sections, fwd[::-1])
+    return np.ascontiguousarray(bwd[::-1][padlen:-padlen], dtype=np.float64)
+
+
 def filter_joint_acceleration(
     qdd: np.ndarray,
     sample_rate_hz: float | None,
@@ -93,16 +149,21 @@ def filter_joint_acceleration(
         or sample_rate_hz is None
         or not math.isfinite(float(sample_rate_hz))
         or float(sample_rate_hz) <= 2.0 * float(cutoff_hz)
+        or not isinstance(order, (int, np.integer))
+        or isinstance(order, bool)
+        or int(order) < 1
     ):
         return arr, False
-    min_len = max(32, 3 * (order + 1) + 1)
+    order_int = int(order)
+    padlen = 3 * (order_int + 1)
+    min_len = max(32, padlen + 1)
     if arr.ndim != 2 or arr.shape[0] < min_len or arr.shape[1] == 0 or not np.all(np.isfinite(arr)):
         return arr, False
     wn = float(cutoff_hz) / (0.5 * float(sample_rate_hz))
     if not (0.0 < wn < 1.0):
         return arr, False
-    b, a = butter(order, wn, btype="low")
-    return np.asarray(filtfilt(b, a, arr, axis=0), dtype=np.float64), True
+    sections = _butter_lowpass_sos(order_int, wn)
+    return _sosfiltfilt_2d(sections, arr, padlen=padlen), True
 
 
 def unavailable_motion_analysis(robot: str, reason: str, *, frames_total: int = 0) -> MotionCurrentAnalysis:

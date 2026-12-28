@@ -5,14 +5,15 @@ from __future__ import annotations
 import copy
 import unittest
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 import mujoco
 import numpy as np
-from _helpers import read_msh
-from scipy.spatial.transform import Rotation
+from _helpers import read_binary_stl, read_msh
 
 from ufactory_mujoco import compose_model, model_dir, resolve_model_path
+from ufactory_mujoco._rotations import rpy_to_matrix
 from ufactory_mujoco.bio_g2 import (
     BASE_MASS_KG,
     DEFAULT_SPEED_MM_S,
@@ -282,32 +283,54 @@ class BioG2ControllerTest(unittest.TestCase):
         self.assertEqual(float(mimic.get("multiplier")), -1.0)
 
     def test_actual_visual_and_collision_surfaces(self):
-        try:
-            import trimesh
-        except ImportError:
-            self.skipTest("trimesh not installed in this environment")
+        hull_paths = [
+            ASSETS_DIR / f"collision/bio_gripper_g2_{side}_finger_convex_{idx}.stl"
+            for side in ("left", "right")
+            for idx in range(5)
+        ] + [ASSETS_DIR / "collision/bio_gripper_g2_base_link_convex_0.stl"]
+        spec = mujoco.MjSpec()
+        for idx, path in enumerate(hull_paths):
+            mesh = spec.add_mesh(name=f"bio_col_{idx}", file=str(path))
+            mesh.inertia = mujoco.mjtMeshInertia.mjMESH_INERTIA_CONVEX
+            body = spec.worldbody.add_body(name=f"bio_hull_{idx}")
+            body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"bio_col_{idx}", density=1.0)
+        hull_model = spec.compile()
+        for idx, path in enumerate(hull_paths):
+            tris = read_binary_stl(path).astype(np.float64)
+            undir_edges: Counter[tuple[tuple[float, ...], tuple[float, ...]]] = Counter()
+            for tri in tris:
+                verts = [tuple(float(x) for x in tri[k]) for k in range(3)]
+                for edge_i in range(3):
+                    a, b = verts[edge_i], verts[(edge_i + 1) % 3]
+                    undir_edges[(a, b) if a < b else (b, a)] += 1
+            self.assertTrue(all(count == 2 for count in undir_edges.values()), path.name)
+            vol = float(np.sum(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2]))) / 6.0)
+            hull_vol = float(hull_model.body(f"bio_hull_{idx}").mass[0])
+            self.assertGreater(vol, 0.0, path.name)
+            self.assertLessEqual(abs(1.0 - vol / hull_vol), 1e-5, path.name)
 
+        finger_meshes = {
+            side: (
+                read_msh(ASSETS_DIR / f"visual/bio_gripper_g2_{side}_finger.msh")[0],
+                read_binary_stl(ASSETS_DIR / f"collision/bio_gripper_g2_{side}_finger_convex_0.stl").reshape(-1, 3),
+            )
+            for side in ("left", "right")
+        }
         for gap in (71, 80, 110, 140, 150):
             with self.subTest(gap=gap):
                 bounds = {}
                 for side in ("left", "right"):
                     name = f"bio_gripper_g2_{side}_finger"
                     q = gap_to_q(gap) * (-1.0 if side == "left" else 1.0)
-                    vis_verts, _, _ = read_msh(ASSETS_DIR / f"visual/{name}.msh")
+                    vis_verts, col_verts = finger_meshes[side]
                     vis_pts = vis_verts + np.array([0.059, GLB_FINGER_VISUAL_Y_OFFSET_M[name] + q, 0.027])
-                    collision = trimesh.load(ASSETS_DIR / f"collision/{name}_convex_0.stl", force="mesh")
-                    collision.apply_translation([0.059, q, 0.027])
-                    for surface, verts in (("visual", vis_pts), ("collision", np.asarray(collision.vertices))):
+                    col_pts = col_verts + np.array([0.059, q, 0.027])
+                    for surface, verts in (("visual", vis_pts), ("collision", col_pts)):
                         tip = verts[verts[:, 0] > 0.09]
                         bounds[(side, surface)] = float(
                             tip[:, 1].max() if side == "left" else tip[:, 1].min()
                         )
                     self.assertAlmostEqual(bounds[(side, "visual")], bounds[(side, "collision")], delta=5e-5)
-                    for idx in range(5):
-                        hull = trimesh.load(ASSETS_DIR / f"collision/{name}_convex_{idx}.stl", force="mesh")
-                        self.assertTrue(hull.is_convex and hull.is_watertight, f"{name}_convex_{idx}")
-                base_hull = trimesh.load(ASSETS_DIR / "collision/bio_gripper_g2_base_link_convex_0.stl", force="mesh")
-                self.assertTrue(base_hull.is_convex and base_hull.is_watertight)
                 self.assertAlmostEqual(
                     (bounds[("right", "collision")] - bounds[("left", "collision")]) * 1000.0,
                     gap,
@@ -515,7 +538,7 @@ def _load_bio_g2_adapter_silver_half() -> tuple[np.ndarray, np.ndarray, np.ndarr
     n_arr = norms[:hv]
     fv_arr = faces[:hf]
 
-    rotation = Rotation.from_euler("xyz", np.radians([0.031, 0.254, 0.360])).as_matrix()
+    rotation = rpy_to_matrix(*np.radians([0.031, 0.254, 0.360]))
     points_mm = (v_arr * 1000.0 - np.array([-22.636, -0.956, -2.516])) @ rotation
     normals = n_arr @ rotation
     return points_mm, normals, fv_arr

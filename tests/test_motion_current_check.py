@@ -338,7 +338,7 @@ def test_filter_joint_acceleration_behavior_and_guards():
     assert did_filter
     assert float(np.sqrt(np.mean((filtered[25:-25] - clean[25:-25]) ** 2))) < 0.08
 
-    # Guards: short array, low sample rate, disabled cutoff, non-finite input
+    # Guards: short array, low sample rate, disabled cutoff, non-finite input, invalid order
     short, ok_short = filter_joint_acceleration(noisy[:10], fs)
     assert not ok_short and short.shape == (10, 2)
     low_fs, ok_fs = filter_joint_acceleration(noisy, 30.0, cutoff_hz=20.0)
@@ -349,6 +349,34 @@ def test_filter_joint_acceleration_behavior_and_guards():
     with_nan[10, 0] = np.nan
     nan_out, ok_nan = filter_joint_acceleration(with_nan, fs)
     assert not ok_nan and nan_out.shape == noisy.shape
+    for bad_order in (0, -2, True):
+        bad_out, ok_bad = filter_joint_acceleration(noisy, fs, order=bad_order)
+        assert not ok_bad and np.array_equal(bad_out, noisy)
+
+    # Odd/even orders preserve passband with zero phase lag; boundary min_len succeeds without slice errors
+    for order in (1, 2, 4, 6, 8):
+        out, ok = filter_joint_acceleration(noisy, fs, cutoff_hz=20.0, order=order)
+        assert ok and out.shape == noisy.shape and out.flags["C_CONTIGUOUS"]
+        rms_err = float(np.sqrt(np.mean((out[40:-40] - clean[40:-40]) ** 2)))
+        assert rms_err < (0.35 if order == 1 else 0.08)
+        # Zero-phase check: cross-correlation peak between filtered and clean lies at lag 0
+        c_slice = clean[60:-60, 0]
+        f_slice = out[60:-60, 0]
+        lags = range(-10, 11)
+        corrs = [float(np.dot(c_slice[10:-10], f_slice[10 + lag : len(f_slice) - 10 + lag])) for lag in lags]
+        assert list(lags)[int(np.argmax(corrs))] == 0
+        min_len = max(32, 3 * (order + 1) + 1)
+        edge_out, ok_edge = filter_joint_acceleration(noisy[:min_len], fs, cutoff_hz=20.0, order=order)
+        assert ok_edge and edge_out.shape == (min_len, 2) and np.all(np.isfinite(edge_out))
+
+    # High sample rate + low cutoff + high order remains numerically stable (SOS advantage over direct ba)
+    fs_hi = 2000.0
+    t_hi = np.arange(2000, dtype=np.float64) / fs_hi
+    clean_hi = np.column_stack([np.sin(2.0 * np.pi * 1.0 * t_hi), np.cos(2.0 * np.pi * 1.0 * t_hi)])
+    noisy_hi = clean_hi + 0.8 * np.sin(2.0 * np.pi * 80.0 * t_hi)[:, None]
+    out_hi, ok_hi = filter_joint_acceleration(noisy_hi, fs_hi, cutoff_hz=5.0, order=8)
+    assert ok_hi and np.all(np.isfinite(out_hi))
+    assert float(np.sqrt(np.mean((out_hi[400:-400] - clean_hi[400:-400]) ** 2))) < 0.05
 
 
 def test_analyze_motion_current_recovers_lag_coulomb_and_bias():

@@ -27,6 +27,7 @@ FORBIDDEN_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
         "omni",
         "rsl_rl",
         "sb3_contrib",
+        "scipy",
         "stable_baselines3",
         "torch",
         "torchvision",
