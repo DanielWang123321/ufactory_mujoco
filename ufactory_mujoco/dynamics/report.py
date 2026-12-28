@@ -740,7 +740,7 @@ def write_csv_report(
 
 
 def read_report_records(path: str | Path) -> list[dict[str, Any]]:
-    """Read JSONL or CSV reports (both ``mujoco_tau_*`` and ``genesis_tau_*`` plus v1-v3)."""
+    """Read JSONL or Schema v3/v4 CSV reports (``q_cmd_J*_rad``, ``mujoco_tau_*`` / ``genesis_tau_*``)."""
     p = Path(path)
     if p.suffix == ".jsonl":
         records = []
@@ -761,8 +761,18 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
 
     with p.open(newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames or [])
         rows = list(reader)
-        fieldnames = reader.fieldnames or []
+    header_indices = sorted(
+        int(match.group(1))
+        for key in fieldnames
+        if (match := re.fullmatch(r"q_cmd_J(\d+)_rad", key)) is not None
+    )
+    if not header_indices:
+        raise ValueError(
+            f"Unsupported or unrecognized dynamics CSV header in {p}: "
+            "expected Schema v3/v4 'q_cmd_J<N>_rad' columns"
+        )
     # CSVs carry no run config: motor-current runs are recognized by their band columns.
     csv_source = TORQUE_SOURCE_CURRENT if "friction_band_J1_nm" in fieldnames else TORQUE_SOURCE_ESTIMATED
     records = []
@@ -779,21 +789,15 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
             "signed_err": [],
             "_torque_source": csv_source,
         }
-        v3_indices = []
-        for key in row:
-            match = re.fullmatch(r"q_cmd_J(\d+)_rad", key)
-            if match:
-                v3_indices.append(int(match.group(1)))
-        if v3_indices:
-            for i in sorted(v3_indices):
-                abs_key = f"abs_err_J{i}_nm"
-                tau_sim_val = row.get(f"mujoco_tau_J{i}_nm") or row.get(f"genesis_tau_J{i}_nm")
-                tau_r_val = row.get(f"sdk_tau_mean_J{i}_nm")
-                rec["abs_err"].append(float(row[abs_key]) if row.get(abs_key) else None)
-                if tau_sim_val and tau_r_val:
-                    rec["signed_err"].append(float(tau_sim_val) - float(tau_r_val))
-                else:
-                    rec["signed_err"].append(None)
+        for i in header_indices:
+            abs_key = f"abs_err_J{i}_nm"
+            tau_sim_val = row.get(f"mujoco_tau_J{i}_nm") or row.get(f"genesis_tau_J{i}_nm")
+            tau_r_val = row.get(f"sdk_tau_mean_J{i}_nm")
+            rec["abs_err"].append(float(row[abs_key]) if row.get(abs_key) else None)
+            if tau_sim_val and tau_r_val:
+                rec["signed_err"].append(float(tau_sim_val) - float(tau_r_val))
+            else:
+                rec["signed_err"].append(None)
         records.append(rec)
     return records
 
@@ -819,7 +823,9 @@ def compare_report_records(
         raise ValueError(
             f"cannot compare reports with mismatched joint counts: {sorted(dofs)}"
         )
-    dof = next(iter(dofs), 0)
+    if not dofs:
+        raise ValueError("cannot compare reports without per-joint residual columns")
+    dof = next(iter(dofs))
     for j in range(dof):
         old_vals = [
             float(r["signed_err"][j]) for r in old_records if r.get("signed_err") and r["signed_err"][j] is not None

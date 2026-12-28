@@ -105,6 +105,27 @@ jobs:
         run: |
           python -m pytest tests/test_servo_lag.py tests/test_collision_detection.py tests/test_collision_monitor.py -v
 
+  sdk-contract:
+    name: sdk-contract (py3.13, xarm-python-sdk 1.18.20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install minimum supported xarm-python-sdk + package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt "xarm-python-sdk==1.18.20" -e ".[test]"
+          python -c "import importlib.metadata as m; v = m.version('xarm-python-sdk'); print('xarm-python-sdk', v); assert v == '1.18.20'"
+      - name: Run offline SDK packet, signature, and gate tests
+        run: |
+          python -m pytest tests/test_hardware_robot_gate.py tests/test_controller_fk.py tests/test_ft_control.py -v
+          python -m pytest tests/test_collision_monitor.py -k test_xarm_api -v
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -204,7 +225,7 @@ jobs:
           path: reports/
 
   release:
-    needs: [lint, test, compat-mujoco-401, build, installed]
+    needs: [lint, test, compat-mujoco-401, sdk-contract, build, installed]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

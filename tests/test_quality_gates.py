@@ -102,12 +102,14 @@ def test_publish_workflow_uses_oidc_without_static_tokens():
         assert "password" not in publish_steps[0].get("with", {})
 
 
-def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
-    """N05: _build_steps checks xdist in --python target interpreter rather than the launcher."""
+def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch, tmp_path: Path):
+    """N05 & 15: _build_steps checks xdist in --python target interpreter, including symlinked venvs."""
     import argparse
     import subprocess
+    import sys
 
     qc = _load_script("quality_check")
+    real_run = subprocess.run
 
     def _make_args(py_path: str) -> argparse.Namespace:
         return argparse.Namespace(
@@ -117,6 +119,20 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
             skip_mypy=True,
             keep_going=False,
         )
+
+    # Symlinked minimal venv sharing the exact same Python binary (Path.resolve() == sys.executable.resolve())
+    # but isolated via pyvenv.cfg without xdist installed must report False.
+    venv_py = tmp_path / "venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.symlink_to(sys.executable)
+    (tmp_path / "venv" / "pyvenv.cfg").write_text(
+        f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
+    )
+    probe_code = "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('xdist') else 1)"
+    actual_probe = real_run([str(venv_py), "-B", "-c", probe_code], check=False)
+    assert qc._interpreter_has_module(str(venv_py), "xdist") is (actual_probe.returncode == 0)
+    assert qc._interpreter_has_module(str(venv_py), "xdist") is False
 
     # Direction 1: launcher has xdist, target does NOT -> no -n flag.
     monkeypatch.setattr(
@@ -128,7 +144,6 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
     assert "-n" not in steps_no["pytest-fast"]
 
     # Direction 2: launcher does NOT have xdist, target DOES -> includes -n 2 --dist=loadfile.
-    monkeypatch.setattr(qc.importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(
         qc.subprocess,
         "run",
@@ -139,7 +154,7 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
 
 
 def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
-    """N03, N04, A17: verify publish tag/HEAD commit parity, isolated wheel import check, and CI release.needs."""
+    """N03, N04, A17: verify publish tag/HEAD parity, CI-verified archive reuse, SDK contract job, and release.needs."""
     import yaml
 
     pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
@@ -149,6 +164,12 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     assert "refs/tags/" in verify_run and "HEAD^{commit}" in verify_run
     assert "GITHUB_REF_TYPE" in verify_step["env"]
 
+    obtain_step = next(s for s in build_steps if "Obtain distributions" in str(s.get("name", "")))
+    obtain_run = obtain_step["run"]
+    assert "actions/workflows/ci.yml/runs" in obtain_run
+    assert "gh release download" in obtain_run
+    assert "sha256sum -c SHA256SUMS.txt" in obtain_run
+
     smoke_step = next(s for s in build_steps if s.get("name") == "Clean-venv wheel install smoke check")
     smoke_run = smoke_step["run"]
     assert "/tmp/publish-smoke-cwd" in smoke_run
@@ -156,8 +177,10 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     assert "is_relative_to" in smoke_run
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    assert "sdk-contract" in ci["jobs"]
     release_needs = ci["jobs"]["release"]["needs"]
     assert "compat-mujoco-401" in release_needs
+    assert "sdk-contract" in release_needs
 
 
 def test_accept_installed_checksums_and_release_notes(tmp_path: Path):
@@ -196,3 +219,63 @@ def test_accept_installed_checksums_and_release_notes(tmp_path: Path):
 
     with pytest.raises(SystemExit):
         ai.write_checksums(dist_dir, pyproject_path=pyproject, expected_version="9.8.8")
+
+
+def test_tests_guard_optional_xarm_sdk_imports():
+    """Tests must guard optional xarm-python-sdk imports via try/except ImportError or pytest.importorskip."""
+    import ast
+
+    def _has_importorskip(stmt: ast.stmt) -> bool:
+        for child in ast.walk(stmt):
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "importorskip"
+            ):
+                return True
+        return False
+
+    def _is_xarm_import(stmt: ast.stmt) -> bool:
+        if isinstance(stmt, ast.Import):
+            return any(alias.name == "xarm" or alias.name.startswith("xarm.") for alias in stmt.names)
+        if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
+            return stmt.module == "xarm" or stmt.module.startswith("xarm.")
+        return False
+
+    def _scan_body(stmts: list[ast.stmt], *, inside_import_try: bool, path: Path, violations: list[str]) -> None:
+        guarded = inside_import_try
+        for stmt in stmts:
+            if _has_importorskip(stmt):
+                guarded = True
+            if _is_xarm_import(stmt) and not guarded:
+                violations.append(f"{path.relative_to(ROOT)}:{stmt.lineno}")
+            if isinstance(stmt, ast.Try):
+                import_exc_names = {"ImportError", "ModuleNotFoundError", "Exception"}
+                catches_import = any(
+                    h.type is None
+                    or (isinstance(h.type, ast.Name) and h.type.id in import_exc_names)
+                    for h in stmt.handlers
+                )
+                _scan_body(
+                    stmt.body,
+                    inside_import_try=inside_import_try or catches_import,
+                    path=path,
+                    violations=violations,
+                )
+                for h in stmt.handlers:
+                    _scan_body(h.body, inside_import_try=inside_import_try, path=path, violations=violations)
+                _scan_body(stmt.orelse, inside_import_try=inside_import_try, path=path, violations=violations)
+                _scan_body(stmt.finalbody, inside_import_try=inside_import_try, path=path, violations=violations)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _scan_body(stmt.body, inside_import_try=False, path=path, violations=violations)
+            else:
+                for attr in ("body", "orelse"):
+                    sub = getattr(stmt, attr, None)
+                    if isinstance(sub, list):
+                        _scan_body(sub, inside_import_try=guarded, path=path, violations=violations)
+
+    violations: list[str] = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        _scan_body(tree.body, inside_import_try=False, path=path, violations=violations)
+    assert violations == [], f"Unguarded optional xarm imports in tests: {violations}"

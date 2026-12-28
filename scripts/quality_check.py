@@ -9,7 +9,6 @@ without bash-only dependencies.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import subprocess
 import sys
@@ -65,15 +64,10 @@ def _run_step(name: str, cmd: list[str]) -> tuple[bool, float]:
 def _interpreter_has_module(python_exe: str, module_name: str) -> bool:
     """Return True when ``module_name`` is importable in the target ``python_exe`` environment."""
     try:
-        same_interp = Path(python_exe).resolve() == Path(sys.executable).resolve()
-    except OSError:
-        same_interp = python_exe == sys.executable
-    if same_interp:
-        return importlib.util.find_spec(module_name) is not None
-    try:
         proc = subprocess.run(
             [
                 python_exe,
+                "-B",
                 "-c",
                 f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module_name!r}) else 1)",
             ],

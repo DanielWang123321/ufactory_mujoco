@@ -663,3 +663,48 @@ def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
                 XArmFTSensor(arm_m_r).set_mode(FT_MODE_FORCE, confirm_real=True)
         assert ("set_state", 4) not in arm_m_r.calls
         assert ("set_ft_sensor_mode", 0) not in arm_m_r.calls
+
+
+def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
+    """08: Direct SDK handles (and user subclasses) check SDK >= 1.18.20 and controller model before writing."""
+    from ufactory_mujoco import _sdk
+
+    FakeSdkBase = type("FakeSdkBase", (FakeFTArm,), {"__module__": "xarm.wrapper.xarm_api"})
+
+    class UserSdkArm(FakeSdkBase):
+        pass
+
+    # 1) Old SDK version is rejected before any F/T write (while read-only status stays read-only).
+    old_arm = UserSdkArm()
+    with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.19"):
+        sensor_old = XArmFTSensor(old_arm, robot="xarm6")
+        assert sensor_old.read_status()["mode"] == 0
+        with pytest.raises(SafetyGateError, match="1.18.19 is unsupported"):
+            sensor_old.set_enable(True)
+    assert old_arm.calls == []
+
+    # 2) Model mismatch (xArm7 or UF850 handle passed with robot='xarm6') is rejected with zero writes.
+    mismatch_arm = UserSdkArm()
+    mismatch_arm.axis = 7
+    mismatch_arm.device_type = 7
+    with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
+        with pytest.raises(SafetyGateError, match="does not match xarm6"):
+            XArmFTSensor(mismatch_arm, robot="xarm6").set_enable(True)
+    assert mismatch_arm.calls == []
+
+    uf850_arm = UserSdkArm()
+    uf850_arm.axis = 6
+    uf850_arm.device_type = 12
+    with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
+        with pytest.raises(SafetyGateError, match="controller reports uf850"):
+            XArmFTSensor(uf850_arm, robot="xarm6").set_enable(True)
+    assert uf850_arm.calls == []
+
+    # 3) Omitting robot= on a real Lite 6 SDK handle still rejects F/T writes before touching the controller.
+    lite_arm = UserSdkArm()
+    lite_arm.axis = 6
+    lite_arm.device_type = 9
+    with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
+        with pytest.raises(SafetyGateError, match="lite6 does not support"):
+            XArmFTSensor(lite_arm).set_enable(True)
+    assert lite_arm.calls == []

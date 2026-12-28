@@ -850,12 +850,12 @@ def test_xarm_api_unavailable_report_returns_none(enabled: bool, report_type: st
 def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
     import struct
 
-    from xarm.x3.report import ReportDataStructure
+    sdk = pytest.importorskip("xarm.wrapper")
+    report_mod = pytest.importorskip("xarm.x3.report")
 
     class _ConnectedStream:
         connected = True
 
-    sdk = pytest.importorskip("xarm.wrapper")
     api = sdk.XArmAPI(do_not_open=True, enable_report=True, report_type="rich")
     inner = api._arm
     inner._stream = _ConnectedStream()
@@ -869,7 +869,7 @@ def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
     # B09: short packet (245 bytes) has not reported collision rebound -> must return None (not False).
     short_pkt = bytearray(245)
     struct.pack_into(">I", short_pkt, 0, 245)
-    rd = ReportDataStructure.create(30002, is_radian=True)
+    rd = report_mod.ReportDataStructure.create(30002, is_radian=True)
     rd.update(bytes(short_pkt))
     inner.report_data = rd
     assert reader.get_collision_sensitivity() == 0
@@ -880,7 +880,7 @@ def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
         long_pkt = bytearray(574)
         struct.pack_into(">I", long_pkt, 0, 574)
         long_pkt[573] = byte_val
-        rd_long = ReportDataStructure.create(30002, is_radian=True)
+        rd_long = report_mod.ReportDataStructure.create(30002, is_radian=True)
         rd_long.update(bytes(long_pkt))
         inner.report_data = rd_long
         inner._is_collision_rebound = byte_val

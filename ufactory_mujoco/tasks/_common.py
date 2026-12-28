@@ -619,8 +619,8 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration",
-                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML path or filename "
-                             "(falls back to XARM_DYNAMICS_CALIBRATION)")
+                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' "
+                             "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
     parser.add_argument("--dynamics-calibration-dir",
                         help="directory searched for bare --dynamics-calibration filenames "
                              "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)")
@@ -694,6 +694,13 @@ def manipulation_main(command, argv=None):
         resolved_collision_sensitivity = (
             0 if args.collision_sensitivity is None else args.collision_sensitivity
         )
+        offline_sn: str | None = None
+        if effective_mode not in ("sdk-sim", "real") and args.calibration:
+            from ..calibration import load_kinematics_calibration
+
+            offline_sn = load_kinematics_calibration(
+                args.calibration, robot=config.robot
+            ).serial_number
         joint_dynamics = (
             None
             if effective_mode in ("sdk-sim", "real")
@@ -701,7 +708,12 @@ def manipulation_main(command, argv=None):
                 args.dynamics_profile,
                 args.dynamics_calibration,
                 robot=config.robot,
+                serial_number=offline_sn,
                 calibration_dir=args.dynamics_calibration_dir,
+                auto_sn_hint=(
+                    "pass --calibration <kinematics.yaml> for offline SN lookup, "
+                    "or pass an explicit --dynamics-calibration YAML path/filename"
+                ),
             )
         )
     except ModelResourceError as exc:

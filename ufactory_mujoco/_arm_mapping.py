@@ -347,11 +347,8 @@ def detect_arm_joint_indices(
             )
 
     gripper_jids: set[int] = set()
-    first_gripper_act: int | None = None
     for aid in range(int(model.nu)):
         if model.actuator(aid).name in GRIPPER_ACTUATOR_NAMES:
-            if first_gripper_act is None:
-                first_gripper_act = aid
             if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
                 gripper_jids.add(int(model.actuator_trnid[aid, 0]))
 
@@ -369,21 +366,34 @@ def detect_arm_joint_indices(
             np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
         )
 
-    act_limit = first_gripper_act if first_gripper_act is not None else int(model.nu)
     act_jids: list[int] = []
     seen_jids: set[int] = set()
-    for aid in range(act_limit):
+    for aid in range(int(model.nu)):
+        if model.actuator(aid).name in GRIPPER_ACTUATOR_NAMES:
+            continue
         if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
             jid = int(model.actuator_trnid[aid, 0])
             if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
                 seen_jids.add(jid)
                 act_jids.append(jid)
     if act_jids:
-        act_jids.sort(key=lambda j: int(model.jnt_dofadr[j]))
+        act_jids.sort(key=lambda j: int(model.jnt_qposadr[j]))
         return (
             np.asarray([int(model.jnt_qposadr[j]) for j in act_jids], dtype=np.intp),
             np.asarray([int(model.jnt_dofadr[j]) for j in act_jids], dtype=np.intp),
         )
+
+    if gripper_jids:
+        non_gripper_jids = [
+            jid
+            for jid in range(int(model.njnt))
+            if jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof
+        ]
+        if non_gripper_jids:
+            return (
+                np.asarray([int(model.jnt_qposadr[j]) for j in non_gripper_jids], dtype=np.intp),
+                np.asarray([int(model.jnt_dofadr[j]) for j in non_gripper_jids], dtype=np.intp),
+            )
 
     return np.arange(int(model.nq), dtype=np.intp), np.arange(int(model.nv), dtype=np.intp)
 

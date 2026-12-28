@@ -714,3 +714,61 @@ def test_n02_bare_filename_prefers_calibration_dir_over_cwd_while_dot_slash_sele
     sel_fallback = jd.selection_from_args(None, "demo.yaml", robot="xarm6", calibration_dir=empty_dir)
     assert sel_fallback.calibration is not None
     assert Path(sel_fallback.calibration.source_path) == p_cwd.resolve()
+
+
+def test_task_offline_sn_forwarding_and_export_model_auto_rejection(tmp_path, capsys):
+    """13: Tasks support --dynamics-calibration auto offline via --calibration; export-model rejects auto cleanly."""
+    from ufactory_mujoco.cli import main
+
+    cal_dir = tmp_path / "calibs"
+    kin_path = write_synthetic_calibration_yaml(cal_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+    dyn_path = write_synthetic_dynamics_calibration_yaml(cal_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
+
+    # 1) export-model explicitly states auto is unsupported (without suggesting non-existent --ip).
+    capsys.readouterr()
+    rc_exp = main(
+        ["export-model", "xarm6", "--out-dir", str(tmp_path / "exp"), "--dynamics-calibration", "auto"]
+    )
+    err_exp = capsys.readouterr().err
+    assert rc_exp == 2
+    assert "not supported" in err_exp and "--ip" not in err_exp
+
+    # 2) Task CLIs without --calibration reject auto without suggesting --ip; with --calibration they resolve offline.
+    for task_cmd, extra in (
+        ("pick-place", ["--dry-run"]),
+        ("box-pack", ["--dry-run"]),
+        ("dynamics", ["--samples", "2"]),
+    ):
+        rep_fail = tmp_path / f"{task_cmd}_fail.json"
+        capsys.readouterr()
+        try:
+            rc_fail = main(
+                [
+                    task_cmd, "--headless", "--mode", "sim" if task_cmd == "dynamics" else "dry-run",
+                    "--robot", "xarm6", "--dynamics-calibration", "auto", "--report", str(rep_fail), *extra,
+                ]
+            )
+        except SystemExit as exc:
+            rc_fail = int(exc.code)
+        err_msg = (
+            json.loads(rep_fail.read_text(encoding="utf-8"))["error"]
+            if rep_fail.is_file()
+            else capsys.readouterr().err.strip().splitlines()[-1]
+        )
+        assert rc_fail == 2
+        assert "--calibration" in err_msg and "--ip" not in err_msg
+
+        rep_ok = tmp_path / f"{task_cmd}_ok.json"
+        try:
+            rc_ok = main(
+                [
+                    task_cmd, "--headless", "--mode", "sim" if task_cmd == "dynamics" else "dry-run",
+                    "--robot", "xarm6", "--calibration", str(kin_path),
+                    "--dynamics-calibration", "auto", "--dynamics-calibration-dir", str(cal_dir),
+                    "--report", str(rep_ok), *extra,
+                ]
+            )
+        except SystemExit as exc:
+            rc_ok = int(exc.code)
+        assert rc_ok == 0
+        assert dyn_path.is_file()

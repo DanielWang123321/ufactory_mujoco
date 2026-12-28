@@ -1333,3 +1333,136 @@ def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypa
     none_arm.tcp_load = None
     s_none = _init_manual_session(none_arm)
     s_none.print_config()
+
+
+def test_last_waypoint_c22_and_post_move_errors_fail_sim_collision_check(monkeypatch, tmp_path, capsys):
+    """01: Last-waypoint C22, non-22 errors, warnings, and query failures fail closed and forbid ready restore."""
+    import csv
+
+    for replies in (
+        [(0, [22, 0]), (3, [0, 0])],
+        [(0, [22, 0]), (0, [0, 0])],
+        [(3, [0, 0])],
+        [(0, [14, 0])],
+        [(0, [0, 3])],
+    ):
+        arm = _make_sim_session_mock_arm()
+        moves = {"n": 0}
+        scripted: list[tuple[int, list[int]]] = []
+
+        def _on_move(*_a, _arm=arm, _m=moves, _s=scripted, _rep=replies, **_kw):
+            _m["n"] += 1
+            if _m["n"] == 2:
+                _s[:] = list(_rep)
+                if _s[0][1][0] == 22:
+                    _arm.state = 4
+            return 0
+
+        arm.set_servo_angle.side_effect = _on_move
+        arm.get_err_warn_code.side_effect = lambda _s=scripted: _s.pop(0) if _s else (0, [0, 0])
+
+        with monkeypatch.context() as mp:
+            _wire_fake_sdk_session(mp, arm)
+            csv_path = tmp_path / f"col_{len(replies)}_{replies[0][0]}_{replies[0][1][0]}_{replies[0][1][1]}.csv"
+            capsys.readouterr()
+            rc = dyn_cli.cli_sim_collision_check(
+                [
+                    "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
+                    "--poses", "0,1", "--report", str(csv_path),
+                ]
+            )
+        assert rc == 1
+        assert arm.state == 4
+        with csv_path.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert rows and rows[0]["passed"] == "False"
+        if replies[0][1][0] == 22:
+            assert [r["error_code"] for r in rows] == ["22", "22"]
+        else:
+            assert len(rows) == 1  # subsequent pose aborted
+
+
+def test_bare_arm_precheck_waits_for_initial_report_and_rechecks_load_before_write(monkeypatch):
+    """03: Late initial tcp_load report is caught in both clear_tcp_offset branches and re-checked before writing."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
+
+    class _LateReportArm:
+        axis = device_type = 6
+        connected = True
+        error_code = warn_code = 0
+        state = 2
+        ft_sensor_is_enable = False
+        _first_report_over = False
+
+        def __init__(self):
+            self.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+            self.tcp_offset = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            self.writes: list[float] = []
+
+        @property
+        def reported(self):
+            self._first_report_over = True
+            self.tcp_load = [0.8, [0.0, 0.0, 0.0]]
+            return True
+
+        def get_robot_sn(self):
+            return 0, SYNTHETIC_XARM6_SN
+
+        def get_err_warn_code(self):
+            return 0, [0, 0]
+
+        def get_state(self):
+            return 0, self.state
+
+        def get_forward_kinematics(self, **_kw):
+            return 0, [0.0, 0.0, 300.0, 0.0, 0.0, 0.0]
+
+        def motion_enable(self, enable=True):
+            del enable
+            return 0
+
+        def set_mode(self, mode=0):
+            del mode
+            return 0
+
+        def set_state(self, state=0):
+            self.state = 2 if state == 0 else state
+            return 0
+
+        def set_gravity_direction(self, _g):
+            return 0
+
+        def set_tcp_load(self, mass, _cog):
+            self.writes.append(float(mass))
+            return 0
+
+        def set_report_tau_or_i(self, _v):
+            return 0
+
+    for clear_offset in (False, True):
+        arm = _LateReportArm()
+        sess = _init_manual_session(arm)
+        args = SimpleNamespace(clear_tcp_load=False, clear_tcp_offset=clear_offset, robot="xarm6")
+        assert dyn_cli._validate_hardware_preconditions(sess, args, [], np.zeros(6)) is False
+        assert arm.writes == []
+
+    # Even if tcp_load was 0 during precheck and updated to 0.8 kg before configure_for_dynamics, write is refused.
+    args_ok = SimpleNamespace(clear_tcp_load=False, clear_tcp_offset=True, robot="xarm6")
+
+    class _StaticReadyArm(_LateReportArm):
+        _first_report_over = True
+        reported = True
+
+    arm_late2 = _StaticReadyArm()
+    arm_late2.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    sess_late2 = _init_manual_session(arm_late2, unlock_dynamics=True)
+    assert dyn_cli._validate_hardware_preconditions(sess_late2, args_ok, [], np.zeros(6)) is True
+    assert sess_late2._config_snapshot is not None
+    arm_late2.tcp_load = [0.8, [0.0, 0.0, 0.0]]
+    with pytest.raises(SafetyGateError, match="non-zero tcp_load"):
+        sess_late2.configure_for_dynamics(clear_tcp_offset=True)
+    assert arm_late2.writes == []

@@ -29,7 +29,7 @@ import yaml
 from ._rotations import matrix_to_rpy as matrix_to_rpy
 from ._rotations import pose_to_se3, se3_to_pose
 from ._rotations import rpy_to_matrix as rpy_to_matrix
-from ._sdk import open_xarm_sdk
+from ._sdk import open_xarm_sdk, parse_tcp_load
 from ._sdk import strict_int as _strict_int
 from .robots import ARMS, ConfigError, resolve_robot_alias
 
@@ -188,7 +188,7 @@ def _report_stream_status(arm: object) -> tuple[bool, bool, str | None]:
     return has_fields, True, None
 
 
-def _wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> None:
+def wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float = 0.05) -> None:
     """Wait until controller report flags confirm at least one report packet arrived."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
@@ -203,6 +203,9 @@ def _wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float
                 "refusing to assume zero tcp_offset or tcp_load"
             )
         time.sleep(poll_s)
+
+
+_wait_for_report_ready = wait_for_report_ready
 
 
 def _read_offset_attr_raw(arm: Any, field_name: str, *, allow_missing: bool = False) -> np.ndarray:
@@ -271,6 +274,42 @@ def read_tcp_offset_settled(
         poll_s=poll_s,
         confirm_nonzero=True,
     )
+
+
+def _read_tcp_load_raw(arm: Any) -> tuple[float, list[float]]:
+    raw_load = getattr(arm, "tcp_load", None)
+    parsed = parse_tcp_load(raw_load, require_non_negative=True)
+    if parsed is None:
+        raise CalibrationError(
+            f"controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative"
+        )
+    return parsed
+
+
+def read_tcp_load_settled(
+    arm: Any,
+    *,
+    timeout_s: float = 0.25,
+    poll_s: float = 0.05,
+) -> tuple[float, list[float]]:
+    """Read ``(mass_kg, [cx_mm, cy_mm, cz_mm])`` once the controller report stream is ready."""
+    if float(timeout_s) < 0.0:
+        raise ValueError("timeout_s must be >= 0")
+    if float(poll_s) <= 0.0:
+        raise ValueError("poll_s must be > 0")
+    wait_for_report_ready(arm, timeout_s=max(2.0, float(timeout_s)), poll_s=poll_s)
+    deadline = time.monotonic() + float(timeout_s)
+    mass, com = _read_tcp_load_raw(arm)
+    while True:
+        if mass > 0.0 or any(abs(v) > 0.0 for v in com):
+            mass2, com2 = _read_tcp_load_raw(arm)
+            if abs(mass2 - mass) <= 1e-6 and np.allclose(com2, com, rtol=0.0, atol=1e-6):
+                return mass2, com2
+            mass, com = mass2, com2
+        if time.monotonic() >= deadline:
+            return mass, com
+        time.sleep(poll_s)
+        mass, com = _read_tcp_load_raw(arm)
 
 
 def _validate_joints(

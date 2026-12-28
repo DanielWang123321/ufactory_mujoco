@@ -25,15 +25,23 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, disconnect_xarm_sdk
+from ._sdk import (
+    MIN_XARM_SDK_VERSION_STR,
+    connect_xarm_sdk,
+    disconnect_xarm_sdk,
+    ensure_xarm_sdk_version,
+    is_xarm_sdk_instance,
+)
 from ._sdk import extract_sdk_code as _extract_sdk_code
 from ._sdk import safe_stop_controller as _safe_stop
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
     REPORT_READY_STATES,
     SafetyGateError,
+    _reported_positive_int,
     assert_controller_healthy,
     resolve_xarm_ip,
+    robot_name_for_controller,
     verify_controller_robot,
     verify_ready_state,
 )
@@ -257,6 +265,32 @@ class XArmFTSensor:
             raise ValueError(f"{robot} does not support the AI1500 F/T sensor (use {', '.join(FT_SENSOR_ARMS)})")
         self.arm = arm
         self.robot = robot
+        self._sdk_write_gate_verified = False
+
+    def _ensure_sdk_write_gate(self) -> None:
+        """Enforce minimum SDK version and controller model parity before writing to a real SDK handle."""
+        if self._sdk_write_gate_verified:
+            return
+        if is_xarm_sdk_instance(self.arm):
+            ensure_xarm_sdk_version(error_cls=SafetyGateError)
+            if self.robot is not None:
+                verify_controller_robot(self.arm, self.robot, strict=True)
+            else:
+                axis = _reported_positive_int(getattr(self.arm, "axis", None))
+                device_type = _reported_positive_int(getattr(self.arm, "device_type", None))
+                reported = robot_name_for_controller(axis, device_type)
+                if reported is None:
+                    raise SafetyGateError(
+                        f"controller model is unknown or unreadable (axis={axis}, device_type={device_type}); "
+                        "refusing F/T sensor command"
+                    )
+                if reported not in FT_SENSOR_ARMS:
+                    raise SafetyGateError(
+                        f"connected controller {reported} does not support the AI1500 F/T sensor "
+                        f"(expected one of {', '.join(FT_SENSOR_ARMS)})"
+                    )
+                verify_controller_robot(self.arm, reported, strict=True)
+        self._sdk_write_gate_verified = True
 
     # -- read-only (no get_ft_sensor_error) --
     def read_config(self) -> dict[str, Any]:
@@ -293,6 +327,7 @@ class XArmFTSensor:
     def set_enable(self, enabled: bool) -> None:
         if not isinstance(enabled, bool):
             raise ValueError(f"enabled must be a boolean, got {enabled!r}")
+        self._ensure_sdk_write_gate()
         _sdk_code(f"set_ft_sensor_enable({enabled})", self.arm.set_ft_sensor_enable(enabled))
 
     def zero(self, *, settle_s: float = 0.2) -> None:
@@ -300,6 +335,7 @@ class XArmFTSensor:
         settle = _finite(settle_s, "settle_s")
         if settle < 0.0:
             raise ValueError("settle_s must be non-negative")
+        self._ensure_sdk_write_gate()
         assert_controller_healthy(self.arm)
         _sdk_code("set_ft_sensor_zero", self.arm.set_ft_sensor_zero())
         time.sleep(settle)
@@ -308,6 +344,7 @@ class XArmFTSensor:
         """Run the controller's load identification; the wrist moves, so ``confirm_real`` is required."""
         if not confirm_real:
             raise SafetyGateError("identify_load_offset moves the arm; pass confirm_real=True (--confirm-real)")
+        self._ensure_sdk_write_gate()
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
         explicit_reject = False
@@ -339,18 +376,21 @@ class XArmFTSensor:
     def set_load_offset(self, offset: FTLoadOffset, *, update_tcp_load: bool = False) -> None:
         """Write an identified load/zero offset. Keep ``update_tcp_load=False`` for the AI1500:
         SDK 1.18.4 then writes legacy-sensor defaults (0.270 kg, mixed units) into the TCP load."""
+        self._ensure_sdk_write_gate()
         _sdk_code("set_ft_sensor_load_offset", self.arm.set_ft_sensor_load_offset(
             offset.to_sdk_list(), association_setting_tcp_load=bool(update_tcp_load)))
 
     def configure_admittance(self, params: FTAdmittanceParams, *,
                              reaction_threshold: Sequence[float] | None = None) -> None:
         threshold = validate_admittance_threshold(reaction_threshold) if reaction_threshold is not None else None
+        self._ensure_sdk_write_gate()
         _sdk_code("set_ft_sensor_admittance_parameters", self.arm.set_ft_sensor_admittance_parameters(
             coord=params.coord, c_axis=list(params.c_axis), M=list(params.M), K=list(params.K), B=list(params.B)))
         if threshold is not None:
             _sdk_code("set_ft_admittance_ctrl_threshold", self.arm.set_ft_admittance_ctrl_threshold(list(threshold)))
 
     def configure_force_control(self, params: FTForceControlParams) -> None:
+        self._ensure_sdk_write_gate()
         _sdk_code("set_ft_sensor_force_parameters", self.arm.set_ft_sensor_force_parameters(
             coord=params.coord, c_axis=list(params.c_axis), f_ref=list(params.f_ref), limits=list(params.limits),
             kp=list(params.kp), ki=list(params.ki), kd=list(params.kd), xe_limit=list(params.xe_limit)))
@@ -362,6 +402,8 @@ class XArmFTSensor:
         checked_thresholds = validate_collision_thresholds(thresholds) if thresholds is not None else None
         checked_distance = (validate_collision_rebound_distance(rebound_distance, is_radian=is_radian)
                             if rebound_distance is not None else None)
+        if any(v is not None for v in (checked_thresholds, checked_distance, rebound, enabled)):
+            self._ensure_sdk_write_gate()
         if checked_thresholds is not None:
             _sdk_code("set_ft_collision_threshold", self.arm.set_ft_collision_threshold(list(checked_thresholds)))
         if checked_distance is not None:
@@ -377,10 +419,12 @@ class XArmFTSensor:
         """Switch the F/T mode; modes 1 and 2 let the arm move and need ``confirm_real``."""
         target = _choice(mode, FT_MODES, "mode")
         if target == FT_MODE_OFF:
+            self._ensure_sdk_write_gate()
             _sdk_code(f"set_ft_sensor_mode({target})", self.arm.set_ft_sensor_mode(target))
             return
         if not confirm_real:
             raise SafetyGateError(f"F/T mode {target} lets the arm move; pass confirm_real=True (--confirm-real)")
+        self._ensure_sdk_write_gate()
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
         explicit_reject = False
@@ -412,6 +456,7 @@ class XArmFTSensor:
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
         """Return to mode 0 (and optionally disable the sensor); always attempts both calls."""
+        self._ensure_sdk_write_gate()
         errors: list[Exception] = []
         try:
             mode_code = self.arm.set_ft_sensor_mode(FT_MODE_OFF)
@@ -435,6 +480,7 @@ class XArmFTSensor:
                  disable_on_exit: bool) -> Iterator[XArmFTSensor]:
         if not confirm_real:
             raise SafetyGateError("F/T control sessions let the arm move; pass confirm_real=True (--confirm-real)")
+        self._ensure_sdk_write_gate()
         self._assert_healthy_for_active_ft()
         self.set_enable(True)
         time.sleep(0.2)

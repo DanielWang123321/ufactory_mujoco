@@ -950,3 +950,35 @@ def test_m05_jsonable_and_jsonl_sanitize_numpy_non_finite(tmp_path):
     for line in raw_lines:
         assert "NaN" not in line and "Infinity" not in line
         json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"bad constant {c}")))
+
+
+def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(tmp_path: Path, capsys):
+    """14: Legacy v1/v2 CSV headers fail closed with exit 2; pure-sim Schema v4 CSVs still parse."""
+    old_a = tmp_path / "old_v2.csv"
+    old_b = tmp_path / "new_v2.csv"
+    old_a.write_text(
+        "schema_version,pose,q1,tau_real1,pd_hold_tau1,abs_err1,passed\n2,P,0,1,3,2,1\n",
+        encoding="utf-8",
+    )
+    old_b.write_text(
+        "schema_version,pose,q1,tau_real1,pd_hold_tau1,abs_err1,passed\n2,P,0,1,2,1,1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported or unrecognized dynamics CSV header"):
+        read_report_records(old_a)
+    capsys.readouterr()
+    assert dyn_cli.cli_report_compare([str(old_a), str(old_b)]) == 2
+    assert "Report compare error" in capsys.readouterr().err
+
+    # Pure simulation Schema v4 CSV (has q_cmd_J*_rad, empty sdk_tau_mean_J*_nm) remains readable.
+    sim_csv = tmp_path / "sim_v4.csv"
+    s0 = build_dynamics_sample(
+        SafePose(name="0", q=np.zeros(6), ee_z_mm=200.0),
+        _sim_sample(6),
+        runtime_profile=get_robot_runtime_profile("xarm6"),
+        skip_reason="sim-only",
+    )
+    write_csv_report([s0], sim_csv)
+    recs = read_report_records(sim_csv)
+    assert len(recs) == 1 and recs[0]["signed_err"] == [None] * 6
+    assert dyn_cli.cli_report_compare([str(sim_csv), str(sim_csv)]) == 0

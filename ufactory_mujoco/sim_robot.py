@@ -40,6 +40,7 @@ from .gripper_protocol import (
     FourBarSimGripper,
     SimGripperProtocol,
     create_sim_gripper,
+    resolve_gripper_ctrl_endpoints,
 )
 from .grippers import (
     GripperSpec,
@@ -177,28 +178,15 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         self._n_arm_actuators: int = int(len(self._arm_act_ids))
         self._n_arm_qpos: int = int(len(self._arm_qpos_ids))
         self._n_arm_dof: int = int(len(self._arm_dof_ids))
+        self._gripper_spec: GripperSpec | None = identify_gripper(self.model)
         self._gripper_open_ctrl: float = 0.0
         self._gripper_close_ctrl: float = 0.0
         if self._gripper_actuator_id is not None:
-            lo, hi = self._gripper_ctrl_range
-            open_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "open")
-            close_key = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "close")
-            if open_key >= 0 and close_key >= 0:
-                self._gripper_open_ctrl = float(self.model.key(open_key).ctrl[self._gripper_actuator_id])
-                self._gripper_close_ctrl = float(self.model.key(close_key).ctrl[self._gripper_actuator_id])
-            else:
-                self._gripper_open_ctrl = 0.0
-                self._gripper_close_ctrl = float(hi if abs(hi) > abs(lo) else lo)
-
-        self._gripper_spec: GripperSpec | None = identify_gripper(self.model)
-        if (
-            self._gripper_actuator_id is not None
-            and self._gripper_spec is not None
-            and self._gripper_spec.kind == "jaw"
-            and self._gripper_spec.drive_range_rad[0] != self._gripper_spec.drive_range_rad[1]
-        ):
-            self._gripper_open_ctrl = float(self._gripper_spec.drive_range_rad[0])
-            self._gripper_close_ctrl = float(self._gripper_spec.drive_range_rad[1])
+            self._gripper_open_ctrl, self._gripper_close_ctrl = resolve_gripper_ctrl_endpoints(
+                self.model,
+                self._gripper_actuator_id,
+                self._gripper_spec,
+            )
 
         self._sim_gripper: SimGripperProtocol | None = None
         self._step_hooks: list[Callable[[], None]] = []
@@ -252,8 +240,6 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             self.data,
             self._gripper_spec,
             actuator_id=self._gripper_actuator_id,
-            open_ctrl=self._gripper_open_ctrl,
-            close_ctrl=self._gripper_close_ctrl,
             n_arm_qpos=self._n_arm_qpos,
             motion_gate=self._assert_no_collision_latch,
         )

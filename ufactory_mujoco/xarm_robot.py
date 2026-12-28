@@ -20,7 +20,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, ensure_xarm_sdk_version
+from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, ensure_xarm_sdk_version, is_xarm_sdk_instance
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
 )
@@ -244,7 +244,7 @@ class XArmRobot(RobotInterface):
         self._approval: MotionApproval | None = None
         self._calibration: KinematicsCalibration | None = None
         self._owns_connection = arm_api is None
-        if arm_api is not None and type(arm_api).__module__.startswith("xarm."):
+        if arm_api is not None and is_xarm_sdk_instance(arm_api):
             ensure_xarm_sdk_version(error_cls=SafetyGateError)
         self._arm = _connect_xarm_sdk(self.ip) if arm_api is None else arm_api
         self._motion_prepared_mode: int | None = None

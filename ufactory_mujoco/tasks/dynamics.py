@@ -933,8 +933,8 @@ def main(argv=None) -> None:
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim: arm joint dynamics profile: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration", default=None,
-                        help="sim: per-unit schema-v1 joint dynamics YAML path or filename "
-                             "(falls back to XARM_DYNAMICS_CALIBRATION)")
+                        help="sim: per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' "
+                             "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
     parser.add_argument("--dynamics-calibration-dir", default=None,
                         help="sim: directory searched for bare --dynamics-calibration filenames "
                              "(default: XARM_DYNAMICS_CALIBRATION_DIR, ./calibrations)")
@@ -991,11 +991,28 @@ def main(argv=None) -> None:
         raise SystemExit(0 if report["success"] and report["completed"] else 1)
 
     try:
+        offline_sn: str | None = None
+        if args.calibration is not None:
+            if args.robot == "all":
+                parser.error("--calibration cannot be combined with --robot all")
+            from ..calibration import CalibrationError, load_kinematics_calibration
+
+            try:
+                offline_sn = load_kinematics_calibration(
+                    args.calibration, robot=args.robot
+                ).serial_number
+            except CalibrationError as exc:
+                parser.error(str(exc))
         joint_dynamics = selection_from_args(
             args.dynamics_profile,
             args.dynamics_calibration,
             robot=None if args.robot == "all" else args.robot,
+            serial_number=offline_sn,
             calibration_dir=args.dynamics_calibration_dir,
+            auto_sn_hint=(
+                "pass --calibration <kinematics.yaml> for offline SN lookup, "
+                "or pass an explicit --dynamics-calibration YAML path/filename"
+            ),
         )
     except JointDynamicsError as exc:
         parser.error(str(exc))

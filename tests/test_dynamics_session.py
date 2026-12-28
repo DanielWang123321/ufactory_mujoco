@@ -173,8 +173,8 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(mo
         arm_ok.state = init_state
         arm_ok.motion_enable.return_value = 0
         arm_ok.set_mode.return_value = 0
-        arm_ok.set_state.return_value = 0
-        arm_ok.get_state.side_effect = [(0, 2)]
+        arm_ok.set_state.side_effect = lambda st=0, _a=arm_ok: setattr(_a, "state", 2 if st == 0 else st) or 0
+        arm_ok.get_state.side_effect = lambda _a=arm_ok: (0, _a.state)
         s_ok = _init_manual_session(arm_ok)
         s_ok.unlock_motion(authorize_dynamics_hardware_check(arm_ok, robot="xarm6", confirm_real=True))
         s_ok.ensure_ready()
@@ -185,8 +185,10 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(mo
         arm2 = make_mock_arm_api()
         arm2.motion_enable.return_value = 0
         arm2.set_mode.return_value = 0
-        arm2.set_state.return_value = 0
-        arm2.get_state.side_effect = [(0, bad_post)]
+        arm2.set_state.side_effect = (
+            lambda st=0, _a=arm2, _bp=bad_post: setattr(_a, "state", _bp if st == 0 else st) or 0
+        )
+        arm2.get_state.side_effect = lambda _a=arm2: (0, _a.state)
         session2 = _init_manual_session(arm2)
         session2.unlock_motion(authorize_dynamics_hardware_check(arm2, robot="xarm6", confirm_real=True))
         with pytest.raises(SafetyGateError, match="did not enter ready state"):
@@ -238,8 +240,10 @@ def test_run_sim_collision_chain_records_order_and_failure():
         speed_rad_s=DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S,
         move_strategy="direct",
     )
-    assert [r.passed for r in results] == [True, False, True]
+    assert [r.passed for r in results] == [True, False, False]
     assert results[1].error_code == 22
+    assert results[2].error_code == 22
+    assert "skipped after self-collision" in results[2].message
 
 
 
@@ -1989,7 +1993,9 @@ def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monke
     arm_ki.set_simulation_robot.side_effect = (
         lambda on_off=False: setattr(arm_ki, "is_simulation_robot", bool(on_off)) or 0
     )
-    arm_ki.set_self_collision_detection.return_value = 0
+    arm_ki.set_self_collision_detection.side_effect = (
+        lambda val: setattr(arm_ki, "self_collision_params", [int(bool(val)), 0]) or 0
+    )
     arm_ki.is_simulation_robot = False
     arm_ki.self_collision_params = [1, 0]
     s_ki = _init_manual_session(arm_ki)
@@ -2118,7 +2124,16 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
         s_h03.configure_for_dynamics(clear_tcp_offset=True)
     assert s_h03._modified_tcp_offset is True
     assert "tcp_offset" in s_h03._uncertain_config_fields
-    arm_h03.set_tcp_offset.side_effect = lambda vals, **_kw: setattr(arm_h03, "tcp_offset", list(vals)) or 0
+    import time as _h03_time
+
+    arm_h03._last_report_time = _h03_time.monotonic() - 1.0
+    arm_h03.set_tcp_offset.side_effect = (
+        lambda vals, **_kw: (
+            setattr(arm_h03, "tcp_offset", list(vals)),
+            setattr(arm_h03, "_last_report_time", _h03_time.monotonic() + 1.0),
+            0,
+        )[-1]
+    )
     errs_h03 = s_h03.restore_controller_config(preserve_stop=False)
     assert errs_h03 == []
     assert arm_h03.tcp_offset == [0.0, 0.0, 80.0, 0.0, 0.0, 0.0]
@@ -2345,3 +2360,227 @@ def test_a01_a02_a09_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_wh
         s_ok._modified_tcp_offset = True
         assert s_ok.restore_controller_config(preserve_stop=False) == []
         arm_ok.set_tcp_offset.assert_called_once()
+
+
+def test_session_unlock_rejects_cross_device_tokens_and_verifies_model_and_sn():
+    """06: MotionApproval and ControllerSimApproval cannot unlock another controller (even of the same model)."""
+    arm_a = _make_sim_session_mock_arm()
+    arm_a.get_robot_sn.return_value = (0, "XI130500AAAA01")
+    arm_b = _make_sim_session_mock_arm()
+    arm_b.get_robot_sn.return_value = (0, "XI130500BBBB02")
+
+    tok_a = authorize_dynamics_hardware_check(arm_a, robot="xarm6", confirm_real=True)
+    sim_a, _ = authorize_controller_sim(
+        arm_a, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+
+    # 1) Same model (xarm6) but different SN (and robot_key=None on session): rejected, remains read-only.
+    sess_b = _init_manual_session(arm_b)
+    sess_b._robot_key = None
+    with pytest.raises(SafetyGateError, match="serial_number"):
+        sess_b.unlock_motion(tok_a)
+    assert sess_b.motion_unlocked is False and sess_b.read_only is True
+    arm_b.get_robot_sn.assert_called()
+
+    sim_sess_b = _init_manual_session(arm_b)
+    sim_sess_b._robot_key = None
+    with pytest.raises(SafetyGateError, match="bound to a different controller"):
+        sim_sess_b.unlock_controller_sim(sim_a)
+    assert sim_sess_b.simulation_unlocked is False
+
+    # 2) Unreadable SN on target controller: motion unlock fails closed; no-SN sim token still rejects cross-arm.
+    arm_no_sn_1 = _make_sim_session_mock_arm()
+    arm_no_sn_1.get_robot_sn.return_value = (1, "")
+    arm_no_sn_2 = _make_sim_session_mock_arm()
+    arm_no_sn_2.get_robot_sn.return_value = (1, "")
+
+    sess_no_sn = _init_manual_session(arm_no_sn_1)
+    with pytest.raises(SafetyGateError, match="serial number"):
+        sess_no_sn.unlock_motion(tok_a)
+    assert sess_no_sn.motion_unlocked is False
+
+    sim_no_sn_1, _ = authorize_controller_sim(
+        arm_no_sn_1, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
+    )
+    assert sim_no_sn_1.serial_number is None
+    sess_other_no_sn = _init_manual_session(arm_no_sn_2)
+    with pytest.raises(SafetyGateError, match="bound to a different controller"):
+        sess_other_no_sn.unlock_controller_sim(sim_no_sn_1)
+    assert sess_other_no_sn.simulation_unlocked is False
+
+    # Own session without SN succeeds for controller-sim, and locks _robot_key when omitted.
+    sess_no_sn._robot_key = None
+    sess_no_sn.unlock_controller_sim(sim_no_sn_1)
+    assert sess_no_sn.simulation_unlocked is True and sess_no_sn._robot_key == "xarm6"
+
+    # 3) Session created with robot_key=None still verifies actual controller model before unlocking.
+    arm_7 = _make_sim_session_mock_arm()
+    arm_7.axis = 7
+    arm_7.device_type = 7
+    arm_7.get_robot_sn.return_value = (0, "XI130500AAAA01")
+    sess_untyped = _init_manual_session(arm_7)
+    sess_untyped._robot_key = None
+    with pytest.raises(SafetyGateError, match="xarm7|DOF"):
+        sess_untyped.unlock_motion(tok_a)
+    assert sess_untyped.motion_unlocked is False
+
+
+def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypatch):
+    """02: finish_simulation_collision_check confirms SC readback in STOP before clearing flags or re-enabling."""
+    import time
+    from unittest.mock import patch
+
+    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    # 1) Ack=0 without self_collision_params change: stays in STOP(4), keeps pending flags, no _ensure_ready.
+    arm_ack = _make_sim_session_mock_arm()
+    arm_ack.self_collision_params = [True, 0, [0] * 6]
+    s_ack = _init_manual_session(arm_ack, unlock_sim=True)
+    before_ack = read_controller_settings(arm_ack)
+    s_ack.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+
+    def _leave_sim_drops_sc(on_off=False):
+        arm_ack.is_simulation_robot = bool(on_off)
+        if not on_off:
+            arm_ack.self_collision_params = [False, 0, [0] * 6]
+        return 0
+
+    arm_ack.set_simulation_robot.side_effect = _leave_sim_drops_sc
+    arm_ack.set_self_collision_detection.side_effect = lambda _val: 0
+    arm_ack.motion_enable.reset_mock()
+    arm_ack.set_state.reset_mock()
+    probs_ack = s_ack.finish_simulation_collision_check(
+        before_ack, simulation_timeout_s=0.0, settle_timeout_s=0.0
+    )
+    assert any("self_collision_detection" in p for p in probs_ack)
+    assert arm_ack.state == 4
+    assert [c.args for c in arm_ack.set_state.call_args_list] == [(4,)]
+    arm_ack.motion_enable.assert_not_called()
+    assert s_ack._sim_collision_sc_requested is True
+    assert s_ack._sim_collision_active is True
+
+    # 2) Delayed readback change within settle_timeout_s: waits in STOP, then clears flags & restores ready.
+    arm_del = _make_sim_session_mock_arm()
+    arm_del.self_collision_params = [True, 0, [0] * 6]
+    s_del = _init_manual_session(arm_del, unlock_sim=True)
+    before_del = read_controller_settings(arm_del)
+    s_del.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+    arm_del.set_simulation_robot.side_effect = (
+        lambda on_off=False: (
+            setattr(arm_del, "is_simulation_robot", bool(on_off)),
+            setattr(arm_del, "self_collision_params", [False, 0, [0] * 6]) if not on_off else None,
+            0,
+        )[-1]
+    )
+    arm_del.set_self_collision_detection.side_effect = lambda _val: 0
+    sc_reads = {"n": 0}
+    enable_seen_sc: list[bool] = []
+    orig_read_sc = arm_del.__dict__
+
+    def _delayed_sleep(_dt):
+        sc_reads["n"] += 1
+        if sc_reads["n"] >= 2:
+            arm_del.self_collision_params = [True, 0, [0] * 6]
+
+    del orig_read_sc
+    arm_del.motion_enable.side_effect = (
+        lambda enable=True: (enable_seen_sc.append(bool(arm_del.self_collision_params[0])), 0)[-1]
+    )
+    with patch("ufactory_mujoco.dynamics.session.time.sleep", side_effect=_delayed_sleep):
+        probs_del = s_del.finish_simulation_collision_check(
+            before_del, simulation_timeout_s=0.0, settle_timeout_s=1.0
+        )
+    assert probs_del == []
+    assert arm_del.state == 2
+    assert enable_seen_sc == [True]
+    assert s_del._sim_collision_sc_requested is False
+    assert s_del._sim_collision_active is False
+
+    # 3) Readback timeout expires before SC updates: keeps STOP(4), keeps pending flags, no ready restore.
+    arm_to = _make_sim_session_mock_arm()
+    arm_to.self_collision_params = [True, 0, [0] * 6]
+    s_to = _init_manual_session(arm_to, unlock_sim=True)
+    before_to = read_controller_settings(arm_to)
+    s_to.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+    arm_to.set_simulation_robot.side_effect = (
+        lambda on_off=False: (
+            setattr(arm_to, "is_simulation_robot", bool(on_off)),
+            setattr(arm_to, "self_collision_params", [False, 0, [0] * 6]) if not on_off else None,
+            0,
+        )[-1]
+    )
+    arm_to.set_self_collision_detection.side_effect = lambda _val: 0
+    arm_to.motion_enable.reset_mock()
+    t_now = [time.monotonic()]
+    with (
+        patch("ufactory_mujoco.dynamics.session.time.monotonic", side_effect=lambda: t_now[0]),
+        patch(
+            "ufactory_mujoco.dynamics.session.time.sleep",
+            side_effect=lambda _dt: t_now.__setitem__(0, t_now[0] + 0.3),
+        ),
+    ):
+        probs_to = s_to.finish_simulation_collision_check(
+            before_to, simulation_timeout_s=0.0, settle_timeout_s=0.5
+        )
+    assert any("self_collision_detection" in p for p in probs_to)
+    assert arm_to.state == 4
+    arm_to.motion_enable.assert_not_called()
+    assert s_to._sim_collision_sc_requested is True
+    assert s_to._sim_collision_active is True
+
+
+def test_uncertain_restore_rejects_torn_frame_and_missing_timestamp(monkeypatch):
+    """04: Uncertain config restore rejects cross-packet torn reads and missing report timestamps."""
+    import time
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    # 1) Late packet updating tcp_offset to 0 during secondary RPC must NOT falsely confirm 25 mm restore.
+    arm_torn = make_mock_arm_api()
+    arm_torn.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_torn._last_report_time = 1.0
+    arm_torn.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    arm_torn.motion_enable.return_value = 0
+    arm_torn.set_mode.return_value = 0
+    arm_torn.set_state.side_effect = lambda st=0: setattr(arm_torn, "state", 2 if st == 0 else st) or 0
+    arm_torn.get_state.side_effect = lambda: (0, arm_torn.state)
+    restore_req = {"sent": False}
+
+    def _set_offset(val, **_kw):
+        if not any(val):
+            raise TimeoutError("clear offset acknowledgement lost")
+        restore_req["sent"] = True
+        arm_torn.tcp_offset = [0.0] * 6
+        arm_torn._last_report_time = time.monotonic() + 1.0
+        return 0
+
+    arm_torn.set_tcp_offset.side_effect = _set_offset
+    s_torn = _init_manual_session(arm_torn, unlock_dynamics=True)
+    with pytest.raises(TimeoutError):
+        s_torn.configure_for_dynamics(clear_tcp_offset=True)
+    errs_torn = s_torn.restore_controller_config(preserve_stop=False)
+    assert any("unconfirmed tcp_offset restore" in e for e in errs_torn)
+    assert "tcp_offset" in s_torn._uncertain_config_fields
+
+    # 2) Missing _last_report_time on an uncertain field fails closed and retains pending flag.
+    arm_no_ts = make_mock_arm_api()
+    arm_no_ts.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_no_ts.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    arm_no_ts.motion_enable.return_value = 0
+    arm_no_ts.set_mode.return_value = 0
+    arm_no_ts.set_state.side_effect = lambda st=0: setattr(arm_no_ts, "state", 2 if st == 0 else st) or 0
+    arm_no_ts.get_state.side_effect = lambda: (0, arm_no_ts.state)
+    arm_no_ts.set_tcp_offset.side_effect = (
+        lambda val, **_kw: (_ for _ in ()).throw(TimeoutError("lost")) if not any(val) else 0
+    )
+    s_no_ts = _init_manual_session(arm_no_ts, unlock_dynamics=True)
+    with pytest.raises(TimeoutError):
+        s_no_ts.configure_for_dynamics(clear_tcp_offset=True)
+    errs_no_ts = s_no_ts.restore_controller_config(preserve_stop=False)
+    assert any("no report timestamp" in e for e in errs_no_ts)
+    assert "tcp_offset" in s_no_ts._uncertain_config_fields

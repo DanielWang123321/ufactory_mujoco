@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import InitVar, dataclass
+from dataclasses import InitVar, dataclass, field
 from typing import Any
 
 import mujoco
@@ -92,6 +92,7 @@ class ControllerSimApproval:
     robot: str
     serial_number: str | None
     issued_at_unix_s: float
+    _bound_arm: Any = field(default=None, repr=False, compare=False)
     _issuer: InitVar[object] = None
 
     def __post_init__(self, _issuer: object) -> None:
@@ -729,6 +730,22 @@ def prepare_arm_for_motion(
     assert_controller_healthy(arm, reject_stop=not allow_initial_stop)
     if require_simulation:
         assert_controller_in_simulation_mode(arm, action=ready_label)
+
+    def _read_prepare_state(step_label: str) -> int | None:
+        state_getter = getattr(arm, "get_state", None)
+        if callable(state_getter):
+            code, cur_state = parse_get_state_response(
+                state_getter(), label=f"get_state() during {step_label}"
+            )
+            if code != 0:
+                raise SafetyGateError(
+                    f"get_state() during {step_label} failed with SDK code {code}; refusing to continue"
+                )
+            return cur_state
+        return _strict_int(getattr(arm, "state", None))
+
+    initial_state = _read_prepare_state(ready_label)
+    left_initial_stop = not (allow_initial_stop and initial_state == REPORT_STATE_STOPPING)
     operations: list[tuple[str, Any]] = []
     if not are_motors_enabled(arm, dof=dof):
         operations.append(("motion_enable", lambda: arm.motion_enable(enable=True)))
@@ -740,13 +757,26 @@ def prepare_arm_for_motion(
     )
     stopped = False
     try:
-        for op_label, fn in operations:
+        for idx, (op_label, fn) in enumerate(operations):
             raw_code = fn()
             code = _strict_int(raw_code)
             if code is None or code != 0:
                 stopped = True
                 arm.set_state(REPORT_STATE_STOPPING)
                 raise SafetyGateError(f"{op_label} failed with SDK code {raw_code!r}; controller stopped")
+            if idx + 1 < len(operations):
+                assert_controller_healthy(arm, reject_stop=left_initial_stop)
+                if require_simulation:
+                    assert_controller_in_simulation_mode(arm, action=f"{ready_label} after {op_label}")
+                post_op_state = _read_prepare_state(op_label)
+                if post_op_state == REPORT_STATE_STOPPING and left_initial_stop:
+                    stopped = True
+                    raise SafetyGateError(
+                        f"controller entered STOP state (4) during {op_label}; "
+                        "keeping STOP state and refusing to resume motion automatically"
+                    )
+                if post_op_state is not None and post_op_state != REPORT_STATE_STOPPING:
+                    left_initial_stop = True
         stopped = True
         state = verify_ready_state(arm, label=ready_label, settle_s=settle_s)
         if require_simulation:
@@ -970,6 +1000,7 @@ def authorize_controller_sim(
             robot=robot_key,
             serial_number=sn,
             issued_at_unix_s=time.time(),
+            _bound_arm=arm,
             _issuer=_ISSUER,
         ),
         q_before,

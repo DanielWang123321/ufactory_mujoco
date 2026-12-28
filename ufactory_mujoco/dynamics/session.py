@@ -16,8 +16,16 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from .. import safety as _safety
 from .._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, disconnect_xarm_sdk, read_controller_state
-from ..calibration import CalibrationError, canonical_robot_key, read_tcp_offset_settled
+from ..calibration import (
+    CalibrationError,
+    canonical_robot_key,
+    get_robot_sn,
+    read_tcp_offset_settled,
+    wait_for_report_ready,
+)
+from ..ft_sensor import is_hardware_ft_sensor_enabled
 from ..safety import (
     REPORT_STATE_DECEL_STOP,
     REPORT_STATE_IN_MOTION,
@@ -37,6 +45,7 @@ from ..safety import (
     read_arm_joint_positions,
     read_err_warn_code,
     read_simulation_robot_flag,
+    verify_controller_robot,
 )
 from ._session_helpers import (
     DEFAULT_GRAVITY_DIRECTION,
@@ -50,6 +59,9 @@ from ._session_helpers import (
     _capture_controller_snapshot,
     _check_config_code,
     _describe_unrestored_config,
+    _float_tuple,
+    _parse_tcp_load_flat,
+    _read_report_tau_or_i,
     _validate_joint_vector,
     build_motion_waypoints,
     controller_settings_changes,
@@ -275,6 +287,8 @@ class RealRobotSession:
     _sim_collision_sim_requested: bool = False
     _sim_collision_sc_requested: bool = False
     _sim_collision_c22_stopped: bool = False
+    _preflight_checked: bool = False
+    _preflight_allow_nonzero_load: bool = False
 
     def __init__(
         self,
@@ -325,10 +339,8 @@ class RealRobotSession:
             connect_error_msg=f"Failed to connect to xArm at {ip}",
         )
         if robot_key is not None:
-            from ..safety import verify_controller_robot
-
             try:
-                verify_controller_robot(self.arm, robot_key)
+                _safety.verify_controller_robot(self.arm, robot_key)
             except BaseException:
                 disconnect_xarm_sdk(self.arm)
                 raise
@@ -356,6 +368,21 @@ class RealRobotSession:
         if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
             raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
         assert_controller_healthy(self.arm)
+        verify_controller_robot(self.arm, approval.robot)
+        expected_sn = (approval.serial_number or "").strip()
+        if not expected_sn:
+            raise SafetyGateError("MotionApproval is missing serial_number; refusing to unlock motion")
+        try:
+            actual_sn = get_robot_sn(self.arm)
+        except CalibrationError as exc:
+            raise SafetyGateError(f"cannot verify controller serial number for unlock_motion: {exc}") from exc
+        if actual_sn != expected_sn:
+            raise SafetyGateError(
+                f"approval serial_number {expected_sn!r} != connected controller {actual_sn!r}; "
+                "refusing to unlock motion"
+            )
+        if robot_key is None:
+            self._robot_key = canonical_robot_key(approval.robot)
         self._motion_approval = approval
         self.read_only = False
 
@@ -367,6 +394,35 @@ class RealRobotSession:
         if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
             raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
         assert_controller_healthy(self.arm)
+        verify_controller_robot(self.arm, approval.robot)
+        bound_arm = getattr(approval, "_bound_arm", None)
+        if bound_arm is not None and bound_arm is not self.arm:
+            raise SafetyGateError(
+                "ControllerSimApproval is bound to a different controller connection/session; "
+                "issue approval on this session's arm"
+            )
+        try:
+            actual_sn: str | None = get_robot_sn(self.arm)
+        except CalibrationError:
+            actual_sn = None
+        if approval.serial_number is not None:
+            if actual_sn is None:
+                raise SafetyGateError(
+                    f"approval requires serial_number {approval.serial_number!r}, "
+                    "but connected controller serial number is unreadable"
+                )
+            if actual_sn != approval.serial_number:
+                raise SafetyGateError(
+                    f"approval serial_number {approval.serial_number!r} != connected controller {actual_sn!r}; "
+                    "refusing controller-sim unlock"
+                )
+        elif actual_sn is not None:
+            raise SafetyGateError(
+                f"approval was issued without a serial number, "
+                f"but connected controller reports {actual_sn!r}; refusing controller-sim unlock"
+            )
+        if robot_key is None:
+            self._robot_key = canonical_robot_key(approval.robot)
         self._sim_approval = approval
 
     def _require_config_write(self, action: str, *, allow_sim: bool = False) -> None:
@@ -486,9 +542,32 @@ class RealRobotSession:
             raise
         uncertain.discard(field_name)
 
+    def _verify_preflight_config_before_write(self, snap: ControllerConfigSnapshot) -> None:
+        if not bool(getattr(self, "_preflight_checked", False)):
+            return
+        if is_hardware_ft_sensor_enabled(self.arm):
+            raise SafetyGateError(
+                "configure_for_dynamics refused: controller reported an enabled F/T sensor after precheck"
+            )
+        if snap.tcp_load is None or not math.isfinite(snap.tcp_load[0]) or snap.tcp_load[0] < 0.0:
+            raise SafetyGateError(
+                f"configure_for_dynamics refused: controller tcp_load ({getattr(self.arm, 'tcp_load', None)!r}) "
+                "is unreadable, non-finite, or negative"
+            )
+        if snap.tcp_load[0] > 0.05 and not bool(getattr(self, "_preflight_allow_nonzero_load", False)):
+            raise SafetyGateError(
+                f"configure_for_dynamics refused: controller reported non-zero tcp_load "
+                f"({snap.tcp_load[0]:.3f} kg > 0.050 kg) without --clear-tcp-load"
+            )
+
     def _apply_dynamics_config(self, *, clear_tcp_offset: bool = False) -> None:
-        if getattr(self, "_config_snapshot", None) is None:
-            self._config_snapshot = _capture_controller_snapshot(self.arm)
+        try:
+            wait_for_report_ready(self.arm)
+        except CalibrationError as exc:
+            raise SafetyGateError(str(exc)) from exc
+        live_snap = _capture_controller_snapshot(self.arm)
+        self._verify_preflight_config_before_write(live_snap)
+        self._config_snapshot = live_snap
         self._motion_mode = MODE_POSITION
         self.ensure_ready(MODE_POSITION)
         arm = self.arm
@@ -506,6 +585,16 @@ class RealRobotSession:
         )
         # Controller leaves ready state after gravity-direction / load updates on xArm firmware.
         self.ensure_ready(MODE_POSITION)
+        pre_load_snap = _capture_controller_snapshot(arm)
+        if pre_load_snap.tcp_load is not None and self._config_snapshot is not None:
+            self._config_snapshot = ControllerConfigSnapshot(
+                tcp_load=pre_load_snap.tcp_load,
+                tcp_offset=self._config_snapshot.tcp_offset,
+                gravity_direction=self._config_snapshot.gravity_direction,
+                report_tau_or_i=self._config_snapshot.report_tau_or_i,
+                self_collision_detection=self._config_snapshot.self_collision_detection,
+            )
+        self._verify_preflight_config_before_write(pre_load_snap)
         self._write_config_field(
             "tcp_load",
             "set_tcp_load(0)",
@@ -672,7 +761,6 @@ class RealRobotSession:
             problems.append("self_collision_detection initial value is unreadable; skipping self-collision restore")
 
         do_leave_sim = False
-        did_ready_wait = False
         stop_confirmed = False
         allow_sc_restore = False
         primary_exc: BaseException | None = None
@@ -757,6 +845,12 @@ class RealRobotSession:
                     self._stopped = True
                 raise
             finally:
+                sim_left = False
+                sc_done = False
+                changes: list[str] = []
+                settle_deadline = time.monotonic() + (
+                    max(0.0, settle_timeout_s) if primary_exc is None else 0.0
+                )
                 if allow_sc_restore and need_sc_restore:
                     try:
                         current_sc = read_self_collision_detection_flag(arm)
@@ -782,7 +876,40 @@ class RealRobotSession:
                             sim_left = read_simulation_robot_flag(arm) is False
                         except Exception:
                             sim_left = False
-                    sc_done = (not need_sc_restore) or (allow_sc_restore and not sc_restore_failed)
+                    sc_confirmed = not need_sc_restore
+                    if need_sc_restore and allow_sc_restore and not sc_restore_failed:
+                        while True:
+                            try:
+                                readback_sc = read_self_collision_detection_flag(arm)
+                            except Exception as exc:
+                                problems.append(
+                                    f"reading self_collision_detection after restore raised {exc}"
+                                )
+                                readback_sc = None
+                                break
+                            if readback_sc is before.self_collision_detection:
+                                sc_confirmed = True
+                                break
+                            if time.monotonic() >= settle_deadline:
+                                break
+                            time.sleep(SETTLE_POLL_S)
+                    if primary_exc is None:
+                        try:
+                            changes = controller_settings_changes(before, read_controller_settings(arm))
+                            if do_leave_sim and settle_timeout_s > 0.0 and not changes:
+                                time.sleep(min(0.2, float(settle_timeout_s)))
+                                changes = controller_settings_changes(before, read_controller_settings(arm))
+                            while changes and time.monotonic() < settle_deadline:
+                                time.sleep(SETTLE_POLL_S)
+                                changes = controller_settings_changes(before, read_controller_settings(arm))
+                            if need_sc_restore and allow_sc_restore and not sc_restore_failed:
+                                sc_confirmed = (
+                                    read_self_collision_detection_flag(arm)
+                                    is before.self_collision_detection
+                                )
+                        except Exception as exc:
+                            problems.append(f"reading controller settings after cleanup failed: {exc}")
+                    sc_done = (not need_sc_restore) or sc_confirmed
                     if do_leave_sim:
                         if sim_left:
                             self._sim_collision_sim_requested = False
@@ -792,11 +919,15 @@ class RealRobotSession:
                                 problems.append("unrestored simulation_robot (original=False)")
                     if sc_done:
                         self._sim_collision_sc_requested = False
-                    elif need_sc_restore and not any("unrestored self_collision_detection" in p for p in problems):
-                        problems.append(
-                            f"unrestored self_collision_detection (original={before.self_collision_detection})"
-                        )
-                    if sim_left and sc_done:
+                    else:
+                        self._stopped = True
+                        if need_sc_restore:
+                            self._sim_collision_sc_requested = True
+                            if not any("unrestored self_collision_detection" in p for p in problems):
+                                problems.append(
+                                    f"unrestored self_collision_detection (original={before.self_collision_detection})"
+                                )
+                    if sim_left and sc_done and not changes:
                         self._sim_collision_active = False
                         self._sim_collision_c22_stopped = False
                 if primary_exc is not None and problems and hasattr(primary_exc, "add_note"):
@@ -805,29 +936,31 @@ class RealRobotSession:
                     )
             if (
                 stop_confirmed
+                and sim_left
+                and sc_done
                 and allow_sc_restore
                 and restore_ready
                 and (do_leave_sim or did_write_sc)
                 and not problems
+                and not changes
                 and not was_stopped_before_cleanup
                 and not sim_lost_before_cleanup
             ):
                 try:
                     self._ensure_ready(MODE_POSITION, allow_stop=True, allow_sim_transition=True)
-                    did_ready_wait = True
                 except Exception as exc:
                     problems.append(f"post-sim ready restore failed: {exc}")
+                try:
+                    changes = controller_settings_changes(before, read_controller_settings(arm))
+                    if changes:
+                        self._stopped = True
+                except Exception as exc:
+                    problems.append(f"reading controller settings after ready restore failed: {exc}")
+            return problems + changes
 
-        deadline = time.monotonic() + (max(0.0, settle_timeout_s) if started else 0.0)
-        changes: list[str] = []
+        changes = []
         try:
             changes = controller_settings_changes(before, read_controller_settings(arm))
-            if started and do_leave_sim and settle_timeout_s > 0.0 and not did_ready_wait and not changes:
-                time.sleep(min(0.2, float(settle_timeout_s)))
-                changes = controller_settings_changes(before, read_controller_settings(arm))
-            while changes and time.monotonic() < deadline:
-                time.sleep(SETTLE_POLL_S)
-                changes = controller_settings_changes(before, read_controller_settings(arm))
         except Exception as exc:
             problems.append(f"reading controller settings after cleanup failed: {exc}")
         return problems + changes
@@ -925,12 +1058,6 @@ class RealRobotSession:
                 errors.append(f"{label} raised {exc}")
                 return False
 
-        def _current_settings() -> ControllerSettings | None:
-            try:
-                return read_controller_settings(arm)
-            except Exception:
-                return None
-
         def _report_timestamp() -> float | None:
             inner = getattr(arm, "_arm", None)
             for obj in (arm, inner):
@@ -941,12 +1068,23 @@ class RealRobotSession:
                     return float(ts)
             return None
 
-        def _readback_matches(field_name: str, expected: Any, settings: ControllerSettings | None) -> bool:
-            if settings is None:
-                return False
+        def _read_single_restore_field(field_name: str) -> Any:
+            try:
+                if field_name == "report_tau_or_i":
+                    return _read_report_tau_or_i(arm)
+                if field_name == "tcp_offset":
+                    return _float_tuple(getattr(arm, "tcp_offset", None))
+                if field_name == "gravity_direction":
+                    return _float_tuple(getattr(arm, "gravity_direction", None))
+                if field_name == "tcp_load":
+                    return _parse_tcp_load_flat(getattr(arm, "tcp_load", None))
+            except Exception:
+                return None
+            return None
+
+        def _field_value_matches(field_name: str, expected: Any, actual: Any) -> bool:
             if field_name == "report_tau_or_i":
-                return settings.report_tau_or_i == expected
-            actual = getattr(settings, field_name, None)
+                return actual == expected
             if actual is None or len(actual) != len(expected):
                 return False
             return bool(np.allclose(actual, expected, atol=1e-3))
@@ -959,38 +1097,66 @@ class RealRobotSession:
             prev_report_ts: float | None,
             timeout_s: float = 0.5,
         ) -> bool:
-            """Confirm an uncertain write was restored using a readback provably newer than the write."""
+            """Confirm an uncertain write was restored using a single-frame readback provably newer than the write."""
             if field_name == "report_tau_or_i":
-                settings = _current_settings()
-                if _readback_matches(field_name, expected, settings):
+                readback_val = _read_single_restore_field(field_name)
+                if _field_value_matches(field_name, expected, readback_val):
                     return True
-                readback_val = None if settings is None else settings.report_tau_or_i
                 errors.append(
                     f"unconfirmed {field_name} restore (readback={readback_val!r}, "
                     f"expected={expected!r}; verify manually)"
                 )
                 return False
 
-            has_report_ts = prev_report_ts is not None
             deadline = time.monotonic() + max(0.0, timeout_s)
             max_polls = 20
             polls = 0
+            saw_any_ts = prev_report_ts is not None
+            saw_fresh_frame = False
+            last_val: Any = None
             while True:
-                settings = _current_settings()
-                cur_ts = _report_timestamp() if has_report_ts else None
-                fresh = (
-                    (cur_ts is not None and cur_ts > write_ts and (prev_report_ts is None or cur_ts > prev_report_ts))
-                    if has_report_ts
-                    else True
+                ts_before = _report_timestamp()
+                if ts_before is not None:
+                    saw_any_ts = True
+                val_1 = _read_single_restore_field(field_name)
+                ts_after = _report_timestamp()
+                if ts_after is not None:
+                    saw_any_ts = True
+                last_val = val_1
+                same_frame = ts_before is not None and ts_after == ts_before
+                fresh = bool(
+                    same_frame
+                    and ts_before is not None
+                    and ts_before > write_ts
+                    and (prev_report_ts is None or ts_before > prev_report_ts)
                 )
-                if fresh and _readback_matches(field_name, expected, settings):
-                    return True
+                if fresh:
+                    saw_fresh_frame = True
+                    if _field_value_matches(field_name, expected, val_1):
+                        # Guard against xarm/x3/base.py updating _last_report_time (line 1638)
+                        # before trailing packet fields (lines 1668/1798/1815) finish unpacking.
+                        time.sleep(min(0.02, SETTLE_POLL_S))
+                        ts_c1 = _report_timestamp()
+                        val_2 = _read_single_restore_field(field_name)
+                        ts_c2 = _report_timestamp()
+                        last_val = val_2
+                        if (
+                            ts_c1 is not None
+                            and ts_c1 == ts_c2
+                            and ts_c1 >= ts_before
+                            and _field_value_matches(field_name, expected, val_2)
+                        ):
+                            return True
                 polls += 1
                 if time.monotonic() >= deadline or polls >= max_polls:
                     break
                 time.sleep(min(0.05, SETTLE_POLL_S))
-            last_val = None if settings is None else getattr(settings, field_name, None)
-            reason = "no fresh report after write" if has_report_ts and not fresh else f"readback={last_val!r}"
+            if not saw_any_ts:
+                reason = "no report timestamp available to confirm fresh readback"
+            elif not saw_fresh_frame:
+                reason = "no fresh report after write"
+            else:
+                reason = f"readback={last_val!r}"
             errors.append(
                 f"unconfirmed {field_name} restore ({reason}, expected={list(expected)!r}; verify manually)"
             )
@@ -1134,8 +1300,8 @@ class RealRobotSession:
             if aborted is not None:
                 return aborted
             prev_ts = _report_timestamp() if uses_report_ts else None
-            write_ts = time.monotonic()
             field_ok = _try_restore(call_label, call_fn)
+            write_ts = time.monotonic()
             if needs_ready:
                 try:
                     self.ensure_ready(MODE_POSITION)
@@ -1533,8 +1699,6 @@ class RealRobotSession:
                         and state_reason == "controller is in STOP state (4)"
                     ):
                         self._sim_collision_c22_stopped = True
-                        if i == len(waypoints):
-                            continue
                         raise RobotMotionError(
                             f"self-collision (error_code=22) at waypoint {i}/{len(waypoints)} "
                             f"({format_arm_status(self.arm)})",

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,7 @@ from ._sdk import (
     connect_xarm_sdk,
     disconnect_xarm_sdk,
     ensure_xarm_sdk_version,
+    is_xarm_sdk_instance,
     read_err_warn_code,
     strict_int,
 )
@@ -58,6 +60,7 @@ from .calibration import (
     parse_sn_model_code,
     read_controller_offset_settled,
     read_tcp_offset_settled,
+    wait_for_report_ready,
 )
 from .robots import ARMS, model_dir
 from .safety import robot_name_for_controller
@@ -447,6 +450,46 @@ def _raise_if_world_offset_unreported(arm: Any, *, sync_rpc: bool = False) -> No
         )
 
 
+def _world_offset_field_status(arm: Any) -> tuple[bool, str | None]:
+    """Return ``(populated, fatal_reason)`` for ``world_offset`` availability on ``arm``.
+
+    ``xarm-python-sdk`` initializes ``_world_offset = [0] * 6`` (integers) and only populates
+    it with floats inside ``__handle_report_rich`` when ``len(rx_data) >= 312`` (never on
+    ``normal``/``real`` report streams or ``< 312``-byte rich packets).
+    """
+    inner = getattr(arm, "_arm", None)
+    for obj in (arm, inner):
+        if obj is None:
+            continue
+        report_type = getattr(obj, "_report_type", getattr(obj, "report_type", None))
+        if isinstance(report_type, str) and report_type.strip().lower() != "rich":
+            return (
+                False,
+                f"controller report stream type {report_type.strip()!r} does not include world_offset "
+                "(requires 'rich' report >= 312 bytes)",
+            )
+        if getattr(obj, "_is_old_protocol", False) is True:
+            return (
+                False,
+                "controller legacy report protocol does not include world_offset "
+                "(requires 'rich' report >= 312 bytes)",
+            )
+        rep_data = getattr(obj, "report_data", None)
+        total_num = strict_int(getattr(rep_data, "total_num", None)) if rep_data is not None else None
+        if total_num is not None and 0 < total_num < 312:
+            return (
+                False,
+                f"controller rich report packet ({total_num} bytes < 312 bytes) does not include world_offset",
+            )
+        if hasattr(obj, "_world_offset"):
+            raw_wo = getattr(obj, "_world_offset", None)
+            if not isinstance(raw_wo, (list, tuple)) or len(raw_wo) < 6:
+                return False, "controller _world_offset buffer is unreadable or missing"
+            if not all(isinstance(v, float) and not isinstance(v, bool) for v in raw_wo[:6]):
+                return False, None
+    return True, None
+
+
 def read_world_offset(
     arm: Any,
     *,
@@ -459,13 +502,31 @@ def read_world_offset(
     if float(poll_s) <= 0.0:
         raise ValueError("poll_s must be > 0")
     _raise_if_world_offset_unreported(arm, sync_rpc=True)
+    deadline = time.monotonic() + float(timeout_s)
+    populated, fatal_reason = _world_offset_field_status(arm)
+    if fatal_reason is not None:
+        raise CalibrationError(fatal_reason)
+    wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
+    while True:
+        populated, fatal_reason = _world_offset_field_status(arm)
+        if fatal_reason is not None:
+            raise CalibrationError(fatal_reason)
+        if populated:
+            break
+        if time.monotonic() >= deadline:
+            raise CalibrationError(
+                "controller rich report did not include world_offset "
+                "(requires firmware rich report >= 312 bytes)"
+            )
+        time.sleep(poll_s)
+    remaining = max(0.0, deadline - time.monotonic())
     values = read_controller_offset_settled(
         arm,
         field_name="world_offset",
-        timeout_s=timeout_s,
+        timeout_s=remaining,
         poll_s=poll_s,
         confirm_nonzero=False,
-        allow_missing=True,
+        allow_missing=False,
     )
     _raise_if_world_offset_unreported(arm, sync_rpc=False)
     return values
@@ -506,7 +567,7 @@ def export_controller_fk_calibration(
         except Exception as exc:
             print(f"[Failed] cannot connect to {robot_ip}: {exc}", file=sys.stderr)
             return 1
-    elif type(arm).__module__.startswith("xarm."):
+    elif is_xarm_sdk_instance(arm):
         try:
             ensure_xarm_sdk_version(error_cls=CalibrationError)
         except CalibrationError as exc:

@@ -25,6 +25,7 @@ defaults:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: publish-${{ github.event.inputs.target || 'pypi' }}-${{ github.ref }}
@@ -47,6 +48,7 @@ jobs:
           cache: pip
 
       - name: Verify version parity and CHANGELOG entry
+        id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
@@ -90,6 +92,7 @@ jobs:
           elif workflow_ref_type == "tag" and workflow_ref_name.startswith("v"):
               expected_tag = workflow_ref_name
 
+          resolved_tag_commit = ""
           if target_index == "pypi":
               if not expected_tag.startswith("v"):
                   raise SystemExit(
@@ -123,6 +126,13 @@ jobs:
           heading_re = re.compile(rf"^## \[{re.escape(pkg_version)}\](?:\s*-.*)?$", re.MULTILINE)
           if heading_re.search(changelog) is None and target_index == "pypi":
               raise SystemExit(f"Missing CHANGELOG.md section for version {pkg_version!r}")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with Path(gh_out).open("a", encoding="utf-8") as fh:
+                  fh.write(f"target_index={target_index}\n")
+                  fh.write(f"expected_tag={expected_tag}\n")
+                  fh.write(f"tag_commit={resolved_tag_commit}\n")
+                  fh.write(f"pkg_version={pkg_version}\n")
           print("Version, tag commit, and CHANGELOG verification passed.")
           PY
 
@@ -132,20 +142,53 @@ jobs:
           pip install build twine
           pip install -r requirements-lock.txt -e .
 
-      - name: Build sdist and wheel
+      - name: Obtain distributions (reuse CI-verified Release archives for PyPI; build for TestPyPI)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_INDEX: ${{ steps.meta.outputs.target_index }}
+          EXPECTED_TAG: ${{ steps.meta.outputs.expected_tag }}
+          TAG_COMMIT: ${{ steps.meta.outputs.tag_commit }}
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
         run: |
-          mkdir -p build/publish
+          set -euo pipefail
+          mkdir -p build/publish dist
           python scripts/accept_installed.py --record-reference build/publish/reference.json
-          python -m build
+          if [ "$TARGET_INDEX" = "pypi" ]; then
+            CI_RUNS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT}&status=completed&per_page=50")
+            TAG_COMMIT="$TAG_COMMIT" python -c '
+          import json, os, sys
+          sha = os.environ["TAG_COMMIT"]
+          runs = json.loads(sys.stdin.read()).get("workflow_runs", [])
+          ok = any(r.get("head_sha") == sha and r.get("conclusion") == "success" for r in runs)
+          if not ok:
+              raise SystemExit(f"Refusing PyPI publish: no successful ci.yml workflow run found for tag commit {sha}")
+          print(f"Verified successful ci.yml run for commit {sha}.")
+          ' <<<"$CI_RUNS"
+            gh release download "$EXPECTED_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir dist \
+              --pattern "ufactory_mujoco-${PKG_VERSION}-py3-none-any.whl" \
+              --pattern "ufactory_mujoco-${PKG_VERSION}.tar.gz" \
+              --pattern "SHA256SUMS.txt"
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+          else
+            python -m build
+          fi
 
-      - name: Validate distributions and generate checksums
+      - name: Validate distributions and verify checksums
+        env:
+          TARGET_INDEX: ${{ steps.meta.outputs.target_index }}
         run: |
-          python -m twine check --strict dist/*
+          python -m twine check --strict dist/*.whl dist/*.tar.gz
           python scripts/accept_installed.py \
             --check-dist dist \
             --reference build/publish/reference.json \
             --report build/publish/distribution.json
-          python scripts/accept_installed.py --write-checksums dist
+          if [ "$TARGET_INDEX" = "pypi" ]; then
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+          else
+            python scripts/accept_installed.py --write-checksums dist
+          fi
 
       - name: Clean-venv wheel install smoke check
         run: |

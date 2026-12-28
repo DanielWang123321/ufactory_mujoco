@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import mujoco
+import numpy as np
 
 from .g2 import checked
 
@@ -140,15 +141,29 @@ class MuJoCoBioG2Adapter:
         actuator_id: int,
         parameters: ServoParameters = _DEFAULT_SERVO_PARAMETERS,
     ) -> None:
-        self.model = model
-        self.data = data
-        self.actuator_id = int(actuator_id)
-        self.parameters = parameters
+        if isinstance(actuator_id, (bool, np.bool_)) or not isinstance(actuator_id, (int, np.integer)):
+            raise TypeError(f"actuator_id must be an integer, got {actuator_id!r}")
+        aid = int(actuator_id)
+        if not (0 <= aid < int(model.nu)):
+            raise ValueError(f"actuator_id {aid} out of range [0, {model.nu})")
 
         right_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, RIGHT_JOINT)
         left_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, LEFT_JOINT)
         if right_jnt < 0 or left_jnt < 0:
             raise ValueError(f"Bio Gripper G2 joints ({RIGHT_JOINT!r}, {LEFT_JOINT!r}) not found in MjModel")
+        if (
+            int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT)
+            or int(model.actuator_trnid[aid, 0]) != right_jnt
+        ):
+            act_name = model.actuator(aid).name or ""
+            raise ValueError(
+                f"actuator {aid} ({act_name!r}) does not drive Bio Gripper G2 joint {RIGHT_JOINT!r}"
+            )
+
+        self.model = model
+        self.data = data
+        self.actuator_id = aid
+        self.parameters = parameters
 
         self.right_qpos_adr = int(model.jnt_qposadr[right_jnt])
         self.right_dof_adr = int(model.jnt_dofadr[right_jnt])

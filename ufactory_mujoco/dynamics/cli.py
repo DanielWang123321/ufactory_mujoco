@@ -6,7 +6,6 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import os
 import sys
 from collections.abc import Sequence
@@ -17,12 +16,15 @@ from typing import Any
 import numpy as np
 
 from ..calibration import (
+    CalibrationError,
     KinematicsCalibration,
     fetch_robot_sn_from_ip,
     has_per_unit_kinematics_calibration,
     kinematics_suffix_from_sn,
     load_kinematics_calibration,
     parse_sn_model_code,
+    read_tcp_load_settled,
+    wait_for_report_ready,
 )
 from ..controller_fk import export_kinematics_calibration
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
@@ -40,6 +42,7 @@ from ..safety import (
     SafetyGateError,
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
+    read_err_warn_code,
     resolve_xarm_ip,
 )
 from ._cli_args import (
@@ -437,46 +440,54 @@ def _validate_hardware_preconditions(
     safe_poses: Sequence[Any],
     home_qpos: np.ndarray,
 ) -> bool:
-    if is_hardware_ft_sensor_enabled(session.arm):
-        robot_hint = getattr(args, "robot", None) or "xarm6"
+    from ._session_helpers import _capture_controller_snapshot
+    from .session import RealRobotSession
+
+    try:
+        wait_for_report_ready(session.arm)
+    except CalibrationError as exc:
         session.print_config()
-        print(
-            "\n[FAIL] Controller reports an enabled F/T sensor; "
-            "bare-arm hardware check refuses to move without F/T sensor collision & mass modeling."
-        )
-        print(
-            f"[HINT] Use `ufactory-mujoco dynamics --robot {robot_hint} "
-            "--gripper ft_sensor --mode sdk-sim ...` for F/T-equipped validation."
-        )
+        print(f"\n[FAIL] {exc}; bare-arm hardware check refuses to move.")
         return False
-    raw_load = getattr(session.arm, "tcp_load", None)
-    load_kg: float | None = None
-    if isinstance(raw_load, (list, tuple)) and len(raw_load) >= 1:
-        mass_raw = raw_load[0]
-        if not isinstance(mass_raw, (bool, np.bool_)):
-            try:
-                cand = float(mass_raw)
-            except (TypeError, ValueError):
-                cand = float("nan")
-            if math.isfinite(cand) and cand >= 0.0:
-                load_kg = cand
-    if load_kg is None:
-        session.print_config()
-        print(
-            f"\n[FAIL] Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
-            "bare-arm hardware check refuses to move."
-        )
-        return False
-    if load_kg > 0.05 and not args.clear_tcp_load:
-        session.print_config()
-        print(
-            f"\n[FAIL] Controller reports non-zero tcp_load ({load_kg:.3f} kg > 0.050 kg); "
-            "bare-arm hardware check refuses to move or zero payload with an attached end effector."
-        )
-        print(
-            "[HINT] Detach the end effector and set tcp_load=0, or pass --clear-tcp-load "
-            "if bare flange is verified."
-        )
+
+    def _check_ft_and_load() -> tuple[bool, float | None]:
+        if is_hardware_ft_sensor_enabled(session.arm):
+            robot_hint = getattr(args, "robot", None) or "xarm6"
+            session.print_config()
+            print(
+                "\n[FAIL] Controller reports an enabled F/T sensor; "
+                "bare-arm hardware check refuses to move without F/T sensor collision & mass modeling."
+            )
+            print(
+                f"[HINT] Use `ufactory-mujoco dynamics --robot {robot_hint} "
+                "--gripper ft_sensor --mode sdk-sim ...` for F/T-equipped validation."
+            )
+            return False, None
+        raw_load = getattr(session.arm, "tcp_load", None)
+        try:
+            load_kg, _ = read_tcp_load_settled(session.arm, timeout_s=0.1, poll_s=0.02)
+        except CalibrationError:
+            session.print_config()
+            print(
+                f"\n[FAIL] Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
+                "bare-arm hardware check refuses to move."
+            )
+            return False, None
+        if load_kg > 0.05 and not args.clear_tcp_load:
+            session.print_config()
+            print(
+                f"\n[FAIL] Controller reports non-zero tcp_load ({load_kg:.3f} kg > 0.050 kg); "
+                "bare-arm hardware check refuses to move or zero payload with an attached end effector."
+            )
+            print(
+                "[HINT] Detach the end effector and set tcp_load=0, or pass --clear-tcp-load "
+                "if bare flange is verified."
+            )
+            return False, load_kg
+        return True, load_kg
+
+    ok, _ = _check_ft_and_load()
+    if not ok:
         return False
     if not args.clear_tcp_offset:
         offset_z_issues = _check_controller_tcp_offset_z(session, safe_poses, home_qpos)
@@ -490,6 +501,14 @@ def _validate_hardware_preconditions(
                 print(f"  - {issue}")
             print("[HINT] Clear controller tcp_offset or pass --clear-tcp-offset if bare flange is verified.")
             return False
+        # Re-verify F/T and tcp_load in case a delayed report arrived while waiting for tcp_offset.
+        ok_after, _ = _check_ft_and_load()
+        if not ok_after:
+            return False
+    if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
+        session._config_snapshot = _capture_controller_snapshot(session.arm)
+        session._preflight_checked = True
+        session._preflight_allow_nonzero_load = bool(args.clear_tcp_load)
     return True
 
 
@@ -1317,11 +1336,132 @@ class SimCollisionResult:
     message: str = ""
 
 
-def _read_sim_collision_error_code(arm: Any) -> int | None:
-    """Query live controller error code without relying on stale async report attributes."""
-    from .session import _read_live_error_code
+def _evaluate_sim_collision_move(
+    session: Any,
+    pose_name: str,
+    *,
+    target_q: np.ndarray,
+    speed_rad_s: float,
+    move_strategy: str,
+    context_label: str,
+    reraise_non_c22_motion_error: bool = False,
+) -> tuple[SimCollisionResult, bool, bool]:
+    """Execute one simulation move and evaluate C22 / errors / warnings / readback fail-closed.
 
-    return _read_live_error_code(arm)
+    Returns ``(result, c22_triggered, abort_chain)``.
+    """
+    from .session import RealRobotSession, RobotMotionError
+
+    def _latch_c22() -> None:
+        if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
+            session._sim_collision_c22_stopped = True
+
+    try:
+        session.move_to(target_q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
+    except SafetyGateError:
+        raise
+    except (RobotMotionError, RuntimeError) as exc:
+        wp_idx = exc.waypoint_index if isinstance(exc, RobotMotionError) else None
+        exc_code = int(exc.code) if isinstance(exc, RobotMotionError) else None
+        c22_already = (exc_code == 22) or (getattr(session, "_sim_collision_c22_stopped", False) is True)
+        if c22_already:
+            _latch_c22()
+            res = SimCollisionResult(
+                pose_name=pose_name,
+                passed=False,
+                error_code=22,
+                waypoint_index=wp_idx,
+                message=str(exc),
+            )
+            print(f"  FAIL: {exc}")
+            return res, True, True
+        live_err: int | None = None
+        live_warn: int | None = None
+        query_failed = False
+        try:
+            live_err, live_warn = read_err_warn_code(
+                session.arm, label="post-failure get_err_warn_code()"
+            )
+        except Exception:
+            query_failed = True
+        if live_err == 22:
+            _latch_c22()
+            res = SimCollisionResult(
+                pose_name=pose_name,
+                passed=False,
+                error_code=22,
+                waypoint_index=wp_idx,
+                message=str(exc),
+            )
+            print(f"  FAIL: {exc}")
+            return res, True, True
+        if reraise_non_c22_motion_error:
+            raise
+        error_code = live_err if (live_err is not None and live_err != 0) else exc_code
+        abort_chain = bool(
+            query_failed
+            or (getattr(session, "_stopped", False) is True)
+            or (live_err not in (None, 0))
+            or (live_warn not in (None, 0))
+        )
+        res = SimCollisionResult(
+            pose_name=pose_name,
+            passed=False,
+            error_code=error_code,
+            waypoint_index=wp_idx,
+            message=str(exc),
+        )
+        print(f"  FAIL: {exc}")
+        return res, False, abort_chain
+
+    if getattr(session, "_sim_collision_c22_stopped", False) is True:
+        res = SimCollisionResult(
+            pose_name=pose_name,
+            passed=False,
+            error_code=22,
+            message=f"self-collision (error_code=22) {context_label}",
+        )
+        print("  FAIL: self-collision error_code=22")
+        return res, True, True
+
+    try:
+        err_code, warn_code = read_err_warn_code(
+            session.arm, label="post-move get_err_warn_code()"
+        )
+    except Exception as exc:
+        msg = f"error/warning readback failed {context_label}: {exc}"
+        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
+        print(f"  FAIL: {msg}")
+        return res, False, True
+
+    if err_code == 22:
+        _latch_c22()
+        res = SimCollisionResult(
+            pose_name=pose_name,
+            passed=False,
+            error_code=22,
+            message=f"self-collision (error_code=22) {context_label}",
+        )
+        print("  FAIL: self-collision error_code=22")
+        return res, True, True
+    if err_code != 0:
+        msg = f"controller error_code={err_code} {context_label}"
+        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=err_code, message=msg)
+        print(f"  FAIL: {msg}")
+        return res, False, True
+    if warn_code != 0:
+        msg = f"controller warn_code={warn_code} {context_label}"
+        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
+        print(f"  FAIL: {msg}")
+        return res, False, True
+    if getattr(session, "_stopped", False) is True:
+        msg = f"controller entered STOP state {context_label}"
+        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
+        print(f"  FAIL: {msg}")
+        return res, False, True
+
+    print("  PASS")
+    return SimCollisionResult(pose_name=pose_name, passed=True), False, False
 
 
 def run_sim_collision_chain(
@@ -1332,67 +1472,18 @@ def run_sim_collision_chain(
     move_strategy: str,
 ) -> list[SimCollisionResult]:
     """Move through poses in controller simulation mode without returning home in between."""
-    from .session import RobotMotionError
-
     results: list[SimCollisionResult] = []
     for idx, (name, q) in enumerate(poses):
         print(f"\n--- [{name}] ---")
-        c22_triggered = False
-        abort_chain = False
-        try:
-            session.move_to(q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
-            live_err = _read_sim_collision_error_code(session.arm)
-            if live_err == 22:
-                results.append(
-                    SimCollisionResult(
-                        pose_name=name,
-                        passed=False,
-                        error_code=22,
-                        message="self-collision (error_code=22) after move",
-                    )
-                )
-                print("  FAIL: self-collision error_code=22")
-                c22_triggered = True
-            else:
-                results.append(SimCollisionResult(pose_name=name, passed=True))
-                print("  PASS")
-        except SafetyGateError:
-            raise
-        except RobotMotionError as exc:
-            live_err = _read_sim_collision_error_code(session.arm)
-            if live_err == 22:
-                error_code: int | None = 22
-                c22_triggered = True
-            else:
-                error_code = live_err if (live_err is not None and live_err != 0) else int(exc.code)
-                if (getattr(session, "_stopped", False) is True) or (live_err not in (None, 0)):
-                    abort_chain = True
-            results.append(
-                SimCollisionResult(
-                    pose_name=name,
-                    passed=False,
-                    error_code=error_code,
-                    waypoint_index=exc.waypoint_index,
-                    message=str(exc),
-                )
-            )
-            print(f"  FAIL: {exc}")
-        except RuntimeError as exc:
-            live_err = _read_sim_collision_error_code(session.arm)
-            error_code = live_err if (live_err is not None and live_err != 0) else None
-            results.append(
-                SimCollisionResult(
-                    pose_name=name,
-                    passed=False,
-                    error_code=error_code,
-                    message=str(exc),
-                )
-            )
-            print(f"  FAIL: {exc}")
-            if live_err == 22:
-                c22_triggered = True
-            elif (getattr(session, "_stopped", False) is True) or (live_err not in (None, 0)):
-                abort_chain = True
+        step_res, c22_triggered, abort_chain = _evaluate_sim_collision_move(
+            session,
+            name,
+            target_q=q,
+            speed_rad_s=speed_rad_s,
+            move_strategy=move_strategy,
+            context_label="after move",
+        )
+        results.append(step_res)
 
         if c22_triggered:
             for rem_name, _ in poses[idx + 1 :]:
@@ -1433,7 +1524,6 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     from ._session_helpers import (
         MOVE_STRATEGIES,
         MOVE_STRATEGY_DIRECT,
-        RobotMotionError,
         read_controller_settings,
     )
     from .session import RealRobotSession
@@ -1527,42 +1617,17 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         session.configure_for_simulation_collision_check()
         session.print_config()
         print("\n--- Moving virtual arm to home ---")
-        pre_homing_c22 = False
-        try:
-            session.move_to(
-                runtime.arm.home_qpos,
-                speed_rad_s=args.speed,
-                wait=True,
-                move_strategy=args.move_strategy,
-            )
-        except RobotMotionError as exc:
-            live_err = _read_sim_collision_error_code(session.arm)
-            if live_err == 22 or int(exc.code) == 22:
-                pre_homing_c22 = True
-                results.append(
-                    SimCollisionResult(
-                        pose_name="__home__",
-                        passed=False,
-                        error_code=22,
-                        waypoint_index=exc.waypoint_index,
-                        message=str(exc),
-                    )
-                )
-                print(f"  FAIL: {exc}")
-            else:
-                raise
-        else:
-            if _read_sim_collision_error_code(session.arm) == 22:
-                pre_homing_c22 = True
-                results.append(
-                    SimCollisionResult(
-                        pose_name="__home__",
-                        passed=False,
-                        error_code=22,
-                        message="self-collision (error_code=22) during pre-homing",
-                    )
-                )
-                print("  FAIL: self-collision error_code=22 during pre-homing")
+        home_res, pre_homing_c22, pre_homing_abort = _evaluate_sim_collision_move(
+            session,
+            "__home__",
+            target_q=runtime.arm.home_qpos,
+            speed_rad_s=args.speed,
+            move_strategy=args.move_strategy,
+            context_label="during pre-homing",
+            reraise_non_c22_motion_error=True,
+        )
+        if not home_res.passed:
+            results.append(home_res)
 
         if pre_homing_c22:
             for rem_name, _ in configs:
@@ -1576,7 +1641,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
                 )
                 print(f"\n--- [{rem_name}] ---")
                 print("  SKIP: skipped after self-collision (error_code=22) during pre-homing")
-        else:
+        elif not pre_homing_abort and home_res.passed:
             results = run_sim_collision_chain(
                 session,
                 configs,
@@ -1695,9 +1760,9 @@ def cli_report_compare(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("new_report")
     args = parser.parse_args(argv)
 
-    old_records = read_report_records(args.old_report)
-    new_records = read_report_records(args.new_report)
     try:
+        old_records = read_report_records(args.old_report)
+        new_records = read_report_records(args.new_report)
         stats = compare_report_records(old_records, new_records)
     except ValueError as exc:
         print(f"Report compare error: {exc}", file=sys.stderr)

@@ -95,6 +95,7 @@ def _export_model_cli(argv: list[str]) -> int:
             args.dynamics_calibration,
             robot=arm,
             calibration_dir=args.dynamics_calibration_dir,
+            auto_sn_hint="unsupported",
         )
         scene_path = export_model(
             args.model,

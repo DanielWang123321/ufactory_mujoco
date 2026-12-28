@@ -69,6 +69,24 @@ def installed_xarm_sdk_version() -> str | None:
     return None
 
 
+def is_xarm_sdk_instance(arm: Any) -> bool:
+    """Return True when ``arm`` (or its wrapped ``_arm``) is an ``xarm`` SDK instance or subclass."""
+    if arm is None:
+        return False
+    arm_mods = tuple(getattr(cls, "__module__", "") or "" for cls in type(arm).__mro__)
+    if any(mod == "unittest.mock" or mod.startswith("unittest.mock.") for mod in arm_mods):
+        return False
+    if any(mod == "xarm" or mod.startswith("xarm.") for mod in arm_mods):
+        return True
+    inner = getattr(arm, "_arm", None)
+    if inner is None:
+        return False
+    inner_mods = tuple(getattr(cls, "__module__", "") or "" for cls in type(inner).__mro__)
+    if any(mod == "unittest.mock" or mod.startswith("unittest.mock.") for mod in inner_mods):
+        return False
+    return any(mod == "xarm" or mod.startswith("xarm.") for mod in inner_mods)
+
+
 def ensure_xarm_sdk_version(
     *,
     error_cls: type[Exception] = RuntimeError,

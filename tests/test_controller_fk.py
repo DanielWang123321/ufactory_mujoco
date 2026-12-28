@@ -344,3 +344,73 @@ def test_m04_read_world_offset_unreported_error_guard(monkeypatch, tmp_path, cap
     monkeypatch.setitem(sys.modules, "xarm.wrapper", wrapper_mod)
     assert export_controller_fk_calibration("192.0.2.1", tmp_path, settle_timeout_s=0.0) == 1
     assert "1.18.20" in capsys.readouterr().err
+
+
+def test_read_world_offset_rejects_missing_field_normal_and_short_rich_packets():
+    """07: read_world_offset rejects missing world_offset, normal streams, and <312-byte rich packets."""
+    import contextlib
+    import io
+    import struct
+    from types import SimpleNamespace
+
+    from ufactory_mujoco.calibration import CalibrationError
+    from ufactory_mujoco.controller_fk import read_world_offset
+
+    # 1) Missing world_offset attribute or 'normal' report stream on generic handle fails closed.
+    class _MissingWorldArm:
+        error_code = 0
+
+        def get_err_warn_code(self):
+            return 0, [0, 0]
+
+    with pytest.raises(CalibrationError, match="world_offset"):
+        read_world_offset(_MissingWorldArm(), timeout_s=0.0)
+
+    class _NormalReportArm(_MissingWorldArm):
+        _report_type = "normal"
+        world_offset = [0.0] * 6
+
+    with pytest.raises(CalibrationError, match="'normal' does not include world_offset"):
+        read_world_offset(_NormalReportArm(), timeout_s=0.0)
+
+    # 2) Real XArmAPI synthetic packet decoding: 145B normal and 245B/288B rich fail; 312B rich succeeds.
+    with contextlib.redirect_stdout(io.StringIO()):
+        xarm_wrapper = pytest.importorskip("xarm.wrapper")
+        XArmAPI = xarm_wrapper.XArmAPI
+
+    for kind, size in (("normal", 145), ("rich", 245), ("rich", 288)):
+        with contextlib.redirect_stdout(io.StringIO()):
+            arm_short = XArmAPI(do_not_open=True, report_type=kind, is_radian=True)
+            inner = arm_short._arm
+            inner.arm_cmd = SimpleNamespace()
+            inner._stream_report = SimpleNamespace(connected=True, close=lambda: None)
+            inner._is_sync = True
+            inner._version_number = [2, 8, 0]
+            inner._is_old_protocol = False
+            arm_short.get_err_warn_code = lambda: (0, [0, 0])
+            pkt = bytearray(size)
+            struct.pack_into(">IB", pkt, 0, size, 2)
+            struct.pack_into("<f", pkt, 99, 75.0)
+            inner._handle_report_data(bytes(pkt))
+            with pytest.raises(CalibrationError, match="world_offset"):
+                read_world_offset(arm_short, timeout_s=0.0)
+
+    for world_x in (0.0, 5.0):
+        with contextlib.redirect_stdout(io.StringIO()):
+            arm_full = XArmAPI(do_not_open=True, report_type="rich", is_radian=True)
+            inner_full = arm_full._arm
+            inner_full.arm_cmd = SimpleNamespace()
+            inner_full._stream_report = SimpleNamespace(connected=True, close=lambda: None)
+            inner_full._is_sync = True
+            inner_full._version_number = [2, 8, 0]
+            inner_full._is_old_protocol = False
+            arm_full.get_err_warn_code = lambda: (0, [0, 0])
+            pkt_full = bytearray(312)
+            struct.pack_into(">IB", pkt_full, 0, 312, 2)
+            struct.pack_into("<f", pkt_full, 288, world_x)
+            inner_full._handle_report_data(bytes(pkt_full))
+            np.testing.assert_allclose(
+                read_world_offset(arm_full, timeout_s=0.0),
+                [world_x, 0.0, 0.0, 0.0, 0.0, 0.0],
+                atol=1e-6,
+            )

@@ -444,6 +444,7 @@ def resolve_dynamics_calibration_path(
     robot: str | None = None,
     serial_number: str | None = None,
     calibration_dir: str | Path | None = None,
+    auto_sn_hint: str | None = None,
 ) -> Path | None:
     """Resolve an explicit path, ``"auto"``, or ``XARM_DYNAMICS_CALIBRATION`` into a file path.
 
@@ -459,14 +460,21 @@ def resolve_dynamics_calibration_path(
 
     text = str(raw).strip()
     if text.lower() == DYNAMICS_CALIBRATION_AUTO:
+        if auto_sn_hint == "unsupported":
+            raise JointDynamicsError(
+                "--dynamics-calibration auto is not supported by this offline command "
+                "(no serial-number source); pass an explicit YAML path or filename"
+            )
         if robot is None:
             raise JointDynamicsError("--dynamics-calibration auto needs a known robot")
         key = canonical_arm_key(robot)
         sn = (serial_number or "").strip()
         if len(sn) < 8:
+            hint = auto_sn_hint or (
+                "connect with --ip, supply a kinematic calibration YAML, or pass an explicit file path"
+            )
             raise JointDynamicsError(
-                "--dynamics-calibration auto requires a known robot serial number "
-                "(connect with --ip, supply a kinematic calibration YAML, or pass an explicit file path)"
+                f"--dynamics-calibration auto requires a known robot serial number ({hint})"
             )
         found = find_dynamics_calibration_yaml(key, serial_number=sn, calibration_dir=calibration_dir)
         if found is None:
@@ -503,6 +511,7 @@ def selection_from_args(
     serial_number: str | None = None,
     calibration_dir: str | Path | None = None,
     zero_frictionloss: bool = False,
+    auto_sn_hint: str | None = None,
 ) -> JointDynamicsSelection:
     """Build a selection from CLI values; the calibration needs the robot it is checked against."""
     resolved_path = resolve_dynamics_calibration_path(
@@ -510,6 +519,7 @@ def selection_from_args(
         robot=robot,
         serial_number=serial_number,
         calibration_dir=calibration_dir,
+        auto_sn_hint=auto_sn_hint,
     )
     calibration = None
     if resolved_path is not None:

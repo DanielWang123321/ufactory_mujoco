@@ -1669,3 +1669,80 @@ def test_a18_read_tcp_offset_settled_accepts_sdk_normal_and_rich_and_rejects_rea
     arm_real.get_err_warn_code = lambda: (0, [0, 0])
     with pytest.raises(CalibrationError, match="report stream type 'real'"):
         read_tcp_offset_settled(arm_real, timeout_s=0.0)
+
+
+def test_prepare_arm_for_motion_preserves_mid_sequence_external_stop_and_allows_state_5():
+    """05: External STOP(4) during motion_enable/set_mode must not be overwritten by set_state(0); state 5 passes."""
+    from ufactory_mujoco.safety import prepare_arm_for_motion
+
+    # 1) Normal transition state 5 after set_mode proceeds to set_state(0) and reaches ready state 2.
+    arm_ok = FakeXArmAPI()
+    arm_ok.state = 4
+    orig_set_mode = arm_ok.set_mode
+
+    def _mode_to_5(mode=0):
+        rc = orig_set_mode(mode)
+        arm_ok.state = 5
+        return rc
+
+    arm_ok.set_mode = _mode_to_5  # type: ignore[method-assign]
+    assert prepare_arm_for_motion(arm_ok, mode=0, settle_s=0.0, allow_initial_stop=True) == 2
+    assert ("set_state", (0,)) in arm_ok.calls
+
+    # 2) Starting from ready state 2 (allow_initial_stop=False): external STOP(4) during set_mode refuses set_state(0).
+    arm_stop = FakeXArmAPI()
+    arm_stop.state = 2
+
+    def _mode_external_stop(mode=0):
+        arm_stop.calls.append(("set_mode", (mode,)))
+        arm_stop.state = 4
+        return 0
+
+    arm_stop.set_mode = _mode_external_stop  # type: ignore[method-assign]
+    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+        prepare_arm_for_motion(arm_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
+    assert ("set_state", (0,)) not in arm_stop.calls
+    assert arm_stop.state == 4
+
+    # 3) Starting from initial STOP(4) with allow_initial_stop=True: once motion_enable moves to 5,
+    # a new external STOP(4) during set_mode is still treated as mid-sequence STOP and preserved.
+    arm_re = FakeXArmAPI()
+    arm_re.state = 4
+
+    def _enable_to_5(enable=True):
+        arm_re.calls.append(("motion_enable", (enable,)))
+        arm_re.state = 5
+        return 0
+
+    def _mode_new_stop(mode=0):
+        arm_re.calls.append(("set_mode", (mode,)))
+        arm_re.state = 4
+        return 0
+
+    arm_re.motion_enable = _enable_to_5  # type: ignore[method-assign]
+    arm_re.set_mode = _mode_new_stop  # type: ignore[method-assign]
+    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+        prepare_arm_for_motion(arm_re, mode=0, settle_s=0.0, allow_initial_stop=True)
+    assert ("set_state", (0,)) not in arm_re.calls
+    assert arm_re.state == 4
+
+
+def test_user_subclass_of_xarm_sdk_enforces_version_gate_in_robot_and_fk_export(tmp_path: Path):
+    """08: User-module subclasses of an xarm SDK class still trigger minimum SDK version checks."""
+    from ufactory_mujoco import _sdk
+    from ufactory_mujoco.controller_fk import export_controller_fk_calibration
+
+    FakeSdkBase = type("FakeSdkBase", (FakeXArmAPI,), {"__module__": "xarm.wrapper.xarm_api"})
+
+    class UserSdkSubclass(FakeSdkBase):
+        pass
+
+    assert UserSdkSubclass.__module__ != "xarm.wrapper.xarm_api"
+    assert _sdk.is_xarm_sdk_instance(UserSdkSubclass()) is True
+
+    sub_arm = UserSdkSubclass()
+    with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.19"):
+        with pytest.raises(SafetyGateError, match="1.18.19 is unsupported"):
+            XArmRobot("192.0.2.1", robot="xarm6", read_only=True, arm_api=sub_arm)
+        rc = export_controller_fk_calibration(None, tmp_path, arm=sub_arm)
+        assert rc == 1

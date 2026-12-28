@@ -14,6 +14,7 @@ Unifies the four end-effector actuation families behind a single
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
@@ -60,6 +61,97 @@ from .robotiq import (
 )
 
 SimGripperOutput = ControlOutput | BioG2ControlOutput
+
+_STANDARD_ARM_JOINT_RE = re.compile(r"^joint[1-9][0-9]*$")
+_LITE6_FINGER_JOINT = "finger_joint1"
+
+
+def _validate_actuator_index(model: mujoco.MjModel, actuator_id: int) -> int:
+    if isinstance(actuator_id, (bool, np.bool_)) or not isinstance(actuator_id, (int, np.integer)):
+        raise TypeError(f"actuator_id must be an integer, got {actuator_id!r}")
+    aid = int(actuator_id)
+    if not (0 <= aid < int(model.nu)):
+        raise ValueError(f"actuator_id {aid} out of range [0, {model.nu})")
+    return aid
+
+
+def _validate_gripper_actuator(
+    model: mujoco.MjModel,
+    spec: GripperSpec,
+    actuator_id: int,
+    *,
+    expected_joint_id: int | None = None,
+) -> int:
+    """Verify ``actuator_id`` bounds, name, and transmission target before mutating ``model`` or ``data``."""
+    aid = _validate_actuator_index(model, actuator_id)
+    act_name = model.actuator(aid).name or ""
+    if spec.actuator_names and act_name not in spec.actuator_names:
+        raise ValueError(
+            f"actuator {aid} ({act_name!r}) is not a valid {spec.name} actuator "
+            f"(expected one of {spec.actuator_names})"
+        )
+    trntype = int(model.actuator_trntype[aid])
+    if expected_joint_id is not None:
+        if trntype != int(mujoco.mjtTrn.mjTRN_JOINT) or int(model.actuator_trnid[aid, 0]) != expected_joint_id:
+            expected_name = model.joint(expected_joint_id).name or str(expected_joint_id)
+            raise ValueError(
+                f"actuator {aid} ({act_name!r}) does not drive {spec.name} joint {expected_name!r}"
+            )
+        return aid
+
+    if trntype == int(mujoco.mjtTrn.mjTRN_JOINT):
+        target_jid = int(model.actuator_trnid[aid, 0])
+        target_jname = model.joint(target_jid).name or ""
+        if _STANDARD_ARM_JOINT_RE.fullmatch(target_jname) is not None:
+            raise ValueError(
+                f"actuator {aid} ({act_name!r}) targets arm joint {target_jname!r}, not gripper {spec.name}"
+            )
+        if spec.drive_joint_name:
+            drv_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, spec.drive_joint_name)
+            if drv_jid >= 0 and target_jid != drv_jid:
+                raise ValueError(
+                    f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
+                    f"{spec.name} drive joint {spec.drive_joint_name!r}"
+                )
+        elif spec.name == "lite6_gripper":
+            lite_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, _LITE6_FINGER_JOINT)
+            if lite_jid >= 0 and target_jid != lite_jid:
+                raise ValueError(
+                    f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
+                    f"{_LITE6_FINGER_JOINT!r}"
+                )
+    elif trntype != int(mujoco.mjtTrn.mjTRN_TENDON):
+        raise ValueError(
+            f"actuator {aid} ({act_name!r}) has unsupported transmission type {trntype} for {spec.name}"
+        )
+    return aid
+
+
+def resolve_gripper_ctrl_endpoints(
+    model: mujoco.MjModel,
+    actuator_id: int,
+    spec: GripperSpec | None,
+) -> tuple[float, float]:
+    """Derive ``(open_ctrl, close_ctrl)`` for ``actuator_id`` from ``spec``, keyframes, or ``ctrlrange``."""
+    aid = _validate_actuator_index(model, actuator_id)
+    if (
+        spec is not None
+        and spec.kind == "jaw"
+        and abs(float(spec.drive_range_rad[1]) - float(spec.drive_range_rad[0])) >= 1e-12
+    ):
+        return float(spec.drive_range_rad[0]), float(spec.drive_range_rad[1])
+    open_key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "open")
+    close_key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "close")
+    if open_key >= 0 and close_key >= 0:
+        open_val = float(model.key(open_key).ctrl[aid])
+        close_val = float(model.key(close_key).ctrl[aid])
+        if abs(close_val - open_val) >= 1e-12:
+            return open_val, close_val
+    lo, hi = model.actuator(aid).ctrlrange
+    lo_f, hi_f = float(lo), float(hi)
+    close_val = hi_f if abs(hi_f) >= abs(lo_f) else lo_f
+    open_val = 0.0 if abs(close_val) >= 1e-12 else lo_f
+    return open_val, close_val
 
 
 @runtime_checkable
@@ -186,13 +278,15 @@ class _CalibratedSpeedForceMixin(_MotionGateMixin):
             spd = self._last_active_speed_percent if cur_speed <= 0.0 else cur_speed
         else:
             spd = checked(speed_percent, 0.0, 100.0, "speed_percent")
-            if spd > 0.0:
-                self._last_active_speed_percent = spd
         if force_percent is None:
             frc = cur_force
         else:
             frc = checked(force_percent, self._spec.force_percent_min, 100.0, "force_percent")
         return spd, frc
+
+    def _commit_active_speed(self, spd: float) -> None:
+        if spd > 0.0:
+            self._last_active_speed_percent = spd
 
 
 class FourBarSimGripper(_CalibratedSpeedForceMixin):
@@ -245,6 +339,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         drv_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, spec.drive_joint_name)
         if drv_jnt < 0:
             return None
+        aid = _validate_gripper_actuator(model, spec, actuator_id, expected_joint_id=drv_jnt)
         qpos_adr = int(model.jnt_qposadr[drv_jnt])
         dof_adr = int(model.jnt_dofadr[drv_jnt])
         if spec.name == "gripper_g2":
@@ -273,16 +368,16 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
             return None
 
         # Allow controller integral preload + velocity feedforward bias beyond nominal stroke range.
-        model.actuator_ctrllimited[actuator_id] = 0
+        model.actuator_ctrllimited[aid] = 0
         controller.command(init_gap_mm, speed_percent=100.0, force_percent=100.0)
         limit = float(controller.torque_limit_nm[0])
-        model.actuator_forcerange[actuator_id] = (-limit, limit)
-        data.ctrl[actuator_id] = gap_to_drive_fn(init_gap_mm / 1000.0)
+        model.actuator_forcerange[aid] = (-limit, limit)
+        data.ctrl[aid] = gap_to_drive_fn(init_gap_mm / 1000.0)
         return cls(
             model,
             data,
             spec,
-            actuator_id,
+            aid,
             qpos_adr,
             dof_adr,
             drive_to_gap_fn=drive_to_gap_fn,
@@ -319,6 +414,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
             force_percent,
         )
         self.controller.command(gap_f * 1000.0, speed_percent=spd, force_percent=frc)
+        self._commit_active_speed(spd)
         limit = float(self.controller.torque_limit_nm[0])
         self._model.actuator_forcerange[self._actuator_id] = (-limit, limit)
         if spd > 0.0:
@@ -367,10 +463,11 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         *,
         motion_gate: Callable[[str], None] | None = None,
     ) -> None:
+        aid = _validate_gripper_actuator(model, spec, actuator_id)
         self._model = model
         self._data = data
         self._spec = spec
-        self._actuator_id = int(actuator_id)
+        self._actuator_id = aid
         self._motion_gate = motion_gate
         self.adapter = MuJoCoBioG2Adapter(model, data, self._actuator_id)
         qr, _, ql, _ = self.adapter.state()
@@ -407,6 +504,7 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
             force_percent,
         )
         self.controller.command(gap_f * 1000.0, speed_percent=spd, force_percent=frc)
+        self._commit_active_speed(spd)
 
     def pause_for_collision(self) -> None:
         """Pause remaining Bio Gripper G2 travel (speed_percent=0) while holding grasp preload."""
@@ -448,12 +546,19 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         n_arm_qpos: int = 0,
         motion_gate: Callable[[str], None] | None = None,
     ) -> None:
+        aid = _validate_gripper_actuator(model, spec, actuator_id)
+        open_f = checked(open_ctrl, -math.inf, math.inf, "open_ctrl")
+        close_f = checked(close_ctrl, -math.inf, math.inf, "close_ctrl")
+        if abs(close_f - open_f) < 1e-12:
+            raise ValueError(
+                f"open_ctrl ({open_f}) and close_ctrl ({close_f}) must define a non-zero control span"
+            )
         self._model = model
         self._data = data
         self._spec = spec
-        self._actuator_id = int(actuator_id)
-        self._open_ctrl = float(open_ctrl)
-        self._close_ctrl = float(close_ctrl)
+        self._actuator_id = aid
+        self._open_ctrl = open_f
+        self._close_ctrl = close_f
         self._n_arm_qpos = int(n_arm_qpos)
         self._motion_gate = motion_gate
 
@@ -602,8 +707,8 @@ def create_sim_gripper(
     spec: GripperSpec | None,
     *,
     actuator_id: int | None = None,
-    open_ctrl: float = 0.0,
-    close_ctrl: float = 0.0,
+    open_ctrl: float | None = None,
+    close_ctrl: float | None = None,
     n_arm_qpos: int = 0,
     motion_gate: Callable[[str], None] | None = None,
 ) -> SimGripperProtocol | None:
@@ -614,19 +719,31 @@ def create_sim_gripper(
         return VacuumSimGripper(spec)
     if actuator_id is None:
         return None
+    aid = _validate_gripper_actuator(model, spec, actuator_id)
+    if (open_ctrl is None) != (close_ctrl is None):
+        raise ValueError("open_ctrl and close_ctrl must both be specified or both omitted")
+    if open_ctrl is not None and close_ctrl is not None:
+        resolved_open = checked(open_ctrl, -math.inf, math.inf, "open_ctrl")
+        resolved_close = checked(close_ctrl, -math.inf, math.inf, "close_ctrl")
+        if abs(resolved_close - resolved_open) < 1e-12:
+            raise ValueError(
+                f"open_ctrl ({resolved_open}) and close_ctrl ({resolved_close}) must define a non-zero control span"
+            )
+    else:
+        resolved_open, resolved_close = resolve_gripper_ctrl_endpoints(model, aid, spec)
     if spec.actuation_kind is GripperActuationKind.LINKAGE_SERVO and spec.has_calibrated_sim_servo:
-        four_bar = FourBarSimGripper.try_create(model, data, spec, actuator_id, motion_gate=motion_gate)
+        four_bar = FourBarSimGripper.try_create(model, data, spec, aid, motion_gate=motion_gate)
         if four_bar is not None:
             return four_bar
     if spec.actuation_kind is GripperActuationKind.LEAD_SCREW_PARALLEL and spec.has_calibrated_sim_servo:
-        return BioG2SimGripper(model, data, spec, actuator_id, motion_gate=motion_gate)
+        return BioG2SimGripper(model, data, spec, aid, motion_gate=motion_gate)
     return DirectActuatorSimGripper(
         model,
         data,
         spec,
-        actuator_id,
-        open_ctrl=open_ctrl,
-        close_ctrl=close_ctrl,
+        aid,
+        open_ctrl=resolved_open,
+        close_ctrl=resolved_close,
         n_arm_qpos=n_arm_qpos,
         motion_gate=motion_gate,
     )
@@ -640,4 +757,5 @@ __all__ = [
     "SimGripperProtocol",
     "VacuumSimGripper",
     "create_sim_gripper",
+    "resolve_gripper_ctrl_endpoints",
 ]

@@ -275,3 +275,78 @@ def test_c31_pauses_preexisting_gripper_travel_and_resumes_on_new_command() -> N
             robot.settle(0.25)
             assert robot.get_gripper_gap(measured=True) < gap_after_clear - 0.005
             assert open_gap > gap_after_clear
+
+
+def test_factory_default_lite6_span_actuator_validation_and_atomic_speed_resume() -> None:
+    """09, 10, 11: Default Lite6 endpoints match SimRobot; invalid actuator_id fails; rejected command is atomic."""
+    import numpy as np
+
+    # 09: create_sim_gripper without open_ctrl/close_ctrl derives spec endpoints and rejects zero span overrides.
+    with SimRobot(resolve_model_path("lite6_with_gripper"), viewer=False) as robot:
+        m, d = robot.model, robot.data
+        aid = m.actuator("finger_actuator").id
+        factory_gripper = create_sim_gripper(m, d, get_gripper_spec("lite6_gripper"), actuator_id=aid)
+        assert factory_gripper is not None
+        for pos, expected_ctrl, expected_gap in ((0.0, 0.0089, 0.038), (1.0, 0.0, 0.020)):
+            factory_gripper.set_position(pos)
+            assert float(d.ctrl[aid]) == pytest.approx(expected_ctrl)
+            assert factory_gripper.get_position() == pytest.approx(pos)
+            assert factory_gripper.get_gap() == pytest.approx(expected_gap)
+        with pytest.raises(ValueError, match="non-zero control span"):
+            create_sim_gripper(
+                m, d, get_gripper_spec("lite6_gripper"), actuator_id=aid, open_ctrl=0.0, close_ctrl=0.0
+            )
+        with pytest.raises(ValueError, match="both be specified or both omitted"):
+            create_sim_gripper(m, d, get_gripper_spec("lite6_gripper"), actuator_id=aid, open_ctrl=0.0089)
+
+    # 10 & 11: Binding to an unrelated arm actuator fails with zero mutation; failed command preserves speed cache.
+    for recipe, spec_name in (
+        ("xarm6_with_gripper", "gripper_g2"),
+        ("xarm6_with_bio_gripper", "bio_gripper_g2"),
+        ("lite6_with_gripper", "lite6_gripper"),
+    ):
+        with SimRobot(resolve_model_path(recipe), viewer=False) as robot:
+            m, d = robot.model, robot.data
+            before_limited = m.actuator_ctrllimited.copy()
+            before_forcerange = m.actuator_forcerange.copy()
+            before_ctrl = d.ctrl.copy()
+            for bad_id in (-1, 0, m.nu):
+                with pytest.raises(ValueError):
+                    create_sim_gripper(m, d, get_gripper_spec(spec_name), actuator_id=bad_id)
+            with pytest.raises(TypeError):
+                create_sim_gripper(m, d, get_gripper_spec(spec_name), actuator_id=True)  # type: ignore[arg-type]
+            np.testing.assert_array_equal(m.actuator_ctrllimited, before_limited)
+            np.testing.assert_allclose(m.actuator_forcerange, before_forcerange)
+            np.testing.assert_allclose(d.ctrl, before_ctrl)
+
+            sg = robot.sim_gripper
+            assert sg is not None
+            if sg.spec.sim_supports_zero_speed_pause:
+                mid_gap = 0.5 * (sg.spec.open_gap_m + sg.spec.closed_gap_m)
+                sg.set_gap(mid_gap, speed_percent=20.0)
+                sg.set_gap(mid_gap, speed_percent=0.0)
+                with pytest.raises(ValueError, match="force_percent"):
+                    sg.set_gap(mid_gap, speed_percent=80.0, force_percent=0.0)
+                sg.set_gap(mid_gap)
+                resumed = (
+                    float(sg.controller.speed_percent)
+                    if isinstance(sg, BioG2SimGripper)
+                    else float(sg.controller.speed_percent[0])
+                )
+                assert resumed == pytest.approx(20.0)
+
+
+def test_custom_mjcf_arm_axis_mapping_is_invariant_to_gripper_actuator_order() -> None:
+    """12: SimRobot, ArmDynamics, and trajectory arm columns agree across all gripper actuator positions."""
+    from ufactory_mujoco.dynamics.arm import ArmDynamics
+    from ufactory_mujoco.trajectory import _arm_qpos_columns
+
+    for order in ("abg", "agb", "gab", "gba", "bag", "bga"):
+        bodies = "".join(f'<body><joint name="{j}"/><geom type="sphere" size="0.1"/></body>' for j in "abg")
+        acts = "".join(f'<position name="{j if j != "g" else "gripper"}" joint="{j}"/>' for j in order)
+        xml = f'<mujoco model="custom"><worldbody>{bodies}</worldbody><actuator>{acts}</actuator></mujoco>'
+        m = mujoco.MjModel.from_xml_string(xml)
+        with SimRobot(m, viewer=False) as robot:
+            assert robot.n_arm == 2
+            assert ArmDynamics(m).n_arm == 2
+            assert _arm_qpos_columns(m).tolist() == [0, 1]
