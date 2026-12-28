@@ -22,10 +22,16 @@ import mujoco
 import numpy as np
 
 from .bio_g2 import (
+    LEFT_JOINT as BIO_G2_LEFT_JOINT,
+)
+from .bio_g2 import (
     MAX_GAP_MM as BIO_G2_MAX_GAP_MM,
 )
 from .bio_g2 import (
     MIN_GAP_MM as BIO_G2_MIN_GAP_MM,
+)
+from .bio_g2 import (
+    RIGHT_JOINT as BIO_G2_RIGHT_JOINT,
 )
 from .bio_g2 import (
     BioG2ControlOutput,
@@ -48,6 +54,7 @@ from .grippers import (
     GripperSpec,
     drive_to_gap,
     gap_to_position,
+    identify_gripper,
     measured_bio_g2_gap_m,
     measured_g2_pad_gap_mm,
     measured_robotiq_pad_gap_mm,
@@ -64,6 +71,14 @@ SimGripperOutput = ControlOutput | BioG2ControlOutput
 
 _STANDARD_ARM_JOINT_RE = re.compile(r"^joint[1-9][0-9]*$")
 _LITE6_FINGER_JOINT = "finger_joint1"
+_KNOWN_GRIPPER_JOINTS: dict[str, str] = {
+    "left_driver_joint": "gripper_g2",
+    BIO_G2_RIGHT_JOINT: "bio_gripper_g2",
+    BIO_G2_LEFT_JOINT: "bio_gripper_g2",
+    _LITE6_FINGER_JOINT: "lite6_gripper",
+    "robotiq_2f_85_drive_joint": "robotiq_2f_85",
+    "robotiq_2f_140_drive_joint": "robotiq_2f_140",
+}
 
 
 def _validate_actuator_index(model: mujoco.MjModel, actuator_id: int) -> int:
@@ -84,6 +99,11 @@ def _validate_gripper_actuator(
 ) -> int:
     """Verify ``actuator_id`` bounds, name, and transmission target before mutating ``model`` or ``data``."""
     aid = _validate_actuator_index(model, actuator_id)
+    identified = identify_gripper(model)
+    if identified is not None and identified.name != spec.name:
+        raise ValueError(
+            f"model mounts gripper {identified.name!r}, which conflicts with requested spec {spec.name!r}"
+        )
     act_name = model.actuator(aid).name or ""
     if spec.actuator_names and act_name not in spec.actuator_names:
         raise ValueError(
@@ -106,6 +126,12 @@ def _validate_gripper_actuator(
             raise ValueError(
                 f"actuator {aid} ({act_name!r}) targets arm joint {target_jname!r}, not gripper {spec.name}"
             )
+        owner = _KNOWN_GRIPPER_JOINTS.get(target_jname)
+        if owner is not None and owner != spec.name:
+            raise ValueError(
+                f"actuator {aid} ({act_name!r}) targets {owner} joint {target_jname!r}, "
+                f"not gripper {spec.name}"
+            )
         if spec.drive_joint_name:
             drv_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, spec.drive_joint_name)
             if drv_jid >= 0 and target_jid != drv_jid:
@@ -119,6 +145,13 @@ def _validate_gripper_actuator(
                 raise ValueError(
                     f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
                     f"{_LITE6_FINGER_JOINT!r}"
+                )
+        elif spec.name == "bio_gripper_g2":
+            bio_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, BIO_G2_RIGHT_JOINT)
+            if bio_jid >= 0 and target_jid != bio_jid:
+                raise ValueError(
+                    f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
+                    f"{BIO_G2_RIGHT_JOINT!r}"
                 )
     elif trntype != int(mujoco.mjtTrn.mjTRN_TENDON):
         raise ValueError(
@@ -716,6 +749,11 @@ def create_sim_gripper(
     if spec is None:
         return None
     if spec.kind == "vacuum" or spec.actuation_kind is GripperActuationKind.PNEUMATIC_SUCTION:
+        identified = identify_gripper(model)
+        if identified is not None and identified.name != spec.name:
+            raise ValueError(
+                f"model mounts gripper {identified.name!r}, which conflicts with requested spec {spec.name!r}"
+            )
         return VacuumSimGripper(spec)
     if actuator_id is None:
         return None

@@ -1777,6 +1777,23 @@ def cli_report_compare(argv: Sequence[str] | None = None) -> int:
             f"{row['old_bias']:10.4f} {row['new_bias']:10.4f} {row['bias_delta']:10.4f} "
             f"{row['old_rmse']:10.4f} {row['new_rmse']:10.4f} {row['rmse_delta']:10.4f}"
         )
+    old_has_data = any(np.isfinite(row["old_rmse"]) for row in stats)
+    new_has_data = any(np.isfinite(row["new_rmse"]) for row in stats)
+    if not old_has_data and not new_has_data:
+        print(
+            "Note: neither report contains measured per-joint torque residuals "
+            "(simulation-only / unmeasured samples; statistics are NaN)."
+        )
+    elif not old_has_data:
+        print(
+            "Note: old report contains no measured per-joint torque residuals "
+            "(simulation-only / unmeasured samples; old statistics and deltas are NaN)."
+        )
+    elif not new_has_data:
+        print(
+            "Note: new report contains no measured per-joint torque residuals "
+            "(simulation-only / unmeasured samples; new statistics and deltas are NaN)."
+        )
     return 0
 
 

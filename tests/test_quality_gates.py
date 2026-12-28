@@ -167,6 +167,9 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     obtain_step = next(s for s in build_steps if "Obtain distributions" in str(s.get("name", "")))
     obtain_run = obtain_step["run"]
     assert "actions/workflows/ci.yml/runs" in obtain_run
+    assert 'head_branch") == tag' in obtain_run
+    assert 'event") == "push"' in obtain_run
+    assert "EXPECTED_TAG" in obtain_run
     assert "gh release download" in obtain_run
     assert "sha256sum -c SHA256SUMS.txt" in obtain_run
 

@@ -971,14 +971,84 @@ def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(
     assert "Report compare error" in capsys.readouterr().err
 
     # Pure simulation Schema v4 CSV (has q_cmd_J*_rad, empty sdk_tau_mean_J*_nm) remains readable.
+    from ufactory_mujoco.dynamics.report import make_run_config
+
     sim_csv = tmp_path / "sim_v4.csv"
+    sim_jsonl = tmp_path / "sim_v4.jsonl"
     s0 = build_dynamics_sample(
         SafePose(name="0", q=np.zeros(6), ee_z_mm=200.0),
         _sim_sample(6),
         runtime_profile=get_robot_runtime_profile("xarm6"),
         skip_reason="sim-only",
     )
+    run_cfg = make_run_config(robot_key="xarm6", model_path="xarm6.xml", mode="sim")
     write_csv_report([s0], sim_csv)
+    write_jsonl_report([s0], sim_jsonl, run_config=run_cfg)
     recs = read_report_records(sim_csv)
     assert len(recs) == 1 and recs[0]["signed_err"] == [None] * 6
-    assert dyn_cli.cli_report_compare([str(sim_csv), str(sim_csv)]) == 0
+    jsonl_recs = read_report_records(sim_jsonl)
+    assert len(jsonl_recs) == 1 and jsonl_recs[0]["signed_err"] is None
+    for left, right in (
+        (sim_csv, sim_csv),
+        (sim_jsonl, sim_jsonl),
+        (sim_csv, sim_jsonl),
+        (sim_jsonl, sim_csv),
+    ):
+        capsys.readouterr()
+        assert dyn_cli.cli_report_compare([str(left), str(right)]) == 0
+        out = capsys.readouterr().out
+        assert "neither report contains measured per-joint torque residuals" in out
+
+    # Measured residuals match identically across CSV and JSONL comparison.
+    meas_csv = tmp_path / "meas_v4.csv"
+    meas_jsonl = tmp_path / "meas_v4.jsonl"
+    s_meas = build_dynamics_sample(
+        SafePose(name="m0", q=np.zeros(6), ee_z_mm=200.0),
+        _sim_sample(6, pd_hold=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+        runtime_profile=get_robot_runtime_profile("xarm6"),
+        tau_real=np.array([0.5, 2.0, 3.5, 4.0, 4.5, 6.0]),
+        n_real_samples=10,
+    )
+    write_csv_report([s_meas], meas_csv)
+    write_jsonl_report([s_meas], meas_jsonl, run_config=run_cfg)
+    csv_stats = compare_report_records(read_report_records(meas_csv), read_report_records(meas_csv))
+    cross_stats = compare_report_records(read_report_records(meas_csv), read_report_records(meas_jsonl))
+    assert len(cross_stats) == 6
+    for row_csv, row_cross in zip(csv_stats, cross_stats, strict=True):
+        assert row_cross["old_bias"] == pytest.approx(row_csv["old_bias"], abs=1e-6)
+        assert row_cross["new_bias"] == pytest.approx(row_csv["new_bias"], abs=1e-6)
+        assert row_cross["bias_delta"] == pytest.approx(0.0, abs=1e-6)
+    capsys.readouterr()
+    assert dyn_cli.cli_report_compare([str(sim_csv), str(meas_jsonl)]) == 0
+    assert "old report contains no measured per-joint torque residuals" in capsys.readouterr().out
+    capsys.readouterr()
+    assert dyn_cli.cli_report_compare([str(meas_jsonl), str(sim_csv)]) == 0
+    assert "new report contains no measured per-joint torque residuals" in capsys.readouterr().out
+
+    # Empty, header-only, config-only, and malformed reports fail closed with exit 2.
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    header_only_csv = tmp_path / "header_only.csv"
+    header_only_csv.write_text(sim_csv.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+    empty_jsonl = tmp_path / "empty.jsonl"
+    empty_jsonl.write_text("", encoding="utf-8")
+    cfg_only_jsonl = tmp_path / "cfg_only.jsonl"
+    cfg_only_jsonl.write_text(sim_jsonl.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+    bad_jsonl = tmp_path / "bad.jsonl"
+    bad_jsonl.write_text("{not valid json\n", encoding="utf-8")
+    non_obj_jsonl = tmp_path / "non_obj.jsonl"
+    non_obj_jsonl.write_text("[1, 2, 3]\n", encoding="utf-8")
+    bad_sample_jsonl = tmp_path / "bad_sample.jsonl"
+    bad_sample_jsonl.write_text('{"type": "sample", "data": [1, 2]}\n', encoding="utf-8")
+    for bad_path in (
+        empty_csv,
+        header_only_csv,
+        empty_jsonl,
+        cfg_only_jsonl,
+        bad_jsonl,
+        non_obj_jsonl,
+        bad_sample_jsonl,
+    ):
+        capsys.readouterr()
+        assert dyn_cli.cli_report_compare([str(bad_path), str(sim_jsonl)]) == 2
+        assert "Report compare error" in capsys.readouterr().err

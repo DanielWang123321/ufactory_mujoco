@@ -9,7 +9,7 @@ import json
 import math
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -747,13 +747,19 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
         schema_version = "1"
         torque_source = TORQUE_SOURCE_ESTIMATED
         with p.open("r", encoding="utf-8") as f:
-            for line in f:
+            for line_no, line in enumerate(f, start=1):
+                if not line.strip():
+                    continue
                 item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError(f"Invalid JSONL record in {p}:{line_no}: expected JSON object")
                 if item.get("type") == "run_config" and isinstance(item.get("data"), dict):
                     schema_version = str(item["data"].get("version", schema_version))
                     torque_source = str(item["data"].get("torque_source") or torque_source)
                 elif item.get("type") == "sample":
-                    data = item["data"]
+                    data = item.get("data")
+                    if not isinstance(data, dict):
+                        raise ValueError(f"Invalid JSONL sample record in {p}:{line_no}: expected object 'data'")
                     data.setdefault("_schema_version", schema_version)
                     data.setdefault("_torque_source", torque_source)
                     records.append(data)
@@ -802,11 +808,31 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def _record_dof(record: Mapping[str, Any]) -> int | None:
+    """Determine joint count from residuals or Schema v3/v4 sample metadata."""
+    signed = record.get("signed_err")
+    if isinstance(signed, (list, tuple)) and signed:
+        return len(signed)
+    schema_version = str(record.get("schema_version") or record.get("_schema_version") or "")
+    if schema_version in {"3", "4"}:
+        torque_compare = record.get("torque_compare")
+        if isinstance(torque_compare, Mapping):
+            joints = torque_compare.get("joints")
+            if isinstance(joints, (list, tuple)) and joints:
+                return len(joints)
+        q = record.get("q")
+        if isinstance(q, (list, tuple)) and q:
+            return len(q)
+    return None
+
+
 def compare_report_records(
     old_records: Sequence[dict[str, Any]],
     new_records: Sequence[dict[str, Any]],
 ) -> list[dict[str, float]]:
     """Compare per-joint signed residual distributions between two reports of the same torque source."""
+    if not old_records or not new_records:
+        raise ValueError("cannot compare empty dynamics reports")
     out: list[dict[str, float]] = []
     sources = {
         str(record.get("_torque_source") or TORQUE_SOURCE_ESTIMATED)
@@ -814,24 +840,30 @@ def compare_report_records(
     }
     if len(sources) > 1:
         raise ValueError(f"cannot compare reports with different torque sources: {sorted(sources)}")
-    dofs = {
-        len(record["signed_err"])
-        for record in (*old_records, *new_records)
-        if record.get("signed_err")
-    }
+    old_dofs = {dof for record in old_records if (dof := _record_dof(record)) is not None}
+    new_dofs = {dof for record in new_records if (dof := _record_dof(record)) is not None}
+    if not old_dofs or not new_dofs:
+        raise ValueError("cannot compare reports without per-joint residual columns")
+    dofs = old_dofs | new_dofs
     if len(dofs) > 1:
         raise ValueError(
             f"cannot compare reports with mismatched joint counts: {sorted(dofs)}"
         )
-    if not dofs:
-        raise ValueError("cannot compare reports without per-joint residual columns")
     dof = next(iter(dofs))
     for j in range(dof):
         old_vals = [
-            float(r["signed_err"][j]) for r in old_records if r.get("signed_err") and r["signed_err"][j] is not None
+            float(r["signed_err"][j])
+            for r in old_records
+            if isinstance(r.get("signed_err"), (list, tuple))
+            and len(r["signed_err"]) > j
+            and r["signed_err"][j] is not None
         ]
         new_vals = [
-            float(r["signed_err"][j]) for r in new_records if r.get("signed_err") and r["signed_err"][j] is not None
+            float(r["signed_err"][j])
+            for r in new_records
+            if isinstance(r.get("signed_err"), (list, tuple))
+            and len(r["signed_err"]) > j
+            and r["signed_err"][j] is not None
         ]
         old_arr = np.asarray(old_vals, dtype=np.float64)
         new_arr = np.asarray(new_vals, dtype=np.float64)

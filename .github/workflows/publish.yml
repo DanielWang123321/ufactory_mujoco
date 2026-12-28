@@ -155,14 +155,23 @@ jobs:
           python scripts/accept_installed.py --record-reference build/publish/reference.json
           if [ "$TARGET_INDEX" = "pypi" ]; then
             CI_RUNS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT}&status=completed&per_page=50")
-            TAG_COMMIT="$TAG_COMMIT" python -c '
+            TAG_COMMIT="$TAG_COMMIT" EXPECTED_TAG="$EXPECTED_TAG" python -c '
           import json, os, sys
           sha = os.environ["TAG_COMMIT"]
+          tag = os.environ["EXPECTED_TAG"]
           runs = json.loads(sys.stdin.read()).get("workflow_runs", [])
-          ok = any(r.get("head_sha") == sha and r.get("conclusion") == "success" for r in runs)
+          ok = any(
+              r.get("head_sha") == sha
+              and r.get("head_branch") == tag
+              and r.get("event") == "push"
+              and r.get("conclusion") == "success"
+              for r in runs
+          )
           if not ok:
-              raise SystemExit(f"Refusing PyPI publish: no successful ci.yml workflow run found for tag commit {sha}")
-          print(f"Verified successful ci.yml run for commit {sha}.")
+              raise SystemExit(
+                  f"Refusing PyPI publish: no successful push ci.yml workflow run found for tag {tag} ({sha})"
+              )
+          print(f"Verified successful push ci.yml run for tag {tag} ({sha}).")
           ' <<<"$CI_RUNS"
             gh release download "$EXPECTED_TAG" \
               --repo "$GITHUB_REPOSITORY" \

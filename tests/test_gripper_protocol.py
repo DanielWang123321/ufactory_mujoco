@@ -337,7 +337,7 @@ def test_factory_default_lite6_span_actuator_validation_and_atomic_speed_resume(
 
 
 def test_custom_mjcf_arm_axis_mapping_is_invariant_to_gripper_actuator_order() -> None:
-    """12: SimRobot, ArmDynamics, and trajectory arm columns agree across all gripper actuator positions."""
+    """12 & S2: SimRobot, ArmDynamics, and trajectory agree across actuator orders and mixed joint names."""
     from ufactory_mujoco.dynamics.arm import ArmDynamics
     from ufactory_mujoco.trajectory import _arm_qpos_columns
 
@@ -350,3 +350,57 @@ def test_custom_mjcf_arm_axis_mapping_is_invariant_to_gripper_actuator_order() -
             assert robot.n_arm == 2
             assert ArmDynamics(m).n_arm == 2
             assert _arm_qpos_columns(m).tolist() == [0, 1]
+
+    for joints in (
+        ("joint1", "wrist", "jaw"),
+        ("shoulder", "wrist", "jaw"),
+        ("joint1", "joint3", "jaw"),
+        ("joint2", "joint1", "jaw"),
+    ):
+        bodies = "".join(f'<body><joint name="{j}"/><geom type="sphere" size="0.1"/></body>' for j in joints)
+        acts = "".join(
+            f'<position name="{name}" joint="{joint}"/>'
+            for name, joint in zip(("a", "b", "gripper"), joints, strict=True)
+        )
+        m = mujoco.MjModel.from_xml_string(
+            f'<mujoco model="custom"><worldbody>{bodies}</worldbody><actuator>{acts}</actuator></mujoco>'
+        )
+        with SimRobot(m, viewer=False) as robot:
+            expected_cols = [1, 0] if joints[:2] == ("joint2", "joint1") else [0, 1]
+            assert robot.n_arm == 2
+            assert ArmDynamics(m).n_arm == 2
+            assert _arm_qpos_columns(m).tolist() == expected_cols
+
+    # Actuator-free mixed-name model keeps all 1-DOF non-gripper joints aligned.
+    no_act_xml = (
+        '<mujoco model="custom_free"><worldbody>'
+        '<body><joint name="joint1"/><geom type="sphere" size="0.1"/></body>'
+        '<body><joint name="wrist"/><geom type="sphere" size="0.1"/></body>'
+        "</worldbody></mujoco>"
+    )
+    m_no_act = mujoco.MjModel.from_xml_string(no_act_xml)
+    assert ArmDynamics(m_no_act).n_arm == 2
+    assert _arm_qpos_columns(m_no_act).tolist() == [0, 1]
+
+
+def test_s1_create_sim_gripper_rejects_spec_conflicts_without_mutation() -> None:
+    """S1: Binding a mismatched gripper spec on an identified model raises ValueError with zero mutation."""
+    import numpy as np
+
+    conflicts = (
+        ("xarm6_with_bio_gripper", "lite6_gripper", "finger_actuator"),
+        ("lite6_with_gripper", "bio_gripper_g2", "finger_actuator"),
+        ("xarm6_with_gripper", "vacuum_gripper", None),
+    )
+    for recipe, bad_spec, act_name in conflicts:
+        with SimRobot(resolve_model_path(recipe), viewer=False) as robot:
+            m, d = robot.model, robot.data
+            before_limited = m.actuator_ctrllimited.copy()
+            before_forcerange = m.actuator_forcerange.copy()
+            before_ctrl = d.ctrl.copy()
+            aid = m.actuator(act_name).id if act_name is not None else None
+            with pytest.raises(ValueError, match="conflicts with requested spec"):
+                create_sim_gripper(m, d, get_gripper_spec(bad_spec), actuator_id=aid)
+            np.testing.assert_array_equal(m.actuator_ctrllimited, before_limited)
+            np.testing.assert_allclose(m.actuator_forcerange, before_forcerange)
+            np.testing.assert_allclose(d.ctrl, before_ctrl)

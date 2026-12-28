@@ -77,11 +77,12 @@ def _read_raw_controller_readings(
     arm: Any, *, include_simulation_robot: bool = True
 ) -> _RawControllerReadings:
     """Read raw controller tool/dynamics/status attributes in one place without mutating state."""
+    report_tau_or_i = _read_report_tau_or_i(arm)
     return _RawControllerReadings(
         raw_tcp_load=getattr(arm, "tcp_load", None),
         raw_tcp_offset=getattr(arm, "tcp_offset", None),
         raw_gravity_direction=getattr(arm, "gravity_direction", None),
-        report_tau_or_i=_read_report_tau_or_i(arm),
+        report_tau_or_i=report_tau_or_i,
         self_collision_detection=read_self_collision_detection_flag(arm),
         simulation_robot=read_simulation_robot_flag(arm) if include_simulation_robot else None,
     )

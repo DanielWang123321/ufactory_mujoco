@@ -1466,3 +1466,102 @@ def test_bare_arm_precheck_waits_for_initial_report_and_rechecks_load_before_wri
     with pytest.raises(SafetyGateError, match="non-zero tcp_load"):
         sess_late2.configure_for_dynamics(clear_tcp_offset=True)
     assert arm_late2.writes == []
+
+
+def test_c2_load_update_during_rpc_gravity_ready_or_ft_check_refuses_zeroing(monkeypatch):
+    """C2: Late tcp_load update during RPC, gravity write, ready wait, or F/T check refuses zeroing."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    args_ok = SimpleNamespace(clear_tcp_load=False, clear_tcp_offset=True, robot="xarm6")
+
+    for stage in ("report_rpc", "gravity_write", "post_gravity_ready", "ft_check"):
+
+        class _MidRpcLoadArm:
+            axis = device_type = 6
+            connected = True
+            error_code = 0
+            warn_code = 0
+            state = 2
+            motor_enable_states = [1] * 6
+            motor_brake_states = [1] * 6
+            _first_report_over = True
+            reported = True
+            ft_sensor_is_enable = False
+            gravity_direction = [0.0, 0.0, -1.0]
+
+            def __init__(self, _stage=stage):
+                self._stage = _stage
+                self.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+                self.tcp_offset = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+                self.writes: list[float] = []
+                self._armed = False
+                self._after_gravity = False
+                self._ready_calls = 0
+
+            def get_robot_sn(self):
+                return 0, SYNTHETIC_XARM6_SN
+
+            def get_err_warn_code(self):
+                return 0, [0, 0]
+
+            def get_state(self):
+                return 0, self.state
+
+            def get_forward_kinematics(self, **_kw):
+                return 0, [0.0, 0.0, 300.0, 0.0, 0.0, 0.0]
+
+            def get_report_tau_or_i(self):
+                if self._stage == "report_rpc" and self._armed:
+                    self.tcp_load = [0.8, [0.0, 0.0, 5.0]]
+                return 0, 1
+
+            def motion_enable(self, enable=True):
+                return 0
+
+            def set_mode(self, mode=0):
+                return 0
+
+            def set_tcp_offset(self, vals):
+                self.tcp_offset = list(vals)
+                return 0
+
+            def set_gravity_direction(self, g):
+                self.gravity_direction = list(g)
+                self._after_gravity = True
+                if self._stage == "gravity_write":
+                    self.tcp_load = [0.8, [0.0, 0.0, 5.0]]
+                return 0
+
+            def set_state(self, st=0):
+                self.state = 2 if st == 0 else st
+                if self._stage == "post_gravity_ready" and self._after_gravity and st == 0:
+                    self._ready_calls += 1
+                    self.tcp_load = [0.8, [0.0, 0.0, 5.0]]
+                return 0
+
+            def set_tcp_load(self, mass, _cog):
+                self.writes.append(float(mass))
+                return 0
+
+            def set_report_tau_or_i(self, _v):
+                return 0
+
+        arm = _MidRpcLoadArm()
+        sess = _init_manual_session(arm, unlock_dynamics=True)
+        assert dyn_cli._validate_hardware_preconditions(sess, args_ok, [], np.zeros(6)) is True
+        arm._armed = True
+        if stage == "ft_check":
+            orig_ft = dyn_cli.is_hardware_ft_sensor_enabled
+
+            def _ft_mutates(a, _orig_ft=orig_ft):
+                if a._after_gravity:
+                    a.tcp_load = [0.8, [0.0, 0.0, 5.0]]
+                return _orig_ft(a)
+
+            monkeypatch.setattr("ufactory_mujoco.dynamics.session.is_hardware_ft_sensor_enabled", _ft_mutates)
+        with pytest.raises(SafetyGateError, match="non-zero tcp_load"):
+            sess.configure_for_dynamics(clear_tcp_offset=True)
+        assert arm.writes == []
+        assert sess._config_snapshot is not None
+        assert sess._config_snapshot.tcp_load == (0.0, [0.0, 0.0, 0.0])

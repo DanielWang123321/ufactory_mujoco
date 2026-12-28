@@ -2127,10 +2127,12 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
     import time as _h03_time
 
     arm_h03._last_report_time = _h03_time.monotonic() - 1.0
+    emit_h03 = _attach_sync_report_callbacks(arm_h03)
     arm_h03.set_tcp_offset.side_effect = (
         lambda vals, **_kw: (
             setattr(arm_h03, "tcp_offset", list(vals)),
             setattr(arm_h03, "_last_report_time", _h03_time.monotonic() + 1.0),
+            emit_h03(),
             0,
         )[-1]
     )
@@ -2272,6 +2274,7 @@ def test_a01_a02_a09_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_wh
         arm_d.set_state.side_effect = lambda st=0, _a=arm_d: setattr(_a, "state", 2 if st == 0 else st) or 0
         arm_d.get_state.side_effect = lambda _a=arm_d: (0, _a.state)
         arm_d._last_report_time = time.monotonic() - 1.0
+        emit_d = _attach_sync_report_callbacks(arm_d)
         actual: dict[str, Any] = {
             "tcp_offset": list(arm_d.tcp_offset),
             "gravity_direction": list(arm_d.gravity_direction),
@@ -2308,12 +2311,13 @@ def test_a01_a02_a09_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_wh
             assert actual["tcp_load"] == [1.2, [0.0, 0.0, 30.0]]
 
         # Once a fresh report arrives after the write, second restore confirms and clears flags.
-        def _advance_report(fname: str, _a=arm_d, _act=actual):
+        def _advance_report(fname: str, _a=arm_d, _act=actual, _emit=emit_d):
             def _write(*a, **_kw):
                 val = [a[0], list(a[1])] if fname == "tcp_load" else list(a[0])
                 _act[fname] = val
                 setattr(_a, fname, val)
                 _a._last_report_time = time.monotonic() + 1.0
+                _emit()
                 return 0
             return _write
 
@@ -2533,6 +2537,25 @@ def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypa
     assert s_to._sim_collision_active is True
 
 
+def _attach_sync_report_callbacks(target):
+    cbs: list = []
+    target._pool = None
+    target._asyncio_loop_alive = False
+    target._is_old_protocol = False
+    target._report_type = "rich"
+    target.register_report_callback = lambda cb, **_kw: (cbs.append(cb), True)[1]
+    target.release_report_callback = lambda cb=None: (
+        (cbs.clear() if cb is None else (cbs.remove(cb) if cb in cbs else None)),
+        True,
+    )[1]
+
+    def _emit():
+        for cb in list(cbs):
+            cb({})
+
+    return _emit
+
+
 def test_uncertain_restore_rejects_torn_frame_and_missing_timestamp(monkeypatch):
     """04: Uncertain config restore rejects cross-packet torn reads and missing report timestamps."""
     import time
@@ -2584,3 +2607,338 @@ def test_uncertain_restore_rejects_torn_frame_and_missing_timestamp(monkeypatch)
     errs_no_ts = s_no_ts.restore_controller_config(preserve_stop=False)
     assert any("no report timestamp" in e for e in errs_no_ts)
     assert "tcp_offset" in s_no_ts._uncertain_config_fields
+
+
+def test_c3_uncertain_restore_requires_completed_sync_report_callback(monkeypatch):
+    """C3: Frame-start timestamps alone, async callback pools, old protocol, and delayed SDK callbacks fail closed."""
+    import io
+    import struct
+    import threading
+    import time
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    pytest.importorskip("xarm")
+    from xarm.wrapper import XArmAPI
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+
+    # 1) Advancing _last_report_time without completed-frame callback must stay unconfirmed.
+    arm_ts_only = make_mock_arm_api()
+    arm_ts_only.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_ts_only.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    arm_ts_only._last_report_time = time.monotonic() - 1.0
+    arm_ts_only.motion_enable.return_value = 0
+    arm_ts_only.set_mode.return_value = 0
+    arm_ts_only.set_state.side_effect = lambda st=0: setattr(arm_ts_only, "state", 2 if st == 0 else st) or 0
+    arm_ts_only.get_state.side_effect = lambda: (0, arm_ts_only.state)
+    arm_ts_only.set_tcp_offset.side_effect = lambda val, **_kw: (
+        (_ for _ in ()).throw(TimeoutError("lost"))
+        if not any(val)
+        else (
+            setattr(arm_ts_only, "tcp_offset", list(val)),
+            setattr(arm_ts_only, "_last_report_time", time.monotonic() + 1.0),
+            0,
+        )[-1]
+    )
+    s_ts_only = _init_manual_session(arm_ts_only, unlock_dynamics=True)
+    with pytest.raises(TimeoutError):
+        s_ts_only.configure_for_dynamics(clear_tcp_offset=True)
+    errs_ts_only = s_ts_only.restore_controller_config(preserve_stop=False)
+    assert any("without completed-frame confirmation" in e for e in errs_ts_only)
+    assert "tcp_offset" in s_ts_only._uncertain_config_fields
+
+    # 2) Async callback pool and old protocol (tcp_load) refuse synchronous confirmation.
+    arm_async = make_mock_arm_api()
+    arm_async.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_async.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    arm_async._last_report_time = time.monotonic() - 1.0
+    emit_async = _attach_sync_report_callbacks(arm_async)
+    arm_async._pool = object()
+    arm_async.motion_enable.return_value = 0
+    arm_async.set_mode.return_value = 0
+    arm_async.set_state.side_effect = lambda st=0: setattr(arm_async, "state", 2 if st == 0 else st) or 0
+    arm_async.get_state.side_effect = lambda: (0, arm_async.state)
+    arm_async.set_tcp_offset.side_effect = lambda val, **_kw: (
+        (_ for _ in ()).throw(TimeoutError("lost"))
+        if not any(val)
+        else (
+            setattr(arm_async, "tcp_offset", list(val)),
+            setattr(arm_async, "_last_report_time", time.monotonic() + 1.0),
+            emit_async(),
+            0,
+        )[-1]
+    )
+    s_async = _init_manual_session(arm_async, unlock_dynamics=True)
+    with pytest.raises(TimeoutError):
+        s_async.configure_for_dynamics(clear_tcp_offset=True)
+    errs_async = s_async.restore_controller_config(preserve_stop=False)
+    assert any("async report callback pool" in e for e in errs_async)
+    assert "tcp_offset" in s_async._uncertain_config_fields
+
+    arm_old = make_mock_arm_api()
+    arm_old.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_old.tcp_load = [0.8, [0.0, 0.0, 10.0]]
+    arm_old.gravity_direction = [0.0, 0.0, -1.0]
+    arm_old.get_report_tau_or_i.return_value = (0, 0)
+    arm_old._last_report_time = time.monotonic() - 1.0
+    emit_old = _attach_sync_report_callbacks(arm_old)
+    arm_old._is_old_protocol = True
+    arm_old.motion_enable.return_value = 0
+    arm_old.set_mode.return_value = 0
+    arm_old.set_state.side_effect = lambda st=0: setattr(arm_old, "state", 2 if st == 0 else st) or 0
+    arm_old.get_state.side_effect = lambda: (0, arm_old.state)
+    arm_old.set_gravity_direction.return_value = 0
+    arm_old.set_tcp_load.side_effect = lambda mass, cog, **_kw: (
+        (_ for _ in ()).throw(TimeoutError("lost"))
+        if mass == 0
+        else (
+            setattr(arm_old, "tcp_load", [mass, list(cog)]),
+            setattr(arm_old, "_last_report_time", time.monotonic() + 1.0),
+            emit_old(),
+            0,
+        )[-1]
+    )
+    s_old = _init_manual_session(arm_old, unlock_dynamics=True)
+    with pytest.raises(TimeoutError):
+        s_old.configure_for_dynamics(clear_tcp_offset=False)
+    errs_old = s_old.restore_controller_config(preserve_stop=False)
+    assert any("old report protocol" in e for e in errs_old)
+    assert "tcp_load" in s_old._uncertain_config_fields
+
+    # 3) Real SDK PartialFrame with 100 ms cmdnum callback delay: z=0 stays unconfirmed, z=25 confirms.
+    def _packet(cmd: int, z_mm: float) -> bytes:
+        raw = bytearray(312)
+        struct.pack_into(">IBH", raw, 0, len(raw), 2, cmd)
+        struct.pack_into("<f", raw, 99, z_mm)
+        struct.pack_into("<f", raw, 115, 0.0)
+        return bytes(raw)
+
+    for packet_z, expect_ok in ((0.0, False), (25.0, True)):
+        with redirect_stdout(io.StringIO()):
+            api = XArmAPI(do_not_open=True, report_type="rich", is_radian=True)
+            inner = api._arm
+            inner.arm_cmd = SimpleNamespace()
+            inner._stream_report = SimpleNamespace(connected=True, close=lambda: None)
+            inner._is_sync = True
+            inner._version_number = [2, 8, 0]
+            inner._is_old_protocol = False
+            inner._handle_report_data(_packet(1, 25.0))
+            in_cb = threading.Event()
+            api.register_cmdnum_changed_callback(
+                lambda _d, _ev=in_cb: (_ev.set(), time.sleep(0.10))
+            )
+
+            class _PartialSdkArm:
+                axis = device_type = 6
+                connected = True
+                error_code = 0
+                warn_code = 0
+                state = 2
+                motor_enable_states = [1] * 6
+                motor_brake_states = [1] * 6
+                _arm = inner
+                _api = api
+                _packet_z = packet_z
+                _in_cb = in_cb
+
+                def __init__(self):
+                    self.requested = False
+                    self.start_packet = False
+                    self.thread = None
+
+                @property
+                def tcp_offset(self):
+                    return self._api.tcp_offset
+
+                def get_robot_sn(self):
+                    return 0, SYNTHETIC_XARM6_SN
+
+                def get_err_warn_code(self):
+                    return 0, [0, 0]
+
+                def motion_enable(self, enable=True):
+                    return 0
+
+                def set_mode(self, mode=0):
+                    return 0
+
+                def set_tcp_offset(self, vals):
+                    if not any(vals):
+                        raise TimeoutError("lost ACK")
+                    self.requested = True
+                    return 0
+
+                def set_state(self, st=0):
+                    if self.requested and st == 0:
+                        self.start_packet = True
+                    self.state = 2 if st == 0 else st
+                    return 0
+
+                def get_state(self):
+                    if self.start_packet and self.thread is None:
+                        self.thread = threading.Thread(
+                            target=self._arm._handle_report_data,
+                            args=(_packet(2, self._packet_z),),
+                        )
+                        self.thread.start()
+                        assert self._in_cb.wait(1.0)
+                    return 0, self.state
+
+            arm_partial = _PartialSdkArm()
+            s_partial = _init_manual_session(arm_partial, unlock_dynamics=True)
+            with pytest.raises(TimeoutError):
+                s_partial.configure_for_dynamics(clear_tcp_offset=True)
+            errs_p = s_partial.restore_controller_config(preserve_stop=False)
+            assert arm_partial.thread is not None
+            arm_partial.thread.join()
+        if expect_ok:
+            assert errs_p == []
+            assert "tcp_offset" not in s_partial._uncertain_config_fields
+        else:
+            assert any("unconfirmed tcp_offset restore" in e for e in errs_p)
+            assert "tcp_offset" in s_partial._uncertain_config_fields
+
+
+def test_c4_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
+    """C4: Post-ready config drift, read failure, or STOP confirmation failure keeps arm stopped and flags pending."""
+    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    def _setup_arm(*, drop_sc_at_ready=False, fail_post_read=False, refuse_stop=False):
+        arm = _make_sim_session_mock_arm()
+        arm.is_simulation_robot = False
+        arm.self_collision_params = [True, 0, [0] * 6]
+        returned = {"real": False}
+        read_sc_calls = {"n": 0}
+
+        def _set_sim(on_off=False):
+            arm.is_simulation_robot = bool(on_off)
+            if not on_off:
+                returned["real"] = True
+            return 0
+
+        def _set_state(st=0):
+            if refuse_stop and returned["real"] and st == 4 and read_sc_calls["n"] > 0:
+                arm.state = 2
+                return 0
+            arm.state = 2 if st == 0 else st
+            if st == 0 and returned["real"] and drop_sc_at_ready:
+                arm.self_collision_params = [False, 0, [0] * 6]
+            return 0
+
+        arm.set_simulation_robot.side_effect = _set_sim
+        arm.set_self_collision_detection.side_effect = lambda _val: 0
+        arm.set_state.side_effect = _set_state
+        arm.get_state.side_effect = lambda: (0, arm.state)
+
+        s = _init_manual_session(arm, unlock_sim=True)
+        before = read_controller_settings(arm)
+        s.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+        if fail_post_read:
+            real_read = read_controller_settings
+            count = {"n": 0}
+
+            def _flaky_read(a):
+                count["n"] += 1
+                read_sc_calls["n"] = count["n"]
+                if count["n"] >= 2:
+                    raise OSError("readback dropped")
+                return real_read(a)
+
+            return arm, s, before, _flaky_read
+        if refuse_stop:
+            real_read = read_controller_settings
+            count = {"n": 0}
+
+            def _track_read(a):
+                count["n"] += 1
+                read_sc_calls["n"] = count["n"]
+                return real_read(a)
+
+            return arm, s, before, _track_read
+        return arm, s, before, None
+
+    # 1) SC turns False during post-cleanup set_state(0) -> requests & confirms STOP(4), keeps active & sc_requested.
+    arm1, s1, before1, _ = _setup_arm(drop_sc_at_ready=True)
+    errs1 = s1.finish_simulation_collision_check(before1, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+    assert any("self_collision_detection" in e for e in errs1)
+    assert arm1.state == 4
+    assert s1._stopped is True
+    assert s1._sim_collision_active is True
+    assert s1._sim_collision_sc_requested is True
+    assert s1._sim_collision_sim_requested is False
+
+    # 2) Post-ready read_controller_settings raises -> requests & confirms STOP(4), retains pending flags.
+    arm2, s2, before2, flaky_read = _setup_arm(fail_post_read=True)
+    with monkeypatch.context() as mp:
+        mp.setattr("ufactory_mujoco.dynamics.session.read_controller_settings", flaky_read)
+        errs2 = s2.finish_simulation_collision_check(before2, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+    assert any("after ready restore failed" in e for e in errs2)
+    assert arm2.state == 4
+    assert s2._stopped is True
+    assert s2._sim_collision_active is True
+    assert s2._sim_collision_sim_requested is True
+
+    # 3) Post-ready STOP(4) cannot be confirmed -> records STOP failure in problems and retains pending flags.
+    arm3, s3, before3, track_read = _setup_arm(drop_sc_at_ready=True, refuse_stop=True)
+    with monkeypatch.context() as mp:
+        mp.setattr("ufactory_mujoco.dynamics.session.read_controller_settings", track_read)
+        errs3 = s3.finish_simulation_collision_check(before3, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+    assert any("STOP state (4) not confirmed" in e for e in errs3)
+    assert s3._stopped is True
+    assert s3._sim_collision_active is True
+    assert s3._sim_collision_sc_requested is True
+
+
+def test_c5_repeated_configure_and_retry_preserve_initial_baseline_snapshot(monkeypatch):
+    """C5: Repeated configure_for_dynamics calls and retries keep the pre-session baseline snapshot intact."""
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    arm = make_mock_arm_api()
+    arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    arm.tcp_load = [0.8, [0.0, 0.0, 10.0]]
+    arm.gravity_direction = [0.0, 1.0, 0.0]
+    arm.report_tau = 1
+    arm.motion_enable.return_value = 0
+    arm.set_mode.return_value = 0
+    arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+    arm.get_state.side_effect = lambda: (0, arm.state)
+    arm.get_report_tau_or_i.side_effect = lambda: (0, arm.report_tau)
+    arm.set_tcp_offset.side_effect = lambda v: setattr(arm, "tcp_offset", list(v)) or 0
+    arm.set_gravity_direction.side_effect = lambda g: setattr(arm, "gravity_direction", list(g)) or 0
+    arm.set_tcp_load.side_effect = lambda m, cog: setattr(arm, "tcp_load", [m, list(cog)]) or 0
+    arm.set_report_tau_or_i.side_effect = lambda mode: setattr(arm, "report_tau", mode) or 0
+
+    s = _init_manual_session(arm, unlock_dynamics=True)
+    s.configure_for_dynamics(clear_tcp_offset=True)
+    s.configure_for_dynamics(clear_tcp_offset=True)
+    assert s.restore_controller_config(preserve_stop=False) == []
+    assert arm.tcp_offset == [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    assert arm.tcp_load == [0.8, [0.0, 0.0, 10.0]]
+    assert arm.gravity_direction == [0.0, 1.0, 0.0]
+    assert arm.report_tau == 1
+
+    # Partial failure followed by retry also keeps original baseline.
+    fail_once = {"done": False}
+    orig_set_load = arm.set_tcp_load.side_effect
+
+    def _fail_first_load(m, cog):
+        if m == 0 and not fail_once["done"]:
+            fail_once["done"] = True
+            raise RuntimeError("transient load error")
+        return orig_set_load(m, cog)
+
+    arm.set_tcp_load.side_effect = _fail_first_load
+    with pytest.raises(RuntimeError, match="transient load error"):
+        s.configure_for_dynamics(clear_tcp_offset=True)
+    arm.set_tcp_load.side_effect = orig_set_load
+    s.configure_for_dynamics(clear_tcp_offset=True)
+    assert s.restore_controller_config(preserve_stop=False) == []
+    assert arm.tcp_offset == [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+    assert arm.tcp_load == [0.8, [0.0, 0.0, 10.0]]
+    assert arm.gravity_direction == [0.0, 1.0, 0.0]
+    assert arm.report_tau == 1

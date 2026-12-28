@@ -1727,6 +1727,76 @@ def test_prepare_arm_for_motion_preserves_mid_sequence_external_stop_and_allows_
     assert arm_re.state == 4
 
 
+def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
+    """C1: When allow_initial_stop=False, STOP(4) on initial read or _ensure_ready second read issues zero writes."""
+    from ufactory_mujoco.dynamics.session import RealRobotSession
+    from ufactory_mujoco.safety import prepare_arm_for_motion
+
+    # 1) Direct prepare_arm_for_motion with STOP(4) on initial read issues zero writes.
+    arm_init_stop = FakeXArmAPI()
+    arm_init_stop.state = 4
+    arm_init_stop.motor_enable_states = [1] * 6
+    arm_init_stop.motor_brake_states = [1] * 6
+    write_cmds = ("motion_enable", "set_mode", "set_state")
+    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+        prepare_arm_for_motion(arm_init_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
+    assert [c[0] for c in arm_init_stop.calls if c[0] in write_cmds] == []
+
+    # 2) Via RealRobotSession._ensure_ready: first read=2, second read=4 -> zero writes and _stopped=True.
+    arm_between = FakeXArmAPI()
+    arm_between.state = 2
+    arm_between.motor_enable_states = [1] * 6
+    arm_between.motor_brake_states = [1] * 6
+    reads = {"n": 0}
+
+    def _state_seq():
+        reads["n"] += 1
+        if reads["n"] == 2:
+            arm_between.state = 4
+        return (0, arm_between.state)
+
+    arm_between.get_state = _state_seq  # type: ignore[method-assign]
+    sess = RealRobotSession.__new__(RealRobotSession)
+    sess.arm = arm_between
+    sess.dof = 6
+    sess.read_only = False
+    sess._motion_mode = 0
+    sess._stopped = False
+    sess._ready_established = True
+    sess._sim_collision_active = False
+    sess._motion_approval = object()
+    sess._sim_approval = None
+    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+        sess._ensure_ready(mode=0, allow_stop=False)
+    assert [c[0] for c in arm_between.calls if c[0] in write_cmds] == []
+    assert sess._stopped is True
+
+    # 3) StopBetweenReads: state 2 before set_mode, set_mode -> 5, state read becomes 4 -> never sends set_state(0).
+    arm_mode_stop = FakeXArmAPI()
+    arm_mode_stop.state = 2
+    arm_mode_stop.motor_enable_states = [1] * 6
+    arm_mode_stop.motor_brake_states = [1] * 6
+    mreads = {"n": 0}
+
+    def _mode_state_seq():
+        mreads["n"] += 1
+        if mreads["n"] == 2:
+            arm_mode_stop.state = 4
+        return (0, arm_mode_stop.state)
+
+    def _mode_to_5_stop(mode=0):
+        arm_mode_stop.calls.append(("set_mode", (mode,)))
+        arm_mode_stop.state = 5
+        return 0
+
+    arm_mode_stop.get_state = _mode_state_seq  # type: ignore[method-assign]
+    arm_mode_stop.set_mode = _mode_to_5_stop  # type: ignore[method-assign]
+    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+        prepare_arm_for_motion(arm_mode_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
+    assert ("set_state", (0,)) not in arm_mode_stop.calls
+    assert arm_mode_stop.state == 4
+
+
 def test_user_subclass_of_xarm_sdk_enforces_version_gate_in_robot_and_fk_export(tmp_path: Path):
     """08: User-module subclasses of an xarm SDK class still trigger minimum SDK version checks."""
     from ufactory_mujoco import _sdk

@@ -352,20 +352,6 @@ def detect_arm_joint_indices(
             if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
                 gripper_jids.add(int(model.actuator_trnid[aid, 0]))
 
-    named_jids = []
-    idx = 1
-    while True:
-        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
-        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
-            break
-        named_jids.append(jid)
-        idx += 1
-    if named_jids:
-        return (
-            np.asarray([int(model.jnt_qposadr[j]) for j in named_jids], dtype=np.intp),
-            np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
-        )
-
     act_jids: list[int] = []
     seen_jids: set[int] = set()
     for aid in range(int(model.nu)):
@@ -376,24 +362,43 @@ def detect_arm_joint_indices(
             if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
                 seen_jids.add(jid)
                 act_jids.append(jid)
+
+    named_jids = []
+    idx = 1
+    while True:
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
+        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
+            break
+        named_jids.append(jid)
+        idx += 1
+
     if act_jids:
+        if named_jids and set(named_jids) == set(act_jids):
+            return (
+                np.asarray([int(model.jnt_qposadr[j]) for j in named_jids], dtype=np.intp),
+                np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
+            )
         act_jids.sort(key=lambda j: int(model.jnt_qposadr[j]))
         return (
             np.asarray([int(model.jnt_qposadr[j]) for j in act_jids], dtype=np.intp),
             np.asarray([int(model.jnt_dofadr[j]) for j in act_jids], dtype=np.intp),
         )
 
-    if gripper_jids:
-        non_gripper_jids = [
-            jid
-            for jid in range(int(model.njnt))
-            if jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof
-        ]
-        if non_gripper_jids:
-            return (
-                np.asarray([int(model.jnt_qposadr[j]) for j in non_gripper_jids], dtype=np.intp),
-                np.asarray([int(model.jnt_dofadr[j]) for j in non_gripper_jids], dtype=np.intp),
-            )
+    non_gripper_jids = [
+        jid
+        for jid in range(int(model.njnt))
+        if jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof
+    ]
+    if named_jids and set(named_jids) == set(non_gripper_jids):
+        return (
+            np.asarray([int(model.jnt_qposadr[j]) for j in named_jids], dtype=np.intp),
+            np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
+        )
+    if non_gripper_jids:
+        return (
+            np.asarray([int(model.jnt_qposadr[j]) for j in non_gripper_jids], dtype=np.intp),
+            np.asarray([int(model.jnt_dofadr[j]) for j in non_gripper_jids], dtype=np.intp),
+        )
 
     return np.arange(int(model.nq), dtype=np.intp), np.arange(int(model.nv), dtype=np.intp)
 

@@ -727,7 +727,7 @@ def prepare_arm_for_motion(
     6. Wait ``settle_s`` (default 0.5 s) and confirm ``get_state() == (0, 2)``.
     """
     ready_label = label or f"set_mode({mode})/set_state(0)"
-    assert_controller_healthy(arm, reject_stop=not allow_initial_stop)
+    assert_controller_healthy(arm, reject_stop=False)
     if require_simulation:
         assert_controller_in_simulation_mode(arm, action=ready_label)
 
@@ -744,8 +744,6 @@ def prepare_arm_for_motion(
             return cur_state
         return _strict_int(getattr(arm, "state", None))
 
-    initial_state = _read_prepare_state(ready_label)
-    left_initial_stop = not (allow_initial_stop and initial_state == REPORT_STATE_STOPPING)
     operations: list[tuple[str, Any]] = []
     if not are_motors_enabled(arm, dof=dof):
         operations.append(("motion_enable", lambda: arm.motion_enable(enable=True)))
@@ -755,6 +753,17 @@ def prepare_arm_for_motion(
             ("set_state(0)", lambda: arm.set_state(0)),
         )
     )
+    initial_state = _read_prepare_state(ready_label)
+    if not allow_initial_stop:
+        if initial_state is None:
+            raise SafetyGateError("controller state is unreadable; refusing to continue")
+        if initial_state == REPORT_STATE_STOPPING:
+            raise SafetyGateError(
+                "controller is in STOP state (4); refusing to resume motion automatically"
+            )
+        left_initial_stop = True
+    else:
+        left_initial_stop = initial_state != REPORT_STATE_STOPPING
     stopped = False
     try:
         for idx, (op_label, fn) in enumerate(operations):
@@ -765,17 +774,22 @@ def prepare_arm_for_motion(
                 arm.set_state(REPORT_STATE_STOPPING)
                 raise SafetyGateError(f"{op_label} failed with SDK code {raw_code!r}; controller stopped")
             if idx + 1 < len(operations):
-                assert_controller_healthy(arm, reject_stop=left_initial_stop)
+                assert_controller_healthy(arm, reject_stop=False)
                 if require_simulation:
                     assert_controller_in_simulation_mode(arm, action=f"{ready_label} after {op_label}")
                 post_op_state = _read_prepare_state(op_label)
-                if post_op_state == REPORT_STATE_STOPPING and left_initial_stop:
-                    stopped = True
-                    raise SafetyGateError(
-                        f"controller entered STOP state (4) during {op_label}; "
-                        "keeping STOP state and refusing to resume motion automatically"
-                    )
-                if post_op_state is not None and post_op_state != REPORT_STATE_STOPPING:
+                if left_initial_stop:
+                    if post_op_state is None:
+                        raise SafetyGateError(
+                            f"controller state is unreadable during {op_label}; controller stopped"
+                        )
+                    if post_op_state == REPORT_STATE_STOPPING:
+                        stopped = True
+                        raise SafetyGateError(
+                            f"controller entered STOP state (4) during {op_label}; "
+                            "keeping STOP state and refusing to resume motion automatically"
+                        )
+                elif post_op_state is not None and post_op_state != REPORT_STATE_STOPPING:
                     left_initial_stop = True
         stopped = True
         state = verify_ready_state(arm, label=ready_label, settle_s=settle_s)
