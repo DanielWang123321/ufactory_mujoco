@@ -13,7 +13,6 @@ from _helpers import SYNTHETIC_XARM6_SN, write_synthetic_calibration_yaml
 from ufactory_mujoco import load_kinematics_calibration
 from ufactory_mujoco.calibration import (
     apply_calibration_to_model,
-    export_kinematics_calibration,
     matrix_to_rpy,
     quat_wxyz_to_rpy,
     rpy_to_matrix,
@@ -25,6 +24,7 @@ from ufactory_mujoco.controller_fk import (
     chain_pose,
     controller_flange_fk,
     export_controller_fk_calibration,
+    export_kinematics_calibration,
     identify_from_controller_fk,
     load_nominal_chain,
     matrix_rpy,
@@ -264,39 +264,8 @@ def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
         np.testing.assert_allclose(axis_angle_matrix(rv / norm, norm), rot, atol=1e-12)
 
 
-def test_p2_20_calibration_fetch_reconstructs_fragments_and_setconst_preserves_qpos(monkeypatch, tmp_path):
+def test_p2_20_export_timeout_forwarding_and_setconst_preserves_qpos(tmp_path):
     from unittest.mock import patch
-
-    from ufactory_mujoco.calibration import fetch_kinematics_bytes
-
-    # Fragmented TCP payload totaling 179 bytes (MBAP length = 173 -> 6 + 173 = 179)
-    full_payload = b"\x00\x01\x00\x02\x00\xad\x08\x00\x01" + b"\x00" * 170
-    chunks = [full_payload[:3], full_payload[3:40], full_payload[40:]]
-
-    class _FakeSock:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            return False
-
-        def settimeout(self, _t):
-            pass
-
-        def connect(self, _addr):
-            pass
-
-        def sendall(self, _b):
-            pass
-
-        def recv(self, n):
-            chunk = chunks.pop(0) if chunks else b""
-            assert len(chunk) <= n
-            return chunk
-
-    with patch("ufactory_mujoco.calibration.socket.socket", return_value=_FakeSock()):
-        received = fetch_kinematics_bytes("192.0.2.1", timeout=2.0)
-    assert received == full_payload
 
     # export_kinematics_calibration(..., source="fk", timeout=...) forwards settle_timeout_s when given
     with patch("ufactory_mujoco.controller_fk.export_controller_fk_calibration", return_value=0) as exp_spy:

@@ -48,7 +48,6 @@ ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
 
 def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
-    session = object.__new__(RealRobotSession)
     arm = make_mock_arm_api()
     arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
 
@@ -59,7 +58,7 @@ def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table(monkeyp
         return 0, [300.0, 0.0, 200.0, 3.14, 0.0, 0.0]
 
     arm.get_forward_kinematics.side_effect = fk
-    session.arm = arm
+    session = _init_manual_session(arm)
 
     poses = [
         SafePose("0", np.array([0.5, -0.5, 0.0, 0.0, 0.0, 0.0]), 200.0),
@@ -89,18 +88,7 @@ def test_configure_for_dynamics_re_enables_after_gravity_and_load():
     arm.set_tcp_load.return_value = 0
     arm.set_report_tau_or_i.return_value = 0
 
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
-    session._robot_key = "xarm6"
-    session.read_only = True
-    session._motion_approval = None
-    session._sim_approval = None
-
-    approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
-    session.unlock_motion(approval)
+    session = _init_manual_session(arm, unlock_dynamics=True)
     session.configure_for_dynamics()
     arm.set_gravity_direction.assert_called_once_with([0.0, 0.0, -1.0])
     arm.set_tcp_load.assert_called_once_with(0, [0, 0, 0])
@@ -128,18 +116,7 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
     arm.get_joint_states.return_value = (0, [np.zeros(7).tolist(), np.zeros(7).tolist(), np.zeros(7).tolist()])
     arm.set_servo_angle.return_value = 0
 
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
-    session._robot_key = "xarm6"
-    session.read_only = True
-    session._motion_approval = None
-    session._sim_approval = None
-    session._config_snapshot = None
-    session._modified_dynamics = False
-    session._modified_tcp_offset = False
+    session = _init_manual_session(arm)
 
     # Read-only by default: refuses configuration and motion
     with pytest.raises(SafetyGateError, match="read-only"):
@@ -226,13 +203,10 @@ def test_ensure_ready_refuses_faulted_controller_and_checks_post_enable_state(mo
 
 
 def test_real_robot_collect_hold_samples_uses_statistics():
-    session = object.__new__(RealRobotSession)
     arm = make_mock_arm_api()
     arm.get_joint_states.return_value = (0, [np.zeros(7).tolist(), np.zeros(7).tolist(), np.ones(7).tolist()])
     arm.get_joints_torque.return_value = (0, np.ones(7).tolist())
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
+    session = _init_manual_session(arm)
 
     sample = session.collect_hold_samples(duration_s=0.0)
     assert sample.n_samples == 1
@@ -244,9 +218,7 @@ def test_real_robot_collect_hold_samples_uses_statistics():
 def test_run_sim_collision_chain_records_order_and_failure():
     arm = make_mock_arm_api()
     arm.error_code = 0
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
+    session = _init_manual_session(arm)
 
     def move_to(q, *, speed_rad_s, wait, move_strategy):
         del speed_rad_s, wait, move_strategy
@@ -342,18 +314,7 @@ def test_real_robot_session_premotion_drift_and_return_home_propagation(monkeypa
     arm.set_state.return_value = 0
     arm.set_servo_angle.return_value = 0
 
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
-    session._robot_key = "xarm6"
-    session.read_only = True
-    session._motion_approval = None
-    session._sim_approval = None
-
-    approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
-    session.unlock_motion(approval)
+    session = _init_manual_session(arm, unlock_dynamics=True)
 
     # Dual-read sees > 1 deg drift -> raises PreMotionCheckError BEFORE motion_enable / set_servo_angle
     drifted = np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -390,19 +351,7 @@ def test_session_sim_only_aborts_if_sim_exits_during_ready_or_waypoints(monkeypa
             return 0
 
         arm.set_state.side_effect = set_state_flip
-        session = object.__new__(RealRobotSession)
-        session.arm = arm
-        session.dof = 6
-        session.home_qpos = np.zeros(6)
-        session._motion_mode = 0
-        session._robot_key = "xarm6"
-        session.read_only = True
-        session._motion_approval = None
-        session._sim_approval = None
-        sim_approval, _ = authorize_controller_sim(
-            arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-        )
-        session.unlock_controller_sim(sim_approval)
+        session = _init_manual_session(arm, unlock_sim=True)
         arm.is_simulation_robot = True
         with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
             session.move_to(np.full(6, 0.1), speed_rad_s=0.1)
@@ -422,19 +371,7 @@ def test_session_sim_only_aborts_if_sim_exits_during_ready_or_waypoints(monkeypa
 
     arm2.set_servo_angle.side_effect = servo_move
     arm2.get_joint_states.side_effect = lambda **_kw: (0, [list(current_q), [0.0] * 6, [0.0] * 6])
-    session2 = object.__new__(RealRobotSession)
-    session2.arm = arm2
-    session2.dof = 6
-    session2.home_qpos = np.zeros(6)
-    session2._motion_mode = 0
-    session2._robot_key = "xarm6"
-    session2.read_only = True
-    session2._motion_approval = None
-    session2._sim_approval = None
-    sim_approval2, _ = authorize_controller_sim(
-        arm2, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-    )
-    session2.unlock_controller_sim(sim_approval2)
+    session2 = _init_manual_session(arm2, unlock_sim=True)
     arm2.is_simulation_robot = True
     with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
         session2.move_to(np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]), speed_rad_s=0.1, move_strategy="axis-sequential")
@@ -470,17 +407,9 @@ def test_session_blocks_post_ready_start_drift_and_invalid_feedback_for_sampling
         )
         arm.get_state.side_effect = lambda _arm=arm: (0, _arm.state)
 
-        session = object.__new__(RealRobotSession)
-        session.arm = arm
-        session.dof = 6
-        session.home_qpos = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
-        session._motion_mode = 0
-        session._robot_key = "xarm6"
-        session.read_only = True
-        session._motion_approval = None
-        session._sim_approval = None
-        approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
-        session.unlock_motion(approval)
+        session = _init_manual_session(
+            arm, home_qpos=np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]), unlock_dynamics=True
+        )
 
         with pytest.raises(PreMotionCheckError):
             if action_name == "return_home":
@@ -503,16 +432,7 @@ def test_session_blocks_post_ready_start_drift_and_invalid_feedback_for_sampling
 
     arm_seq.set_servo_angle.side_effect = seq_move
     arm_seq.get_joint_states.side_effect = lambda **_kw: (0, [list(seq_q), [0.0] * 6, [0.0] * 6])
-    session_seq = object.__new__(RealRobotSession)
-    session_seq.arm = arm_seq
-    session_seq.dof = 6
-    session_seq.home_qpos = np.zeros(6)
-    session_seq._motion_mode = 0
-    session_seq._robot_key = "xarm6"
-    session_seq.read_only = True
-    session_seq._motion_approval = None
-    session_seq._sim_approval = None
-    session_seq.unlock_motion(authorize_dynamics_hardware_check(arm_seq, robot="xarm6", confirm_real=True))
+    session_seq = _init_manual_session(arm_seq, unlock_dynamics=True)
     with pytest.raises(PreMotionCheckError, match="drifted"):
         session_seq.move_to(
             np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]),
@@ -529,37 +449,23 @@ def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeyp
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
 
-    def _new_session(arm):
-        s = object.__new__(RealRobotSession)
-        s.arm = arm
-        s.dof = 6
-        s.home_qpos = np.zeros(6)
-        s._motion_mode = 0
-        s._robot_key = "xarm6"
-        s.read_only = True
-        s._motion_approval = None
-        s._sim_approval = None
-        return s
+    _new_session = _init_manual_session
 
-    # #05a: Read-only and MotionApproval-only sessions cannot call finish_simulation_collision_check or disable
+    # #05a: Read-only and MotionApproval-only sessions cannot call finish_simulation_collision_check
     ro_arm = make_mock_arm_api()
     ro_session = _new_session(ro_arm)
     before = read_controller_settings(ro_arm)
     with pytest.raises(SafetyGateError, match="read-only|ControllerSimApproval"):
         ro_session.finish_simulation_collision_check(before)
-    with pytest.raises(SafetyGateError, match="read-only|ControllerSimApproval"):
-        ro_session.disable_simulation_robot()
     ro_session.unlock_motion(authorize_dynamics_hardware_check(ro_arm, robot="xarm6", confirm_real=True))
     with pytest.raises(SafetyGateError, match="ControllerSimApproval"):
         ro_session.finish_simulation_collision_check(before)
-    with pytest.raises(SafetyGateError, match="ControllerSimApproval"):
-        ro_session.disable_simulation_robot()
     ro_arm.set_state.assert_not_called()
     ro_arm.set_simulation_robot.assert_not_called()
     ro_arm.set_self_collision_detection.assert_not_called()
     ro_arm.motion_enable.assert_not_called()
 
-    # #05b: Authorized session that never configured check performs zero writes on finish/disable
+    # #05b: Authorized session that never configured check performs zero writes on finish
     auth_arm = make_mock_arm_api()
     auth_session = _new_session(auth_arm)
     sim_app, _ = authorize_controller_sim(auth_arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
@@ -570,11 +476,6 @@ def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeyp
         )
         == []
     )
-    assert auth_session.disable_simulation_robot(simulation_timeout_s=0.0) == []
-    # R06: Even if another session enabled simulation later, this session must not turn it off
-    auth_arm.is_simulation_robot = True
-    assert auth_session.disable_simulation_robot(simulation_timeout_s=0.0) == []
-    assert auth_arm.is_simulation_robot is True
     auth_arm.set_state.assert_not_called()
     auth_arm.set_simulation_robot.assert_not_called()
     auth_arm.set_self_collision_detection.assert_not_called()
@@ -685,19 +586,7 @@ def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
             return (0, [0.0] * 6)
 
         arm.get_servo_angle.side_effect = read_virtual
-        session = object.__new__(RealRobotSession)
-        session.arm = arm
-        session.dof = 6
-        session.home_qpos = np.zeros(6)
-        session._motion_mode = 0
-        session._robot_key = "xarm6"
-        session.read_only = True
-        session._motion_approval = None
-        session._sim_approval = None
-        sim_app, _ = authorize_controller_sim(
-            arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-        )
-        session.unlock_controller_sim(sim_app)
+        session = _init_manual_session(arm, unlock_sim=True)
         arm.is_simulation_robot = True
         with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
             session.move_to(np.full(6, 0.1), speed_rad_s=0.1)
@@ -724,19 +613,7 @@ def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
             return (0, [0.0] * 6 if is_real else list(_c))
 
         arm3.get_servo_angle.side_effect = read_joints_wp2
-        session3 = object.__new__(RealRobotSession)
-        session3.arm = arm3
-        session3.dof = 6
-        session3.home_qpos = np.zeros(6)
-        session3._motion_mode = 0
-        session3._robot_key = "xarm6"
-        session3.read_only = True
-        session3._motion_approval = None
-        session3._sim_approval = None
-        sim_app3, _ = authorize_controller_sim(
-            arm3, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-        )
-        session3.unlock_controller_sim(sim_app3)
+        session3 = _init_manual_session(arm3, unlock_sim=True)
         arm3.is_simulation_robot = True
         with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
             session3.move_to(
@@ -910,16 +787,7 @@ def test_r07_move_to_rejects_async_axis_sequential_and_checks_single_wait_false(
     arm.set_state.return_value = 0
     arm.set_servo_angle.return_value = 0
     arm.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
-    session._robot_key = "xarm6"
-    session.read_only = True
-    session._motion_approval = None
-    session._sim_approval = None
-    session.unlock_motion(authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True))
+    session = _init_manual_session(arm, unlock_dynamics=True)
 
     with pytest.raises(ValueError, match="axis-sequential"):
         session.move_to(
@@ -950,16 +818,7 @@ def test_r07_move_to_rejects_async_axis_sequential_and_checks_single_wait_false(
 
     arm_seq.set_servo_angle.side_effect = move_j1_then_drift_j3
     arm_seq.get_joint_states.side_effect = lambda **_kw: (0, [list(cur_q), [0.0] * 6, [0.0] * 6])
-    s_seq = object.__new__(RealRobotSession)
-    s_seq.arm = arm_seq
-    s_seq.dof = 6
-    s_seq.home_qpos = np.zeros(6)
-    s_seq._motion_mode = 0
-    s_seq._robot_key = "xarm6"
-    s_seq.read_only = True
-    s_seq._motion_approval = None
-    s_seq._sim_approval = None
-    s_seq.unlock_motion(authorize_dynamics_hardware_check(arm_seq, robot="xarm6", confirm_real=True))
+    s_seq = _init_manual_session(arm_seq, unlock_dynamics=True)
     with pytest.raises(PreMotionCheckError, match="drifted"):
         s_seq.move_to(
             np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]),
@@ -981,8 +840,6 @@ def test_r09_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monk
     cli_ok_arm = _make_sim_session_mock_arm()
     finish_arms = {repr(br): _make_sim_session_mock_arm() for br in bad_responses}
     finish_ok_arm = _make_sim_session_mock_arm()
-    disable_arms = {repr(br): _make_sim_session_mock_arm() for br in bad_responses}
-    disable_ok_arm = _make_sim_session_mock_arm()
     restore_arms = {repr(br): make_mock_arm_api() for br in bad_responses}
     restore_ok_arm = make_mock_arm_api()
 
@@ -1107,41 +964,6 @@ def test_r09_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monk
     assert s_fok.finish_simulation_collision_check(before_fok, settle_timeout_s=0.0) == []
     assert finish_ok_arm.state == 2
     assert finish_ok_arm.set_state.call_args_list == [((4,), {}), ((0,), {})]
-
-    # (d) Direct disable_simulation_robot
-    for bad_res in bad_responses:
-        arm = disable_arms[repr(bad_res)]
-        s = _init_manual_session(arm)
-        sim_app, _ = authorize_controller_sim(arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
-        s.unlock_controller_sim(sim_app)
-        s.configure_for_simulation_collision_check()
-        arm.motion_enable.reset_mock()
-        arm.set_state.reset_mock()
-        once = {"used": False}
-
-        def read_once_dis(_a=arm, _o=once, _br=bad_res):
-            if not _o["used"]:
-                _o["used"] = True
-                return _br
-            return (0, _a.state)
-
-        arm.get_state.side_effect = read_once_dis
-        errs = s.disable_simulation_robot(simulation_timeout_s=0.0)
-        assert any("get_state()" in e for e in errs)
-        assert arm.is_simulation_robot is False
-        assert arm.motion_enable.call_count == 0
-        assert arm.set_state.call_args_list == [((4,), {})]
-
-    s_dok = _init_manual_session(disable_ok_arm)
-    sim_app_dok, _ = authorize_controller_sim(
-        disable_ok_arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-    )
-    s_dok.unlock_controller_sim(sim_app_dok)
-    s_dok.configure_for_simulation_collision_check()
-    disable_ok_arm.set_state.reset_mock()
-    assert s_dok.disable_simulation_robot(simulation_timeout_s=0.0) == []
-    assert disable_ok_arm.state == 2
-    assert disable_ok_arm.set_state.call_args_list == [((4,), {}), ((0,), {})]
 
     # (e) Direct restore_controller_config
     snap = ControllerConfigSnapshot(
@@ -1304,8 +1126,6 @@ def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatc
     cli_ctrl_c_arm = _make_sim_session_mock_arm()
     direct_finish_arms = {m: _make_sim_session_mock_arm() for m in entry_modes}
     direct_finish_ok = _make_sim_session_mock_arm()
-    direct_disable_arms = {m: _make_sim_session_mock_arm() for m in entry_modes}
-    direct_disable_ok = _make_sim_session_mock_arm()
 
     # (a) Last pose set_servo_angle() flips state=4 or is_simulation_robot=False/None before returning 0
     for mode in post_modes:
@@ -1439,25 +1259,6 @@ def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatc
         assert f_arm.motion_enable.call_count == 0
         assert f_arm.set_state.call_args_list == [((4,), {})]
 
-        d_arm = direct_disable_arms[mode]
-        s_d = _init_manual_session(d_arm)
-        app_d, _ = authorize_controller_sim(d_arm, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
-        s_d.unlock_controller_sim(app_d)
-        s_d.configure_for_simulation_collision_check()
-        d_arm.motion_enable.reset_mock()
-        d_arm.set_state.reset_mock()
-        if mode == "stop4":
-            d_arm.state = 4
-        elif mode == "sim_false":
-            d_arm.is_simulation_robot = False
-        else:
-            d_arm.is_simulation_robot = None
-        d_errs = s_d.disable_simulation_robot(simulation_timeout_s=0.0)
-        assert d_errs
-        assert ("STOP state (4)" if mode == "stop4" else "lost simulation mode") in "; ".join(d_errs)
-        assert d_arm.motion_enable.call_count == 0
-        assert d_arm.set_state.call_args_list == [((4,), {})]
-
     s_fok = _init_manual_session(direct_finish_ok)
     app_fok, _ = authorize_controller_sim(
         direct_finish_ok, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
@@ -1466,15 +1267,6 @@ def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatc
     before_fok = read_controller_settings(direct_finish_ok)
     s_fok.configure_for_simulation_collision_check()
     assert s_fok.finish_simulation_collision_check(before_fok, settle_timeout_s=0.0) == []
-
-    s_dok = _init_manual_session(direct_disable_ok)
-    app_dok, _ = authorize_controller_sim(
-        direct_disable_ok, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
-    )
-    s_dok.unlock_controller_sim(app_dok)
-    s_dok.configure_for_simulation_collision_check()
-    assert s_dok.disable_simulation_robot(simulation_timeout_s=0.0) == []
-
 
 
 def test_h1_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
@@ -2288,11 +2080,6 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
         assert s._sim_collision_sim_requested is True
         assert s._sim_collision_sc_requested is True
         assert s._stopped is True
-
-        d_errs = s.disable_simulation_robot(simulation_timeout_s=0.0)
-        assert any("unrestored simulation_robot" in e for e in d_errs)
-        arm.set_simulation_robot.assert_not_called()
-        assert s._sim_collision_sim_requested is True
 
     # B10: STOP occurring between two state reads (first 2, then 4) aborts with zero writes.
     arm_b10 = make_mock_arm_api()

@@ -21,67 +21,22 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import ModelResourceError, SimRobot, resolve_model_path
+from ufactory_mujoco.dynamics.profiles import dynamics_default_configs
 
-# Presets for joint demo movements: [ready, demo]. Every demo pose stays inside the joint limits
-# and keeps the tools of the arm's combinations above the floor when the move starts from the
-# combination's ready keyframe (tests/test_robot_control.py).
-PRESETS: dict[str, tuple[list[float], list[float]]] = {
-    "xarm6": (
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # ready = all-zero joints
-        [0.3, -1.2, -1.0, 0.6, 0.6, 0.5],
-    ),
-    # Gripper G2 combos (xarm5, xarm6, xarm7, uf850): ready is the zero-roll IK pose with
-    # the gripper TCP at (300, 0, 300) mm, rpy (180, 0, 0).
-    "xarm6_with_gripper": (
-        [0.0, -0.63088336, -0.837867545, 0.0, 1.468750905, 0.0],
-        [0.3, -1.2, -1.0, 0.6, 0.6, 0.5],
-    ),
-    "lite6": (
-        np.deg2rad([0.0, 9.9, 31.8, 0.0, 21.9, 0.0]).tolist(),  # Studio factory ready pose
-        [0.3, -0.8, 0.3, 0.2, 0.5, -0.3],
-    ),
-    "xarm5": (
-        [0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.3, -0.7, -0.3, 0.2, 0.6],
-    ),
-    "xarm5_with_gripper": (
-        [0.0, -0.63088336, -0.837867545, 1.468750905, 0.0],
-        [0.3, -0.7, -0.3, 0.2, 0.6],
-    ),
-    "xarm7": (
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.3, -0.7, 0.2, 0.5, 0.2, 0.2, -0.3],
-    ),
-    "xarm7_with_gripper": (
-        [0.0, -0.612697406, 0.0, 0.831413847, 0.0, 1.444111253, 0.0],
-        [0.3, -0.7, 0.2, 0.5, 0.2, 0.2, -0.3],
-    ),
-    "uf850": (
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.3, -0.1, -0.3, 0.2, 0.8, -0.3],
-    ),
-    "uf850_with_gripper": (
-        [0.0, 0.305871495, -0.534714507, 0.0, -0.840586002, 0.0],
-        [0.3, -0.1, -0.3, 0.2, 0.8, -0.3],
-    ),
+# Demo target poses per arm. Every pose stays inside joint limits and keeps all mounted tools
+# above the floor when moving from the model's `ready` keyframe (tests/test_robot_control.py).
+DEMO_POSES: dict[str, list[float]] = {
+    "xarm5": [0.3, -0.7, -0.3, 0.2, 0.6],
+    "xarm6": [0.3, -1.2, -1.0, 0.6, 0.6, 0.5],
+    "xarm7": [0.3, -0.7, 0.2, 0.5, 0.2, 0.2, -0.3],
+    "lite6": [0.3, -0.8, 0.3, 0.2, 0.5, -0.3],
+    "uf850": [0.3, -0.1, -0.3, 0.2, 0.8, -0.3],
 }
-
-# Copied from ufactory_genesis at be495199ae604182231c921f7a2f27a5acec9418:
-# https://github.com/xArm-Developer/ufactory_genesis/blob/be495199ae604182231c921f7a2f27a5acec9418/assets/configs/dynamics_validation_pose.yaml
-# poses_config.py expands each home -> endpoint -> home into 5 + 5 targets.
-XARM6_DYNAMICS_ENDPOINTS_DEG = (
-    (90, -90, -60, 170, 160, -179),
-    (-90, -90, -60, -170, -20, 179),
-)
 
 
 def get_dynamics_targets() -> tuple[np.ndarray, list[tuple[str, np.ndarray]]]:
     home = np.zeros(6)
-    targets = []
-    for endpoint_deg in XARM6_DYNAMICS_ENDPOINTS_DEG:
-        endpoint = np.deg2rad(endpoint_deg)
-        for k in (*range(1, 6), *range(4, -1, -1)):
-            targets.append((f"dynamics {len(targets):02d}", endpoint * (k / 5)))
+    targets = [(f"dynamics {i:02d}", q) for i, (_, q) in enumerate(dynamics_default_configs("xarm6"))]
     return home, targets
 
 
@@ -103,23 +58,15 @@ def move_duration(q_start: np.ndarray, q_goal: np.ndarray, speed_deg_s: float,
 def get_arm_targets(robot: SimRobot, model_name: str) -> tuple[np.ndarray, np.ndarray]:
     if robot.n_arm == 0:
         raise ValueError(f"Model {model_name!r} has no arm joints")
-    if model_name in PRESETS:
-        ready, demo = PRESETS[model_name]
-        return np.array(ready, dtype=float), np.array(demo, dtype=float)
-
     ready_id = mujoco.mj_name2id(robot.model, mujoco.mjtObj.mjOBJ_KEY, "ready")
+    ready = (
+        robot.model.key(ready_id).qpos[:robot.n_arm].copy()
+        if ready_id >= 0
+        else np.zeros(robot.n_arm, dtype=float)
+    )
     arm = model_name.split("_with_")[0]
-    if arm in PRESETS and ready_id >= 0:
-        # The bare arm's all-zero ready pose would put a mounted tool into the floor.
-        ready = robot.model.key(ready_id).qpos[:robot.n_arm].copy()
-        return ready, np.array(PRESETS[arm][1], dtype=float)
-
-    # Fallback: extract from keyframe 'ready'
-    if ready_id >= 0:
-        ready = robot.model.key(ready_id).qpos[:robot.n_arm].copy()
-    else:
-        ready = np.zeros(robot.n_arm)
-
+    if arm in DEMO_POSES:
+        return ready, np.array(DEMO_POSES[arm], dtype=float)
     demo = ready.copy()
     demo[0] += 0.2
     return ready, demo

@@ -11,17 +11,14 @@ from typing import Any
 import numpy as np
 
 from ._gripper_math import (
+    ControlOutput as ControlOutput,
+)
+from ._gripper_math import (
+    FourBarLinkageGeometry,
+    _FourBarServoController,
     checked_scalar,
-    four_bar_drive_for_gap_m,
     four_bar_drive_for_gap_m_vec,
-    four_bar_drive_for_gap_mm_scalar,
-    four_bar_gap_jacobian_m_per_rad,
-    four_bar_pad_gap_m,
     four_bar_pad_gap_m_vec,
-    four_bar_pad_gap_mm_scalar,
-    normalize_envs_idx,
-    validate_env_vector,
-    validate_scalar_input,
 )
 
 # Public explicit binding (PEP 484 treats renamed ``as`` imports as private without ``__all__``).
@@ -389,7 +386,7 @@ FORCE_CURVE_TABLE_N: dict[float, tuple[float, ...]] = {
 
 
 @dataclass(frozen=True)
-class G2LinkageGeometry:
+class G2LinkageGeometry(FourBarLinkageGeometry):
     """Parallel-pad 4-bar linkage dimensions from the calibrated G2 URDF and collision mesh."""
 
     base_joint_y_m: float = 0.035
@@ -399,28 +396,6 @@ class G2LinkageGeometry:
     pad_center_z_m: float = 0.041003202088177204
     drive_lower_rad: float = GRIPPER_G2_SIM_OPEN_DRIVE
     drive_upper_rad: float = GRIPPER_G2_SIM_CLOSE_DRIVE
-
-    @property
-    def radius_m(self) -> float:
-        """Distance from the base joint to the finger joint (m)."""
-        return math.hypot(self.finger_joint_y_m, self.finger_joint_z_m)
-
-    @property
-    def phase_rad(self) -> float:
-        """Angle of the finger joint offset in the linkage plane (rad)."""
-        return math.atan2(self.finger_joint_z_m, self.finger_joint_y_m)
-
-    def pad_gap_m(self, drive_rad: float) -> float:
-        """Pad gap (m) for a drive angle (rad)."""
-        return four_bar_pad_gap_m(self, drive_rad)
-
-    def gap_jacobian_m_per_rad(self, drive_rad: float) -> float:
-        """Absolute derivative of the full pad gap with respect to joint angle."""
-        return four_bar_gap_jacobian_m_per_rad(self, drive_rad)
-
-    def drive_for_gap_m(self, gap_m: float) -> float:
-        """Drive angle (rad) for a pad gap (m); raises if the gap is outside the physical range."""
-        return four_bar_drive_for_gap_m(self, gap_m, range_tol_m=0.0)
 
 
 G2_LINKAGE_GEOMETRY = G2LinkageGeometry()
@@ -629,21 +604,10 @@ def pad_gap_m(
     return four_bar_pad_gap_m_vec(drive_rad, geometry)
 
 
-@dataclass(frozen=True)
-class ControlOutput:
-    """One controller step per environment.
-
-    Position and velocity targets, reference gap, integral torque and torque limit.
-    """
-    position_rad: np.ndarray
-    velocity_rad_s: np.ndarray
-    reference_gap_mm: np.ndarray
-    integral_torque_nm: np.ndarray
-    torque_limit_nm: np.ndarray
-
-
-class G2Controller:
+class G2Controller(_FourBarServoController):
     """Calibrated G2 servo; every state and output is a ``(num_envs,)`` NumPy array."""
+
+    _force_percent_min = 1.0
 
     def __init__(
         self,
@@ -656,26 +620,19 @@ class G2Controller:
         kv: float = G2_KV,
         ki: float = G2_KI,
     ) -> None:
-        if num_envs < 1:
-            raise ValueError("num_envs must be positive")
         self.model = G2Model.load() if model is None else model
-        self.num_envs = int(num_envs)
-        self.dtype = np.dtype(dtype)
-        self.kp = checked(kp, 1e-9, 1e6, "kp")
-        self.kv = checked(kv, 0, 1e6, "kv")
-        self.ki = checked(ki, 0, 1e6, "ki")
-        initial = checked(initial_position_mm, 0, 84, "initial_position_mm")
-        self.reference_gap_mm = self._full(initial)
-        self.position_mm = self._full(initial)
-        self.speed_percent = self._full(50.0)
-        self.force_percent = self._full(50.0)
-        self.last_nonzero_speed_percent = self._full(50.0)
-        self.integral_torque_nm = self._full(0.0)
-        self._pause_pending = np.zeros(self.num_envs, dtype=bool)
-        self._reverse_pending = np.zeros(self.num_envs, dtype=bool)
-        self._pause_start_limit_nm = self._full(0.0)
-        self._pause_start_integral_nm = self._full(0.0)
-        self._paused_hold_sign = self._full(0.0)
+        self._init_servo_state(
+            linkage=self.model.linkage,
+            reference_jacobian_m_rad=self.model.reference_jacobian_m_rad,
+            open_gap_mm=GRIPPER_G2_OPEN_GAP_MM,
+            open_gap_m=GRIPPER_G2_OPEN_GAP_M,
+            num_envs=num_envs,
+            dtype=dtype,
+            initial_position_mm=initial_position_mm,
+            kp=kp,
+            kv=kv,
+            ki=ki,
+        )
         self._speeds = np.asarray(self.model.curve.speeds, dtype=self.dtype)
         currents = sorted({c for points in self.model.curve.points.values() for c in points})
         self._currents = np.asarray(currents, dtype=self.dtype)
@@ -683,34 +640,16 @@ class G2Controller:
             [[self.model.curve._at_speed(rpm, current) for current in currents] for rpm in self.model.curve.speeds],
             dtype=self.dtype,
         )
-        self._radius_m = float(self.model.linkage.radius_m)
-        self._phase_rad = float(self.model.linkage.phase_rad)
         self._cached_limit_key: tuple[float, float] | None = None
         self._cached_limit_nm: float = 0.0
-
-    def _full(self, value: float) -> np.ndarray:
-        return np.full((self.num_envs,), float(value), dtype=self.dtype)
-
-    def _vector(
-        self,
-        value: Any,
-        name: str,
-        *,
-        size: int | None = None,
-        bounds: tuple[float, float] | None = None,
-    ) -> np.ndarray:
-        return validate_env_vector(
-            value,
-            name,
-            size=self.num_envs if size is None else size,
-            dtype=self.dtype,
-            bounds=bounds,
-        )
 
     @staticmethod
     def speed_mm_s(percent: np.ndarray) -> np.ndarray:
         """Map speed percent to jaw speed in mm/s (0 stays 0, otherwise at least 15 mm/s)."""
         return np.where(percent > 0, np.maximum(2.25 * percent, 15.0), 0.0).astype(percent.dtype, copy=False)
+
+    def _speed_mm_s_scalar(self, sp: float) -> float:
+        return max(2.25 * sp, 15.0) if sp > 0.0 else 0.0
 
     @staticmethod
     def sdk_speed_rpm(speed_mm_s: np.ndarray) -> np.ndarray:
@@ -718,11 +657,6 @@ class G2Controller:
         return np.where(speed_mm_s > 0, np.trunc((speed_mm_s * 60.0 / 9.88235 + 140.0) / 0.4), 0.0).astype(
             speed_mm_s.dtype, copy=False
         )
-
-    @property
-    def requested_speed_mm_s(self) -> np.ndarray:
-        """Jaw speed in mm/s for the current speed command."""
-        return self.speed_mm_s(self.speed_percent)
 
     @property
     def requested_speed_rpm(self) -> np.ndarray:
@@ -745,96 +679,6 @@ class G2Controller:
         b = self._forces[hi, clo] + cr * (self._forces[hi, chi] - self._forces[hi, clo])
         return (a + ratio * (b - a)).astype(self.dtype, copy=False)
 
-    def force_lookup(self, env: int = 0) -> ForceLookup:
-        """Calibration lookup of one environment, for telemetry."""
-        return self.model.curve.lookup(float(self._force_rpm()[env]), float(self.force_percent[env]))
-
-    @property
-    def torque_limit_nm(self) -> np.ndarray:
-        """Drive torque limit (N*m): calibrated force times the reference linkage Jacobian."""
-        return (self.force_n() * self.model.reference_jacobian_m_rad).astype(self.dtype, copy=False)
-
-    def drive_for_gap_mm(self, gap: Any) -> np.ndarray:
-        """Drive angle (rad) for a pad gap given in mm."""
-        arr = np.asarray(gap, dtype=self.dtype)
-        return drive_for_gap_m(arr / self.dtype.type(1000.0), self.model.linkage)
-
-    def gap_mm(self, q: Any) -> np.ndarray:
-        """Pad gap (mm) for a drive angle in rad."""
-        arr = np.asarray(q, dtype=self.dtype)
-        return (self.dtype.type(1000.0) * pad_gap_m(arr, self.model.linkage)).astype(self.dtype, copy=False)
-
-    def command(
-        self,
-        position_mm: Any,
-        speed_percent: Any = 50.0,
-        force_percent: Any = 50.0,
-        *,
-        envs_idx: Any = None,
-    ) -> None:
-        """Set target gap (mm), speed (%) and force (%) for all or selected environments.
-
-        Reversing direction or pausing (speed 0) resets the integral term.
-        """
-        idx = normalize_envs_idx(envs_idx)
-        size = int(self.position_mm[idx].size)
-        position = self._vector(position_mm, "position_mm", size=size, bounds=(0.0, 84.0))
-        speed = self._vector(speed_percent, "speed_percent", size=size, bounds=(0.0, 100.0))
-        force = self._vector(force_percent, "force_percent", size=size, bounds=(1.0, 100.0))
-        old_limit = self.torque_limit_nm[idx]
-        old_direction = self.position_mm[idx] - self.reference_gap_mm[idx]
-        new_direction = position - self.reference_gap_mm[idx]
-        reverse = (speed > 0) & (
-            (old_direction * new_direction < 0) | (new_direction * self.integral_torque_nm[idx] > 0)
-        )
-        pause = (speed == 0) & (self.speed_percent[idx] > 0)
-        self._reverse_pending[idx] = self._reverse_pending[idx] | reverse
-        self.integral_torque_nm[idx] = np.where(reverse, 0.0, self.integral_torque_nm[idx])
-        self._pause_pending[idx] = np.where(speed > 0, False, self._pause_pending[idx] | pause)
-        self._pause_start_limit_nm[idx] = np.where(pause, old_limit, self._pause_start_limit_nm[idx])
-        self._pause_start_integral_nm[idx] = np.where(
-            pause, self.integral_torque_nm[idx], self._pause_start_integral_nm[idx]
-        )
-        self.last_nonzero_speed_percent[idx] = np.where(speed > 0, speed, self.last_nonzero_speed_percent[idx])
-        self._paused_hold_sign[idx] = np.where(speed > 0, 0.0, self._paused_hold_sign[idx])
-        self.position_mm[idx], self.speed_percent[idx], self.force_percent[idx] = position, speed, force
-        limit = self.torque_limit_nm[idx]
-        self.integral_torque_nm[idx] = np.clip(self.integral_torque_nm[idx], -limit, limit)
-
-    def reset(
-        self,
-        envs_idx: Any = None,
-        *,
-        position_mm: Any = 84.0,
-        target_mm: Any = None,
-        prime: bool = False,
-    ) -> None:
-        """Reset the reference; optionally seed a saturated pre-held grasp."""
-        idx = normalize_envs_idx(envs_idx)
-        size = int(self.position_mm[idx].size)
-        position = self._vector(position_mm, "position_mm", size=size, bounds=(0.0, 84.0))
-        target = position if target_mm is None else self._vector(target_mm, "target_mm", size=size, bounds=(0.0, 84.0))
-        self.reference_gap_mm[idx], self.position_mm[idx] = position, target
-        self.integral_torque_nm[idx] = -np.sign(target - position) * self.torque_limit_nm[idx] if prime else 0.0
-        self._pause_pending[idx] = False
-        self._reverse_pending[idx] = False
-        self._pause_start_limit_nm[idx] = 0.0
-        self._pause_start_integral_nm[idx] = 0.0
-        self._paused_hold_sign[idx] = 0.0
-        fallback = np.where(
-            self.last_nonzero_speed_percent[idx] > 0,
-            self.last_nonzero_speed_percent[idx],
-            self.dtype.type(50.0),
-        )
-        self.speed_percent[idx] = np.where(
-            self.speed_percent[idx] > 0,
-            self.speed_percent[idx],
-            fallback,
-        ).astype(self.dtype, copy=False)
-
-    def _scalar_input(self, value: Any, name: str) -> float:
-        return validate_scalar_input(value, name, dtype=self.dtype)
-
     def _scalar_torque_limit_nm(self) -> float:
         key = (float(self.last_nonzero_speed_percent[0]), float(self.force_percent[0]))
         if key != self._cached_limit_key:
@@ -842,142 +686,6 @@ class G2Controller:
             self._cached_limit_key = key
         return self._cached_limit_nm
 
-    def _pad_gap_mm_scalar(self, q: float) -> float:
-        return four_bar_pad_gap_mm_scalar(self.model.linkage, q)
-
-    def _drive_for_gap_mm_scalar(self, gap_mm: float) -> float:
-        return four_bar_drive_for_gap_mm_scalar(
-            self.model.linkage,
-            gap_mm,
-            max_gap_m=GRIPPER_G2_OPEN_GAP_M,
-            radius_m=self._radius_m,
-            phase_rad=self._phase_rad,
-        )
-
-    def _update_single_env(
-        self,
-        position_rad: Any,
-        velocity_rad_s: Any,
-        dt: float,
-        measured_gap_mm: Any,
-    ) -> ControlOutput:
-        q = self._scalar_input(position_rad, "position_rad")
-        velocity = self._scalar_input(velocity_rad_s, "velocity_rad_s")
-        dt_val = checked(dt, 1e-12, 1e6, "dt")
-        measured = (
-            self._pad_gap_mm_scalar(q)
-            if measured_gap_mm is None
-            else self._scalar_input(measured_gap_mm, "measured_gap_mm")
-        )
-        measured = min(84.0, max(0.0, measured))
-        limit = self._scalar_torque_limit_nm()
-        ref_gap = float(self.reference_gap_mm[0])
-
-        if bool(self._reverse_pending[0]):
-            ref_gap = measured
-            integral = 0.0
-            self._reverse_pending[0] = False
-        else:
-            integral = float(self.integral_torque_nm[0])
-        old_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
-
-        if bool(self._pause_pending[0]):
-            preload = float(self._pause_start_integral_nm[0]) + self.kp * (old_q_ref - q)
-            integral = preload
-            if abs(velocity) <= 0.02 and abs(preload) >= 0.95 * float(self._pause_start_limit_nm[0]):
-                self._paused_hold_sign[0] = 1.0 if preload > 0.0 else (-1.0 if preload < 0.0 else 0.0)
-            else:
-                self._paused_hold_sign[0] = 0.0
-            ref_gap = measured if abs(velocity) > 0.02 else min(84.0, max(0.0, self._pad_gap_mm_scalar(q)))
-            self._pause_pending[0] = False
-
-        previous_q_ref = self._drive_for_gap_mm_scalar(ref_gap)
-        sp = float(self.speed_percent[0])
-        travel = (max(2.25 * sp, 15.0) if sp > 0.0 else 0.0) * dt_val
-        delta = float(self.position_mm[0]) - ref_gap
-        ref_gap += min(travel, max(-travel, delta))
-        self.reference_gap_mm[0] = ref_gap
-
-        q_ref = self._drive_for_gap_mm_scalar(ref_gap)
-        v_ref = (q_ref - previous_q_ref) / dt_val
-        error = q_ref - q
-        integral = min(limit, max(-limit, integral))
-        candidate = min(limit, max(-limit, integral + self.ki * error * dt_val))
-        candidate_total = self.kp * error + self.kv * (v_ref - velocity) + candidate
-        if abs(candidate_total) <= limit or error * candidate_total <= 0.0:
-            integral = candidate
-
-        hold_sign = float(self._paused_hold_sign[0])
-        holding = (sp == 0.0) and (hold_sign != 0.0)
-        if holding:
-            integral = hold_sign * limit
-        self.integral_torque_nm[0] = integral
-        target = (q if holding else q_ref) + integral / self.kp
-        vel_out = 0.0 if holding else v_ref
-        return ControlOutput(
-            np.array((target,), dtype=np.float64),
-            np.array((vel_out,), dtype=np.float64),
-            np.array((ref_gap,), dtype=np.float64),
-            np.array((integral,), dtype=np.float64),
-            np.array((limit,), dtype=np.float64),
-        )
-
-    def update(
-        self,
-        position_rad: Any,
-        velocity_rad_s: Any,
-        dt: float = 0.02,
-        *,
-        measured_gap_mm: Any = None,
-    ) -> ControlOutput:
-        """Advance the rate-limited reference by ``dt`` and return PI+PD position targets for the drive joint."""
-        if self.num_envs == 1 and self.dtype == np.float64:
-            return self._update_single_env(position_rad, velocity_rad_s, dt, measured_gap_mm)
-        q = self._vector(position_rad, "position_rad")
-        velocity = self._vector(velocity_rad_s, "velocity_rad_s")
-        dt_val = self.dtype.type(checked(dt, 1e-12, 1e6, "dt"))
-        measured = self.gap_mm(q) if measured_gap_mm is None else self._vector(measured_gap_mm, "measured_gap_mm")
-        measured = np.clip(measured, 0.0, 84.0)
-        limit = self.torque_limit_nm
-        self.reference_gap_mm = np.where(self._reverse_pending, measured, self.reference_gap_mm)
-        self.integral_torque_nm = np.where(self._reverse_pending, 0.0, self.integral_torque_nm)
-        self._reverse_pending.fill(False)
-        old_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
-        preload = self._pause_start_integral_nm + self.kp * (old_q_ref - q)
-        self.integral_torque_nm = np.where(self._pause_pending, preload, self.integral_torque_nm)
-        hold_sign = np.where(
-            (np.abs(velocity) <= 0.02) & (np.abs(preload) >= 0.95 * self._pause_start_limit_nm),
-            np.sign(preload),
-            0.0,
-        )
-        self._paused_hold_sign = np.where(self._pause_pending, hold_sign, self._paused_hold_sign)
-        paused_gap = np.where(np.abs(velocity) > 0.02, measured, np.clip(self.gap_mm(q), 0.0, 84.0))
-        self.reference_gap_mm = np.where(self._pause_pending, paused_gap, self.reference_gap_mm)
-        self._pause_pending.fill(False)
-        previous_q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
-        travel = self.speed_mm_s(self.speed_percent) * dt_val
-        self.reference_gap_mm = self.reference_gap_mm + np.clip(
-            self.position_mm - self.reference_gap_mm,
-            -travel,
-            travel,
-        )
-        q_ref = self.drive_for_gap_mm(self.reference_gap_mm)
-        v_ref = (q_ref - previous_q_ref) / dt_val
-        error = q_ref - q
-        integral = np.clip(self.integral_torque_nm, -limit, limit)
-        candidate = np.clip(integral + self.ki * error * dt_val, -limit, limit)
-        candidate_total = self.kp * error + self.kv * (v_ref - velocity) + candidate
-        integral = np.where((np.abs(candidate_total) <= limit) | (error * candidate_total <= 0), candidate, integral)
-        holding = (self.speed_percent == 0) & (self._paused_hold_sign != 0)
-        self.integral_torque_nm = np.where(holding, self._paused_hold_sign * limit, integral).astype(
-            self.dtype, copy=False
-        )
-        target = (np.where(holding, q, q_ref) + self.integral_torque_nm / self.kp).astype(self.dtype, copy=False)
-        vel_out = np.where(holding, 0.0, v_ref).astype(self.dtype, copy=False)
-        return ControlOutput(
-            target,
-            vel_out,
-            self.reference_gap_mm.copy(),
-            self.integral_torque_nm.copy(),
-            limit.copy(),
-        )
+    def force_lookup(self, env: int = 0) -> ForceLookup:
+        """Calibration lookup of one environment, for telemetry."""
+        return self.model.curve.lookup(float(self._force_rpm()[env]), float(self.force_percent[env]))

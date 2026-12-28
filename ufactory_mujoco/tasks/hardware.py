@@ -17,6 +17,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from .._rotations import quat_angle as _quat_angle
 from ..bio_g2 import gap_to_q as bio_g2_gap_to_q
 from ..calibration import apply_calibration_to_model
 from ..g2 import gripper_g2_gap_m_to_sim_drive
@@ -61,10 +62,6 @@ def _is_release_end(name: str) -> bool:
 
 def _finite_or_none(value: float) -> float | None:
     return float(value) if math.isfinite(value) else None
-
-
-def _quat_angle(a: np.ndarray, b: np.ndarray) -> float:
-    return 2.0 * math.acos(min(1.0, abs(float(np.dot(a, b)))))
 
 
 def _line_distance(points: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> np.ndarray:

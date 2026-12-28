@@ -52,7 +52,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 | 仅 `xarm6` | `gripper_and_d405`、`gripper_and_gemini_305`（仅源码）、`gripper_and_zed_x_nano`（仅源码）、`robotiq_2f_85_and_d435`、`robotiq_2f_140_and_d435` |
 | `lite6` | `gripper`（Lite 6 夹爪）、`vacuum_gripper`、`d435`、`gripper_and_d435`、`base_plate` |
 
-独立部件可以在 `01` 中查看：夹爪 `gripper_g2`、`bio_gripper_g2`、`robotiq_2f_85`、`robotiq_2f_140`、`lite6_gripper`、`vacuum_gripper`、`lite6_vacuum_gripper`；`robotiq_mounting`（11 mm xArm 转 Robotiq 法兰转接板）；相机 `d405`、`d435`、`gemini_305`（仅源码）、`zed_x_nano`（仅源码）；`camera_stand` 与 `camera_stand_with_<相机>`；`ft_sensor`；安装底板 `xarm_base_plate`、`uf850_base_plate`、`lite6_base_plate`；以及直线滑轨 `al0700`（运动与拖链联动见 `12_linear_motor.py`）。其中 `gemini_305`、`zed_x_nano` 及其组合模型仅随源码仓库提供，PyPI wheel/sdist 不含这两款相机（包含 `d405` 与 `d435`）。`04` 还支持五款独立的可动夹爪，`11` 还支持 `ft_sensor`。脚本遇到不支持的模型时以退出码 `2` 退出。
+独立部件（夹爪、`robotiq_mounting`、深度相机、`camera_stand*`、`ft_sensor`、安装底板、`al0700`）与仅源码提供的相机（`gemini_305`、`zed_x_nano`）列表见[支持的模型](../../ufactory_mujoco/models/README_zh.md#支持的模型)。所有独立部件均可在 `01` 中查看，`04` 还支持五款独立可动夹爪，`11` 还支持 `ft_sensor`；脚本遇到不支持的模型时以退出码 `2` 退出。
 
 ## 起始姿态
 
@@ -65,7 +65,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 真机
 
-真机模式需要 `pip install xarm-python-sdk` 与从机械臂导出到本地 `calibrations/`（已 `.gitignore` 忽略）的标定文件（只读的 `11_force_torque_sensor.py --ip` 标定可选；只读 `kinematics-check` 与 `08_dynamics.py --mode real-read-only` 可传 `--no-calibration` 改用标准未标定模型）。`export-calibration` 文件后缀默认取序列号后 6 位（可用 `--suffix` 覆盖），YAML 文件内保存完整序列号。`05`、`08`、`10`（`ufactory-mujoco`）仅接受显式 `--calibration`（不读取 `XARM_KINEMATICS_SUFFIX` 或按 SN 自动匹配），而 `dynamics-*-check` 按 `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配的顺序查找。`sdk-sim` 与 `real` 任务运行（`05`、`10`、`08`）仍必须提供 `--calibration`，且标定文件的序列号或机型与所连控制器不一致时拒绝运行。请把 IP 换成自己控制器的地址。
+真机模式需要 `pip install xarm-python-sdk`，其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全门规则见[真机模式与安全门](../../ufactory_mujoco/README_zh.md#真机模式与安全门)。请将下方 IP 替换为自己的控制器地址。
 
 ```bash
 # 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml

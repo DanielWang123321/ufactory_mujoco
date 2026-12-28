@@ -30,7 +30,7 @@ from ufactory_mujoco.preflight import (
 )
 
 from . import _common
-from ._common import manipulation_main, task_report, write_report
+from ._common import manipulation_main, task_report, write_collision_task_report, write_report
 
 IN_BOX_TOL_M = 1e-3
 _REST_LIN_VEL = 2e-3
@@ -231,26 +231,18 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                   f"in_box={in_box} (margin={result['bounds_margin_mm']:.1f} mm)  "
                   f"home_drift={home_drift_mm:.1f} mm")
     except CollisionMonitorError as exc:
-        event = exc.event_dict()
-        if not event.get("phase") and active_phase:
-            event["phase"] = active_phase
-        write_report(
-            report_path,
-            task_report(
-                report,
-                config,
-                False,
-                cycles,
-                results,
-                task="box-pack",
-                joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                table_z=scene_table_z(robot.model),
-                collision_event=event,
-                error_code=exc.error_code,
-                error=str(exc),
-            ),
+        write_collision_task_report(
+            exc,
+            report_path=report_path,
+            report=report,
+            config=config,
+            cycles=cycles,
+            results=results,
+            task_name="box-pack",
+            robot=robot,
+            active_phase=active_phase,
+            table_z=scene_table_z(robot.model),
         )
-        exc._report_written = True
         raise
     write_report(report_path, task_report(report, config, False, cycles, results,
                                           task="box-pack",

@@ -473,9 +473,9 @@ def synthetic_dynamics_calibration_path(
 
 def instant_tcp_offset_settled(arm, **_kw):
     """Zero-wait ``read_tcp_offset_settled`` stand-in for offline hardware tests."""
-    from ufactory_mujoco.calibration import read_tcp_offset_settled
+    from ufactory_mujoco.calibration import read_controller_offset_settled
 
-    return read_tcp_offset_settled(arm, timeout_s=0.0)
+    return read_controller_offset_settled(arm, field_name="tcp_offset", timeout_s=0.0, confirm_nonzero=True)
 
 
 def write_nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Path) -> Path:
@@ -499,6 +499,19 @@ def write_nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Pa
     }
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return path
+
+
+class FakeClock:
+    """Deterministic monotonic/sleep virtual clock for timing-gate unit tests."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = float(start)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, dt: float) -> None:
+        self.now += float(dt)
 
 
 class FakeXArmAPI:
@@ -546,6 +559,7 @@ class FakeXArmAPI:
         self.virtual_q = self.physical_q.copy()
         self.tau = np.array([0.0, -8.1, -15.6, -0.15, -1.59, 0.0, 0.0], dtype=float)
         self.gripper_pos = 850.0
+        self.robotiq_commands: list[tuple[int, dict[str, Any]]] = []
         self.calls: list[tuple[str, tuple]] = []
 
         self._model = self._shared_model()
@@ -752,7 +766,7 @@ class FakeXArmAPI:
         return 0, [0, 0, 0]
 
     def robotiq_set_position(self, pos, speed=255, force=255, wait=True, **kwargs):
-        del kwargs
+        self.robotiq_commands.append((int(pos), {"speed": speed, "force": force, "wait": wait, **kwargs}))
         self.calls.append(("robotiq_set_position", (int(pos), int(speed), int(force), bool(wait))))
         self._robotiq_req = int(pos)
         if self.robotiq_object_register is not None and int(pos) > self.robotiq_object_register:
@@ -889,7 +903,14 @@ def make_sim_session_mock_arm():
 _REAL_ROBOT_SESSION_CLS: type | None = None
 
 
-def init_manual_real_session(arm, *, dof: int = 6):
+def init_manual_real_session(
+    arm,
+    *,
+    dof: int = 6,
+    home_qpos: np.ndarray | None = None,
+    unlock_dynamics: bool = False,
+    unlock_sim: bool = False,
+):
     """Construct a bare ``RealRobotSession`` bound to ``arm`` without connecting over TCP."""
     global _REAL_ROBOT_SESSION_CLS
     if _REAL_ROBOT_SESSION_CLS is None:
@@ -899,7 +920,7 @@ def init_manual_real_session(arm, *, dof: int = 6):
     s = object.__new__(_REAL_ROBOT_SESSION_CLS)
     s.arm = arm
     s.dof = dof
-    s.home_qpos = np.zeros(dof)
+    s.home_qpos = np.zeros(dof) if home_qpos is None else np.asarray(home_qpos, dtype=float)
     s._motion_mode = 0
     s._robot_key = f"xarm{dof}" if dof in (5, 6, 7) else "xarm6"
     s.read_only = True
@@ -914,4 +935,15 @@ def init_manual_real_session(arm, *, dof: int = 6):
     s._sim_collision_active = False
     s._sim_collision_sim_requested = False
     s._sim_collision_sc_requested = False
+    if unlock_dynamics:
+        from ufactory_mujoco.safety import authorize_dynamics_hardware_check
+
+        s.unlock_motion(authorize_dynamics_hardware_check(arm, robot=s._robot_key, confirm_real=True))
+    if unlock_sim:
+        from ufactory_mujoco.safety import authorize_controller_sim
+
+        sim_app, _ = authorize_controller_sim(
+            arm, robot=s._robot_key, confirm_controller_sim=True, stillness_window_s=0.0
+        )
+        s.unlock_controller_sim(sim_app)
     return s

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import math
-import re
 import time
 import weakref
 from collections.abc import Callable
@@ -17,7 +16,13 @@ import mujoco
 import numpy as np
 
 from . import viewer as viewer_mod
-from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
+from ._arm_mapping import resolve_model_arm_mapping
+from ._sim_step import (
+    _ArmMonitorsMixin,
+    run_post_step_monitors,
+    step_with_arm_feedforward,
+    update_ft_sensor_with_gravity_compensation,
+)
 from .collision_monitor import (
     ArmCollisionMonitor,
     ArmCollisionMonitorConfig,
@@ -25,15 +30,9 @@ from .collision_monitor import (
 )
 from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
-from .grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, identify_gripper
+from .grippers import GripperSpec, identify_gripper
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
-from .torque_monitor import (
-    ArmTorqueMonitor,
-    OverloadMode,
-    TorqueOverloadError,
-    TorqueOverloadSummary,
-    TorqueOverloadWarning,
-)
+from .torque_monitor import ArmTorqueMonitor, OverloadMode
 
 AL0700_STROKE_MM = 700.0
 AL0700_SLIDE_JOINT = "al0700_slide"
@@ -48,7 +47,6 @@ _BEND_END_Z = 0.12437742
 _STRAIGHT_END_Z = 0.290
 _BEND_CENTER_Y = 0.0104962
 _ZERO_EXTENSION = 0.220
-_ARM_JOINT_RE = re.compile(r"joint\d+")
 
 
 def _finite(value: float, name: str) -> float:
@@ -364,7 +362,7 @@ def _infer_model_name(source: str | Path | mujoco.MjSpec | mujoco.MjModel) -> st
     return str(source)
 
 
-class RailSimulation:
+class RailSimulation(_ArmMonitorsMixin):
     """MuJoCo simulation world with named rail, arm, optional gripper, and optional F/T sensor."""
 
     def __init__(
@@ -427,33 +425,18 @@ class RailSimulation:
         self.rail = RailController(self.model, self.data, self.config)
         self.chain = DragChain(self.model)
 
-        self.arm_actuators: dict[str, int] = {}
-        self.gripper_actuator_id: int | None = None
-        for actuator in range(self.model.nu):
-            if actuator == self.rail.actuator_id:
-                continue
-            act_name = self.model.actuator(actuator).name or ""
-            if act_name in GRIPPER_ACTUATOR_NAMES:
-                if self.gripper_actuator_id is not None:
-                    raise ValueError("Multiple gripper actuators are not supported")
-                self.gripper_actuator_id = actuator
-                continue
-            if int(self.model.actuator_trntype[actuator]) != int(mujoco.mjtTrn.mjTRN_JOINT):
-                raise ValueError(f"Unsupported non-joint actuator: {act_name!r}")
-            joint_id = int(self.model.actuator_trnid[actuator, 0])
-            joint_name = self.model.joint(joint_id).name or ""
-            if not _ARM_JOINT_RE.fullmatch(joint_name):
-                raise ValueError(f"Unexpected arm joint actuator target: {joint_name!r}")
-            self.arm_actuators[joint_name] = actuator
-        ordered_arm_actuators = [
-            self.arm_actuators[jname]
-            for jname in sorted(self.arm_actuators, key=lambda n: int(n[5:]))
-        ]
-        # Arm joint DOFs that receive the bias-force feedforward in step(), ordered joint1..N.
-        self._arm_dofs = np.array(
-            [int(self.model.jnt_dofadr[self.model.actuator_trnid[a, 0]]) for a in ordered_arm_actuators],
-            dtype=np.intp,
+        arm_mapping, self.gripper_actuator_id, _ = resolve_model_arm_mapping(
+            self.model,
+            exclude_actuators=(self.rail.actuator_id,),
+            strict_arm_only=True,
         )
+        self.arm_actuators: dict[str, int] = {
+            jname: int(aid)
+            for jname, aid in zip(arm_mapping.joint_names, arm_mapping.act_ids, strict=True)
+        }
+        ordered_arm_actuators = arm_mapping.act_ids.tolist()
+        # Arm joint DOFs that receive the bias-force feedforward in step(), ordered joint1..N.
+        self._arm_dofs = arm_mapping.dof_ids
         self._torque_monitor = ArmTorqueMonitor(
             self.model,
             ordered_arm_actuators,
@@ -486,46 +469,6 @@ class RailSimulation:
 
     def __exit__(self, *_exc) -> None:
         return None
-
-    @property
-    def torque_monitor(self) -> ArmTorqueMonitor:
-        """Arm joint torque overload monitor for the rail-mounted manipulator."""
-        return self._torque_monitor
-
-    def torque_overload_summary(self) -> TorqueOverloadSummary:
-        """Return aggregated arm torque overload and utilization statistics."""
-        return self._torque_monitor.summary()
-
-    def reset_torque_monitor(self) -> None:
-        """Reset accumulated torque overload statistics and episode state."""
-        self._torque_monitor.reset()
-
-    @property
-    def collision_monitor(self) -> ArmCollisionMonitor:
-        """C31 current-dynamics collision monitor for the rail-mounted manipulator."""
-        return self._collision_monitor
-
-    @property
-    def collision_sensitivity(self) -> int:
-        """Active C31 collision sensitivity (0=disabled, 1..5=enabled)."""
-        return self._collision_monitor.sensitivity
-
-    def set_collision_sensitivity(self, value: int) -> None:
-        """Set C31 collision sensitivity (0=off, 1..5=on) and clear accumulated credits."""
-        self._collision_monitor.set_sensitivity(value)
-
-    def set_collision_rebound(self, enabled: bool) -> None:
-        """Enable or disable post-collision joint rebound on C31 trigger."""
-        self._collision_monitor.set_rebound(enabled)
-
-    def clean_collision_error(self) -> None:
-        """Clear any latched C31 collision error, rebound lock, and credit integrators."""
-        self._collision_monitor.clean_error()
-
-    @property
-    def last_collision_event(self) -> dict[str, Any] | None:
-        """JSON-serializable event dict for the latched or last triggered C31 collision."""
-        return self._collision_monitor.last_event_dict
 
     def reset(self) -> None:
         """Reset physics state, rail trajectory, drag-chain visuals, torque/collision monitors, and F/T sensor.
@@ -584,33 +527,25 @@ class RailSimulation:
             raise ValueError("Model has no AI1500 force/torque sensor")
         return self._ft_reading
 
-    def _update_ft_sensor(self, *, reset: bool = False, zero: bool = False) -> SensorReading:
-        """Update, reset, or tare the F/T sensor with the same arm feedforward that ``step`` applies.
-
-        The reader re-runs ``mj_forward``; without the feedforward the arm would be
-        evaluated as accelerating under gravity instead of holding its pose, and without
-        restoring ``data.actuator_force`` the post-integration ``mj_forward`` would overwrite
-        the step's peak/saturated actuator force.
-        """
+    def _update_ft_sensor(
+        self,
+        *,
+        reset: bool = False,
+        zero: bool = False,
+        auto_reset: bool = False,
+    ) -> SensorReading:
+        """Update, reset, or tare the F/T sensor with the same arm feedforward that ``step`` applies."""
         if self.ft_sensor is None:
             raise ValueError("Model has no AI1500 force/torque sensor")
-        dofs = self._arm_dofs
-        saved_actuator_force = self.data.actuator_force.copy()
-        prev_applied: np.ndarray | None = None
-        if dofs.size:
-            prev_applied = np.array(self.data.qfrc_applied[dofs], dtype=np.float64, copy=True)
-            mujoco.mj_forward(self.model, self.data)
-            self.data.qfrc_applied[dofs] = prev_applied + self.data.qfrc_bias[dofs]
-        try:
-            if zero:
-                self.ft_sensor.zero()
-            if reset:
-                self.ft_sensor.reset()
-            reading = self.ft_sensor.update()
-        finally:
-            if dofs.size and prev_applied is not None:
-                self.data.qfrc_applied[dofs] = prev_applied
-            self.data.actuator_force[:] = saved_actuator_force
+        reading = update_ft_sensor_with_gravity_compensation(
+            self.model,
+            self.data,
+            self.ft_sensor,
+            self._arm_dofs,
+            reset=reset,
+            zero=zero,
+            auto_reset=auto_reset,
+        )
         self._ft_reading = reading
         return reading
 
@@ -639,9 +574,7 @@ class RailSimulation:
         if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
         if self.ft_sensor is not None:
-            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
-                self.ft_sensor.reset()
-            self._ft_reading = self._read_ft_sensor()
+            self._update_ft_sensor(auto_reset=True)
 
     def step(self) -> None:
         """Update the rail command and step physics by one timestep.
@@ -664,25 +597,16 @@ class RailSimulation:
             raise RuntimeError("Non-finite simulation state")
         if bool(self.data.warning.number.any()):
             raise RuntimeError("MuJoCo reported a simulation warning")
-        collision_exc: Exception | None = None
-        if snapshot is not None:
-            try:
-                self._collision_monitor.observe_and_handle(
-                    snapshot, self.data, step_fn=self._step_rebound, phase="rail.step"
-                )
-            except Exception as exc:
-                collision_exc = exc
-        if collision_exc is not None:
-            try:
-                self._torque_monitor.flush_pending()
-            except (TorqueOverloadError, TorqueOverloadWarning) as torque_exc:
-                collision_exc.add_note(f"concurrent torque overload: {torque_exc}")
-            raise collision_exc
-        self._torque_monitor.flush_pending()
+        run_post_step_monitors(
+            snapshot,
+            self.data,
+            collision_monitor=self._collision_monitor,
+            torque_monitor=self._torque_monitor,
+            step_rebound=self._step_rebound,
+            phase="rail.step",
+        )
         if self.ft_sensor is not None:
-            if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
-                self.ft_sensor.reset()
-            self._ft_reading = self._read_ft_sensor()
+            self._update_ft_sensor(auto_reset=True)
 
     def refresh_visuals(self) -> bool:
         """Run forward kinematics and update the drag-chain mesh vertices for current rail travel."""

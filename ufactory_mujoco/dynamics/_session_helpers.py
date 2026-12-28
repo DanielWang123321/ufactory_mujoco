@@ -9,7 +9,11 @@ from typing import Any
 
 import numpy as np
 
-from ..safety import _strict_int, read_simulation_robot_flag
+from .._sdk import parse_tcp_load, strict_bool_flag, strict_int
+from ..safety import read_simulation_robot_flag
+
+_strict_int = strict_int
+_strict_bool_flag = strict_bool_flag
 
 DEFAULT_GRAVITY_DIRECTION = [0.0, 0.0, -1.0]
 MOVE_STRATEGY_AXIS_SEQUENTIAL = "axis-sequential"
@@ -22,16 +26,6 @@ def _check_config_code(label: str, code: Any) -> None:
     parsed = _strict_int(code)
     if parsed is None or parsed != 0:
         raise RuntimeError(f"{label} failed with code {code}")
-
-
-def _strict_bool_flag(value: Any) -> bool | None:
-    """Return ``bool(value)`` only for explicit bools or integer 0/1 values."""
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    parsed = _strict_int(value)
-    if parsed in (0, 1):
-        return bool(parsed)
-    return None
 
 
 def read_self_collision_detection_flag(arm: Any) -> bool | None:
@@ -94,29 +88,15 @@ def _read_raw_controller_readings(
 
 
 def _parse_tcp_load_flat(raw_load: Any) -> tuple[float, ...] | None:
-    if raw_load is None:
+    parsed = parse_tcp_load(raw_load)
+    if parsed is None:
         return None
-    try:
-        return _float_tuple([raw_load[0], *raw_load[1]])
-    except (TypeError, IndexError):
-        return None
+    weight, com = parsed
+    return (weight, com[0], com[1], com[2])
 
 
 def _parse_tcp_load_nested(raw_load: Any) -> tuple[float, list[float]] | None:
-    if (
-        isinstance(raw_load, (list, tuple))
-        and len(raw_load) >= 2
-        and isinstance(raw_load[1], (list, tuple))
-        and len(raw_load[1]) >= 3
-    ):
-        try:
-            weight = float(raw_load[0])
-            com = [float(x) for x in raw_load[1][:3]]
-            if math.isfinite(weight) and all(math.isfinite(v) for v in com):
-                return (weight, com)
-        except (TypeError, ValueError):
-            return None
-    return None
+    return parse_tcp_load(raw_load)
 
 
 def _parse_fixed_float_list(raw: Any, length: int) -> list[float] | None:

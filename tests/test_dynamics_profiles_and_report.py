@@ -68,6 +68,7 @@ from ufactory_mujoco.dynamics.backends import (
     load_reference_backend,
 )
 from ufactory_mujoco.dynamics.cli import cli_sim_check, print_compare_table
+from ufactory_mujoco.dynamics.plotting import torque_plot_layout, write_torque_plot
 from ufactory_mujoco.dynamics.profiles import (
     DYNAMICS_VALIDATION_POSES_YAML,
     check_joint_limit_path,
@@ -86,11 +87,9 @@ from ufactory_mujoco.dynamics.report import (
     joint_torque_rows,
     read_report_records,
     sanitize_report_identity,
-    torque_plot_layout,
     torque_summary,
     write_csv_report,
     write_jsonl_report,
-    write_torque_plot,
 )
 from ufactory_mujoco.dynamics.session import RobotMotionError
 
@@ -385,7 +384,7 @@ def test_default_dynamics_report_paths_and_explicit_precedence(tmp_path: Path):
 
 
 
-def test_read_report_records_cross_repo_genesis_and_legacy_csv(tmp_path: Path):
+def test_read_report_records_cross_repo_genesis_csv(tmp_path: Path):
     genesis_csv = tmp_path / "genesis_v4.csv"
     genesis_csv.write_text(
         "schema_version,pose,status,torque_l2_err_nm,q_cmd_J1_rad,genesis_tau_J1_nm,sdk_tau_mean_J1_nm,abs_err_J1_nm\n"
@@ -395,15 +394,6 @@ def test_read_report_records_cross_repo_genesis_and_legacy_csv(tmp_path: Path):
     rec = read_report_records(genesis_csv)[0]
     assert rec["schema_version"] == "4"
     assert rec["signed_err"] == [1.5]
-
-    legacy_csv = tmp_path / "legacy_v2.csv"
-    legacy_csv.write_text(
-        "schema_version,pose,status,l2_err,q1,pd_hold_tau1,tau_real1,abs_err1\n"
-        "2,home,PASS,1.0,0.0,3.0,1.0,2.0\n",
-        encoding="utf-8",
-    )
-    rec2 = read_report_records(legacy_csv)[0]
-    assert rec2["signed_err"] == [2.0]
 
 
 
@@ -720,53 +710,9 @@ def test_xarm_and_uf850_link_base_inertials(
 
 
 
-def test_port502_calibration_decode_and_xarm5_degeneracy_skip(tmp_path: Path, monkeypatch, capsys):
-    import struct
+def test_online_register8_export_is_rejected_without_creating_files(tmp_path: Path):
+    from ufactory_mujoco.controller_fk import export_kinematics_calibration
 
-    import yaml
-
-    from ufactory_mujoco.calibration import (
-        CalibrationError,
-        DegenerateCalibrationError,
-        decode_kinematics_payload,
-        export_kinematics_calibration,
-        load_kinematics_calibration,
-    )
-
-    sn = "XF130500TEST01"
-
-    # Valid port-502 payloads are preserved directly in meters/radians without heuristic /= 1000 scaling.
-    valid_flat = [0.0] * 42
-    valid_flat[0 * 6 + 2] = 0.267
-    valid_flat[1 * 6 + 3] = -1.5708
-    valid_flat[2 * 6 + 0] = 0.0535
-    valid_flat[2 * 6 + 1] = -0.2845
-    valid_flat[3 * 6 + 0] = 0.0775
-    valid_flat[3 * 6 + 1] = 1.25  # > 1.0 m and <= 2.0 m must remain unscaled (in meters)
-    valid_flat[4 * 6 + 0] = 0.076
-    valid_flat[4 * 6 + 1] = 0.097
-    valid_flat[4 * 6 + 3] = -1.5708
-    valid_pkt = bytes([0, 1, 0, 2, 0, 173, 8, 16, 1, 5, 5]) + struct.pack("<42f", *valid_flat)
-    robot_name, payload = decode_kinematics_payload(valid_pkt, serial_number=sn)
-    assert robot_name == "xarm5"
-    assert payload["joints"]["joint4"]["y"] == pytest.approx(1.25)
-
-    yaml_path = tmp_path / "xarm5_kinematics_TEST01.yaml"
-    yaml_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-    loaded = load_kinematics_calibration(yaml_path, robot="xarm5", serial_number=sn)
-    assert loaded.serial_number == sn
-    assert loaded.joints["joint4"]["y"] == pytest.approx(1.25)
-
-    # Degenerate port-502 parallel-axis payload (~31.9 m) is rejected as DegenerateCalibrationError.
-    bad_flat = [0.0] * 42
-    bad_flat[6 + 1] = -31.9366
-    bad_flat[12 + 2] = 31.9377
-    bad_pkt = bytes([0, 1, 0, 2, 0, 173, 8, 16, 1, 5, 5]) + struct.pack("<42f", *bad_flat)
-    with pytest.raises(DegenerateCalibrationError, match="--nominal-model") as exc_info:
-        decode_kinematics_payload(bad_pkt, serial_number=sn)
-    assert isinstance(exc_info.value, CalibrationError)
-
-    # Online source="register8" is rejected in 0.3.0 (never silently falls back to FK) and writes no YAML file.
     out_dir = tmp_path / "out_cal"
     with pytest.raises(ValueError, match="register8"):
         export_kinematics_calibration("192.0.2.76", out_dir, source="register8")

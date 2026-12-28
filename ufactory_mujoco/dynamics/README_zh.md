@@ -17,6 +17,8 @@
 
 ## 动力学验证命令
 
+下列独立的 `dynamics-*` 命令用于对齐 `ufactory_genesis` Schema v4 的 20 姿态静态力矩、控制器内部仿真自碰撞与 30000 端口电机电流验证；若需自包含 MuJoCo 动力学自检或单轨迹 `sdk-sim` / `real` 任务验证，请使用 `ufactory-mujoco dynamics`（见[核心包命令行](../README_zh.md#命令行)）。
+
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
 | `dynamics-sim-check` | MuJoCo 与解析 RNEA（`mujoco-rnea` / `pinocchio`）对账 | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真；支持 `--no-calibration`（`--nominal-model`） |

@@ -1,11 +1,167 @@
-"""Unified lazy xArm-Python-SDK connection and safe cleanup helpers."""
+"""Unified lazy xArm-Python-SDK connection, strict reply parsing, and safe cleanup helpers."""
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
+
+import numpy as np
+
+REPORT_STATE_STOPPING = 4
+
+
+def strict_int(value: Any) -> int | None:
+    """Return ``int(value)`` for genuine integers only (rejects ``bool``/``np.bool_``)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        return None
+    return int(value)
+
+
+def strict_bool_flag(value: Any) -> bool | None:
+    """Return ``bool(value)`` only for explicit bools or integer 0/1 flags."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    parsed = strict_int(value)
+    if parsed in (0, 1):
+        return bool(parsed)
+    return None
+
+
+def extract_sdk_code(result: Any) -> tuple[int | None, Any]:
+    """Extract strict integer SDK status code (or ``None`` if malformed) and optional payload."""
+    if isinstance(result, (tuple, list)):
+        if not result:
+            return None, None
+        return strict_int(result[0]), (result[1] if len(result) > 1 else None)
+    return strict_int(result), None
+
+
+def parse_err_warn_reply(
+    res: Any,
+    *,
+    label: str = "get_err_warn_code()",
+    error_cls: type[Exception] = RuntimeError,
+    require_warn: bool = True,
+) -> tuple[int, int]:
+    """Strictly parse a ``get_err_warn_code()`` reply into ``(error_code, warn_code)``."""
+    if not isinstance(res, (tuple, list)) or len(res) != 2:
+        raise error_cls(f"{label} returned invalid response {res!r}")
+    code = strict_int(res[0])
+    if code is None or code != 0:
+        raise error_cls(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
+    pair = res[1]
+    min_len = 2 if require_warn else 1
+    if not isinstance(pair, (tuple, list)) or len(pair) < min_len:
+        raise error_cls(f"{label} returned invalid payload {res!r}")
+    err_code = strict_int(pair[0])
+    warn_code = strict_int(pair[1]) if len(pair) >= 2 else (0 if not require_warn else None)
+    if err_code is None or warn_code is None:
+        raise error_cls(f"{label} returned non-integer codes {res!r}")
+    return err_code, warn_code
+
+
+def read_err_warn_code(
+    arm: Any,
+    *,
+    label: str = "get_err_warn_code()",
+    error_cls: type[Exception] = RuntimeError,
+) -> tuple[int, int]:
+    """Read ``(error_code, warn_code)`` fail-closed from the SDK getter or integer attributes."""
+    getter = getattr(arm, "get_err_warn_code", None)
+    if callable(getter):
+        res = getter()
+        if not isinstance(res, tuple) or len(res) != 2:
+            raise error_cls(f"{label} returned invalid response {res!r}")
+        return parse_err_warn_reply(res, label=label, error_cls=error_cls, require_warn=True)
+    raw_err = getattr(arm, "error_code", 0)
+    raw_warn = getattr(arm, "warn_code", 0)
+    err_code = 0 if raw_err is None else strict_int(raw_err)
+    warn_code = 0 if raw_warn is None else strict_int(raw_warn)
+    if err_code is None or warn_code is None:
+        raise error_cls(
+            f"controller error/warn attributes are invalid (error_code={raw_err!r}, warn_code={raw_warn!r})"
+        )
+    return err_code, warn_code
+
+
+def read_controller_state(
+    arm: Any,
+    *,
+    label: str = "get_state()",
+) -> tuple[int | None, str | None]:
+    """Single strict controller-state read; returns ``(state, None)`` or ``(None, reason)``."""
+    getter = getattr(arm, "get_state", None)
+    if callable(getter):
+        try:
+            res = getter()
+        except Exception as exc:
+            return None, f"{label} raised {type(exc).__name__}: {exc}"
+        if not isinstance(res, tuple) or len(res) != 2:
+            return None, f"{label} returned invalid response {res!r}"
+        code = strict_int(res[0])
+        state = strict_int(res[1])
+        if code is None or state is None:
+            return None, f"{label} returned non-integer response {res!r}"
+        if code != 0:
+            return None, f"{label} failed with SDK code {code}"
+        return state, None
+    raw_state = getattr(arm, "state", None)
+    state = strict_int(raw_state)
+    if state is None:
+        return None, f"controller state is unreadable (state={raw_state!r})"
+    return state, None
+
+
+def parse_tcp_load(
+    raw_load: Any,
+    *,
+    require_non_negative: bool = False,
+) -> tuple[float, list[float]] | None:
+    """Strictly parse SDK ``tcp_load`` ``[mass_kg, [cx_mm, cy_mm, cz_mm]]``; returns ``None`` if invalid."""
+    if not isinstance(raw_load, (list, tuple)) or len(raw_load) < 2:
+        return None
+    raw_mass, raw_com = raw_load[0], raw_load[1]
+    if isinstance(raw_mass, (bool, np.bool_)) or not isinstance(raw_mass, (int, float, np.number)):
+        return None
+    mass_kg = float(raw_mass)
+    if not math.isfinite(mass_kg) or (require_non_negative and mass_kg < 0.0):
+        return None
+    if not isinstance(raw_com, (list, tuple, np.ndarray)) or len(raw_com) < 3:
+        return None
+    com_slice = raw_com[:3]
+    if any(isinstance(v, (bool, np.bool_)) for v in com_slice):
+        return None
+    try:
+        com_vals = [float(v) for v in com_slice]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in com_vals):
+        return None
+    return mass_kg, com_vals
+
+
+def safe_stop_controller(
+    arm: Any,
+    *,
+    primary_exc: BaseException | None = None,
+    label: str = "set_state(4)",
+) -> bool:
+    """Best-effort controller STOP (state=4), checking return code without masking ``primary_exc``."""
+    try:
+        ret = arm.set_state(REPORT_STATE_STOPPING)
+    except Exception as exc:
+        if primary_exc is not None:
+            primary_exc.add_note(f"cleanup {label} failed: {exc}")
+        return False
+    code = strict_int(ret)
+    if code != 0:
+        if primary_exc is not None:
+            primary_exc.add_note(f"cleanup {label} returned non-zero/invalid code: {ret!r}")
+        return False
+    return True
 
 
 def disconnect_xarm_sdk(arm: Any) -> None:

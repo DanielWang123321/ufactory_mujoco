@@ -145,31 +145,7 @@ jobs:
             --check-dist dist \
             --reference build/publish/reference.json \
             --report build/publish/distribution.json
-          python - <<'PY'
-          import hashlib
-          from pathlib import Path
-          import tomllib
-
-          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          dist_dir = Path("dist")
-          expected = sorted([
-              f"ufactory_mujoco-{version}-py3-none-any.whl",
-              f"ufactory_mujoco-{version}.tar.gz",
-          ])
-          actual = sorted(
-              p.name
-              for p in dist_dir.iterdir()
-              if p.is_file() and (p.name.endswith(".whl") or p.name.endswith(".tar.gz"))
-          )
-          if actual != expected:
-              raise SystemExit(f"Unexpected dist archives: expected {expected}, found {actual}")
-          lines = [
-              f"{hashlib.sha256((dist_dir / name).read_bytes()).hexdigest()}  {name}\n"
-              for name in expected
-          ]
-          (dist_dir / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
-          print("".join(lines), end="")
-          PY
+          python scripts/accept_installed.py --write-checksums dist
 
       - name: Clean-venv wheel install smoke check
         run: |

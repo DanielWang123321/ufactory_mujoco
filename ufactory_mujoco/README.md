@@ -16,7 +16,7 @@ Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning
 
 ## Command-Line Interface
 
-`ufactory-mujoco <command>` (equivalent to `python -m ufactory_mujoco <command>`) provides the unified CLI; run `COMMAND --help` for full options. For standalone static-torque validation commands (`dynamics-sim-check`, `dynamics-sim-collision-check`, `dynamics-hardware-check`, `dynamics-report-compare`), see [dynamics/README.md](dynamics/README.md).
+`ufactory-mujoco <command>` (equivalent to `python -m ufactory_mujoco <command>`) provides the unified CLI; run `COMMAND --help` for full options. `ufactory-mujoco dynamics` runs self-contained MuJoCo dynamics checks and single-trajectory `real-read-only` / `sdk-sim` / `real` validation, whereas the standalone `dynamics-*` suite (`dynamics-sim-check`, `dynamics-sim-collision-check`, `dynamics-hardware-check`, `dynamics-report-compare`) runs 20-pose Schema v4 static-torque, controller-sim self-collision, and port-30000 motor-current checks; see [dynamics/README.md](dynamics/README.md).
 
 ```bash
 ufactory-mujoco pick-place --robot xarm6

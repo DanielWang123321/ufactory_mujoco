@@ -93,11 +93,25 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
     ]
     if not args.skip_mypy:
         steps.append(("mypy-core", [py, "-m", "mypy", *CORE_MYPY_TARGETS]))
+        steps.append(
+            (
+                "mypy-reexports",
+                [
+                    py,
+                    "-m",
+                    "mypy",
+                    "--strict",
+                    "--follow-imports=silent",
+                    "-c",
+                    "from ufactory_mujoco import SimRobot, ArmDynamics, ArmCollisionMonitor, ServoLagConfig; "
+                    "from ufactory_mujoco.g2 import checked; "
+                    "from ufactory_mujoco.calibration import rpy_to_matrix, matrix_to_rpy; "
+                    "from ufactory_mujoco.config import ConfigError",
+                ],
+            )
+        )
     steps.append(("architecture-ast", [py, str(ROOT / "scripts/check_architecture.py")]))
-    link_cmd = [py, str(ROOT / "scripts/check_links.py")]
-    if args.check_external_links:
-        link_cmd.append("--check-external")
-    steps.append(("markdown-links", link_cmd))
+    steps.append(("markdown-links", [py, str(ROOT / "scripts/check_links.py")]))
     steps.append(("cli-docs", [py, str(ROOT / "scripts/check_cli_docs.py")]))
 
     if args.mode in ("fast", "full"):
@@ -143,11 +157,6 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-mypy",
         action="store_true",
         help="Skip core-domain mypy check (for environments without mypy installed)",
-    )
-    parser.add_argument(
-        "--check-external-links",
-        action="store_true",
-        help="Also probe external HTTP(S) URLs in scripts/check_links.py",
     )
     parser.add_argument(
         "--keep-going",

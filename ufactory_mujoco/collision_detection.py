@@ -326,10 +326,12 @@ def _validate_detector_common(
     return key, n_dof, sens, goal, min_spd, ratio, kt_arr, coeffs
 
 
-class CurrentCollisionDetector:
-    """Stateful per-joint C31 credit-accumulation collision detector."""
+class _BaseCurrentCollisionDetector:
+    """Shared state validation, properties, and setters for single/batched C31 detectors."""
 
-    def __init__(
+    _credits: FloatArray
+
+    def _init_common(
         self,
         robot_key: str,
         dof: int,
@@ -360,8 +362,6 @@ class CurrentCollisionDetector:
             theory_torque_ratio=theory_torque_ratio,
             joint_coefficients=joint_coefficients,
         )
-        self._credits: FloatArray = np.zeros(self._dof, dtype=np.float64)
-        self._last_result: CollisionCheckResult | None = None
 
     @property
     def robot_key(self) -> str:
@@ -399,9 +399,8 @@ class CurrentCollisionDetector:
     def credits(self) -> FloatArray:
         return self._credits.copy()
 
-    @property
-    def last_result(self) -> CollisionCheckResult | None:
-        return self._last_result
+    def reset(self) -> None:
+        raise NotImplementedError
 
     def set_sensitivity(self, value: int) -> None:
         """Set collision sensitivity (0 disables detection, 1..5 enables) and clear credits."""
@@ -413,6 +412,39 @@ class CurrentCollisionDetector:
     def set_min_speed(self, min_speed_rad_s: float) -> None:
         """Update minimum joint speed gate (rad/s)."""
         self._min_speed_rad_s = _validate_finite_float(min_speed_rad_s, "min_speed_rad_s", allow_zero=True)
+
+
+class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
+    """Stateful per-joint C31 credit-accumulation collision detector."""
+
+    def __init__(
+        self,
+        robot_key: str,
+        dof: int,
+        *,
+        sensitivity: int = DEFAULT_COLLISION_SENSITIVITY,
+        kt_output_nm_per_a: Sequence[float] | FloatArray | None = None,
+        credit_goal: float = C31_CREDIT_GOAL,
+        min_speed_rad_s: float = C31_MIN_JOINT_SPEED_RAD_S,
+        theory_torque_ratio: float = C31_THEORY_TORQUE_RATIO,
+        joint_coefficients: CollisionJointCoefficients | None = None,
+    ) -> None:
+        self._init_common(
+            robot_key,
+            dof,
+            sensitivity=sensitivity,
+            kt_output_nm_per_a=kt_output_nm_per_a,
+            credit_goal=credit_goal,
+            min_speed_rad_s=min_speed_rad_s,
+            theory_torque_ratio=theory_torque_ratio,
+            joint_coefficients=joint_coefficients,
+        )
+        self._credits = np.zeros(self._dof, dtype=np.float64)
+        self._last_result: CollisionCheckResult | None = None
+
+    @property
+    def last_result(self) -> CollisionCheckResult | None:
+        return self._last_result
 
     def reset(self) -> None:
         """Clear accumulated joint credits and last check result."""
@@ -556,7 +588,7 @@ class CurrentCollisionDetector:
         return result
 
 
-class BatchedCurrentCollisionDetector:
+class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
     """Vectorized ``(num_envs, dof)`` C31 credit-accumulation collision detector (pure NumPy)."""
 
     def __init__(
@@ -573,16 +605,7 @@ class BatchedCurrentCollisionDetector:
         joint_coefficients: CollisionJointCoefficients | None = None,
     ) -> None:
         self._num_envs = _validate_positive_int(num_envs, "num_envs")
-        (
-            self._robot_key,
-            self._dof,
-            self._sensitivity,
-            self._credit_goal,
-            self._min_speed_rad_s,
-            self._theory_torque_ratio,
-            self._kt_output_nm_per_a,
-            self._joint_coefficients,
-        ) = _validate_detector_common(
+        self._init_common(
             robot_key,
             dof,
             sensitivity=sensitivity,
@@ -592,7 +615,7 @@ class BatchedCurrentCollisionDetector:
             theory_torque_ratio=theory_torque_ratio,
             joint_coefficients=joint_coefficients,
         )
-        self._credits: FloatArray = np.zeros((self._num_envs, self._dof), dtype=np.float64)
+        self._credits = np.zeros((self._num_envs, self._dof), dtype=np.float64)
         self._last_result: BatchedCollisionCheckResult | None = None
 
     @property
@@ -600,55 +623,8 @@ class BatchedCurrentCollisionDetector:
         return self._num_envs
 
     @property
-    def robot_key(self) -> str:
-        return self._robot_key
-
-    @property
-    def dof(self) -> int:
-        return self._dof
-
-    @property
-    def sensitivity(self) -> int:
-        return self._sensitivity
-
-    @property
-    def credit_goal(self) -> float:
-        return self._credit_goal
-
-    @property
-    def min_speed_rad_s(self) -> float:
-        return self._min_speed_rad_s
-
-    @property
-    def theory_torque_ratio(self) -> float:
-        return self._theory_torque_ratio
-
-    @property
-    def joint_coefficients(self) -> CollisionJointCoefficients:
-        return self._joint_coefficients
-
-    @property
-    def kt_output_nm_per_a(self) -> FloatArray | None:
-        return None if self._kt_output_nm_per_a is None else self._kt_output_nm_per_a.copy()
-
-    @property
-    def credits(self) -> FloatArray:
-        return self._credits.copy()
-
-    @property
     def last_result(self) -> BatchedCollisionCheckResult | None:
         return self._last_result
-
-    def set_sensitivity(self, value: int) -> None:
-        """Set collision sensitivity (0 disables detection, 1..5 enables) and clear credits."""
-        self._sensitivity = _validate_int_in_range(
-            value, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY
-        )
-        self.reset()
-
-    def set_min_speed(self, min_speed_rad_s: float) -> None:
-        """Update minimum joint speed gate (rad/s)."""
-        self._min_speed_rad_s = _validate_finite_float(min_speed_rad_s, "min_speed_rad_s", allow_zero=True)
 
     def reset(self, env_ids: Sequence[int] | npt.NDArray[np.integer] | npt.NDArray[np.bool_] | None = None) -> None:
         """Clear accumulated credits for all environments or the specified subset."""

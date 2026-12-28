@@ -20,6 +20,8 @@ from typing import Literal
 import mujoco
 import numpy as np
 
+from ._arm_mapping import resolve_joint_actuators
+
 OverloadMode = Literal["warn", "raise", "ignore"]
 _VALID_MODES: tuple[OverloadMode, ...] = ("warn", "raise", "ignore")
 _PACKAGE_DIR = str(Path(__file__).resolve().parent)
@@ -117,38 +119,15 @@ class ArmTorqueMonitor:
         self.min_steps = int(min_steps)
         self.tol = float(tol)
 
-        act_ids: list[int] = []
-        dof_ids: list[int] = []
-        names: list[str] = []
-        seen_aids: set[int] = set()
-        seen_jids: set[int] = set()
-
-        for raw_aid in actuator_ids:
-            aid = int(raw_aid)
-            if not (0 <= aid < int(model.nu)):
-                raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
-            if aid in seen_aids:
-                raise ValueError(f"Duplicate actuator id {aid} in ArmTorqueMonitor")
-            seen_aids.add(aid)
-            if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
-                continue
-            jid = int(model.actuator_trnid[aid, 0])
-            jname = model.joint(jid).name or f"joint_{jid}"
-            jtype = int(model.jnt_type[jid])
-            if jtype not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
-                raise ValueError(
-                    f"Actuator {aid} targets non-1-DOF joint {jname!r} (type={jtype})"
-                )
-            if jid in seen_jids:
-                raise ValueError(f"Multiple actuators target joint {jname!r} (joint id {jid})")
-            seen_jids.add(jid)
-            act_ids.append(aid)
-            dof_ids.append(int(model.jnt_dofadr[jid]))
-            names.append(jname)
-
-        self._act_ids = np.asarray(act_ids, dtype=np.intp)
-        self._dof_ids = np.asarray(dof_ids, dtype=np.intp)
-        self._joint_names: tuple[str, ...] = tuple(names)
+        resolved = resolve_joint_actuators(
+            model,
+            actuator_ids,
+            reject_duplicates=True,
+            require_1dof=True,
+        )
+        self._act_ids = resolved.act_ids
+        self._dof_ids = resolved.dof_ids
+        self._joint_names = resolved.joint_names
         self.reset()
 
     def reset(self) -> None:

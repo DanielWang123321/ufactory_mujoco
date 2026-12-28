@@ -18,14 +18,8 @@ EXT_NOISE_STD = np.array([0.030548, 0.028681, 0.024360, 0.000480, 0.000512, 0.00
 RANGE = np.array([400.0, 400.0, 400.0, 20.0, 20.0, 20.0], dtype=float)
 OVERLOAD = 1.5 * RANGE
 
-_SENSOR_PAIRS: tuple[tuple[str, str], ...] = (
-    ("ft_sensor_force", "ft_sensor_torque"),
-    ("ai1500_force", "ai1500_torque"),
-)
-_WRENCH_TARGETS: tuple[tuple[str, str], ...] = (
-    ("ft_sensor_output", "ft_sensor_site"),
-    ("ai1500_output", "ai1500_measurement"),
-)
+_SENSOR_PAIRS: tuple[tuple[str, str], ...] = (("ft_sensor_force", "ft_sensor_torque"),)
+_WRENCH_TARGETS: tuple[tuple[str, str], ...] = (("ft_sensor_output", "ft_sensor_site"),)
 
 
 def _as_vector6(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:

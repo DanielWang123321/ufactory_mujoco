@@ -14,8 +14,17 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ._arm_mapping import resolve_model_arm_mapping, resolve_spec_arm_actuator_names
-from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
+from ._arm_mapping import (
+    joint_limits_for_ids,
+    resolve_model_arm_mapping,
+    resolve_spec_arm_actuator_names,
+)
+from ._sim_step import (
+    _ArmMonitorsMixin,
+    run_post_step_monitors,
+    step_with_arm_feedforward,
+    update_ft_sensor_with_gravity_compensation,
+)
 from .bio_g2 import BioG2ControlOutput, BioGripperG2Controller
 from .collision_monitor import (
     ArmCollisionMonitor,
@@ -53,13 +62,7 @@ from .servo_lag import (
     resolve_servo_lag_config,
     seed_mujoco_actuator_history,
 )
-from .torque_monitor import (
-    ArmTorqueMonitor,
-    OverloadMode,
-    TorqueOverloadError,
-    TorqueOverloadSummary,
-    TorqueOverloadWarning,
-)
+from .torque_monitor import ArmTorqueMonitor, OverloadMode
 from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
 
@@ -73,7 +76,7 @@ def _quintic(t: np.ndarray, q0: np.ndarray, q1: np.ndarray, T: float) -> np.ndar
     return q0 + (q1 - q0) * s5[:, None]
 
 
-class SimRobot(RobotInterface):
+class SimRobot(_ArmMonitorsMixin, RobotInterface):
     """MuJoCo implementation of ``RobotInterface``.
 
     Arm position servos, an optional gripper (calibrated G2 servo when present), IK helpers
@@ -201,12 +204,7 @@ class SimRobot(RobotInterface):
         self._step_hooks: list[Callable[[], None]] = []
         self._collision_phase: str = ""
 
-        self._arm_q_lo = np.full(self._n_arm_qpos, -np.inf, dtype=np.float64)
-        self._arm_q_hi = np.full(self._n_arm_qpos, np.inf, dtype=np.float64)
-        for idx, j in enumerate(self._arm_jnt_ids):
-            if int(self.model.jnt_limited[j]):
-                self._arm_q_lo[idx] = float(self.model.jnt_range[j, 0])
-                self._arm_q_hi[idx] = float(self.model.jnt_range[j, 1])
+        self._arm_q_lo, self._arm_q_hi = joint_limits_for_ids(self.model, self._arm_jnt_ids)
 
         # --- Initialise state ---
         self._viewer = None
@@ -304,49 +302,9 @@ class SimRobot(RobotInterface):
         return self._n_arm_actuators
 
     @property
-    def torque_monitor(self) -> ArmTorqueMonitor:
-        """Arm joint torque overload monitor tracking combined feedforward + feedback torques."""
-        return self._torque_monitor
-
-    def torque_overload_summary(self) -> TorqueOverloadSummary:
-        """Return aggregated arm torque overload and utilization statistics."""
-        return self._torque_monitor.summary()
-
-    def reset_torque_monitor(self) -> None:
-        """Reset accumulated torque overload statistics and episode state."""
-        self._torque_monitor.reset()
-
-    @property
     def servo_lag_filter(self) -> ServoLagFilter | None:
         """Optional servo lag filter instance, or ``None`` when disabled."""
         return self._servo_lag_filter
-
-    @property
-    def collision_monitor(self) -> ArmCollisionMonitor:
-        """C31 current-dynamics collision monitor for the simulated arm."""
-        return self._collision_monitor
-
-    @property
-    def collision_sensitivity(self) -> int:
-        """Active C31 collision sensitivity (0=disabled, 1..5=enabled)."""
-        return self._collision_monitor.sensitivity
-
-    def set_collision_sensitivity(self, value: int) -> None:
-        """Set C31 collision sensitivity (0=off, 1..5=on) and clear accumulated credits."""
-        self._collision_monitor.set_sensitivity(value)
-
-    def set_collision_rebound(self, enabled: bool) -> None:
-        """Enable or disable post-collision joint rebound on C31 trigger."""
-        self._collision_monitor.set_rebound(enabled)
-
-    def clean_collision_error(self) -> None:
-        """Clear any latched C31 collision error, rebound lock, and credit integrators."""
-        self._collision_monitor.clean_error()
-
-    @property
-    def last_collision_event(self) -> dict[str, Any] | None:
-        """JSON-serializable event dict for the latched or last triggered C31 collision."""
-        return self._collision_monitor.last_event_dict
 
     def _assert_no_collision_latch(self, action: str) -> None:
         self._collision_monitor.assert_not_latched(self.data, phase=action)
@@ -461,10 +419,7 @@ class SimRobot(RobotInterface):
             capture_snapshot=False,
         )
         if self._ft_sensor is not None:
-            needs_reset = ft_sensor_needs_reset(
-                self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)
-            )
-            self._update_ft_sensor(reset=needs_reset)
+            self._update_ft_sensor(auto_reset=True)
         if self._viewer is not None:
             wall_elapsed = time.monotonic() - self._wall_start
             sim_ahead = self.data.time - wall_elapsed
@@ -500,34 +455,19 @@ class SimRobot(RobotInterface):
             capture_snapshot=capture,
             defer_torque_emit=True,
         )
-        collision_exc: CollisionMonitorError | None = None
-        if (
-            snapshot is not None
-            and np.all(np.isfinite(self.data.qpos))
-            and np.all(np.isfinite(self.data.qvel))
-        ):
-            try:
-                self._collision_monitor.observe_and_handle(
-                    snapshot,
-                    self.data,
-                    step_fn=self._step_rebound,
-                    phase=self._collision_phase,
-                )
-            except CollisionMonitorError as exc:
-                self._sync(force=True)
-                collision_exc = exc
-        if collision_exc is not None:
-            try:
-                self._torque_monitor.flush_pending()
-            except (TorqueOverloadError, TorqueOverloadWarning) as torque_exc:
-                collision_exc.add_note(f"concurrent torque overload: {torque_exc}")
-            raise collision_exc
-        self._torque_monitor.flush_pending()
+        run_post_step_monitors(
+            snapshot,
+            self.data,
+            collision_monitor=self._collision_monitor,
+            torque_monitor=self._torque_monitor,
+            step_rebound=self._step_rebound,
+            phase=self._collision_phase,
+            collision_exc_types=CollisionMonitorError,
+            on_collision_error=lambda _exc: self._sync(force=True),
+            require_finite_state=True,
+        )
         if self._ft_sensor is not None:
-            needs_reset = ft_sensor_needs_reset(
-                self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)
-            )
-            self._update_ft_sensor(reset=needs_reset)
+            self._update_ft_sensor(auto_reset=True)
         for hook in tuple(self._step_hooks):
             hook()
         # real-time sync: sleep until wall-clock catches up with sim time
@@ -552,20 +492,10 @@ class SimRobot(RobotInterface):
             if callback in self._step_hooks:
                 self._step_hooks.remove(callback)
 
-    def _step_until(self, condition, timeout: float) -> None:
-        self._assert_no_collision_latch("settle")
-        t0 = self.data.time
-        while self.data.time - t0 < timeout:
-            if self._viewer is not None and not self._viewer.is_running():
-                return
-            self._step()
-            if condition():
-                break
-        self._sync(force=True)
-
     def settle(self, duration: float = 1.0) -> None:
         """Step physics for a while (let the arm reach current ctrl)."""
-        self._step_until(lambda: False, duration)
+        self._assert_no_collision_latch("settle")
+        self.settle_until(lambda: False, duration)
 
     def settle_until(self, condition, timeout: float) -> bool:
         """Step physics until ``condition()`` holds; return False on timeout."""
@@ -605,8 +535,6 @@ class SimRobot(RobotInterface):
                 return
             self._write_arm_target(q)
             self._step()
-            if self._viewer is not None and not self._viewer.is_running():
-                return
         if wait:
             self.settle(0.3)
 
@@ -709,7 +637,7 @@ class SimRobot(RobotInterface):
                 self.eval_data.qpos[:] = full
             else:
                 self.eval_data.qpos[:] = q
-            mujoco.mj_forward(self.model, self.eval_data)
+            mujoco.mj_kinematics(self.model, self.eval_data)
             out[i] = self.eval_data.site_xpos[self._site]
         return out
 
@@ -796,26 +724,24 @@ class SimRobot(RobotInterface):
         """Most recent 6-axis sensor reading, or None when no sensor is present."""
         return self._ft_sensor_last_reading
 
-    def _update_ft_sensor(self, *, reset: bool = False, zero: bool = False) -> SensorReading:
+    def _update_ft_sensor(
+        self,
+        *,
+        reset: bool = False,
+        zero: bool = False,
+        auto_reset: bool = False,
+    ) -> SensorReading:
         if self._ft_sensor is None:
             raise NotImplementedError("This robot has no force/torque sensor")
-        dofs = self._arm_dof_ids
-        prev_applied: np.ndarray | None = None
-        if dofs.size:
-            # Match _step()'s gravity-compensated arm state so mj_forward does not
-            # evaluate F/T readings as if the arm were free-falling without compensation.
-            prev_applied = np.array(self.data.qfrc_applied[dofs], dtype=np.float64, copy=True)
-            mujoco.mj_forward(self.model, self.data)
-            self.data.qfrc_applied[dofs] = prev_applied + self.data.qfrc_bias[dofs]
-        try:
-            if zero:
-                self._ft_sensor.zero()
-            if reset:
-                self._ft_sensor.reset()
-            reading = self._ft_sensor.update()
-        finally:
-            if dofs.size and prev_applied is not None:
-                self.data.qfrc_applied[dofs] = prev_applied
+        reading = update_ft_sensor_with_gravity_compensation(
+            self.model,
+            self.data,
+            self._ft_sensor,
+            self._arm_dof_ids,
+            reset=reset,
+            zero=zero,
+            auto_reset=auto_reset,
+        )
         self._ft_sensor_last_reading = reading
         return reading
 
@@ -929,8 +855,6 @@ class SimRobot(RobotInterface):
         when ``speed_percent=0`` while holding contact preload, and resume at the last positive
         speed when ``speed_percent`` is omitted; uncalibrated jaws reject ``speed_percent=0``.
         """
-        if self.gripper_kind == "vacuum":
-            raise NotImplementedError("vacuum gripper has no jaw gap")
         self._require_jaw()
         self._assert_no_collision_latch("set_gripper_gap")
         if self._sim_gripper is None:
@@ -955,9 +879,6 @@ class SimRobot(RobotInterface):
             self.model, self.data, self._gripper_spec.cup_body, object_body,
         )
 
-    def _g2_wait_duration(self) -> float:
-        return self.gripper_wait_duration()
-
     def open_gripper(
         self,
         wait: bool = True,
@@ -966,15 +887,9 @@ class SimRobot(RobotInterface):
         force_percent: float | None = None,
     ) -> None:
         """Fully open the gripper."""
-        if not self.has_gripper:
-            raise NotImplementedError("This robot has no gripper")
-        self._assert_no_collision_latch("open_gripper")
-        if speed_percent is None and force_percent is None:
-            self.set_gripper(0.0)
-        else:
-            self.set_gripper(0.0, speed_percent=speed_percent, force_percent=force_percent)
+        self.set_gripper(0.0, speed_percent=speed_percent, force_percent=force_percent)
         if wait:
-            self.settle(self._g2_wait_duration())
+            self.settle(self.gripper_wait_duration())
 
     def close_gripper(
         self,
@@ -984,15 +899,9 @@ class SimRobot(RobotInterface):
         force_percent: float | None = None,
     ) -> None:
         """Fully close the gripper."""
-        if not self.has_gripper:
-            raise NotImplementedError("This robot has no gripper")
-        self._assert_no_collision_latch("close_gripper")
-        if speed_percent is None and force_percent is None:
-            self.set_gripper(1.0)
-        else:
-            self.set_gripper(1.0, speed_percent=speed_percent, force_percent=force_percent)
+        self.set_gripper(1.0, speed_percent=speed_percent, force_percent=force_percent)
         if wait:
-            self.settle(self._g2_wait_duration())
+            self.settle(self.gripper_wait_duration())
 
     # -- misc --------------------------------------------------------------
 

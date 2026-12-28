@@ -567,20 +567,12 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
 
 def test_a03_stream_respects_monotonic_deadline_for_low_rate_and_slow_reads():
     """A03: low sampling rate (0.01 Hz), slow first read, and duration=0 never exceed requested active duration."""
+    from _helpers import FakeClock
+
     import ufactory_mujoco.ft_control as ft_mod
 
-    class _VirtualClock:
-        def __init__(self) -> None:
-            self.now = 0.0
-
-        def monotonic(self) -> float:
-            return self.now
-
-        def sleep(self, dt: float) -> None:
-            self.now += dt
-
     for cmd in ("force-test", "admittance-test"):
-        clock = _VirtualClock()
+        clock = FakeClock()
         arm = FakeFTArm()
         mode_times: list[tuple[int, float]] = []
         orig_mode = arm.set_ft_sensor_mode
@@ -601,7 +593,7 @@ def test_a03_stream_respects_monotonic_deadline_for_low_rate_and_slow_reads():
         assert mode_times[-1][1] - mode_times[0][1] == pytest.approx(2.0, abs=1e-6)
 
     # Slow first read exceeding duration exits immediately without extra reads or sleeps.
-    clock_slow = _VirtualClock()
+    clock_slow = FakeClock()
     arm_slow = FakeFTArm()
     read_count = {"n": 0}
     orig_get_ft = arm_slow.get_ft_sensor_data
@@ -617,7 +609,7 @@ def test_a03_stream_respects_monotonic_deadline_for_low_rate_and_slow_reads():
     assert len(samples) == 1 and read_count["n"] == 2  # one read_wrench() = raw + ext query
 
     # Zero duration takes exactly one sample without sleeping.
-    clock_zero = _VirtualClock()
+    clock_zero = FakeClock()
     with patch.object(ft_mod, "time", clock_zero):
         samples0 = ft_mod._stream(XArmFTSensor(FakeFTArm()), duration_s=0.0, rate_hz=0.01)
     assert len(samples0) == 1 and clock_zero.now == 0.0

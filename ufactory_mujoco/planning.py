@@ -9,49 +9,24 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from ._arm_mapping import joint_limits_for_ids, resolve_model_arm_mapping
 from .compose import initial_keyframe, load_spec
-from .grippers import GRIPPER_ACTUATOR_NAMES, identify_gripper
-from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, inject_joint_dynamics
+from .grippers import identify_gripper
 from .robots import TOOLS
 
 
 def arm_joint_limits(model: mujoco.MjModel) -> tuple[int, np.ndarray, np.ndarray]:
     """(n_arm_qpos, q_lo, q_hi) for the arm joints, mirroring SimRobot boundaries."""
-    n_arm_actuators = model.nu
-    for i in range(model.nu):
-        if model.actuator(i).name in GRIPPER_ACTUATOR_NAMES:
-            n_arm_actuators = i
-            break
-    joints: list[int] = []
-    for i in range(n_arm_actuators):
-        if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-            joints.append(int(model.actuator_trnid[i, 0]))
-    if not joints:
+    mapping, _, _ = resolve_model_arm_mapping(model)
+    if mapping.jnt_ids.size == 0:
         raise ValueError("model has no arm actuators driving joints")
-    joints.sort(key=lambda j: int(model.jnt_qposadr[j]))
-    qpos_adr = [int(model.jnt_qposadr[j]) for j in joints]
-    if max(qpos_adr) + 1 != len(qpos_adr):
+    order = np.argsort(mapping.qpos_ids)
+    jnt_ids = mapping.jnt_ids[order]
+    qpos_ids = mapping.qpos_ids[order]
+    if not np.array_equal(qpos_ids, np.arange(qpos_ids.size, dtype=np.intp)):
         raise ValueError("arm joint qpos entries are not the leading qpos block")
-    lo = np.array([float(model.jnt_range[j, 0]) if model.jnt_limited[j] else -np.inf for j in joints])
-    hi = np.array([float(model.jnt_range[j, 1]) if model.jnt_limited[j] else np.inf for j in joints])
-    return len(qpos_adr), lo, hi
-
-
-def _strip_visual_meshes(spec: mujoco.MjSpec) -> None:
-    """Drop visual-only mesh geoms (and unreferenced meshes) from an uncompiled MjSpec."""
-    for geom in list(spec.geoms):
-        if (
-            geom.type == mujoco.mjtGeom.mjGEOM_MESH
-            and geom.group == 2
-            and geom.contype == 0
-            and geom.conaffinity == 0
-            and (geom.parent == spec.worldbody or geom.parent.explicitinertial)
-        ):
-            spec.delete(geom)
-    used_meshes = {geom.meshname for geom in spec.geoms if geom.meshname}
-    for mesh in list(spec.meshes):
-        if mesh.name not in used_meshes:
-            spec.delete(mesh)
+    lo, hi = joint_limits_for_ids(model, jnt_ids)
+    return int(qpos_ids.size), lo, hi
 
 
 def _compile_collision_model(scene: str | Path | mujoco.MjSpec | mujoco.MjModel) -> mujoco.MjModel:
@@ -59,16 +34,14 @@ def _compile_collision_model(scene: str | Path | mujoco.MjSpec | mujoco.MjModel)
         return copy.deepcopy(scene)
     if isinstance(scene, str) and scene.lstrip().startswith("<"):
         spec = mujoco.MjSpec.from_string(scene)
-        _strip_visual_meshes(spec)
+        spec.discard_visual()
         return spec.compile()
     if isinstance(scene, (mujoco.MjSpec, str, Path)):
         spec = load_spec(scene, scene=True)
     else:
         raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
-    _strip_visual_meshes(spec)
-    compiled = spec.compile()
-    inject_joint_dynamics(compiled, DEFAULT_JOINT_DYNAMICS)
-    return compiled
+    spec.discard_visual()
+    return spec.compile()
 
 
 def _gripper_subtree_bodies(model: mujoco.MjModel) -> frozenset[int]:
@@ -199,7 +172,8 @@ class CollisionChecker:
         if not np.all(np.isfinite(q)):
             raise ValueError("q must be finite")
         self.data.qpos[:self.n_arm_qpos] = q
-        mujoco.mj_forward(self.model, self.data)
+        mujoco.mj_kinematics(self.model, self.data)
+        mujoco.mj_collision(self.model, self.data)
 
     def _collision_and_distance(
         self, q: np.ndarray, *, safety_margin: float | None = None
@@ -291,7 +265,8 @@ def plan_collision_free(q_start, q_goal, *, checker: CollisionChecker,
     nodes_b, parents_b = [q_goal], [-1]
 
     def _extend(nodes, parents, q_target) -> int | None:
-        i_near = int(np.argmin([np.linalg.norm(q - q_target) for q in nodes]))
+        diffs = np.asarray(nodes, dtype=float) - q_target
+        i_near = int(np.argmin(np.einsum("ij,ij->i", diffs, diffs)))
         q_near = nodes[i_near]
         delta = q_target - q_near
         dist = float(np.linalg.norm(delta))

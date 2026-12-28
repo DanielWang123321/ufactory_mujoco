@@ -12,6 +12,8 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from ._rotations import rotation_angle
+from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
     CalibrationError,
     KinematicsCalibration,
@@ -34,16 +36,13 @@ from .safety import (
     verify_controller_robot,
     verify_hardware_identity_and_calibration,
 )
-from .xarm_robot import _connect_xarm_sdk
+
+
+def _connect_xarm_sdk(ip: str) -> Any:
+    return connect_xarm_sdk(ip, is_radian=True, retry_connect=True, post_check_sleep_s=0.3)
 
 PASS_POS_MM = 1.0
 PASS_RPY_DEG = 0.5
-
-
-def angle_diff_deg(a_rad: float, b_rad: float) -> float:
-    """Shortest angular difference in degrees between two angles in radians."""
-    diff = (float(a_rad) - float(b_rad) + math.pi) % (2.0 * math.pi) - math.pi
-    return abs(diff) * 180.0 / math.pi
 
 
 def default_validation_poses(
@@ -87,9 +86,7 @@ def default_validation_poses(
 
 def _rpy_geodesic_diff_deg(rpy_a_rad: np.ndarray, rpy_b_rad: np.ndarray) -> float:
     """Geodesic SO(3) angle (deg) between two extrinsic-XYZ ``[roll, pitch, yaw]`` (rad) orientations."""
-    rel = rpy_to_matrix(*rpy_a_rad).T @ rpy_to_matrix(*rpy_b_rad)
-    cos_angle = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
-    return float(np.degrees(math.acos(cos_angle)))
+    return math.degrees(rotation_angle(rpy_to_matrix(*rpy_a_rad), rpy_to_matrix(*rpy_b_rad)))
 
 
 def validate_fk_ik_with_controller(
@@ -325,10 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         code = 1
     finally:
         if arm is not None and getattr(arm, "connected", False):
-            try:
-                arm.disconnect()
-            except Exception:
-                pass
+            disconnect_xarm_sdk(arm)
 
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)

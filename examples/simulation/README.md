@@ -52,7 +52,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 | `xarm6` only | `gripper_and_d405`, `gripper_and_gemini_305` (source-only), `gripper_and_zed_x_nano` (source-only), `robotiq_2f_85_and_d435`, `robotiq_2f_140_and_d435` |
 | `lite6` | `gripper` (Lite 6 gripper), `vacuum_gripper`, `d435`, `gripper_and_d435`, `base_plate` |
 
-Standalone parts open in `01`: the grippers `gripper_g2`, `bio_gripper_g2`, `robotiq_2f_85`, `robotiq_2f_140`, `lite6_gripper`, `vacuum_gripper` and `lite6_vacuum_gripper`; `robotiq_mounting` (11 mm xArm-to-Robotiq flange adapter); the cameras `d405`, `d435`, `gemini_305` (source-only), and `zed_x_nano` (source-only); `camera_stand` and `camera_stand_with_<camera>`; `ft_sensor`; the base plates `xarm_base_plate`, `uf850_base_plate` and `lite6_base_plate`; and the linear motor `al0700` (animated in `12_linear_motor.py`). Note that `gemini_305`, `zed_x_nano`, and their composed models are source-checkout-only and excluded from PyPI wheel/sdist distributions (`d405` and `d435` are included). `04` also runs the five standalone jaw grippers, and `11` runs `ft_sensor`. A script exits with code `2` when it cannot run the given model.
+For standalone parts (grippers, `robotiq_mounting`, depth cameras, `camera_stand*`, `ft_sensor`, base plates, `al0700`) and wheel-excluded cameras (`gemini_305`, `zed_x_nano`), see [Supported Models](../../ufactory_mujoco/models/README.md#supported-models). All standalone parts open in `01`; `04` also runs the five standalone jaw grippers, and `11` runs `ft_sensor`. A script exits with code `2` when it cannot run the given model.
 
 ## Start Pose
 
@@ -65,7 +65,7 @@ Standalone parts open in `01`: the grippers `gripper_g2`, `bio_gripper_g2`, `rob
 
 ## Real Robot
 
-Hardware modes need `pip install xarm-python-sdk` and (except read-only `11_force_torque_sensor.py --ip`, where calibration is optional, or read-only `kinematics-check` / `08_dynamics.py --mode real-read-only` with `--no-calibration`) a calibration file exported from the arm to local gitignored `calibrations/`. `export-calibration` defaults the filename suffix to the last 6 characters of the serial number (overridable via `--suffix`) while writing the full serial number inside the YAML. `05`, `08`, and `10` (`ufactory-mujoco`) require explicit `--calibration` (they do not read `XARM_KINEMATICS_SUFFIX` or auto-match by SN), whereas `dynamics-*-check` resolves `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN last-6 auto-match when `--ip` is set. Task `sdk-sim` and `real` runs (`05`, `10`, `08`) always require `--calibration`, and commands refuse to run when the file's serial number or model does not match the connected controller. Replace the IP with your controller's.
+Hardware modes need `pip install xarm-python-sdk` and (for `sdk-sim` / `real` tasks) a per-unit calibration exported into gitignored `calibrations/`. For full calibration lookup order, TCP offset checks, and safety gates across every entry point, see [Real-Robot Modes and Safety Gates](../../ufactory_mujoco/README.md#real-robot-modes-and-safety-gates). Replace the IP below with your controller's.
 
 ```bash
 # 1. Export this arm's calibration to calibrations/<arm>_kinematics_<SN_LAST6>.yaml

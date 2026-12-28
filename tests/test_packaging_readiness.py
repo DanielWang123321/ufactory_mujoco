@@ -165,27 +165,6 @@ def test_p2_batch5_cli_examples_and_link_checker(
         assert "Traceback" not in res.stderr
         assert "Error:" in res.stderr
 
-    # P2-29: scripts/check_links.py supports --help and returns 0 on tracked Markdown files
-    res_links_help = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "check_links.py"), "--help"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    assert res_links_help.returncode == 0
-    assert "--check-external" in res_links_help.stdout
-
-    res_links_run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "check_links.py")],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    assert res_links_run.returncode == 0, res_links_run.stdout + res_links_run.stderr
-    assert "0 problems" in res_links_run.stdout
-
 
 def test_check_links_offline_repo_urls_html_and_exact_case(tmp_path: Path) -> None:
     """Verify scripts/check_links.py maps repo GitHub URLs offline, checks HTML img/a, and enforces case."""
@@ -227,29 +206,6 @@ def test_check_links_offline_repo_urls_html_and_exact_case(tmp_path: Path) -> No
     assert "docs/Guide.md" in joined
 
 
-@pytest.mark.skipif(
-    not (ROOT / "dev" / "asset_tools").is_dir(),
-    reason="dev/asset_tools is gitignored and absent in clean checkouts",
-)
-def test_p2_batch5_dev_asset_tools_symlink_and_deprecation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """P2-30 & F6: ensure_symlinks works cleanly, fix-g2 is removed, and dev/check_links.py is gone."""
-    monkeypatch.syspath_prepend(str(ROOT / "dev" / "asset_tools"))
-    import _mjcf_common
-    import mesh_pipeline
-
-    target_dir = tmp_path / "combo_dir"
-    _mjcf_common.ensure_symlinks(target_dir, ("xarm6", "gripper_g2"))
-    assert (target_dir / "assets" / "xarm6").is_symlink()
-    assert (target_dir / "assets" / "gripper_g2").is_symlink()
-
-    assert not (ROOT / "dev" / "check_links.py").exists()
-    rc_fix_g2 = mesh_pipeline.main(["fix-g2"])
-    assert rc_fix_g2 == 2
-    assert "Unknown subcommand" in capsys.readouterr().err
-
-
 def test_l06_check_links_flags_non_master_repo_ref(tmp_path: Path) -> None:
     """L06-3: check_links rejects non-master GitHub/raw refs offline instead of skipping them."""
     import importlib.util
@@ -270,28 +226,3 @@ def test_l06_check_links_flags_non_master_repo_ref(tmp_path: Path) -> None:
     assert bad_cnt == 2, msgs
     joined = "\n".join(msgs)
     assert "main" in joined and "dev" in joined
-
-
-def test_m09_03_pep561_explicit_reexports() -> None:
-    """M09-3: mypy --strict accepts re-exported g2.checked, calibration rotations, and config.ConfigError."""
-    import shutil
-    import subprocess
-
-    mypy = shutil.which("mypy")
-    if mypy is None:
-        pytest.skip("mypy not installed")
-    res = subprocess.run(
-        [
-            mypy,
-            "--strict",
-            "--follow-imports=silent",
-            "-c",
-            "from ufactory_mujoco.g2 import checked; "
-            "from ufactory_mujoco.calibration import rpy_to_matrix, matrix_to_rpy; "
-            "from ufactory_mujoco.config import ConfigError",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
-    assert res.returncode == 0, res.stdout + res.stderr

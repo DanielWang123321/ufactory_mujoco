@@ -16,7 +16,7 @@
 
 ## 命令行
 
-`ufactory-mujoco <命令>`（等价于 `python -m ufactory_mujoco <命令>`）提供统一命令行入口，`命令 --help` 可查看全部参数。独立的静态力矩校验命令（`dynamics-sim-check`、`dynamics-sim-collision-check`、`dynamics-hardware-check`、`dynamics-report-compare`）见 [dynamics/README_zh.md](dynamics/README_zh.md)。
+`ufactory-mujoco <命令>`（等价于 `python -m ufactory_mujoco <命令>`）提供统一命令行入口，`命令 --help` 可查看全部参数。分工上，`ufactory-mujoco dynamics` 用于自包含 MuJoCo 动力学自检及单轨迹 `real-read-only` / `sdk-sim` / `real` 校验；独立的 `dynamics-*` 套件（`dynamics-sim-check`、`dynamics-sim-collision-check`、`dynamics-hardware-check`、`dynamics-report-compare`）用于对齐 Schema v4 的 20 姿态静态力矩、控制器内部仿真自碰撞与 30000 端口电机电流对账，详见 [dynamics/README_zh.md](dynamics/README_zh.md)。
 
 ```bash
 ufactory-mujoco pick-place --robot xarm6

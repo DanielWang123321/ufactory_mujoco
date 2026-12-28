@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import math
 import sys
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,16 +33,23 @@ import mujoco
 import numpy as np
 import yaml
 
-from ._rotations import axis_angle_matrix, matrix_to_rpy, rotation_angle, rotation_vector, rpy_to_matrix
+from ._rotations import (
+    axis_angle_matrix,
+    matrix_to_rpy,
+    pose_to_se3,
+    rotation_angle,
+    rotation_vector,
+    rpy_to_matrix,
+)
 from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
     CalibrationError,
-    _raise_if_offset_unreported,
     canonical_robot_key,
     get_robot_sn,
     has_per_unit_kinematics_calibration,
     kinematics_suffix_from_sn,
     parse_sn_model_code,
+    read_controller_offset_settled,
     read_tcp_offset_settled,
 )
 from .robots import ARMS, model_dir
@@ -148,8 +154,7 @@ def matrix_rpy(rotation: np.ndarray) -> tuple[float, float, float]:
 
 def pose_mm_rad_to_matrix(pose: Sequence[float]) -> np.ndarray:
     """``[x_mm, y_mm, z_mm, roll, pitch, yaw]`` (SDK convention) to a 4x4 transform in mm."""
-    values = np.asarray(pose, dtype=np.float64).reshape(6)
-    return _transform(rpy_to_matrix(float(values[3]), float(values[4]), float(values[5])), values[:3])
+    return pose_to_se3(pose)
 
 
 def chain_pose(origins: np.ndarray, axes: np.ndarray, q: Sequence[float]) -> np.ndarray:
@@ -406,23 +411,16 @@ def read_world_offset(
     poll_s: float = 0.05,
     sdk_version: str | None = None,
 ) -> np.ndarray:
-    """Controller world offset ``[mm, rad]``, waiting up to ``timeout_s`` for a non-zero report."""
-    if float(timeout_s) < 0.0:
-        raise ValueError("timeout_s must be >= 0")
-    if float(poll_s) <= 0.0:
-        raise ValueError("poll_s must be > 0")
-    _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=True)
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    while True:
-        _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=False)
-        raw = getattr(arm, "world_offset", None)
-        values = np.zeros(6) if raw is None else np.asarray(raw, dtype=np.float64).reshape(-1)
-        if values.shape != (6,) or not np.all(np.isfinite(values)):
-            raise CalibrationError(f"invalid controller world_offset: {raw!r}")
-        if np.any(np.abs(values) > 1e-6) or time.monotonic() >= deadline:
-            _raise_if_offset_unreported(arm, field_name="world_offset", sdk_version=sdk_version, sync_rpc=False)
-            return values
-        time.sleep(poll_s)
+    """Controller world offset ``[mm, rad]``, waiting up to ``timeout_s`` for a settled report."""
+    return read_controller_offset_settled(
+        arm,
+        field_name="world_offset",
+        timeout_s=timeout_s,
+        poll_s=poll_s,
+        sdk_version=sdk_version,
+        confirm_nonzero=False,
+        allow_missing=True,
+    )
 
 
 def export_controller_fk_calibration(
@@ -525,3 +523,28 @@ def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, veri
     print(f"identification   : {summary}")
     print(f"[Success] saved to {out_file}")
     return 0
+
+
+def export_kinematics_calibration(
+    robot_ip: str,
+    output_dir: str | Path,
+    *,
+    suffix: str | None = None,
+    force: bool = False,
+    timeout: float | None = None,
+    source: str = "fk",
+) -> int:
+    """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
+
+    ``source="fk"`` (default and only supported source) identifies joint origins from controller
+    forward kinematics. ``source="register8"`` is explicitly rejected without silent fallback.
+    """
+    if source == "fk":
+        fk_kwargs = {"settle_timeout_s": timeout} if timeout is not None else {}
+        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force, **fk_kwargs)
+    if source == "register8":
+        raise ValueError(
+            "online source='register8' was removed because port-502 register 0x08 is inaccurate on "
+            "xArm 5, UF850, and Lite 6; use source='fk' (default) instead"
+        )
+    raise ValueError(f"source must be 'fk', got {source!r}")

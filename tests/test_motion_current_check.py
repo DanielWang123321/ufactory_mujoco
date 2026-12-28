@@ -7,7 +7,6 @@ import socket
 import struct
 import threading
 import time
-from pathlib import Path
 from unittest.mock import create_autospec
 
 import numpy as np
@@ -15,12 +14,10 @@ import pytest
 from _helpers import fake_hardware_session, synthetic_dynamics_calibration_path
 
 from ufactory_mujoco import joint_dynamics as jd
-from ufactory_mujoco.calibration import load_kinematics_calibration
 from ufactory_mujoco.dynamics import ArmDynamics
 from ufactory_mujoco.dynamics import cli as dyn_cli
 from ufactory_mujoco.dynamics.backends import build_mujoco_scene
 from ufactory_mujoco.dynamics.motion import (
-    MotionCurrentAnalysis,
     analyze_motion_current,
     filter_joint_acceleration,
 )
@@ -32,10 +29,6 @@ from ufactory_mujoco.dynamics.rt30000 import (
     RT30000Recording,
     decode_rt30000_frame,
 )
-
-ROOT = Path(__file__).resolve().parent.parent
-REAL_NPZ = ROOT / "dev" / "torque_current" / "runs" / "full_rt30000.npz"
-REAL_CALIB = ROOT / "calibrations" / "xarm6_kinematics_L56A01.yaml"
 
 _HDR = struct.Struct(">IQBH")
 _JB = struct.Struct("<56f")
@@ -554,28 +547,6 @@ def test_save_rt30000_arg_validation(tmp_path, extra_args):
     with pytest.raises(SystemExit) as exc:
         dyn_cli.cli_hardware_check([*base, *extra_args])
     assert exc.value.code == 2
-
-
-@pytest.mark.skipif(not (REAL_NPZ.is_file() and REAL_CALIB.is_file()), reason="real xArm 6 recording unavailable")
-def test_real_xarm6_recording_regression():
-    calib = load_kinematics_calibration(REAL_CALIB, robot="xarm6")
-    ctx = build_mujoco_scene("xarm6", calibration=calib)
-    rec = RT30000Recording.from_npz(REAL_NPZ)
-    analysis = analyze_motion_current(
-        rec,
-        "xarm6",
-        dynamics=ArmDynamics(ctx.model, joint_dynamics=None),
-        joint_dynamics=ctx.joint_dynamics,
-    )
-    assert isinstance(analysis, MotionCurrentAnalysis) and analysis.status == "ok"
-    assert analysis.frames_total == 30427
-    assert analysis.frames_moving == 5344
-    assert -28.0 <= analysis.best_lag_ms <= -18.0
-    for jm in analysis.joints:
-        assert jm.rms_full_nm is not None and jm.rms_full_nm < 1.0
-        assert jm.rms_rigid_nm is not None and jm.rms_rigid_nm > 2.0
-        assert jm.coulomb_to_frictionloss_ratio is not None
-        assert 0.8 <= jm.coulomb_to_frictionloss_ratio <= 1.25
 
 
 def test_analyze_motion_current_applies_custom_physical_values_armature():

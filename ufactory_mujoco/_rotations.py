@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -69,3 +70,26 @@ def rotation_vector(rotation: np.ndarray) -> np.ndarray:
 def rotation_angle(a: np.ndarray, b: np.ndarray) -> float:
     """Angle (rad) of the rotation taking ``a`` to ``b``."""
     return float(np.linalg.norm(rotation_vector(np.asarray(a).T @ np.asarray(b))))
+
+
+def quat_angle(q_a: Sequence[float] | np.ndarray, q_b: Sequence[float] | np.ndarray) -> float:
+    """Shortest geodesic angle (rad) between two quaternions (sign-invariant)."""
+    a = np.asarray(q_a, dtype=np.float64).reshape(4)
+    b = np.asarray(q_b, dtype=np.float64).reshape(4)
+    dot = float(np.clip(abs(float(np.dot(a, b))), 0.0, 1.0))
+    return 2.0 * math.acos(dot)
+
+
+def pose_to_se3(pose_xyz_rpy: Sequence[float] | np.ndarray) -> np.ndarray:
+    """Convert ``[x, y, z, roll, pitch, yaw]`` (units preserved, angles rad) to a 4x4 SE(3) matrix."""
+    arr = np.asarray(pose_xyz_rpy, dtype=np.float64).reshape(6)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rpy_to_matrix(float(arr[3]), float(arr[4]), float(arr[5]))
+    mat[:3, 3] = arr[:3]
+    return mat
+
+
+def se3_to_pose(mat: np.ndarray) -> np.ndarray:
+    """Convert a 4x4 SE(3) matrix to ``[x, y, z, roll, pitch, yaw]`` (angles rad)."""
+    rpy = matrix_to_rpy(mat[:3, :3])
+    return np.array([mat[0, 3], mat[1, 3], mat[2, 3], rpy[0], rpy[1], rpy[2]], dtype=np.float64)

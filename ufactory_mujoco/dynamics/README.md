@@ -17,6 +17,8 @@ Arm joint armature, damping, and frictionloss are injected at runtime from `ufac
 
 ## Verification CLI
 
+Use these standalone `dynamics-*` commands for 20-pose `ufactory_genesis` Schema v4 static-torque, controller-sim self-collision, and port-30000 motor-current validation (for self-contained MuJoCo dynamics checks or single-trajectory `sdk-sim` / `real` task runs, use `ufactory-mujoco dynamics` in [Package README](../README.md#command-line-interface)).
+
 | Command | Purpose | Dynamics flags | Calibration / safety gates |
 | :--- | :--- | :--- | :--- |
 | `dynamics-sim-check` | MuJoCo vs analytical RNEA (`mujoco-rnea` / `pinocchio`) | `--dynamics-profile`, `--dynamics-calibration`, `--dynamics-calibration-dir` | Simulation only; supports `--no-calibration` (`--nominal-model`) |

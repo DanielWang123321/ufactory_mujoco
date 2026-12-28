@@ -17,8 +17,6 @@ import hashlib
 import ipaddress
 import math
 import re
-import socket
-import struct
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -32,8 +30,10 @@ import numpy as np
 import yaml
 
 from ._rotations import matrix_to_rpy as matrix_to_rpy
+from ._rotations import pose_to_se3, se3_to_pose
 from ._rotations import rpy_to_matrix as rpy_to_matrix
-from ._sdk import open_xarm_sdk
+from ._sdk import open_xarm_sdk, parse_err_warn_reply
+from ._sdk import strict_int as _strict_int
 from .robots import ARMS, ConfigError, resolve_robot_alias
 
 _CALIBRATION_ROOT_KEYS = frozenset({"schema_version", "robot_key", "serial_number", "units", "joints"})
@@ -46,10 +46,6 @@ LITE6_KINEMATICS_MIN_SN_MODEL_CODE = 1006
 
 class CalibrationError(ConfigError):
     """Raised when kinematic calibration is missing, invalid, or mismatches hardware."""
-
-
-class DegenerateCalibrationError(CalibrationError):
-    """Raised when controller port-502 returns non-physical parallel-axis offsets."""
 
 
 @dataclass(frozen=True)
@@ -106,12 +102,6 @@ def kinematics_suffix_from_sn(sn: str) -> str:
     if len(cleaned) < 8:
         raise CalibrationError(f"invalid or incomplete serial number: {sn!r}")
     return cleaned[-6:]
-
-
-def _strict_int(value: Any) -> int | None:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        return None
-    return int(value)
 
 
 def get_robot_sn(arm: Any) -> str:
@@ -171,36 +161,12 @@ def _sync_controller_error_once(arm: object, *, field_name: str = "tcp_offset") 
     getter = getattr(arm, "get_err_warn_code", None)
     if not callable(getter):
         return None
+    label = f"get_err_warn_code() before reading {field_name} on xarm-python-sdk < 1.18.15"
     try:
         result = getter()
     except Exception as exc:
-        raise CalibrationError(
-            f"failed to query controller error state via get_err_warn_code() before reading {field_name} "
-            f"on xarm-python-sdk < 1.18.15: {exc}"
-        ) from exc
-    if not isinstance(result, (tuple, list)) or len(result) != 2:
-        raise CalibrationError(
-            f"invalid get_err_warn_code() response {result!r} before reading {field_name} "
-            "on xarm-python-sdk < 1.18.15"
-        )
-    status = _strict_int(result[0])
-    if status != 0:
-        raise CalibrationError(
-            f"get_err_warn_code() failed with SDK code {result[0]!r} before reading {field_name} "
-            "on xarm-python-sdk < 1.18.15"
-        )
-    payload = result[1]
-    if not isinstance(payload, (tuple, list)) or len(payload) < 1:
-        raise CalibrationError(
-            f"invalid get_err_warn_code() payload {payload!r} before reading {field_name} "
-            "on xarm-python-sdk < 1.18.15"
-        )
-    err_code = _strict_int(payload[0])
-    if err_code is None:
-        raise CalibrationError(
-            f"invalid controller error code {payload[0]!r} from get_err_warn_code() before reading {field_name} "
-            "on xarm-python-sdk < 1.18.15"
-        )
+        raise CalibrationError(f"failed to query controller error state via {label}: {exc}") from exc
+    err_code, _ = parse_err_warn_reply(result, label=label, error_cls=CalibrationError, require_warn=False)
     return err_code
 
 
@@ -339,20 +305,59 @@ def _wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float
         time.sleep(poll_s)
 
 
-def _read_tcp_offset_raw(arm: Any) -> np.ndarray:
-    raw = getattr(arm, "tcp_offset", None)
+def _read_offset_attr_raw(arm: Any, field_name: str, *, allow_missing: bool = False) -> np.ndarray:
+    raw = getattr(arm, field_name, None)
     if raw is None:
-        raise CalibrationError("controller tcp_offset is unreadable or missing")
+        if allow_missing:
+            return np.zeros(6, dtype=np.float64)
+        raise CalibrationError(f"controller {field_name} is unreadable or missing")
     arr = np.asarray(raw, dtype=np.float64).reshape(-1)
     if arr.shape != (6,) or not np.all(np.isfinite(arr)):
-        raise CalibrationError(f"invalid controller tcp_offset: {raw!r}")
+        raise CalibrationError(f"invalid controller {field_name}: {raw!r}")
     return arr.copy()
 
 
 def read_tcp_offset(arm: Any, *, sdk_version: str | None = None) -> np.ndarray:
     """Read 6-DOF controller TCP offset ``[x_mm, y_mm, z_mm, roll_rad, pitch_rad, yaw_rad]``."""
     _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=True)
-    return _read_tcp_offset_raw(arm)
+    return _read_offset_attr_raw(arm, "tcp_offset", allow_missing=False)
+
+
+def read_controller_offset_settled(
+    arm: Any,
+    *,
+    field_name: str = "tcp_offset",
+    timeout_s: float = 2.0,
+    poll_s: float = 0.05,
+    sdk_version: str | None = None,
+    confirm_nonzero: bool = True,
+    allow_missing: bool = False,
+) -> np.ndarray:
+    """Read a 6-element controller offset (``tcp_offset`` or ``world_offset``) once the report settles."""
+    if float(timeout_s) < 0.0:
+        raise ValueError("timeout_s must be >= 0")
+    if float(poll_s) <= 0.0:
+        raise ValueError("poll_s must be > 0")
+    _raise_if_offset_unreported(arm, field_name=field_name, sdk_version=sdk_version, sync_rpc=True)
+    _wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
+    deadline = time.monotonic() + float(timeout_s)
+    offset = _read_offset_attr_raw(arm, field_name, allow_missing=allow_missing)
+    while True:
+        _raise_if_offset_unreported(arm, field_name=field_name, sdk_version=sdk_version, sync_rpc=False)
+        if np.any(np.abs(offset) > (0.0 if confirm_nonzero else 1e-6)):
+            if not confirm_nonzero:
+                return offset
+            confirm = _read_offset_attr_raw(arm, field_name, allow_missing=allow_missing)
+            _raise_if_offset_unreported(arm, field_name=field_name, sdk_version=sdk_version, sync_rpc=False)
+            if np.allclose(confirm, offset, rtol=0.0, atol=1e-6):
+                return confirm
+            offset = confirm
+        if time.monotonic() >= deadline:
+            _raise_if_offset_unreported(arm, field_name=field_name, sdk_version=sdk_version, sync_rpc=False)
+            return offset
+        time.sleep(poll_s)
+        _raise_if_offset_unreported(arm, field_name=field_name, sdk_version=sdk_version, sync_rpc=False)
+        offset = _read_offset_attr_raw(arm, field_name, allow_missing=allow_missing)
 
 
 def read_tcp_offset_settled(
@@ -368,28 +373,14 @@ def read_tcp_offset_settled(
     second read confirms it; an offset that stays zero until ``timeout_s`` is returned as zero.
     On ``xarm-python-sdk < 1.18.15``, raises ``CalibrationError`` while error 1-17 freezes the report.
     """
-    if float(timeout_s) < 0.0:
-        raise ValueError("timeout_s must be >= 0")
-    if float(poll_s) <= 0.0:
-        raise ValueError("poll_s must be > 0")
-    _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=True)
-    _wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
-    deadline = time.monotonic() + float(timeout_s)
-    offset = _read_tcp_offset_raw(arm)
-    while True:
-        _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
-        if np.any(offset != 0.0):
-            confirm = _read_tcp_offset_raw(arm)
-            _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
-            if np.allclose(confirm, offset, rtol=0.0, atol=1e-6):
-                return confirm
-            offset = confirm
-        if time.monotonic() >= deadline:
-            _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
-            return offset
-        time.sleep(poll_s)
-        _raise_if_tcp_offset_unreported(arm, sdk_version=sdk_version, sync_rpc=False)
-        offset = _read_tcp_offset_raw(arm)
+    return read_controller_offset_settled(
+        arm,
+        field_name="tcp_offset",
+        timeout_s=timeout_s,
+        poll_s=poll_s,
+        sdk_version=sdk_version,
+        confirm_nonzero=True,
+    )
 
 
 def _validate_joints(
@@ -534,19 +525,6 @@ def quat_wxyz_to_rpy(quat: Sequence[float]) -> np.ndarray:
     return matrix_to_rpy(mat.reshape(3, 3))
 
 
-def _pose_to_se3(pose_mm_rad: Sequence[float]) -> np.ndarray:
-    arr = np.asarray(pose_mm_rad, dtype=np.float64).reshape(6)
-    mat = np.eye(4, dtype=np.float64)
-    mat[:3, :3] = rpy_to_matrix(float(arr[3]), float(arr[4]), float(arr[5]))
-    mat[:3, 3] = arr[:3]
-    return mat
-
-
-def _se3_to_pose(mat: np.ndarray) -> np.ndarray:
-    rpy = matrix_to_rpy(mat[:3, :3])
-    return np.array([mat[0, 3], mat[1, 3], mat[2, 3], rpy[0], rpy[1], rpy[2]], dtype=np.float64)
-
-
 def pose_flange_to_tcp(
     flange_pose_mm_rad: Sequence[float],
     tcp_offset_mm_rad: Sequence[float] | None = None,
@@ -554,9 +532,7 @@ def pose_flange_to_tcp(
     """Transform flange pose ``[x_mm, y_mm, z_mm, r, p, y]`` to controller TCP frame."""
     if tcp_offset_mm_rad is None:
         return np.asarray(flange_pose_mm_rad, dtype=np.float64).reshape(6).copy()
-    t_flange = _pose_to_se3(flange_pose_mm_rad)
-    t_offset = _pose_to_se3(tcp_offset_mm_rad)
-    return _se3_to_pose(t_flange @ t_offset)
+    return se3_to_pose(pose_to_se3(flange_pose_mm_rad) @ pose_to_se3(tcp_offset_mm_rad))
 
 
 def pose_tcp_to_flange(
@@ -566,13 +542,13 @@ def pose_tcp_to_flange(
     """Transform controller TCP pose ``[x_mm, y_mm, z_mm, r, p, y]`` back to flange frame."""
     if tcp_offset_mm_rad is None:
         return np.asarray(tcp_pose_mm_rad, dtype=np.float64).reshape(6).copy()
-    t_tcp = _pose_to_se3(tcp_pose_mm_rad)
-    t_offset = _pose_to_se3(tcp_offset_mm_rad)
+    t_tcp = pose_to_se3(tcp_pose_mm_rad)
+    t_offset = pose_to_se3(tcp_offset_mm_rad)
     t_offset_inv = np.eye(4, dtype=np.float64)
     r_T = t_offset[:3, :3].T
     t_offset_inv[:3, :3] = r_T
     t_offset_inv[:3, 3] = -r_T @ t_offset[:3, 3]
-    return _se3_to_pose(t_tcp @ t_offset_inv)
+    return se3_to_pose(t_tcp @ t_offset_inv)
 
 
 def flange_m_quat_to_tcp_mm_rpy(
@@ -634,82 +610,6 @@ def validate_ipv4_address(value: str) -> str:
     return str(addr)
 
 
-def robot_name_from_firmware(dof: int, robot_type: int) -> str:
-    """Resolve canonical robot name from firmware kinematics header bytes."""
-    if dof == 6 and robot_type == 9:
-        return "lite6"
-    if dof == 6 and robot_type == 12:
-        return "uf850"
-    if dof in (5, 6, 7):
-        return f"xarm{dof}"
-    raise ValueError(f"unsupported firmware robot descriptor: dof={dof}, type={robot_type}")
-
-
-def fetch_kinematics_bytes(robot_ip: str, timeout: float = 10.0) -> bytes:
-    """Read 179-byte factory kinematics register block from TCP port 502."""
-    deadline = time.monotonic() + max(float(timeout), 0.0)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect((robot_ip, 502))
-        sock.sendall(bytes([0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0x08]))
-        buf = bytearray()
-        expected: int | None = None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                break
-            sock.settimeout(remaining)
-            target_len = 179 if expected is None else expected
-            to_read = target_len - len(buf)
-            if to_read <= 0:
-                break
-            chunk = sock.recv(to_read)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if expected is None and len(buf) >= 6:
-                mbap_len = 6 + int.from_bytes(buf[4:6], "big")
-                expected = min(179, max(6, mbap_len))
-            if expected is not None and len(buf) >= expected:
-                break
-        return bytes(buf)
-
-
-def decode_kinematics_payload(recv_data: bytes, *, serial_number: str) -> tuple[str, dict[str, Any]]:
-    """Decode a 179-byte port-502 kinematics block into a schema-v1 payload."""
-    if len(recv_data) != 179 or not recv_data[8]:
-        valid = 0 if len(recv_data) < 9 else recv_data[8]
-        raise CalibrationError(f"invalid port-502 kinematics response: recv_len={len(recv_data)}, valid={valid}")
-    robot_dof = int(recv_data[9])
-    robot_type = int(recv_data[10])
-    robot_name = robot_name_from_firmware(robot_dof, robot_type)
-    params = struct.unpack("<42f", recv_data[11:])
-    joints: dict[str, dict[str, float]] = {}
-    for i in range(robot_dof):
-        joint_name = f"joint{i + 1}"
-        joint_param: dict[str, float] = {}
-        for axis_idx, axis in enumerate(("x", "y", "z", "roll", "pitch", "yaw")):
-            value = float(params[i * 6 + axis_idx])
-            if not math.isfinite(value):
-                raise CalibrationError(f"port-502: {joint_name}.{axis} must be finite")
-            if axis in ("x", "y", "z") and abs(value) > 2.0:
-                raise DegenerateCalibrationError(
-                    f"port-502 returned degenerate kinematics ({joint_name}.{axis}={value:.4f} m exceeds ±2.0 m); "
-                    "use --no-calibration (alias --nominal-model)"
-                )
-            joint_param[axis] = value
-        joints[joint_name] = joint_param
-    validated = _validate_joints(joints, dof=robot_dof, source="port-502")
-    payload = {
-        "schema_version": 1,
-        "robot_key": f"{robot_name}_1305" if robot_name.startswith("xarm") else robot_name,
-        "serial_number": serial_number,
-        "units": {"position": "m", "angle": "rad"},
-        "joints": validated,
-    }
-    return robot_name, payload
-
-
 def fetch_robot_sn_from_ip(robot_ip: str) -> str:
     """Connect transiently via XArmAPI (read-only) and return the robot serial number."""
     with open_xarm_sdk(
@@ -722,34 +622,4 @@ def fetch_robot_sn_from_ip(robot_ip: str) -> str:
         connect_error_msg=f"cannot connect to {robot_ip}",
     ) as arm:
         return get_robot_sn(arm)
-
-
-def export_kinematics_calibration(
-    robot_ip: str,
-    output_dir: str | Path,
-    *,
-    suffix: str | None = None,
-    force: bool = False,
-    timeout: float | None = None,
-    source: str = "fk",
-) -> int:
-    """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
-
-    ``source="fk"`` (default and only online source) identifies the joint origins from the
-    controller's own forward kinematics (``ufactory_mujoco.controller_fk``). Online
-    ``source="register8"`` is rejected (never silently falls back to FK) because port-502
-    register-8 is wrong on xArm 5, UF850, and Lite 6; offline decoding remains available via
-    :func:`decode_kinematics_payload`.
-    """
-    if source == "fk":
-        from .controller_fk import export_controller_fk_calibration
-
-        fk_kwargs = {"settle_timeout_s": timeout} if timeout is not None else {}
-        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force, **fk_kwargs)
-    if source == "register8":
-        raise ValueError(
-            "online source='register8' was removed because port-502 register 0x08 is inaccurate on "
-            "xArm 5, UF850, and Lite 6; use source='fk' (default) instead"
-        )
-    raise ValueError(f"source must be 'fk', got {source!r}")
 

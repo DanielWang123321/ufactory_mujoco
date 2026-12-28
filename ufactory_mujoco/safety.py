@@ -9,12 +9,23 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from typing import Any
 
 import mujoco
 import numpy as np
 
+from ._rotations import quat_angle, rotation_angle
+from ._sdk import (
+    parse_tcp_load,
+    strict_bool_flag,
+)
+from ._sdk import (
+    read_err_warn_code as _sdk_read_err_warn_code,
+)
+from ._sdk import (
+    strict_int as _strict_int,
+)
 from .calibration import (
     CalibrationError,
     KinematicsCalibration,
@@ -50,7 +61,7 @@ class SafetyGateError(RuntimeError):
     """Raised when a hardware safety gate condition fails (fail-closed)."""
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True, kw_only=True)
 class MotionApproval:
     """Unforgeable token authorizing a single-cycle real-robot motion."""
 
@@ -61,57 +72,32 @@ class MotionApproval:
     program_sha256: str
     cycles: int
     issued_at_unix_s: float
-    scope: str
-    sdk_verified: bool
+    scope: str = "task"
+    sdk_verified: bool = False
+    _issuer: InitVar[object] = None
 
-    def __init__(
-        self,
-        *,
-        robot: str,
-        serial_number: str,
-        calibration_sha256: str,
-        config_sha256: str,
-        program_sha256: str,
-        cycles: int,
-        issued_at_unix_s: float,
-        scope: str = "task",
-        sdk_verified: bool = False,
-        _issuer: object = None,
-    ) -> None:
+    def __post_init__(self, _issuer: object) -> None:
         if _issuer is not _ISSUER:
             raise SafetyGateError("MotionApproval can only be issued by authorize_real_motion()")
-        object.__setattr__(self, "robot", robot)
-        object.__setattr__(self, "serial_number", serial_number)
-        object.__setattr__(self, "calibration_sha256", calibration_sha256)
-        object.__setattr__(self, "config_sha256", config_sha256)
-        object.__setattr__(self, "program_sha256", program_sha256)
-        object.__setattr__(self, "cycles", int(cycles))
-        object.__setattr__(self, "issued_at_unix_s", float(issued_at_unix_s))
-        object.__setattr__(self, "scope", str(scope))
-        object.__setattr__(self, "sdk_verified", bool(sdk_verified))
+        object.__setattr__(self, "cycles", int(self.cycles))
+        object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
+        object.__setattr__(self, "scope", str(self.scope))
+        object.__setattr__(self, "sdk_verified", bool(self.sdk_verified))
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True, kw_only=True)
 class ControllerSimApproval:
     """Unforgeable token authorizing controller internal simulation (physical joints stationary)."""
 
     robot: str
     serial_number: str | None
     issued_at_unix_s: float
+    _issuer: InitVar[object] = None
 
-    def __init__(
-        self,
-        *,
-        robot: str,
-        serial_number: str | None,
-        issued_at_unix_s: float,
-        _issuer: object = None,
-    ) -> None:
+    def __post_init__(self, _issuer: object) -> None:
         if _issuer is not _ISSUER:
             raise SafetyGateError("ControllerSimApproval can only be issued by authorize_controller_sim()")
-        object.__setattr__(self, "robot", robot)
-        object.__setattr__(self, "serial_number", serial_number)
-        object.__setattr__(self, "issued_at_unix_s", float(issued_at_unix_s))
+        object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
 
 
 @dataclass(frozen=True)
@@ -192,13 +178,6 @@ def enforce_single_cycle(cycles: int, mode: str) -> None:
         )
 
 
-def _strict_int(value: Any) -> int | None:
-    """Return ``int(value)`` only for integer values (rejecting bools, floats, and strings)."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        return None
-    return int(value)
-
-
 def parse_get_state_response(res: Any, *, label: str = "get_state()") -> tuple[int, int]:
     """Strictly parse ``get_state()`` as ``(int_code, int_state)`` without truncating floats or strings."""
     if not isinstance(res, tuple) or len(res) != 2:
@@ -212,13 +191,7 @@ def parse_get_state_response(res: Any, *, label: str = "get_state()") -> tuple[i
 
 def read_simulation_robot_flag(arm: Any) -> bool | None:
     """Read ``arm.is_simulation_robot`` strictly (``bool`` or ``0``/``1`` int); ``None`` when unreadable."""
-    raw = getattr(arm, "is_simulation_robot", None)
-    if isinstance(raw, (bool, np.bool_)):
-        return bool(raw)
-    int_val = _strict_int(raw)
-    if int_val in (0, 1):
-        return bool(int_val)
-    return None
+    return strict_bool_flag(getattr(arm, "is_simulation_robot", None))
 
 
 def is_controller_in_simulation_mode(arm: Any) -> bool:
@@ -237,31 +210,7 @@ def assert_controller_in_simulation_mode(arm: Any, *, action: str = "simulation 
 
 def read_err_warn_code(arm: Any, *, label: str = "get_err_warn_code()") -> tuple[int, int]:
     """Read ``(error_code, warn_code)`` fail-closed from the SDK getter or integer attributes."""
-    getter = getattr(arm, "get_err_warn_code", None)
-    if callable(getter):
-        res = getter()
-        if not isinstance(res, tuple) or len(res) != 2:
-            raise SafetyGateError(f"{label} returned invalid response {res!r}")
-        code = _strict_int(res[0])
-        if code is None or code != 0:
-            raise SafetyGateError(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
-        pair = res[1]
-        if not isinstance(pair, (tuple, list)) or len(pair) < 2:
-            raise SafetyGateError(f"{label} returned invalid payload {res!r}")
-        err_code = _strict_int(pair[0])
-        warn_code = _strict_int(pair[1])
-        if err_code is None or warn_code is None:
-            raise SafetyGateError(f"{label} returned non-integer codes {res!r}")
-        return err_code, warn_code
-    raw_err = getattr(arm, "error_code", 0)
-    raw_warn = getattr(arm, "warn_code", 0)
-    err_code = 0 if raw_err is None else _strict_int(raw_err)
-    warn_code = 0 if raw_warn is None else _strict_int(raw_warn)
-    if err_code is None or warn_code is None:
-        raise SafetyGateError(
-            f"controller error/warn attributes are invalid (error_code={raw_err!r}, warn_code={raw_warn!r})"
-        )
-    return err_code, warn_code
+    return _sdk_read_err_warn_code(arm, label=label, error_cls=SafetyGateError)
 
 
 def assert_controller_healthy(arm: Any, *, reject_stop: bool = False) -> None:
@@ -401,9 +350,8 @@ def tcp_offset_difference(controller_mm_rad: Any, expected_mm_deg: Any) -> tuple
     ctrl = np.asarray(controller_mm_rad, dtype=np.float64).reshape(6)
     ref = np.asarray(expected_mm_deg, dtype=np.float64).reshape(6)
     pos_mm = float(np.linalg.norm(ctrl[:3] - ref[:3]))
-    rel = rpy_to_matrix(*ctrl[3:]).T @ rpy_to_matrix(*np.radians(ref[3:]))
-    cos_angle = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
-    return pos_mm, float(np.degrees(math.acos(cos_angle)))
+    rot_deg = math.degrees(rotation_angle(rpy_to_matrix(*ctrl[3:]), rpy_to_matrix(*np.radians(ref[3:]))))
+    return pos_mm, rot_deg
 
 
 def tool_load_in_flange(model: mujoco.MjModel, data: mujoco.MjData, flange_body: str) -> tuple[float, np.ndarray]:
@@ -481,17 +429,10 @@ def check_controller_tcp_offset(
         print(f"[WARN] {detail}", file=sys.stderr)
     if expected_load is not None:
         raw_load = getattr(arm, "tcp_load", None)
-        ctrl_mass: float | None = None
-        ctrl_com_list: list[float] | None = None
+        parsed_load = parse_tcp_load(raw_load)
+        ctrl_mass: float | None = None if parsed_load is None else parsed_load[0]
+        ctrl_com_list: list[float] | None = None if parsed_load is None else parsed_load[1]
         load_ok = False
-        try:
-            mass_val = float(raw_load[0])
-            com_arr = np.asarray(raw_load[1], dtype=np.float64).reshape(3)
-            if math.isfinite(mass_val) and bool(np.all(np.isfinite(com_arr))):
-                ctrl_mass = mass_val
-                ctrl_com_list = com_arr.tolist()
-        except (TypeError, ValueError, IndexError):
-            pass
         exp_mass, exp_com = float(expected_load[0]), np.asarray(expected_load[1], dtype=np.float64).reshape(3)
         if ctrl_mass is not None and ctrl_com_list is not None:
             mass_diff = abs(ctrl_mass - exp_mass)
@@ -611,6 +552,118 @@ def confirm_controller_stopped(
 
     errors.append(f"{label} STOP state (4) not confirmed ({last_desc})")
     return False, errors
+
+
+@dataclass(frozen=True)
+class SimExitResult:
+    """Outcome of fail-closed controller simulation-mode exit."""
+
+    stop_confirmed: bool
+    sim_left: bool
+    errors: tuple[str, ...] = ()
+    read_exc: Exception | None = None
+
+
+def exit_controller_simulation(
+    arm: Any,
+    *,
+    stop_timeout_s: float = 1.0,
+    simulation_timeout_s: float = 2.0,
+    poll_s: float = 0.05,
+    stop_label: str = "set_state(4)",
+    unrestored_stop_message: str = (
+        "unrestored simulation_robot (left enabled because STOP state (4) was not confirmed)"
+    ),
+    on_stop_confirmed: Callable[[], None] | None = None,
+    wait_false_fn: Callable[[float], None] | None = None,
+    use_keyword_arg: bool = False,
+) -> SimExitResult:
+    """Confirm STOP state (4), disable controller simulation mode, and verify False readback.
+
+    Fail-closed: never calls ``set_simulation_robot(False)`` when STOP state (4) is not confirmed.
+    """
+    stop_ok, stop_errors = confirm_controller_stopped(
+        arm, timeout_s=stop_timeout_s, poll_s=poll_s, label=stop_label
+    )
+    if not stop_ok:
+        return SimExitResult(
+            stop_confirmed=False,
+            sim_left=False,
+            errors=(*stop_errors, unrestored_stop_message),
+        )
+    if on_stop_confirmed is not None:
+        on_stop_confirmed()
+
+    errors: list[str] = []
+    read_exc: Exception | None = None
+    try:
+        raw_code = (
+            arm.set_simulation_robot(on_off=False)
+            if use_keyword_arg
+            else arm.set_simulation_robot(False)
+        )
+        disable_code = _strict_int(raw_code)
+        if disable_code is None or disable_code != 0:
+            errors.append(f"set_simulation_robot(False) returned {raw_code!r}")
+    except Exception as exc:
+        errors.append(f"set_simulation_robot(False) raised {exc}")
+
+    if wait_false_fn is not None:
+        if not errors:
+            try:
+                wait_false_fn(simulation_timeout_s)
+            except Exception as exc:
+                errors.append(f"leaving simulation mode failed: {exc}")
+        try:
+            sim_after = read_simulation_robot_flag(arm)
+        except Exception as exc:
+            sim_after = None
+            read_exc = exc
+        return SimExitResult(
+            stop_confirmed=True,
+            sim_left=(sim_after is False),
+            errors=tuple(errors),
+            read_exc=read_exc,
+        )
+
+    deadline = time.monotonic() + max(0.0, float(simulation_timeout_s))
+    poll = max(0.001, float(poll_s))
+    sim_after = None
+    while time.monotonic() < deadline:
+        try:
+            sim_after = read_simulation_robot_flag(arm)
+            read_exc = None
+        except Exception as exc:
+            sim_after = None
+            read_exc = exc
+        if sim_after is False:
+            break
+        time.sleep(poll)
+    try:
+        sim_after = read_simulation_robot_flag(arm)
+        read_exc = None
+    except Exception as exc:
+        sim_after = None
+        read_exc = exc
+    if read_exc is not None:
+        errors.append(
+            f"reading simulation flag after cleanup raised {type(read_exc).__name__}: {read_exc}"
+        )
+    elif sim_after is not False:
+        try:
+            raw_sim_after = getattr(arm, "is_simulation_robot", None)
+        except Exception as exc:
+            raw_sim_after = f"<error: {type(exc).__name__}: {exc}>"
+        errors.append(
+            "controller simulation mode not confirmed False "
+            f"(is_simulation_robot={raw_sim_after!r})"
+        )
+    return SimExitResult(
+        stop_confirmed=True,
+        sim_left=(sim_after is False),
+        errors=tuple(errors),
+        read_exc=read_exc,
+    )
 
 
 def verify_ready_state(
@@ -1192,54 +1245,16 @@ def run_sdk_simulation(
                                 "keeping STOP and skipping ready restore"
                             )
             # Flush any queued virtual motion commands and confirm STOP before leaving simulation mode.
-            stop_ok, stop_errors = confirm_controller_stopped(
-                arm, timeout_s=1.0, poll_s=0.05, label="sdk-sim set_state(4)"
+            exit_res = exit_controller_simulation(
+                arm,
+                stop_timeout_s=1.0,
+                simulation_timeout_s=2.0,
+                poll_s=0.05,
+                stop_label="sdk-sim set_state(4)",
             )
-            if not stop_ok:
-                cleanup_errors.extend(stop_errors)
-                cleanup_errors.append(
-                    "unrestored simulation_robot (left enabled because STOP state (4) was not confirmed)"
-                )
-            else:
-                try:
-                    disable_code = _strict_int(arm.set_simulation_robot(False))
-                    if disable_code is None or disable_code != 0:
-                        cleanup_errors.append(f"set_simulation_robot(False) returned {disable_code!r}")
-                except Exception as exc:
-                    cleanup_errors.append(f"set_simulation_robot(False) raised {exc}")
-                deadline = time.monotonic() + 2.0
-                sim_after: bool | None = None
-                sim_read_exc: Exception | None = None
-                while time.monotonic() < deadline:
-                    try:
-                        sim_after = read_simulation_robot_flag(arm)
-                        sim_read_exc = None
-                    except Exception as exc:
-                        sim_after = None
-                        sim_read_exc = exc
-                    if sim_after is False:
-                        break
-                    time.sleep(0.05)
-                try:
-                    sim_after = read_simulation_robot_flag(arm)
-                    sim_read_exc = None
-                except Exception as exc:
-                    sim_after = None
-                    sim_read_exc = exc
-                if sim_read_exc is not None:
-                    cleanup_entry_exc = cleanup_entry_exc or sim_read_exc
-                    cleanup_errors.append(
-                        f"reading simulation flag after cleanup raised {type(sim_read_exc).__name__}: {sim_read_exc}"
-                    )
-                elif sim_after is not False:
-                    try:
-                        raw_sim_after = getattr(arm, "is_simulation_robot", None)
-                    except Exception as exc:
-                        raw_sim_after = f"<error: {type(exc).__name__}: {exc}>"
-                    cleanup_errors.append(
-                        "controller simulation mode not confirmed False "
-                        f"(is_simulation_robot={raw_sim_after!r})"
-                    )
+            cleanup_errors.extend(exit_res.errors)
+            if exit_res.read_exc is not None:
+                cleanup_entry_exc = cleanup_entry_exc or exit_res.read_exc
             if completed_normally and not cleanup_errors:
                 try:
                     prepare_arm_for_motion(arm, mode=0, dof=dof, label="sdk-sim exit")
@@ -1335,7 +1350,7 @@ def evaluate_sdk_sim_replay(
             fk_data.qpos[:dof] = q_fw
             pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
             ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
-            rot_errors.append(2.0 * math.acos(min(1.0, abs(float(np.dot(quat_sh, quat_fw))))))
+            rot_errors.append(quat_angle(quat_sh, quat_fw))
             if hasattr(checker, "_collision_and_distance"):
                 colliding, dist = checker._collision_and_distance(q_fw)
             else:

@@ -452,14 +452,19 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
 
         checker = CollisionChecker(PLANAR_XML, query_margin=0.05)
 
-        # Single mj_forward for _collision_and_distance vs two for separate calls.
-        with patch.object(mujoco, "mj_forward", wraps=mujoco.mj_forward) as fwd_mock:
+        # Single mj_collision for _collision_and_distance vs two for separate calls, with zero mj_forward.
+        with (
+            patch.object(mujoco, "mj_collision", wraps=mujoco.mj_collision) as col_mock,
+            patch.object(mujoco, "mj_forward", wraps=mujoco.mj_forward) as fwd_mock,
+        ):
             col_comb, dist_comb = checker._collision_and_distance(NEAR_MISS)
-            n_combined = fwd_mock.call_count
-            fwd_mock.reset_mock()
+            n_combined = col_mock.call_count
+            col_mock.reset_mock()
             col_sep = checker.in_collision(NEAR_MISS)
             dist_sep = checker.min_distance(NEAR_MISS)
-            n_separate = fwd_mock.call_count
+            n_separate = col_mock.call_count
+            n_fwd = fwd_mock.call_count
+        self.assertEqual(n_fwd, 0)
         self.assertEqual(n_combined, 1)
         self.assertEqual(n_separate, 2)
         self.assertEqual((col_comb, dist_comb), (col_sep, dist_sep))

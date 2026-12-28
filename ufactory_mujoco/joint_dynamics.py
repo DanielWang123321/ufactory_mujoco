@@ -575,11 +575,8 @@ def apply_joint_dynamics_to_spec(spec: mujoco.MjSpec, robot: str, values: JointD
             raise JointDynamicsError(f"spec {spec.modelname!r} has no arm joint {name!r}")
         joint.armature = values.armature[i]
         damping = np.array(joint.damping, dtype=np.float64)
-        if damping.ndim == 0:
-            joint.damping = values.damping[i]
-        else:
-            damping[0] = values.damping[i]
-            joint.damping = damping
+        damping[0] = values.damping[i]
+        joint.damping = damping
         joint.frictionloss = values.frictionloss[i]
 
 

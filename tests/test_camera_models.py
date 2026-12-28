@@ -154,13 +154,12 @@ class CameraAndBracketModelsTest(unittest.TestCase):
         for col_stl in stand_cols:
             read_binary_stl(col_stl, STL_MAX_TRIANGLES)
 
-    @pytest.mark.slow
     def test_mjcf_authoring_and_scene_floor_contracts(self) -> None:
         """Verify glass shell inertia, massless geoms, site groups, materials, and floor clearance.
 
-        Mesh paths and geom groups of every model are checked in test_all_models.py.
+        Mesh paths, geom groups, and full arm-combo compilation are checked in test_all_models.py.
         """
-        for name in ALL_NEW_MODELS:
+        for name in (*CAMERAS, "camera_stand", *STAND_COMBOS):
             root = ET.parse(resolve_model_path(name, scene=False)).getroot()
             for mesh_el in root.findall("./asset/mesh"):
                 file_attr = mesh_el.get("file", "")
@@ -175,8 +174,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
             floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
             self.assertGreaterEqual(floor_id, 0)
-            if name not in ARM_COMBOS:
-                self.assertAlmostEqual(float(data.geom_xpos[floor_id, 2]), -0.05, places=6)
+            self.assertAlmostEqual(float(data.geom_xpos[floor_id, 2]), -0.05, places=6)
 
         for cam in CAMERAS:
             m = mujoco.MjModel.from_xml_path(str(model_dir(cam) / f"{cam}.xml"))

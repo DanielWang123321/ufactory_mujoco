@@ -25,13 +25,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ._sdk import connect_xarm_sdk
+from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
+from ._sdk import extract_sdk_code as _extract_sdk_code
+from ._sdk import safe_stop_controller as _safe_stop
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
     REPORT_READY_STATES,
-    REPORT_STATE_STOPPING,
     SafetyGateError,
-    _strict_int,
     assert_controller_healthy,
     resolve_xarm_ip,
     verify_controller_robot,
@@ -124,17 +124,6 @@ def _choice(value: Any, choices: Sequence[int], name: str) -> int:
     return int(value)
 
 
-def _extract_sdk_code(result: Any) -> tuple[int | None, Any]:
-    """Extract strict integer SDK code (or ``None`` if empty/malformed) and optional payload."""
-    if isinstance(result, (tuple, list)):
-        if not result:
-            return None, None
-        code = _strict_int(result[0])
-        payload = result[1] if len(result) > 1 else None
-        return code, payload
-    return _strict_int(result), None
-
-
 def _is_explicit_reject_sdk_code(code: int | None, *, allowed_reject_codes: frozenset[int]) -> bool:
     """Return True only when ``code`` proves the controller rejected the command."""
     return code is not None and code in allowed_reject_codes
@@ -142,18 +131,16 @@ def _is_explicit_reject_sdk_code(code: int | None, *, allowed_reject_codes: froz
 
 def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
     """Raise unless the SDK ``code`` is 0 (or 2 when ``allow_warning``); return the value part."""
-    if isinstance(result, (tuple, list)):
-        if not result:
-            raise SafetyGateError(f"{label} returned empty SDK response {result!r}")
-        code = result[0]
-    else:
-        code = result
-    if isinstance(code, bool) or not isinstance(code, int):
-        raise SafetyGateError(f"{label} returned invalid SDK code {code!r}")
+    if isinstance(result, (tuple, list)) and not result:
+        raise SafetyGateError(f"{label} returned empty SDK response {result!r}")
+    code, payload = _extract_sdk_code(result)
+    if code is None:
+        raw_code = result[0] if isinstance(result, (tuple, list)) else result
+        raise SafetyGateError(f"{label} returned invalid SDK code {raw_code!r}")
     allowed = (0, 2) if allow_warning else (0,)
     if code not in allowed:
         raise SafetyGateError(f"{label} failed with SDK code {code}")
-    return result[1] if isinstance(result, (tuple, list)) and len(result) > 1 else None
+    return payload
 
 
 @dataclass(frozen=True)
@@ -246,22 +233,6 @@ def validate_collision_rebound_distance(values: Sequence[Any], *, is_radian: boo
     lo, hi = COLLISION_REBOUND_ROT_DEG_BOUNDS
     rot = (math.radians(lo), math.radians(hi)) if is_radian else (lo, hi)
     return _bounded(values, (COLLISION_REBOUND_POS_MM_BOUNDS,) * 3 + (rot,) * 3, "rebound_distance")
-
-
-def _safe_stop(arm: Any, *, primary_exc: BaseException | None = None, label: str = "set_state(4)") -> bool:
-    """Best-effort controller STOP (state=4), checking return code without masking the primary exception."""
-    try:
-        ret = arm.set_state(REPORT_STATE_STOPPING)
-    except Exception as exc:
-        if primary_exc is not None:
-            primary_exc.add_note(f"cleanup {label} failed: {exc}")
-        return False
-    code = _strict_int(ret)
-    if code != 0:
-        if primary_exc is not None:
-            primary_exc.add_note(f"cleanup {label} returned non-zero/invalid code: {ret!r}")
-        return False
-    return True
 
 
 def prepare_arm_for_motion(
@@ -653,9 +624,6 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
             return 1
         raise
     finally:
-        try:
-            arm.disconnect()
-        except Exception:
-            pass
+        disconnect_xarm_sdk(arm)
     print(json.dumps(result, indent=2) if args.json else json.dumps(result))
     return 0

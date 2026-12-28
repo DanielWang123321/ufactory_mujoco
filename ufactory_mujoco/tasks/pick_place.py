@@ -21,6 +21,7 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import CollisionMonitorError, SimRobot
+from ufactory_mujoco._rotations import quat_angle
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
     _close_until_contact,
@@ -30,12 +31,12 @@ from ufactory_mujoco.preflight import (
 )
 
 from . import _common
-from ._common import manipulation_main, task_report, write_report
+from ._common import manipulation_main, task_report, write_collision_task_report, write_report
 
 
 def _points_down_above(pos: np.ndarray, quat: np.ndarray, xy, min_z: float) -> bool:
     """True when a TCP pose points down within 2 mm of ``xy`` and at least ``min_z`` high."""
-    tilt = 2.0 * np.arccos(min(1.0, abs(float(np.dot(quat, GRIP_DOWN_QUAT)))))
+    tilt = quat_angle(quat, GRIP_DOWN_QUAT)
     return (float(np.linalg.norm(pos[:2] - np.asarray(xy))) < 2e-3 and float(pos[2]) >= min_z
             and tilt < np.deg2rad(1.0))
 
@@ -229,26 +230,18 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             print(f"  cube_lifted={result['cube_lifted']} (z={cube_lift_z:.3f})  "
                   f"place_error={place_error_mm:.1f} mm  home_drift={home_drift_mm:.1f} mm")
     except CollisionMonitorError as exc:
-        event = exc.event_dict()
-        if not event.get("phase") and active_phase:
-            event["phase"] = active_phase
-        write_report(
-            report_path,
-            task_report(
-                report,
-                config,
-                False,
-                cycles,
-                results,
-                task="pick-place",
-                joint_dynamics=getattr(robot, "joint_dynamics_record", None),
-                table_z=scene_table_z(robot.model),
-                collision_event=event,
-                error_code=exc.error_code,
-                error=str(exc),
-            ),
+        write_collision_task_report(
+            exc,
+            report_path=report_path,
+            report=report,
+            config=config,
+            cycles=cycles,
+            results=results,
+            task_name="pick-place",
+            robot=robot,
+            active_phase=active_phase,
+            table_z=scene_table_z(robot.model),
         )
-        exc._report_written = True
         raise
     write_report(report_path, task_report(report, config, False, cycles, results,
                                           task="pick-place",

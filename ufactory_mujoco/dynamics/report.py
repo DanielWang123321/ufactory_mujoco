@@ -173,13 +173,10 @@ def sha256_file(path: str | Path | None) -> str | None:
     if path is None:
         return None
     p = Path(path)
-    if not p.exists() or not p.is_file():
+    if not p.is_file():
         return None
-    digest = hashlib.sha256()
     with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def current_git_sha(root: str | Path | None = None) -> str | None:
@@ -797,19 +794,6 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
                     rec["signed_err"].append(float(tau_sim_val) - float(tau_r_val))
                 else:
                     rec["signed_err"].append(None)
-            records.append(rec)
-            continue
-
-        indices = sorted(int(key.replace("q", "")) for key in row if key.startswith("q") and key[1:].isdigit())
-        for i in indices:
-            abs_key = f"abs_err{i}"
-            tau_r_key = f"tau_real{i}"
-            tau_g_key = f"pd_hold_tau{i}" if row.get(f"pd_hold_tau{i}") not in (None, "") else f"tau_g{i}"
-            rec["abs_err"].append(float(row[abs_key]) if row.get(abs_key) else None)
-            if row.get(tau_g_key) and row.get(tau_r_key):
-                rec["signed_err"].append(float(row[tau_g_key]) - float(row[tau_r_key]))
-            else:
-                rec["signed_err"].append(None)
         records.append(rec)
     return records
 
@@ -861,29 +845,3 @@ def compare_report_records(
             }
         )
     return out
-
-
-# ----------------------------------------------------------------------
-# Torque plotting
-# ----------------------------------------------------------------------
-
-def torque_plot_layout(dof: int) -> tuple[int, int]:
-    """Select subplot grid rows/cols for ``dof`` joints."""
-    from .plotting import torque_plot_layout as _impl
-
-    return _impl(dof)
-
-
-def write_torque_plot(
-    results: Sequence[DynamicsSample],
-    path: str | Path,
-    *,
-    runtime_profile: Any | None = None,
-) -> bool:
-    """Write per-joint MuJoCo theory vs SDK mean±std torque plot.
-
-    Returns ``False`` when no sample carries SDK torque data (dry-run / sim-only).
-    """
-    from .plotting import write_torque_plot as _impl
-
-    return _impl(results, path, runtime_profile=runtime_profile)

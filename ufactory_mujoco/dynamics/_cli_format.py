@@ -218,6 +218,58 @@ def print_motion_current_summary(analysis: MotionCurrentAnalysis) -> None:
     print("  Note: informational only (does not affect Overall PASS/FAIL).")
 
 
+def write_and_print_dynamics_reports(
+    *,
+    results: Sequence[DynamicsSample],
+    args: argparse.Namespace,
+    ctx: Any,
+    runtime: Any,
+    run_config: Any,
+    model_issues: Sequence[Any],
+    torque_source: str | None = None,
+    motion_analysis: MotionCurrentAnalysis | None = None,
+    report_root: Path | None = None,
+    write_plot_fn: Callable[..., bool] | None = None,
+    leading_newline: bool = False,
+    summary_line: str | None = None,
+) -> tuple[Path, Path, Path, bool]:
+    """Write CSV/JSONL/plot dynamics validation outputs and print their locations."""
+    eff_report_root = DEFAULT_REPORT_ROOT if report_root is None else report_root
+    eff_write_plot = write_torque_plot if write_plot_fn is None else write_plot_fn
+    stamp = now_stamp()
+    csv_path, jsonl_path, plot_path = dynamics_report_paths(
+        identity=run_config.robot_sn or runtime.model.key,
+        report=args.report,
+        jsonl_report=args.jsonl_report,
+        report_root=eff_report_root,
+        stamp=stamp,
+    )
+    if torque_source is None:
+        _record_joint_dynamics(run_config, ctx)
+    else:
+        _record_joint_dynamics(run_config, ctx, torque_source=torque_source)
+    write_csv_report(results, csv_path, runtime_profile=runtime)
+    write_jsonl_report(
+        results,
+        jsonl_path,
+        run_config=run_config,
+        model_issues=list(model_issues),
+        runtime_profile=runtime,
+        motion_current=motion_analysis,
+    )
+    plot_written = eff_write_plot(results, plot_path, runtime_profile=runtime)
+    if summary_line is not None:
+        print(summary_line)
+    prefix = "\n" if leading_newline else ""
+    print(f"{prefix}CSV report  : {csv_path}")
+    print(f"JSONL report: {jsonl_path}")
+    if plot_written:
+        print(f"Torque plot : {plot_path}")
+    else:
+        print("Torque plot : skipped (no SDK torque data or matplotlib unavailable)")
+    return csv_path, jsonl_path, plot_path, plot_written
+
+
 def _emit_hardware_check_reports(
     *,
     results: list[DynamicsSample],
@@ -235,7 +287,6 @@ def _emit_hardware_check_reports(
     write_plot_fn: Callable[..., bool] | None = None,
 ) -> int:
     eff_report_root = DEFAULT_REPORT_ROOT if report_root is None else report_root
-    eff_write_plot = write_torque_plot if write_plot_fn is None else write_plot_fn
     if interrupted:
         if results:
             stamp = now_stamp()
@@ -260,31 +311,19 @@ def _emit_hardware_check_reports(
     if motion_analysis is not None:
         print_motion_current_summary(motion_analysis)
 
-    stamp = now_stamp()
-    csv_path, jsonl_path, plot_path = dynamics_report_paths(
-        identity=run_config.robot_sn or runtime.model.key,
-        report=args.report,
-        jsonl_report=args.jsonl_report,
-        report_root=eff_report_root,
-        stamp=stamp,
-    )
-    _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
-    write_csv_report(results, csv_path, runtime_profile=runtime)
-    write_jsonl_report(
-        results,
-        jsonl_path,
+    write_and_print_dynamics_reports(
+        results=results,
+        args=args,
+        ctx=ctx,
+        runtime=runtime,
         run_config=run_config,
         model_issues=model_issues,
-        runtime_profile=runtime,
-        motion_current=motion_analysis,
+        torque_source=args.torque_source,
+        motion_analysis=motion_analysis,
+        report_root=eff_report_root,
+        write_plot_fn=write_plot_fn,
+        leading_newline=True,
     )
-    plot_written = eff_write_plot(results, plot_path, runtime_profile=runtime)
-    print(f"\nCSV report  : {csv_path}")
-    print(f"JSONL report: {jsonl_path}")
-    if plot_written:
-        print(f"Torque plot : {plot_path}")
-    else:
-        print("Torque plot : skipped (no SDK torque data or matplotlib unavailable)")
 
     if args.dry_run:
         print("\n[OK] Dry-run complete (MuJoCo quantities only)")

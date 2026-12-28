@@ -37,7 +37,7 @@ CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 
 | Job | Checks |
 | :--- | :--- |
-| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 26-module core-domain `mypy`, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
+| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 27-module core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
 | `test` | full `pytest -n 2 --dist=loadfile` on Python 3.14 and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus headless example smoke checks via `scripts/smoke_examples.sh` |
 | `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility gate covering C31 collision monitoring, servo lag, and version guards |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
@@ -48,15 +48,7 @@ PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.y
 
 ### Release Acceptance
 
-Maintainers run local acceptance before pushing a release using scripts under gitignored `dev/` (absent in clean git checkouts): `dev/accept.sh [--all-envs] <label>`. It defaults to `py314` (MuJoCo 4.x) with fail-fast, leaving the 3-Python matrix (`3.12` / `3.13` / `3.14`) to CI (pass `--all-envs` to run all three locally; configurable via `CONDA_ENVS_DIR`, `ACCEPT_ENVS`, `ACCEPT_LINT_ENV`, `ACCEPT_TOOLS_ENV`, and `ACCEPT_OUTPUT_ROOT`; MuJoCo 3 is not tested):
-
-- `ruff check .`, `git diff --check`, and `python scripts/check_links.py`;
-- the full `pytest` suite (including zero-warning compilation of all static and composed models in `test_all_models.py`) and `scripts/smoke_examples.sh`;
-- sdist and wheel built from the tree, `twine check --strict`, `scripts/accept_installed.py --check-dist`, and the wheel installed into a clean virtual environment and checked by `scripts/accept_installed.py`.
-
-For behaviour-preserving refactors, the 30-report byte-for-byte zero-drift check (`pick-place` and `box-pack` variants for the five arms, written with `--report`) can be run on demand via `dev/accept_golden.sh [--all-envs] record <label>` to record a baseline, followed by `dev/accept_golden.sh [--all-envs] compare <label> <baseline_dir>` to verify zero drift (`CONDA_ENVS_DIR`, `GOLDEN_ENVS`, and `ACCEPT_OUTPUT_ROOT` overrides supported).
-
-Commits that are not pushed do not need this acceptance.
+Maintainers run full release acceptance before publishing using gitignored scripts under `dev/` (absent in clean checkouts): `dev/accept.sh [--all-envs] <label>` (static gates, full `pytest`, `scripts/smoke_examples.sh`, sdist/wheel build, `twine check --strict`, and clean-venv `scripts/accept_installed.py`; defaults to `py314`, with `--all-envs` for Python 3.12–3.14) and `dev/accept_golden.sh [--all-envs] record|compare <label> [baseline_dir]` for 30-report byte-for-byte refactor drift checks. Commits that are not pushed do not need this acceptance.
 
 ## Changes That Need Extra Care
 
@@ -71,43 +63,14 @@ Commits that are not pushed do not need this acceptance.
 ```text
 .github/media/             README demo GIFs
 calibrations/              Local gitignored output dir for per-unit kinematic calibration YAMLs (created by export-calibration)
-ufactory_mujoco/           Package CLI, tasks, safety gates, and backend docs (`README.md`, `README_zh.md`)
-  models/                  Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`,
-                           `accessories/`) with meshes, `robots/xarm6/scene_obstacles.xml`, and model docs (`README.md`, `README_zh.md`)
-  configs/                 Task and validation configs: default.yaml (with per-task/arm presets),
-                           dynamics_validation_pose.yaml, joint_dynamics.yaml (arm joint dynamics profiles)
-  sim_robot.py             SimRobot: physics stepping, joint/TCP/gripper/FT-sensor control, viewer
-  xarm_robot.py            XArmRobot: real xArm, read-only unless motion is approved
-  robot_interface.py       Common interface of SimRobot and XArmRobot
-  robots.py                Model registry data: arms, composite recipes, mounting data
-  compose.py               MjSpec.attach assembly, task scenes, model loading and export
-  config.py                Strict YAML task configs, presets, and content hashing
-  calibration.py           Per-unit calibration, model patching, TCP/flange transforms
-  joint_dynamics.py        Arm joint dynamics profiles, per-unit dynamics calibration, runtime injection
-  safety.py                Hardware safety gate and sdk-sim replay
-  kinematics_validation.py Read-only FK/IK comparison with the controller
-  ft_sensor.py             AI1500 6-axis F/T sensor 200 Hz reader and local wrench helper
-  linear_motor.py          AL0700 700 mm linear motor controller, drag-chain deformation, and RailSimulation/RailViewer
-  torque_monitor.py        Runtime arm joint torque overload monitor
-  collision_detection.py   Firmware-aligned C31 current-dynamics collision detector (single and batched)
-  collision_monitor.py     Closed-loop MuJoCo C31 collision monitor with latch and single-shot rebound
-  servo_lag.py             Opt-in arm servo lag layer (delay + LPF or native MuJoCo delay/nsample)
-  g2.py                    Gripper G2 linkage model, force table, and vectorized position/force servo
-  bio_g2.py                Bio Gripper G2 calibrated model and rate-limited position/force servo
-  robotiq.py               Robotiq 2F-85 / 2F-140 linkage model, datasheet curve, and position/force servo
-  grippers.py              Gripper capability registry (`GripperActuationKind`, `GRIPPER_SPECS`), gap mapping, finger contact checks and forces
-  gripper_protocol.py      Lightweight `SimGripperProtocol` and MuJoCo end-effector backend adapters
-  preflight.py             Grasp geometry and pick-place/box-pack preflight with RRT-Connect detours
-  kinematics.py            FK, Jacobians, manipulability, and DLS IK
-  trajectory.py            JointTrajectory, quintic/LSPB, spline, Cartesian line
-  planning.py              Collision/clearance queries, RRT-Connect, and path shortcutting
-  dynamics/                Mass matrix, gravity/Coriolis, inverse/forward dynamics, payload, Schema v4 torque validation CLI (`dynamics-*`), and validation docs (`README.md`, `README_zh.md`)
-  tasks/                   pick-place, box-pack and dynamics commands (sharing _common.py)
-  cli.py, __main__.py      `ufactory-mujoco` / `python -m ufactory_mujoco` entry point
-  viewer.py                Passive viewer with Linux GLFW/X11 handling
-examples/simulation/       Examples 01–12
-scripts/                   Verification, quality gate, and smoke scripts (`quality_check.py`, `check_architecture.py`, `check_cli_docs.py`, `check_links.py`, `accept_installed.py`, `smoke_examples.sh`)
-tests/                     Test suite (pytest)
+ufactory_mujoco/           Core Python package (see ufactory_mujoco/README.md for module details)
+  models/                  Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`, `accessories/`) and model docs
+  configs/                 Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), joint dynamics (`joint_dynamics.yaml`)
+  dynamics/                Rigid-body dynamics, Schema v4 torque validation CLIs (`dynamics-*`), and validation docs
+  tasks/                   Scripted `pick-place`, `box-pack`, and `dynamics` task runners
+examples/simulation/       Headless/interactive examples 01–12
+scripts/                   Static quality gates, architecture/link/CLI checkers, wheel acceptance, and example smoke checks
+tests/                     Pytest suite
 ```
 
 ## Documentation

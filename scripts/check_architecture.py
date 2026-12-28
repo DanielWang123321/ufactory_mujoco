@@ -16,6 +16,7 @@ PKG_DIR = ROOT / PKG_NAME
 # Heavy ML/RL/alternate-simulator libraries forbidden inside the core package.
 FORBIDDEN_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
     {
+        "examples",
         "genesis",
         "gym",
         "gymnasium",
@@ -45,13 +46,13 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.viewer": 1,
     "ufactory_mujoco.collision_detection": 1,
     "ufactory_mujoco.servo_lag": 1,
-    "ufactory_mujoco.torque_monitor": 1,
     "ufactory_mujoco.g2": 1,
     "ufactory_mujoco.bio_g2": 1,
     "ufactory_mujoco.robotiq": 1,
     "ufactory_mujoco.joint_dynamics": 1,
     # Layer 2: composed gripper protocols, kinematics, planning, calibration, stepping
     "ufactory_mujoco._arm_mapping": 2,
+    "ufactory_mujoco.torque_monitor": 2,
     "ufactory_mujoco.grippers": 2,
     "ufactory_mujoco.gripper_protocol": 2,
     "ufactory_mujoco.kinematics": 2,
@@ -66,6 +67,7 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.robot_interface": 3,
     "ufactory_mujoco.safety": 3,
     "ufactory_mujoco.controller_fk": 3,
+    "ufactory_mujoco.kinematics_validation": 3,
     "ufactory_mujoco.ft_sensor": 3,
     "ufactory_mujoco.preflight": 3,
     "ufactory_mujoco.ft_control": 3,
@@ -95,19 +97,13 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.tasks.pick_place": 5,
     "ufactory_mujoco.tasks.box_pack": 5,
     "ufactory_mujoco.tasks.dynamics": 5,
-    "ufactory_mujoco.kinematics_validation": 5,
     "ufactory_mujoco.cli": 5,
     "ufactory_mujoco.__main__": 5,
     "ufactory_mujoco": 5,
 }
 
-# Only these two historical lazy-dispatch local edges are permitted in local-import SCCs.
-ALLOWED_LOCAL_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("ufactory_mujoco.calibration", "ufactory_mujoco.controller_fk"),
-        ("ufactory_mujoco.dynamics.report", "ufactory_mujoco.dynamics.plotting"),
-    }
-)
+# Zero permitted local import cycles across the entire package.
+ALLOWED_LOCAL_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset()
 
 
 def _discover_modules(pkg_dir: Path) -> dict[str, Path]:

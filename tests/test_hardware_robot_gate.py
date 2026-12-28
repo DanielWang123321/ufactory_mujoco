@@ -735,7 +735,6 @@ def test_fake_xarm_api_matches_real_sdk_signatures():
     xarm_wrapper = pytest.importorskip("xarm.wrapper")
     XArmAPI = xarm_wrapper.XArmAPI
     from _helpers import _XArmAPISpec
-    from test_robotiq import _StubXArmAPI
 
     required_kinds = (
         inspect.Parameter.POSITIONAL_ONLY,
@@ -743,7 +742,7 @@ def test_fake_xarm_api_matches_real_sdk_signatures():
         inspect.Parameter.KEYWORD_ONLY,
     )
 
-    for cls in (FakeXArmAPI, _StubXArmAPI, _XArmAPISpec):
+    for cls in (FakeXArmAPI, _XArmAPISpec):
         for name, fake_fn in inspect.getmembers(cls, predicate=inspect.isfunction):
             if name.startswith("_"):
                 continue

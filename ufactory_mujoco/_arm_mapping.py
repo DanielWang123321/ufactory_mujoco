@@ -7,7 +7,7 @@ servo lag presets, C31 large/small joint coefficients, ``kt_output`` gains, or v
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -106,29 +106,45 @@ def resolve_model_arm_mapping(
     model: mujoco.MjModel,
     *,
     robot_key: str | None = None,
+    exclude_actuators: Collection[int] = (),
+    strict_arm_only: bool = False,
 ) -> tuple[ArmJointMapping, int | None, np.ndarray | None]:
     """Identify the optional gripper actuator and physical-axis-ordered arm joint mapping."""
     gripper_actuator_id: int | None = None
     gripper_ctrl_range: np.ndarray | None = None
+    excluded = frozenset(int(aid) for aid in exclude_actuators)
 
     by_joint_id: dict[int, int] = {}
     entries: list[tuple[int, int, str, int, int]] = []
 
     for aid in range(int(model.nu)):
-        act_name = model.actuator(aid).name
-        if act_name in GRIPPER_ACTUATOR_NAMES and gripper_actuator_id is None:
-            gripper_actuator_id = aid
-            gripper_ctrl_range = model.actuator(aid).ctrlrange.copy()
+        if aid in excluded:
             continue
+        act_name = model.actuator(aid).name or ""
+        if act_name in GRIPPER_ACTUATOR_NAMES:
+            if gripper_actuator_id is None:
+                gripper_actuator_id = aid
+                gripper_ctrl_range = model.actuator(aid).ctrlrange.copy()
+                continue
+            if strict_arm_only:
+                raise ValueError("Multiple gripper actuators are not supported")
         if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
+            if strict_arm_only:
+                raise ValueError(f"Unsupported non-joint actuator: {act_name!r}")
             continue
         jid = int(model.actuator_trnid[aid, 0])
         if int(model.jnt_type[jid]) not in (
             int(mujoco.mjtJoint.mjJNT_HINGE),
             int(mujoco.mjtJoint.mjJNT_SLIDE),
         ):
+            if strict_arm_only:
+                jname_bad = model.joint(jid).name or ""
+                raise ValueError(f"Unexpected arm joint actuator target: {jname_bad!r}")
             continue
-        jname = model.joint(jid).name or f"joint_{jid}"
+        raw_jname = model.joint(jid).name or ""
+        if strict_arm_only and _parse_standard_joint_index(raw_jname) is None:
+            raise ValueError(f"Unexpected arm joint actuator target: {raw_jname!r}")
+        jname = raw_jname or f"joint_{jid}"
         if jid in by_joint_id:
             prev_aid = by_joint_id[jid]
             raise ValueError(
@@ -243,9 +259,141 @@ def resolve_actuator_physical_order(
     return None
 
 
+def resolve_joint_actuators(
+    model: mujoco.MjModel,
+    actuator_ids: Sequence[int],
+    *,
+    reject_duplicates: bool = False,
+    require_1dof: bool = False,
+) -> ArmJointMapping:
+    """Resolve explicit joint-actuator IDs into ordered actuator/joint/qpos/DOF index arrays."""
+    act_ids: list[int] = []
+    jnt_ids: list[int] = []
+    qpos_ids: list[int] = []
+    dof_ids: list[int] = []
+    joint_names: list[str] = []
+    seen_aids: set[int] = set()
+    seen_jids: set[int] = set()
+
+    for raw_aid in actuator_ids:
+        aid = int(raw_aid)
+        if not (0 <= aid < int(model.nu)):
+            raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
+        if reject_duplicates:
+            if aid in seen_aids:
+                raise ValueError(f"Duplicate actuator id {aid}")
+            seen_aids.add(aid)
+        if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
+            continue
+        jid = int(model.actuator_trnid[aid, 0])
+        jname = model.joint(jid).name or f"joint_{jid}"
+        if require_1dof:
+            jtype = int(model.jnt_type[jid])
+            if jtype not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
+                raise ValueError(f"Actuator {aid} targets non-1-DOF joint {jname!r} (type={jtype})")
+        if reject_duplicates:
+            if jid in seen_jids:
+                raise ValueError(f"Multiple actuators target joint {jname!r} (joint id {jid})")
+            seen_jids.add(jid)
+        act_ids.append(aid)
+        jnt_ids.append(jid)
+        qpos_ids.append(int(model.jnt_qposadr[jid]))
+        dof_ids.append(int(model.jnt_dofadr[jid]))
+        joint_names.append(jname)
+
+    return ArmJointMapping(
+        act_ids=np.asarray(act_ids, dtype=np.intp),
+        jnt_ids=np.asarray(jnt_ids, dtype=np.intp),
+        qpos_ids=np.asarray(qpos_ids, dtype=np.intp),
+        dof_ids=np.asarray(dof_ids, dtype=np.intp),
+        joint_names=tuple(joint_names),
+        canonical_indices=None,
+    )
+
+
+def joint_limits_for_ids(
+    model: mujoco.MjModel,
+    jnt_ids: Sequence[int] | npt.NDArray[np.intp],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Return ``(q_lo, q_hi)`` arrays for ``jnt_ids`` with ``±inf`` for unlimited joints."""
+    ids = np.asarray(jnt_ids, dtype=np.intp)
+    q_lo = np.full(ids.size, -np.inf, dtype=np.float64)
+    q_hi = np.full(ids.size, np.inf, dtype=np.float64)
+    for idx, jid in enumerate(ids):
+        if int(model.jnt_limited[jid]):
+            q_lo[idx] = float(model.jnt_range[jid, 0])
+            q_hi[idx] = float(model.jnt_range[jid, 1])
+    return q_lo, q_hi
+
+
+def detect_arm_joint_indices(
+    model: mujoco.MjModel,
+    *,
+    robot_key: str | None = None,
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
+    """Identify qpos and DOF indices of arm joints, excluding rails, grippers, and free objects."""
+    single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
+    canon = _canonical_arm_dof(robot_key)
+    if canon is not None:
+        _, expected_dof = canon
+        named_jids = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}")
+            for i in range(expected_dof)
+        ]
+        if all(jid >= 0 and int(model.jnt_type[jid]) in single_dof for jid in named_jids):
+            return (
+                np.asarray([int(model.jnt_qposadr[j]) for j in named_jids], dtype=np.intp),
+                np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
+            )
+
+    gripper_jids: set[int] = set()
+    first_gripper_act: int | None = None
+    for aid in range(int(model.nu)):
+        if model.actuator(aid).name in GRIPPER_ACTUATOR_NAMES:
+            if first_gripper_act is None:
+                first_gripper_act = aid
+            if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+                gripper_jids.add(int(model.actuator_trnid[aid, 0]))
+
+    named_jids = []
+    idx = 1
+    while True:
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
+        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
+            break
+        named_jids.append(jid)
+        idx += 1
+    if named_jids:
+        return (
+            np.asarray([int(model.jnt_qposadr[j]) for j in named_jids], dtype=np.intp),
+            np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
+        )
+
+    act_limit = first_gripper_act if first_gripper_act is not None else int(model.nu)
+    act_jids: list[int] = []
+    seen_jids: set[int] = set()
+    for aid in range(act_limit):
+        if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
+            jid = int(model.actuator_trnid[aid, 0])
+            if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
+                seen_jids.add(jid)
+                act_jids.append(jid)
+    if act_jids:
+        act_jids.sort(key=lambda j: int(model.jnt_dofadr[j]))
+        return (
+            np.asarray([int(model.jnt_qposadr[j]) for j in act_jids], dtype=np.intp),
+            np.asarray([int(model.jnt_dofadr[j]) for j in act_jids], dtype=np.intp),
+        )
+
+    return np.arange(int(model.nq), dtype=np.intp), np.arange(int(model.nv), dtype=np.intp)
+
+
 __all__ = [
     "ArmJointMapping",
+    "detect_arm_joint_indices",
+    "joint_limits_for_ids",
     "resolve_actuator_physical_order",
+    "resolve_joint_actuators",
     "resolve_model_arm_mapping",
     "resolve_spec_arm_actuator_names",
 ]

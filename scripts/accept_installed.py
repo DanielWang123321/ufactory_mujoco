@@ -14,10 +14,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -405,20 +407,16 @@ def _run_installed_command_checks(args, summary):
         ["dyn-sim/xarm6.jsonl", "dyn-sim/xarm6.jsonl"],
         executable="dynamics-report-compare")
     run("dynamics-sim-collision-check-help", ["--help"], executable="dynamics-sim-collision-check")
-    for task in ("pick-place", "box-pack", "dynamics"):
-        run(f"{task}-invalid-robot", [task, "--robot", "invalid", "--headless"], 2)
-        run(f"{task}-invalid-models", [task, "--headless", "--report", f"{task}-invalid-models.json"], 1,
-            overrides={"UFACTORY_MUJOCO_MODELS": str(out / "missing-models")})
-        failed = strict_json(out / f"{task}-invalid-models.json")
-        assert not failed["success"]
-        run(f"{task}-empty-models", [task, "--headless"], 1,
-            overrides={"UFACTORY_MUJOCO_MODELS": str(out)})
-        run(f"{task}-report-error", [task, "--headless", "--report", str(out)] +
-            (["--dry-run"] if task != "dynamics" else ["--robot", "xarm5", "--samples", "1"]), 1)
-    for task in ("pick-place", "box-pack"):
-        run(f"{task}-missing-config", [task, "--config", "missing.yaml", "--headless"], 2)
-        run(f"{task}-invalid-cycles", [task, "--cycles", "0", "--headless"], 2)
-    run("box-invalid-speed", ["box-pack", "--speed", "nan", "--headless"], 2)
+    # Representative negative CLI checks across installed console entrypoints (full matrix is in unit tests).
+    run("pick-place-invalid-robot", ["pick-place", "--robot", "invalid", "--headless"], 2)
+    run("pick-place-missing-config", ["pick-place", "--config", "missing.yaml", "--headless"], 2)
+    run("pick-place-invalid-models", ["pick-place", "--headless", "--report", "pick-place-invalid-models.json"], 1,
+        overrides={"UFACTORY_MUJOCO_MODELS": str(out / "missing-models")})
+    failed = strict_json(out / "pick-place-invalid-models.json")
+    assert not failed["success"]
+    run("pick-place-empty-models", ["pick-place", "--headless"], 1,
+        overrides={"UFACTORY_MUJOCO_MODELS": str(out)})
+    run("pick-place-report-error", ["pick-place", "--headless", "--dry-run", "--report", str(out)], 1)
     for task, section, field in (("pick-place", "pick_place", "target_xy"),
                                  ("box-pack", "box_pack", "drop_xy")):
         overlay = get_task_preset(section, "xarm6")
@@ -431,10 +429,132 @@ def _run_installed_command_checks(args, summary):
         assert not report["ok"] and not report["success"]
 
 
+def write_checksums(
+    dist_dir: Path,
+    *,
+    pyproject_path: Path = Path("pyproject.toml"),
+    expected_version: str | None = None,
+) -> tuple[str, str, str]:
+    """Verify dist/ holds exact wheel+sdist for pyproject.toml version and write SHA256SUMS.txt."""
+    pkg_version = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
+    if expected_version is not None and pkg_version != expected_version:
+        raise SystemExit(f"Tag version {expected_version!r} does not match pyproject.toml version {pkg_version!r}")
+    whl_name = f"ufactory_mujoco-{pkg_version}-py3-none-any.whl"
+    sdist_name = f"ufactory_mujoco-{pkg_version}.tar.gz"
+    expected = sorted([whl_name, sdist_name])
+    actual = sorted(
+        p.name
+        for p in dist_dir.iterdir()
+        if p.is_file() and (p.name.endswith(".whl") or p.name.endswith(".tar.gz"))
+    )
+    if actual != expected:
+        raise SystemExit(f"Unexpected dist archives: expected {expected}, found {actual}")
+    lines = [f"{digest(dist_dir / name)}  {name}\n" for name in (whl_name, sdist_name)]
+    (dist_dir / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+    return pkg_version, whl_name, sdist_name
+
+
+def prepare_release_notes(
+    dist_dir: Path,
+    *,
+    tag: str,
+    notes_path: Path,
+    dist_report: Path | None = None,
+    pyproject_path: Path = Path("pyproject.toml"),
+    changelog_path: Path = Path("CHANGELOG.md"),
+    repo: str | None = None,
+) -> None:
+    """Verify release tag parity, write SHA256SUMS.txt, and render GitHub Release notes."""
+    if not tag.startswith("v"):
+        raise SystemExit(f"Expected tag starting with 'v', got {tag!r}")
+    version = tag[1:]
+    _, whl_name, _ = write_checksums(dist_dir, pyproject_path=pyproject_path, expected_version=version)
+
+    changelog = changelog_path.read_text(encoding="utf-8")
+    heading_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s*-.*)?$", re.MULTILINE)
+    heading_match = heading_re.search(changelog)
+    if heading_match is None:
+        raise SystemExit(f"Missing CHANGELOG.md section for version {version!r}")
+    body_start = changelog.find("\n", heading_match.end())
+    body_start = len(changelog) if body_start == -1 else body_start + 1
+    next_match = re.search(r"^## \[", changelog[body_start:], re.MULTILINE)
+    section_body = (
+        changelog[body_start : body_start + next_match.start()]
+        if next_match is not None
+        else changelog[body_start:]
+    ).strip()
+
+    sub_match = re.search(r"^###\s+", section_body, re.MULTILINE)
+    if sub_match is not None:
+        overview = section_body[: sub_match.start()].strip()
+        subsections = section_body[sub_match.start() :].strip()
+    else:
+        overview = section_body
+        subsections = ""
+
+    whl_path = dist_dir / whl_name
+    whl_bytes = whl_path.stat().st_size
+    resource_bytes = None
+    if dist_report is not None and dist_report.is_file():
+        report = json.loads(dist_report.read_text(encoding="utf-8"))
+        for archive in report.get("archives", []):
+            if archive.get("file") == whl_name:
+                whl_bytes = int(archive.get("bytes", whl_bytes))
+                if "resource_bytes" in archive:
+                    resource_bytes = int(archive["resource_bytes"])
+                break
+    if resource_bytes is None:
+        with zipfile.ZipFile(whl_path) as zf:
+            resource_bytes = sum(
+                info.file_size
+                for info in zf.infolist()
+                if info.filename.startswith(("ufactory_mujoco/models/", "ufactory_mujoco/configs/"))
+            )
+
+    repo_slug = repo or os.environ.get("GITHUB_REPOSITORY", "DanielWang123321/ufactory_mujoco")
+    changelog_url = f"https://github.com/{repo_slug}/blob/{tag}/CHANGELOG.md"
+    intro = (
+        f"{overview} See [CHANGELOG.md]({changelog_url})."
+        if overview
+        else f"See [CHANGELOG.md]({changelog_url}) for full release notes."
+    )
+    install_block = "\n".join(
+        [
+            "### Install",
+            "",
+            "```bash",
+            f"pip install {whl_name}   # attached below; Python 3.12\u20133.14",
+            (
+                "ufactory-mujoco pick-place --robot xarm6              "
+                "# opens the viewer; add --headless without a display"
+            ),
+            'python -c "import ufactory_mujoco; print(ufactory_mujoco.__version__)"',
+            "```",
+            "",
+            (
+                f"The wheel is a {whl_bytes / 1048576:.1f} MiB download "
+                f"({resource_bytes / 1048576:.1f} MiB of bundled models, meshes, "
+                "task configs and licenses once installed) "
+                "and requires MuJoCo `>=4,<5`."
+            ),
+        ]
+    )
+    notes_parts = [intro, install_block]
+    if subsections:
+        notes_parts.append(subsections)
+    notes_path.parent.mkdir(parents=True, exist_ok=True)
+    notes_path.write_text("\n\n".join(notes_parts) + "\n", encoding="utf-8")
+    print(f"Prepared release notes ({notes_path}) and checksums for {tag}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record-reference", type=Path)
     parser.add_argument("--check-dist", type=Path)
+    parser.add_argument("--write-checksums", type=Path)
+    parser.add_argument("--prepare-release-notes", type=Path)
+    parser.add_argument("--tag", type=str)
+    parser.add_argument("--dist-report", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
@@ -444,6 +564,15 @@ def main():
         args.record_reference.write_text(json.dumps(resource_reference(licenses=True), allow_nan=False, indent=2)
                                          + "\n")
         print(f"Source reference: {args.record_reference}")
+        return
+    if args.prepare_release_notes:
+        dist_dir = args.write_checksums or Path("dist")
+        tag = args.tag or os.environ.get("GITHUB_REF_NAME", "")
+        prepare_release_notes(dist_dir, tag=tag, notes_path=args.prepare_release_notes, dist_report=args.dist_report)
+        return
+    if args.write_checksums:
+        write_checksums(args.write_checksums)
+        print((args.write_checksums / "SHA256SUMS.txt").read_text(encoding="utf-8"), end="")
         return
     if args.check_dist:
         if args.reference is None:

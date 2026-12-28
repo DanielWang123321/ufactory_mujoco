@@ -12,7 +12,7 @@ from unittest.mock import patch
 import mujoco
 import numpy as np
 import pytest
-from _helpers import SYNTHETIC_XARM6_SN, read_binary_stl, synthetic_calibration_path
+from _helpers import SYNTHETIC_XARM6_SN, FakeXArmAPI, read_binary_stl, synthetic_calibration_path
 
 from ufactory_mujoco import (
     RobotiqController,
@@ -52,55 +52,6 @@ gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
 SN = SYNTHETIC_XARM6_SN
 CALIB_PATH = synthetic_calibration_path("xarm6", serial_number=SN)
-
-
-class _StubXArmAPI:
-    """Minimal connected xArm SDK stub with the Robotiq Modbus helpers XArmRobot uses."""
-
-    def __init__(self, *, dof: int = 6, sn: str = SN) -> None:
-        self.connected = True
-        self.axis = dof
-        self.sn = sn
-        self.state = 5
-        self.mode = 0
-        self.error_code = 0
-        self.warn_code = 0
-        self.tcp_offset = [0.0] * 6
-        self.tcp_load = [0.0, [0.0, 0.0, 0.0]]
-        self.ft_sensor_is_enable = False
-        self.physical_q = np.zeros(dof, dtype=float)
-        self.robotiq_is_activated = True
-        self.robotiq_status = {"gFLT": 0, "gSTA": 3, "gPO": 0}
-        self.robotiq_commands: list[tuple[int, dict]] = []
-
-    def robotiq_get_status(self, number_of_registers: int = 3):
-        del number_of_registers
-        return 0, []
-
-    def robotiq_set_position(self, pos, **kwargs):
-        self.robotiq_commands.append((int(pos), kwargs))
-        return 0, []
-
-    def get_robot_sn(self):
-        return 0, self.sn
-
-    def get_err_warn_code(self):
-        return 0, (self.error_code, self.warn_code)
-
-    def get_state(self):
-        return 0, self.state
-
-    def get_servo_angle(self, is_radian: bool = True, is_real: bool = False):
-        del is_radian, is_real
-        return 0, self.physical_q.tolist()
-
-    def set_state(self, state: int = 0):
-        self.state = int(state)
-        return 0
-
-    def disconnect(self):
-        self.connected = False
-        return 0
 
 
 def test_robotiq_mounting_inertials_sites_hulls_and_appearance():
@@ -491,21 +442,21 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
     # XArmRobot reads gPO and drives the Robotiq through the SDK (open = register 0, closed = 255);
     # commands need an unlocked session.
     for variant in ("robotiq_2f_85", "robotiq_2f_140"):
-        stub = _StubXArmAPI()
+        stub = FakeXArmAPI(sn=SN)
         robot = XArmRobot(robot="xarm6", gripper=variant, read_only=True, arm_api=stub)
         try:
             assert robot.has_gripper
             assert robot.gripper_kind == "jaw"
-            stub.robotiq_status["gPO"] = 255
+            stub._robotiq_pos = 255
             assert robot.get_gripper_position() == pytest.approx(1.0)
             assert robot.get_gripper_gap() == pytest.approx(0.0)
-            stub.robotiq_status["gPO"] = 0
+            stub._robotiq_pos = 0
             assert robot.get_gripper_position() == pytest.approx(0.0)
             assert robot.get_gripper_gap() == pytest.approx(get_robotiq_spec(variant).register_to_gap_m(0))
             with pytest.raises(SafetyGateError, match="read-only"):
                 robot.set_gripper(0.5)
             assert stub.robotiq_commands == []
-            rw_stub = _StubXArmAPI()
+            rw_stub = FakeXArmAPI(sn=SN)
             robot_rw = XArmRobot(
                 robot="xarm6",
                 gripper=variant,

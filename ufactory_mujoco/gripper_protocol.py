@@ -134,10 +134,46 @@ class _MotionGateMixin:
 
 
 class _CalibratedSpeedForceMixin(_MotionGateMixin):
-    """Shared speed/force validation and zero-speed pause/resume memory."""
+    """Shared calibrated-jaw properties, position/gap dispatch, and pause/resume memory."""
 
     _spec: GripperSpec
     _last_active_speed_percent: float
+
+    @property
+    def spec(self) -> GripperSpec:
+        return self._spec
+
+    @property
+    def has_actuator(self) -> bool:
+        return True
+
+    def get_gap(self, *, measured: bool = False) -> float:
+        raise NotImplementedError
+
+    def set_gap(
+        self,
+        gap_m: float,
+        *,
+        speed_percent: float | None = None,
+        force_percent: float | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    def get_position(self) -> float:
+        return gap_to_position(self._spec, self.get_gap())
+
+    def set_position(
+        self,
+        pos: float,
+        *,
+        speed_percent: float | None = None,
+        force_percent: float | None = None,
+    ) -> None:
+        self._check_motion_gate("sim_gripper.set_position")
+        pos_f = checked(pos, -math.inf, math.inf, "pos")
+        pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
+        gap_m = position_to_gap(self._spec, pos_clamped)
+        self.set_gap(gap_m, speed_percent=speed_percent, force_percent=force_percent)
 
     def _resolve_speed_force(
         self,
@@ -258,32 +294,8 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         )
 
     @property
-    def spec(self) -> GripperSpec:
-        return self._spec
-
-    @property
-    def has_actuator(self) -> bool:
-        return True
-
-    @property
     def last_output(self) -> ControlOutput | None:
         return self._last_output
-
-    def get_position(self) -> float:
-        return gap_to_position(self._spec, self.get_gap())
-
-    def set_position(
-        self,
-        pos: float,
-        *,
-        speed_percent: float | None = None,
-        force_percent: float | None = None,
-    ) -> None:
-        self._check_motion_gate("sim_gripper.set_position")
-        pos_f = checked(pos, -math.inf, math.inf, "pos")
-        pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
-        gap_m = position_to_gap(self._spec, pos_clamped)
-        self.set_gap(gap_m, speed_percent=speed_percent, force_percent=force_percent)
 
     def get_gap(self, *, measured: bool = False) -> float:
         if measured:
@@ -370,32 +382,8 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         self._last_active_speed_percent: float = 100.0
 
     @property
-    def spec(self) -> GripperSpec:
-        return self._spec
-
-    @property
-    def has_actuator(self) -> bool:
-        return True
-
-    @property
     def last_output(self) -> BioG2ControlOutput | None:
         return self._last_output
-
-    def get_position(self) -> float:
-        return gap_to_position(self._spec, self.get_gap())
-
-    def set_position(
-        self,
-        pos: float,
-        *,
-        speed_percent: float | None = None,
-        force_percent: float | None = None,
-    ) -> None:
-        self._check_motion_gate("sim_gripper.set_position")
-        pos_f = checked(pos, -math.inf, math.inf, "pos")
-        pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
-        gap_m = position_to_gap(self._spec, pos_clamped)
-        self.set_gap(gap_m, speed_percent=speed_percent, force_percent=force_percent)
 
     def get_gap(self, *, measured: bool = False) -> float:
         if measured:

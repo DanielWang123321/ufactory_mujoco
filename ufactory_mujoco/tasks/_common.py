@@ -429,6 +429,42 @@ def _hardware_execution_summary(record: dict, robot, program, feedback) -> dict:
     }
 
 
+def write_collision_task_report(
+    exc: CollisionMonitorError,
+    *,
+    report_path: str | None,
+    report: Any,
+    config: Any,
+    cycles: int,
+    results: list[dict],
+    task_name: str,
+    robot: Any,
+    active_phase: str | None,
+    table_z: float | None,
+) -> None:
+    """Attach phase fallback, write a collision task report, and mark ``exc._report_written``."""
+    event = exc.event_dict()
+    if not event.get("phase") and active_phase:
+        event["phase"] = active_phase
+    write_report(
+        report_path,
+        task_report(
+            report,
+            config,
+            False,
+            cycles,
+            results,
+            task=task_name,
+            joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+            table_z=table_z,
+            collision_event=event,
+            error_code=exc.error_code,
+            error=str(exc),
+        ),
+    )
+    exc._report_written = True
+
+
 def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
     """Run sdk-sim or real mode with fail-closed calibration, preflight, and cycle gates.
 

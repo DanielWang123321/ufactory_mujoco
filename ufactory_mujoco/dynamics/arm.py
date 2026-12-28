@@ -39,8 +39,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from .._arm_mapping import detect_arm_joint_indices
 from ..compose import compose_spec, load_model
-from ..grippers import GRIPPER_ACTUATOR_NAMES
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
     TORQUE_SOURCE_CURRENT,
@@ -52,7 +52,6 @@ from ..joint_dynamics import (
     measured_torque_model,
     model_name,
 )
-from ..robots import ARMS
 
 
 def attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com,
@@ -109,59 +108,7 @@ def _attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com, si
 
 def _detect_arm_indices(model: mujoco.MjModel, robot: str | None) -> tuple[np.ndarray, np.ndarray]:
     """Identify qpos and dof indices of the arm joints, excluding rails, grippers and free objects."""
-    single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
-    if robot is not None and robot in ARMS:
-        expected_dof = ARMS[robot].dof
-        named_jids = [
-            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}")
-            for i in range(expected_dof)
-        ]
-        if all(jid >= 0 and int(model.jnt_type[jid]) in single_dof for jid in named_jids):
-            return (
-                np.array([int(model.jnt_qposadr[j]) for j in named_jids], dtype=int),
-                np.array([int(model.jnt_dofadr[j]) for j in named_jids], dtype=int),
-            )
-
-    gripper_jids: set[int] = set()
-    first_gripper_act: int | None = None
-    for i in range(model.nu):
-        if model.actuator(i).name in GRIPPER_ACTUATOR_NAMES:
-            if first_gripper_act is None:
-                first_gripper_act = i
-            if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-                gripper_jids.add(int(model.actuator_trnid[i, 0]))
-
-    named_jids = []
-    idx = 1
-    while True:
-        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
-        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
-            break
-        named_jids.append(jid)
-        idx += 1
-    if named_jids:
-        return (
-            np.array([int(model.jnt_qposadr[j]) for j in named_jids], dtype=int),
-            np.array([int(model.jnt_dofadr[j]) for j in named_jids], dtype=int),
-        )
-
-    act_limit = first_gripper_act if first_gripper_act is not None else model.nu
-    act_jids: list[int] = []
-    seen_jids: set[int] = set()
-    for i in range(act_limit):
-        if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-            jid = int(model.actuator_trnid[i, 0])
-            if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
-                seen_jids.add(jid)
-                act_jids.append(jid)
-    if act_jids:
-        act_jids.sort(key=lambda j: int(model.jnt_dofadr[j]))
-        return (
-            np.array([int(model.jnt_qposadr[j]) for j in act_jids], dtype=int),
-            np.array([int(model.jnt_dofadr[j]) for j in act_jids], dtype=int),
-        )
-
-    return np.arange(model.nq, dtype=int), np.arange(model.nv, dtype=int)
+    return detect_arm_joint_indices(model, robot_key=robot)
 
 
 def _trajectory_dq_nv(model: mujoco.MjModel, q: np.ndarray, dt: float, order: int) -> np.ndarray:
@@ -283,6 +230,14 @@ class ArmDynamics:
         mujoco.mj_fullM(self.model, self.data, M)
         return M if full else M[self._arm_dof_ix]
 
+    def _forward_terms(self, q, qd) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute dense mass matrix M, qfrc_bias, and qfrc_passive in one ``mj_forward`` pass."""
+        self._set(q, qd)
+        mujoco.mj_forward(self.model, self.data)
+        M = np.zeros((self.nv, self.nv), dtype=np.float64)
+        mujoco.mj_fullM(self.model, self.data, M)
+        return M, self.data.qfrc_bias.copy(), self.data.qfrc_passive.copy()
+
     def _bias(self, q, qd) -> np.ndarray:
         """qfrc_bias = C(q,qd)qd + g(q) (passive forces excluded)."""
         self._set(q, qd)
@@ -299,12 +254,6 @@ class ArmDynamics:
         return self._slice(self._bias(q, qd_full) - self._bias(q, np.zeros(self.nv)), full)
 
     # -- inverse / forward dynamics -------------------------------------------
-    def _passive(self, q, qd) -> np.ndarray:
-        """qfrc_passive at (q, qd), including damping but not frictionloss."""
-        self._set(q, qd)
-        mujoco.mj_forward(self.model, self.data)
-        return self.data.qfrc_passive.copy()
-
     def inverse_dynamics(self, q, qd, qdd, full: bool = False) -> np.ndarray:
         """Actuator torque for a desired motion:
         tau = M(q) qdd + C(q,qd) qd + g(q) - qfrc_passive(q,qd)
@@ -316,10 +265,8 @@ class ArmDynamics:
         qdd_full = self._full_dof(qdd)
         if not full and np.any(qdd_full[self._non_arm_dof_mask] != 0):
             raise ValueError("nonzero non-arm acceleration requires full=True")
-        M = self.mass_matrix(q, full=True)
         qd_full = self._full_dof(qd)
-        bias = self._bias(q, qd_full)
-        passive = self._passive(q, qd_full)
+        M, bias, passive = self._forward_terms(q, qd_full)
         tau = M @ qdd_full + bias - passive
         return self._slice(tau, full)
 
@@ -338,8 +285,8 @@ class ArmDynamics:
         if np.any(qdd_full[self._non_arm_dof_mask] != 0):
             raise ValueError("expected_torque holds non-arm joints at zero acceleration")
         qd_full = self._full_dof(qd)
-        M = self.mass_matrix(q, full=True)
-        rigid = (M @ qdd_full + self._bias(q, qd_full))[self._arm_dof_idx]
+        M, bias, _ = self._forward_terms(q, qd_full)
+        rigid = (M @ qdd_full + bias)[self._arm_dof_idx]
         if source == TORQUE_SOURCE_CURRENT and values is None:
             if self.robot is None:
                 raise ValueError("unknown arm model: pass values= for the current torque source")
@@ -354,10 +301,8 @@ class ArmDynamics:
         full controls the returned dimensions, not which system is solved.
         """
         tau_arr = self._validate_vector(tau, self.nv)
-        M = self.mass_matrix(q, full=True)
         qd_full = self._full_dof(qd)
-        bias = self._bias(q, qd_full)
-        passive = self._passive(q, qd_full)
+        M, bias, passive = self._forward_terms(q, qd_full)
         if tau_arr.size == self.nv:
             qdd = np.linalg.solve(M, tau_arr - bias + passive)
         else:

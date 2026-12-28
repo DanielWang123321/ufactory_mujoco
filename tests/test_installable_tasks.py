@@ -264,16 +264,6 @@ class TaskPackagingTests(unittest.TestCase):
             self.assertIs(importlib.import_module(f"examples.simulation.{old}"),
                           importlib.import_module(f"ufactory_mujoco.tasks.{new}"))
 
-    def test_no_package_imports_examples(self):
-        for path in (ROOT / "ufactory_mujoco").rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.ImportFrom):
-                    self.assertFalse((node.module or "").startswith("examples"), str(path))
-                elif isinstance(node, ast.Import):
-                    self.assertFalse(any(n.name.startswith("examples") for n in node.names), str(path))
-                elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-                    self.assertFalse(str(node.args[0].value).startswith("examples.simulation"), str(path))
-
     def test_dependencies_are_declared_only_in_pyproject(self):
         """pyproject.toml is the single dependency declaration; only the CI lock file remains."""
         import ufactory_mujoco

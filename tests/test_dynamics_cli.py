@@ -30,7 +30,7 @@ from ufactory_mujoco.dynamics import (
     ValidationStatus,
 )
 from ufactory_mujoco.dynamics import cli as dyn_cli
-from ufactory_mujoco.dynamics.session import RealRobotSession, RobotMotionError
+from ufactory_mujoco.dynamics.session import RobotMotionError
 from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_controller_sim,
@@ -82,11 +82,7 @@ def test_cli_and_session_enforce_40deg_speed_ceiling():
     assert exc_simcol.value.code == 2
 
     arm = make_mock_arm_api()
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
+    session = _init_manual_session(arm)
     with pytest.raises(ValueError, match="40.0 deg/s"):
         session.move_to(np.zeros(6), speed_rad_s=0.70)
     arm.set_servo_angle.assert_not_called()
@@ -156,23 +152,7 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
     arm.set_simulation_robot.return_value = 0
     arm.set_self_collision_detection.return_value = 0
 
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
-    session.home_qpos = np.zeros(6)
-    session._motion_mode = 0
-    session._robot_key = "xarm6"
-    session.read_only = True
-    session._motion_approval = None
-    session._sim_approval = None
-    session._config_snapshot = None
-    session._modified_dynamics = False
-    session._modified_tcp_offset = False
-    session._sim_collision_sim_requested = False
-    session._sim_collision_sc_requested = False
-
-    hw_approval = authorize_dynamics_hardware_check(arm, robot="xarm6", confirm_real=True)
-    session.unlock_motion(hw_approval)
+    session = _init_manual_session(arm, unlock_dynamics=True)
     session.configure_for_dynamics(clear_tcp_offset=True)
     arm.set_tcp_load.reset_mock()
     arm.set_tcp_offset.reset_mock()
@@ -387,9 +367,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
 
     arm = make_mock_arm_api()
     arm.error_code = 0
-    session = object.__new__(RealRobotSession)
-    session.arm = arm
-    session.dof = 6
+    session = _init_manual_session(arm)
 
     def move_to(q, *, speed_rad_s, wait, move_strategy):
         del speed_rad_s, wait, move_strategy
@@ -958,8 +936,7 @@ def test_r08_ctrl_c_disconnects_and_reports_snapshot_when_status_reads_raise(mon
 
     for bad_arm, break_getter in ((bad_ew_arm, "get_err_warn_code"), (bad_state_arm, "get_state")):
         setattr(bad_arm, break_getter, lambda: (_ for _ in ()).throw(OSError("comm drop")))
-        s = object.__new__(RealRobotSession)
-        s.arm = bad_arm
+        s = _init_manual_session(bad_arm)
         s._config_snapshot = ControllerConfigSnapshot(
             tcp_load=(0.8, [0.0, 0.0, 40.0]),
             tcp_offset=[0.0, 0.0, 100.0, 0.0, 0.0, 0.0],
@@ -1128,51 +1105,6 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
     assert rc2 == 0
     out2 = capsys.readouterr().out
     assert "L2(ref_G - tau)    : unavailable (report_tau_or_i=1 reports Amps" in out2
-
-
-
-def test_h1_legacy_ab_scripts_pause_hardware_motion(monkeypatch, capsys, tmp_path):
-    import importlib.util
-
-    root = Path(__file__).resolve().parents[1]
-    tool_ab = root / "dev" / "dyn" / "run_s1_tool_ab.py"
-    hw_ab = root / "dev" / "dyn" / "run_xarm6_s1_hardware_ab.py"
-    if not (tool_ab.is_file() and hw_ab.is_file()):
-        pytest.skip("dev/dyn legacy A/B scripts not present in clean checkout")
-
-    monkeypatch.setattr(
-        "ufactory_mujoco.dynamics.session.RealRobotSession",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not connect")),
-    )
-
-    def _load_mod(name: str, path: Path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-
-    mod_tool = _load_mod("_test_run_s1_tool_ab", tool_ab)
-    rc_tool = mod_tool.main(
-        [
-            "--robot", "xarm5",
-            "--ip", "192.0.2.1",
-            "--calibration", str(tmp_path / "xarm5_kinematics_TEST05.yaml"),
-            "--confirm-real",
-        ]
-    )
-    err_tool = capsys.readouterr().err
-    assert rc_tool == 2
-    assert "paused" in err_tool.lower()
-    assert "dynamics-hardware-check" in err_tool
-
-    mod_hw = _load_mod("_test_run_xarm6_s1_hw_ab", hw_ab)
-    rc_hw = mod_hw.main(["--stage", "smoke", "--ip", "192.0.2.1", "--confirm-real"])
-    err_hw = capsys.readouterr().err
-    assert rc_hw == 2
-    assert "paused" in err_hw.lower()
-    assert "dynamics-hardware-check" in err_hw
-
 
 
 def test_m3_hold_current_only_skips_sim_samples(monkeypatch):

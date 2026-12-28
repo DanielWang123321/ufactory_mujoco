@@ -550,34 +550,15 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
             )
 
     # 3) execute_hardware_program preserves primary exception & partial record when shutdown_suction raises
-    class _FakeVacuumRobot:
-        gripper_kind = "vacuum"
-
-        def enter_position_mode(self):
-            pass
-
-        def set_suction(self, _on):
-            raise SafetyGateError("primary suction failure")
-
-        def stop(self):
-            pass
-
-        def shutdown_suction(self):
-            raise RuntimeError("tgpio shutdown failed")
-
-    prog = hardware.HardwareProgram(
-        dt=0.02,
-        preposition=np.zeros((1, 6)),
-        stream=np.zeros((2, 6)),
-        segments=(),
-        actions=(),
-        min_distance_m=0.1,
-        min_floor_clearance_m=0.1,
-        finger_states_checked=False,
-        sha256="0" * 64,
-    )
     with pytest.raises(SafetyGateError, match="primary suction failure") as exc_info:
-        hardware.execute_hardware_program(_FakeVacuumRobot(), prog, grasp_gap_m=0.0)
+        hardware.execute_hardware_program(
+            _FakeVacuumProgramRobot(
+                primary_error="primary suction failure",
+                shutdown_result=RuntimeError("tgpio shutdown failed"),
+            ),
+            _empty_hardware_program(),
+            grasp_gap_m=0.0,
+        )
     assert exc_info.value.hardware_record["suction_shutdown_error"] == "tgpio shutdown failed"
     assert exc_info.value.hardware_feedback.shape == (2, 6)
 
@@ -663,6 +644,50 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
 
 
 
+def _empty_hardware_program() -> hardware.HardwareProgram:
+    return hardware.HardwareProgram(
+        dt=0.02,
+        preposition=np.zeros((1, 6)),
+        stream=np.zeros((2, 6)),
+        segments=(),
+        actions=(),
+        min_distance_m=0.1,
+        min_floor_clearance_m=0.1,
+        finger_states_checked=False,
+        sha256="0" * 64,
+    )
+
+
+class _FakeVacuumProgramRobot:
+    gripper_kind = "vacuum"
+
+    def __init__(self, *, primary_error: str | None = None, shutdown_result: int | Exception = -1) -> None:
+        self._primary_error = primary_error
+        self._shutdown_result = shutdown_result
+
+    def enter_position_mode(self):
+        pass
+
+    def set_suction(self, _on):
+        if self._primary_error is not None:
+            raise SafetyGateError(self._primary_error)
+
+    def get_joint_positions(self):
+        return np.zeros(6)
+
+    def stream_joint_positions(self, stream, dt, clock=None):
+        del dt, clock
+        return type("Stats", (), {"feedback": stream[1:], "as_dict": lambda _s: {}})()
+
+    def stop(self):
+        pass
+
+    def shutdown_suction(self):
+        if isinstance(self._shutdown_result, Exception):
+            raise self._shutdown_result
+        return self._shutdown_result
+
+
 def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
     """H03: shutdown_suction parses list[int] codes, queries live get_state(), and fails closed in tasks."""
     fake = FakeXArmAPI()
@@ -734,51 +759,11 @@ def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
         assert robot._suction_on is True
 
     # execute_hardware_program rejects non-zero shutdown_suction() when no primary exception occurred
-    prog = hardware.HardwareProgram(
-        dt=0.02,
-        preposition=np.zeros((1, 6)),
-        stream=np.zeros((2, 6)),
-        segments=(),
-        actions=(),
-        min_distance_m=0.1,
-        min_floor_clearance_m=0.1,
-        finger_states_checked=False,
-        sha256="0" * 64,
-    )
-
-    class _FakeVacuumFail:
-        gripper_kind = "vacuum"
-        raise_primary = False
-
-        def enter_position_mode(self):
-            pass
-
-        def set_suction(self, _on):
-            if self.raise_primary:
-                raise SafetyGateError("primary failure")
-
-        def get_joint_positions(self):
-            return np.zeros(6)
-
-        def stream_joint_positions(self, stream, dt, clock=None):
-            del dt, clock
-            return type(
-                "Stats",
-                (),
-                {"feedback": stream[1:], "as_dict": lambda s: {}},
-            )()
-
-        def stop(self):
-            pass
-
-        def shutdown_suction(self):
-            return -1
-
+    prog = _empty_hardware_program()
     with pytest.raises(SafetyGateError, match="shutdown_suction\\(\\) failed"):
-        hardware.execute_hardware_program(_FakeVacuumFail(), prog, grasp_gap_m=0.0)
+        hardware.execute_hardware_program(_FakeVacuumProgramRobot(shutdown_result=-1), prog, grasp_gap_m=0.0)
 
-    bot_primary = _FakeVacuumFail()
-    bot_primary.raise_primary = True
+    bot_primary = _FakeVacuumProgramRobot(primary_error="primary failure", shutdown_result=-1)
     with pytest.raises(SafetyGateError, match="primary failure") as exc_info:
         hardware.execute_hardware_program(bot_primary, prog, grasp_gap_m=0.0)
     assert "shutdown_suction() failed" in exc_info.value.hardware_record["suction_shutdown_error"]

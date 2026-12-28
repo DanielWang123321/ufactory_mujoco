@@ -25,7 +25,6 @@ from typing import Any
 
 import mujoco
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from . import robots
 from .joint_dynamics import (
@@ -67,8 +66,9 @@ def _round(values) -> list[float]:
 
 
 def _quat_from_matrix(matrix) -> list[float]:
-    x, y, z, w = Rotation.from_matrix(np.asarray(matrix, dtype=float)).as_quat()
-    return _round((w, x, y, z))
+    quat = np.empty(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quat, np.asarray(matrix, dtype=np.float64).reshape(9))
+    return _round(quat)
 
 
 def _on_mujoco_warning(message: str) -> None:
@@ -365,13 +365,8 @@ def _apply_keys(spec: mujoco.MjSpec, keys: list[KeySpec], qpos_tail: Sequence[fl
 
 def _add_env(spec: mujoco.MjSpec, env: mujoco.MjSpec) -> None:
     """Attach ``env``'s world (lights, floor, cameras, props) and adopt its visual and statistic."""
-    for group in ("global_", "quality", "headlight", "map", "scale", "rgba"):
-        source, target = getattr(env.visual, group), getattr(spec.visual, group)
-        for attr in dir(source):
-            if not attr.startswith("_") and not callable(getattr(source, attr)):
-                setattr(target, attr, getattr(source, attr))
-    for attr in ("center", "extent", "meaninertia", "meanmass", "meansize"):
-        setattr(spec.stat, attr, getattr(env.stat, attr))
+    spec.visual = env.visual
+    spec.stat = env.stat
     _attach(spec, env, frame=spec.worldbody.add_frame())
 
 
@@ -391,12 +386,10 @@ def _to_xml(spec: mujoco.MjSpec) -> str:
     # Write the authored values directly via to_file(), avoiding spec.to_xml()'s forced Compile().
     spec.compiler.savecompiled = False
     spec.compiler.savecanonical = False
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=_EMPTY_PREFIX, category=UserWarning)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out = Path(tmpdir) / "model.xml"
-            spec.to_file(str(out))
-            return out.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out = Path(tmpdir) / "model.xml"
+        spec.to_file(str(out))
+        return out.read_text(encoding="utf-8")
 
 
 def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, gripper=None, camera=None,
@@ -853,13 +846,9 @@ def _require_file(path: Path) -> Path:
 
 def _require_parts(robot: str, gripper: str | None, root: Path | None = None) -> None:
     resolved = _resolve_root(root)
-    recipe = RECIPES[robots.combo_name(robot, gripper)] if gripper else None
-    parts = [robot]
-    if recipe:
-        adapter = TOOLS[recipe.tool].adapter if recipe.tool else None
-        for p in (adapter, recipe.tool, "ft_sensor" if recipe.ft_sensor else None):
-            if p:
-                parts.append(p)
+    parts: Sequence[str] = (
+        _recipe_required_parts(RECIPES[robots.combo_name(robot, gripper)]) if gripper else (robot,)
+    )
     for part in parts:
         part_dir = model_dir(part, resolved)
         _require_file(part_dir / "scene.xml")

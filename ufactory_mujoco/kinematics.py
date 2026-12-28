@@ -19,9 +19,14 @@ _DAMPING = 1e-3
 _UNDERACTUATED_ROT_TOL = 5e-3  # rad
 
 
-def _set_qpos(model: mujoco.MjModel, data: mujoco.MjData,
-              q: np.ndarray | None) -> None:
-    """Optionally set qpos (validated against nq, handles quaternion joints) and forward."""
+def _set_qpos(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    q: np.ndarray | None,
+    *,
+    com_pos: bool = False,
+) -> None:
+    """Optionally set qpos (validated against nq, handles quaternion joints) and refresh kinematics."""
     if q is not None:
         q = np.asarray(q, dtype=float)
         if q.shape != (model.nq,):
@@ -29,7 +34,9 @@ def _set_qpos(model: mujoco.MjModel, data: mujoco.MjData,
         if not np.all(np.isfinite(q)):
             raise ValueError("q must contain only finite values")
         data.qpos[:] = q
-    mujoco.mj_forward(model, data)
+    mujoco.mj_kinematics(model, data)
+    if com_pos:
+        mujoco.mj_comPos(model, data)
 
 
 def fk_pose(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
@@ -59,7 +66,7 @@ def site_jacobian(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
                   q: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """World-frame Jacobians (jacp (3, nv), jacr (3, nv)) of the named site."""
     site_id = model.site(site_name).id
-    _set_qpos(model, data, q)
+    _set_qpos(model, data, q, com_pos=True)
     jacp = np.zeros((3, model.nv))
     jacr = np.zeros((3, model.nv))
     mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
@@ -205,7 +212,7 @@ def solve_ik(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,
             mujoco.mj_differentiatePos(model, dq_ref, 1.0, q, nullspace_ref_arr)
             ref_bias[:] = 0.0
             ref_bias[chain_dofs] = dq_ref[chain_dofs]
-            dq += (np.eye(model.nv) - J.T @ np.linalg.solve(JJt, J)) @ ref_bias * 0.05
+            dq += (ref_bias - J.T @ np.linalg.solve(JJt, J @ ref_bias)) * 0.05
 
         def _violation(scaled_err: np.ndarray) -> float:
             return float(np.sum(np.maximum(np.abs(scaled_err) - 1.0, 0.0)))
@@ -275,7 +282,7 @@ def _position_priority_ik(model: mujoco.MjModel, data: mujoco.MjData, site_id: i
         dw = quat_error(quat, target_quat)
         mujoco.mj_jacSite(model, data, jacp, jacr, site_id)
         jp, jr = jacp[:, dof_idx], jacr[:, dof_idx]
-        jp_pinv = jp.T @ np.linalg.inv(jp @ jp.T + 1e-10 * np.eye(3))
+        jp_pinv = np.linalg.solve(jp @ jp.T + 1e-10 * np.eye(3), jp).T
         dq_pos = jp_pinv @ dp
         null_p = np.eye(n) - jp_pinv @ jp
         jr_null = jr @ null_p
@@ -321,12 +328,9 @@ def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat:
     if qg_norm <= 1e-12:
         raise ValueError("quat must be a non-zero quaternion")
     quat_goal = quat_goal / qg_norm
-    q0_conj = np.array([q0_unit[0], -q0_unit[1], -q0_unit[2], -q0_unit[3]])
-    # The integrator right-multiplies a tool-frame rotation increment.
-    q_delta_local = np.empty(4)
-    mujoco.mju_mulQuat(q_delta_local, q0_conj, quat_goal)  # conj(start) * goal
+    # The integrator right-multiplies a tool-frame rotation increment: log(conj(start) * goal).
     rotvec_local = np.empty(3)
-    mujoco.mju_quat2Vel(rotvec_local, q_delta_local, 1.0)
+    mujoco.mju_subQuat(rotvec_local, quat_goal, q0_unit)
     quat_traj = np.empty((steps, 4))
     for i in range(steps):
         quat_traj[i] = q0_unit
@@ -346,8 +350,6 @@ def solve_ik_trajectory(model: mujoco.MjModel, data: mujoco.MjData, site_name: s
     if quat_arr is not None and quat_arr.ndim == 1:
         quat_arr = np.broadcast_to(quat_arr, (len(waypoints_pos), 4))
     for i, p in enumerate(waypoints_pos):
-        data.qpos[:] = q
-        mujoco.mj_forward(model, data)
         q, conv = solve_ik(model, data, site_name, p,
                            None if quat_arr is None else quat_arr[i], q_init=q,
                            pos_tol=pos_tol, **kwargs)

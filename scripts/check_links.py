@@ -7,9 +7,7 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,36 +85,14 @@ def _extract_targets(text: str) -> list[str]:
     return targets
 
 
-def _probe_external(url: str, timeout: float) -> str | None:
-    for method in ("HEAD", "GET"):
-        req = urllib.request.Request(
-            url, method=method, headers={"User-Agent": "ufactory-mujoco-link-check/1.0"}
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if 200 <= resp.status < 400:
-                    return None
-                return f"HTTP {resp.status}"
-        except urllib.error.HTTPError as exc:
-            if method == "HEAD" and exc.code in (403, 405):
-                continue
-            return f"HTTP {exc.code}"
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return str(exc.reason if hasattr(exc, "reason") else exc)
-    return "unreachable"
-
-
 def check_files(
     files: list[str],
     *,
     root: Path | None = None,
-    check_external: bool = False,
-    timeout: float = 10.0,
 ) -> tuple[int, list[str]]:
     """Validate links across ``files`` relative to ``root``; return ``(problem_count, messages)``."""
     base_root = (ROOT if root is None else root).resolve()
     messages: list[str] = []
-    external: dict[str, list[str]] = {}
 
     for rel in files:
         path = (base_root / rel).resolve()
@@ -129,8 +105,6 @@ def check_files(
                         other_ref = _REPO_ANY_BLOB_RE.match(target) or _REPO_ANY_RAW_RE.match(target)
                         if other_ref is not None:
                             messages.append(f"{rel}: non-master repo ref {other_ref.group(1)!r} in {target}")
-                            continue
-                        external.setdefault(target, []).append(rel)
                         continue
                     repo_rel, anchor = mapped
                     if not repo_rel:
@@ -155,26 +129,12 @@ def check_files(
             if anchor and dest.suffix.lower() == ".md" and urllib.parse.unquote(anchor) not in slugs(dest):
                 messages.append(f"{rel}: bad anchor {target}")
 
-    if check_external:
-        for url, sources in sorted(external.items()):
-            err = _probe_external(url, timeout)
-            if err is not None:
-                messages.append(f"{sources[0]}: unreachable {url} ({err})")
-
     return len(messages), messages
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check Markdown and HTML links, images, and #anchors.")
     parser.add_argument("paths", nargs="*", help="Additional Markdown files beyond git-tracked *.md")
-    parser.add_argument(
-        "--check-external",
-        action="store_true",
-        help="Probe non-repository http(s) links over the network (disabled by default)",
-    )
-    parser.add_argument(
-        "--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)"
-    )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
     base_root = ROOT.resolve()
@@ -190,12 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         if extra not in files:
             files.append(extra)
 
-    bad, messages = check_files(
-        files,
-        root=base_root,
-        check_external=args.check_external,
-        timeout=args.timeout,
-    )
+    bad, messages = check_files(files, root=base_root)
     for msg in messages:
         print(msg)
     print(f"checked {len(files)} files, {bad} problems")

@@ -307,7 +307,7 @@ def seed_mujoco_actuator_history(
         raise ValueError(f"initial_q must have shape ({len(actuator_ids)},), got {q0.shape}")
     if not np.all(np.isfinite(q0)):
         raise ValueError("initial_q must contain only finite values")
-    if not hasattr(model, "actuator_history") or int(getattr(model, "nhistory", 0)) == 0:
+    if int(model.nhistory) == 0:
         return
     import mujoco
 

@@ -613,27 +613,34 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             with patch.object(validation, "run_validation", return_value=five_arm_report()):
                 self.assertEqual(main_exit(["--headless", "--report", tmp]), 1)
 
-    def test_l05_hardware_dynamics_rejects_bad_tcp_load_and_uses_settled_offset(self):
-        from ufactory_mujoco.tasks import dynamics as tasks_dyn
+    @staticmethod
+    def _make_fake_hw(offsets, loads, *, reported=None, has_load=True, load_model=False, sn="TEST"):
+        from ufactory_mujoco.robots import model_dir
 
-        class _FakeHW:
-            def __init__(self, tcp_load, offsets):
-                self.calibration = None
-                self.serial_number = "XI100000TEST01"
-                self.model = None
+        class _FakeDynamicsHW:
+            has_ft_sensor = False
+
+            def __init__(self):
                 self._offsets = list(offsets)
-                self._arm = type(
-                    "_Arm",
-                    (),
-                    {
-                        "error_code": 0,
-                        "get_err_warn_code": lambda _s: (0, (0, 0)),
-                        "tcp_offset": property(
-                            lambda _s: self._offsets.pop(0) if len(self._offsets) > 1 else self._offsets[0]
-                        ),
-                    },
-                )()
-                self._tcp_load = tcp_load
+                self._loads = list(loads)
+                self._has_load = has_load
+                self.calibration = None
+                self.serial_number = sn
+                self.model = (
+                    mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+                    if load_model
+                    else None
+                )
+                arm_attrs = {
+                    "error_code": 0,
+                    "get_err_warn_code": lambda _s: (0, (0, 0)),
+                    "tcp_offset": property(
+                        lambda _s: self._offsets.pop(0) if len(self._offsets) > 1 else self._offsets[0]
+                    ),
+                }
+                if reported is not None:
+                    arm_attrs["reported"] = reported
+                self._arm = type("_Arm", (), arm_attrs)()
 
             def __enter__(self):
                 return self
@@ -642,15 +649,21 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 pass
 
             def read_state(self):
-                return {"tcp_load": self._tcp_load, "tcp_offset": [0.0] * 6}
+                load = self._loads.pop(0) if len(self._loads) > 1 else self._loads[0]
+                return {"tcp_load": load if self._has_load else None, "tcp_offset": [0.0] * 6}
 
             def get_joint_states(self):
                 return np.zeros(6), np.zeros(6), np.zeros(6)
 
-            has_ft_sensor = False
+        return _FakeDynamicsHW()
+
+    def test_l05_hardware_dynamics_rejects_bad_tcp_load_and_uses_settled_offset(self):
+        from ufactory_mujoco.tasks import dynamics as tasks_dyn
 
         for bad_load in (None, [float("nan"), [0.0, 0.0, 0.0]], [-0.5, [0.0, 0.0, 0.0]], [0.5, [0.0, 0.0]]):
-            with patch.object(tasks_dyn, "XArmRobot", return_value=_FakeHW(bad_load, [[0.0] * 6])):
+            with patch.object(
+                tasks_dyn, "XArmRobot", return_value=self._make_fake_hw([[0.0] * 6], [bad_load], sn="XI100000TEST01")
+            ):
                 rep = tasks_dyn.run_hardware_dynamics_validation(
                     "xarm6", mode="real-read-only", ip="192.0.2.1", no_calibration=True
                 )
@@ -658,9 +671,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertTrue(any("tcp_load" in f for f in rep["failures"]), rep["failures"])
 
         # First offset read zero, second non-zero -> read_tcp_offset_settled catches attached tool.
-        hw_settled = _FakeHW(
-            [0.0, [0.0, 0.0, 0.0]],
+        hw_settled = self._make_fake_hw(
             [[0.0] * 6, [0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]],
+            [[0.0, [0.0, 0.0, 0.0]]],
+            sn="XI100000TEST01",
         )
         with patch.object(tasks_dyn, "XArmRobot", return_value=hw_settled), patch.object(
             tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
@@ -675,46 +689,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
     def test_h02_missing_or_delayed_tcp_load_and_missing_offset_not_treated_as_bare(self):
         from ufactory_mujoco.calibration import CalibrationError, read_tcp_offset_settled
-        from ufactory_mujoco.robots import model_dir
         from ufactory_mujoco.tasks import dynamics as tasks_dyn
 
-        class _DelayedHW:
-            def __init__(self, offsets, loads, *, reported=True, has_load=True):
-                self._offsets = list(offsets)
-                self._loads = list(loads)
-                self._has_load = has_load
-                self.model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
-                self.calibration = None
-                self.serial_number = "TEST"
-                self._arm = type(
-                    "_Arm",
-                    (),
-                    {
-                        "error_code": 0,
-                        "reported": reported,
-                        "get_err_warn_code": lambda _s: (0, (0, 0)),
-                        "tcp_offset": property(
-                            lambda _s: self._offsets.pop(0) if len(self._offsets) > 1 else self._offsets[0]
-                        ),
-                    },
-                )()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                pass
-
-            def read_state(self):
-                load = self._loads.pop(0) if len(self._loads) > 1 else self._loads[0]
-                if not self._has_load:
-                    return {"tcp_load": None, "tcp_offset": [0.0] * 6}
-                return {"tcp_load": load, "tcp_offset": [0.0] * 6}
-
-            def get_joint_states(self):
-                return np.zeros(6), np.zeros(6), np.zeros(6)
-
-            has_ft_sensor = False
+        def _DelayedHW(offsets, loads, *, reported=True, has_load=True):
+            return self._make_fake_hw(offsets, loads, reported=reported, has_load=has_load, load_model=True)
 
         # Missing tcp_offset=None raises CalibrationError instead of returning zero vector.
         hw_none_off = _DelayedHW([None], [[0.0, [0.0, 0.0, 0.0]]])

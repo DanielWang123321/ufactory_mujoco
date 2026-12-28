@@ -1,7 +1,8 @@
 """MuJoCo simulation suite for UFACTORY arms, grippers and depth cameras.
 
-The top level exports the user-facing API. Lower-level helpers stay importable
-from their submodules (for example ``ufactory_mujoco.preflight``).
+The top level exports the user-facing API. Lower-level constants and helpers
+remain importable from their submodules (for example ``ufactory_mujoco.preflight``,
+``ufactory_mujoco.collision_detection``, or ``ufactory_mujoco.servo_lag``).
 """
 
 from __future__ import annotations
@@ -15,268 +16,341 @@ from .viewer import configure_backend
 configure_backend()
 
 if TYPE_CHECKING:
-    from .bio_g2 import BioGripperG2Controller
-    from .calibration import CalibrationError, KinematicsCalibration, load_kinematics_calibration
+    from .bio_g2 import BioGripperG2Controller as BioGripperG2Controller
+    from .calibration import (
+        CalibrationError as CalibrationError,
+    )
+    from .calibration import (
+        KinematicsCalibration as KinematicsCalibration,
+    )
+    from .calibration import (
+        load_kinematics_calibration as load_kinematics_calibration,
+    )
     from .collision_detection import (
-        C31_CREDIT_GOAL,
-        C31_MIN_JOINT_SPEED_RAD_S,
-        C31_REFERENCE_FREQ_HZ,
-        C31_ROBOT_COEFFICIENTS,
-        C31_SENSITIVITY_TABLE,
-        C31_THEORY_TORQUE_RATIO,
-        DEFAULT_COLLISION_SENSITIVITY,
-        ERROR_COLLISION,
-        MAX_COLLISION_SENSITIVITY,
-        MIN_COLLISION_SENSITIVITY,
-        BatchedCollisionCheckResult,
-        BatchedCurrentCollisionDetector,
-        CollisionCheckResult,
-        CollisionJointCoefficients,
-        CollisionSensitivityParams,
-        CurrentCollisionDetector,
-        RobotCollisionGroupSpec,
-        resolve_joint_coefficients,
+        ERROR_COLLISION as ERROR_COLLISION,
+    )
+    from .collision_detection import (
+        BatchedCurrentCollisionDetector as BatchedCurrentCollisionDetector,
+    )
+    from .collision_detection import (
+        CurrentCollisionDetector as CurrentCollisionDetector,
     )
     from .collision_monitor import (
-        ArmCollisionMonitor,
-        ArmCollisionMonitorConfig,
-        CollisionMonitorError,
-        CollisionWarning,
-        collision_result_to_event_dict,
+        ArmCollisionMonitor as ArmCollisionMonitor,
+    )
+    from .collision_monitor import (
+        ArmCollisionMonitorConfig as ArmCollisionMonitorConfig,
+    )
+    from .collision_monitor import (
+        CollisionMonitorError as CollisionMonitorError,
+    )
+    from .collision_monitor import (
+        CollisionWarning as CollisionWarning,
     )
     from .compose import (
-        COMPOSED_MODELS,
-        available_models,
-        compose_model,
-        compose_spec,
-        export_model,
-        load_model,
-        resolve_model_path,
+        COMPOSED_MODELS as COMPOSED_MODELS,
     )
-    from .config import ConfigError, TaskConfig, load_task_config, resolve_arm_scene
-    from .dynamics import ArmDynamics, attach_payload
+    from .compose import (
+        available_models as available_models,
+    )
+    from .compose import (
+        compose_model as compose_model,
+    )
+    from .compose import (
+        compose_spec as compose_spec,
+    )
+    from .compose import (
+        export_model as export_model,
+    )
+    from .compose import (
+        load_model as load_model,
+    )
+    from .compose import (
+        resolve_model_path as resolve_model_path,
+    )
+    from .config import (
+        ConfigError as ConfigError,
+    )
+    from .config import (
+        TaskConfig as TaskConfig,
+    )
+    from .config import (
+        load_task_config as load_task_config,
+    )
+    from .config import (
+        resolve_arm_scene as resolve_arm_scene,
+    )
+    from .dynamics import ArmDynamics as ArmDynamics
+    from .dynamics import attach_payload as attach_payload
     from .ft_sensor import (
-        AI1500Reader,
-        FTSensorReader,
-        SensorReading,
-        apply_ft_sensor_wrench,
-        clear_ft_sensor_wrench,
-        is_hardware_ft_sensor_enabled,
-        read_hardware_ft_sensor,
-        read_hardware_ft_sensor_config,
+        AI1500Reader as AI1500Reader,
     )
-    from .g2 import G2Controller
-    from .gripper_protocol import SimGripperProtocol, create_sim_gripper
+    from .ft_sensor import (
+        FTSensorReader as FTSensorReader,
+    )
+    from .ft_sensor import (
+        SensorReading as SensorReading,
+    )
+    from .ft_sensor import (
+        apply_ft_sensor_wrench as apply_ft_sensor_wrench,
+    )
+    from .ft_sensor import (
+        clear_ft_sensor_wrench as clear_ft_sensor_wrench,
+    )
+    from .ft_sensor import (
+        is_hardware_ft_sensor_enabled as is_hardware_ft_sensor_enabled,
+    )
+    from .ft_sensor import (
+        read_hardware_ft_sensor as read_hardware_ft_sensor,
+    )
+    from .ft_sensor import (
+        read_hardware_ft_sensor_config as read_hardware_ft_sensor_config,
+    )
+    from .g2 import G2Controller as G2Controller
+    from .gripper_protocol import (
+        SimGripperProtocol as SimGripperProtocol,
+    )
+    from .gripper_protocol import (
+        create_sim_gripper as create_sim_gripper,
+    )
     from .grippers import (
-        GRIPPER_SPECS,
-        GraspError,
-        GripperActuationKind,
-        GripperSpec,
-        get_gripper_spec,
-        identify_gripper,
-        list_grippers,
+        GRIPPER_SPECS as GRIPPER_SPECS,
+    )
+    from .grippers import (
+        GraspError as GraspError,
+    )
+    from .grippers import (
+        GripperActuationKind as GripperActuationKind,
+    )
+    from .grippers import (
+        GripperSpec as GripperSpec,
+    )
+    from .grippers import (
+        get_gripper_spec as get_gripper_spec,
+    )
+    from .grippers import (
+        identify_gripper as identify_gripper,
+    )
+    from .grippers import (
+        list_grippers as list_grippers,
     )
     from .joint_dynamics import (
-        DynamicsCalibration,
-        JointDynamicsSelection,
-        JointDynamicsValues,
-        find_dynamics_calibration_yaml,
-        inject_joint_dynamics,
-        kt_output,
-        load_dynamics_calibration,
-        resolve_dynamics_calibration_path,
-        resolve_joint_dynamics,
+        DynamicsCalibration as DynamicsCalibration,
+    )
+    from .joint_dynamics import (
+        JointDynamicsSelection as JointDynamicsSelection,
+    )
+    from .joint_dynamics import (
+        JointDynamicsValues as JointDynamicsValues,
+    )
+    from .joint_dynamics import (
+        inject_joint_dynamics as inject_joint_dynamics,
+    )
+    from .joint_dynamics import (
+        kt_output as kt_output,
+    )
+    from .joint_dynamics import (
+        load_dynamics_calibration as load_dynamics_calibration,
+    )
+    from .joint_dynamics import (
+        resolve_joint_dynamics as resolve_joint_dynamics,
     )
     from .kinematics import (
-        fk_pose,
-        manipulability,
-        pose_jacobian,
-        quat_error,
-        site_jacobian,
-        solve_ik,
-        solve_joint_velocity,
+        fk_pose as fk_pose,
+    )
+    from .kinematics import (
+        manipulability as manipulability,
+    )
+    from .kinematics import (
+        pose_jacobian as pose_jacobian,
+    )
+    from .kinematics import (
+        quat_error as quat_error,
+    )
+    from .kinematics import (
+        site_jacobian as site_jacobian,
+    )
+    from .kinematics import (
+        solve_ik as solve_ik,
+    )
+    from .kinematics import (
+        solve_joint_velocity as solve_joint_velocity,
     )
     from .linear_motor import (
-        AL0700_STROKE_MM,
-        DragChain,
-        RailConfig,
-        RailController,
-        RailSimulation,
-        RailViewer,
-        create_rail_viewer,
-        has_linear_motor,
-        move_to_rail_position,
+        AL0700_STROKE_MM as AL0700_STROKE_MM,
     )
-    from .planning import CollisionChecker, PlanningError, plan_collision_free, shortcut_path
-    from .robot_interface import RobotInterface
-    from .robotiq import RobotiqController
+    from .linear_motor import (
+        DragChain as DragChain,
+    )
+    from .linear_motor import (
+        RailConfig as RailConfig,
+    )
+    from .linear_motor import (
+        RailController as RailController,
+    )
+    from .linear_motor import (
+        RailSimulation as RailSimulation,
+    )
+    from .linear_motor import (
+        RailViewer as RailViewer,
+    )
+    from .linear_motor import (
+        create_rail_viewer as create_rail_viewer,
+    )
+    from .linear_motor import (
+        has_linear_motor as has_linear_motor,
+    )
+    from .linear_motor import (
+        move_to_rail_position as move_to_rail_position,
+    )
+    from .planning import (
+        CollisionChecker as CollisionChecker,
+    )
+    from .planning import (
+        PlanningError as PlanningError,
+    )
+    from .planning import (
+        plan_collision_free as plan_collision_free,
+    )
+    from .planning import (
+        shortcut_path as shortcut_path,
+    )
+    from .robot_interface import RobotInterface as RobotInterface
+    from .robotiq import RobotiqController as RobotiqController
     from .robots import (
-        ARMS,
-        MODEL_CATEGORIES,
-        MODELS_ROOT,
-        SCENES,
-        WHEEL_EXCLUDED_CAMERAS,
-        ArmSpec,
-        ModelResourceError,
-        model_dir,
+        ARMS as ARMS,
     )
-    from .safety import MotionApproval, SafetyGateError
+    from .robots import (
+        MODEL_CATEGORIES as MODEL_CATEGORIES,
+    )
+    from .robots import (
+        MODELS_ROOT as MODELS_ROOT,
+    )
+    from .robots import (
+        SCENES as SCENES,
+    )
+    from .robots import (
+        WHEEL_EXCLUDED_CAMERAS as WHEEL_EXCLUDED_CAMERAS,
+    )
+    from .robots import (
+        ArmSpec as ArmSpec,
+    )
+    from .robots import (
+        ModelResourceError as ModelResourceError,
+    )
+    from .robots import (
+        model_dir as model_dir,
+    )
+    from .safety import MotionApproval as MotionApproval
+    from .safety import SafetyGateError as SafetyGateError
     from .servo_lag import (
-        SERVO_LAG_MODES,
-        SERVO_LAG_PRESETS,
-        ServoLagConfig,
-        ServoLagFilter,
-        ServoLagOutput,
-        ServoLagPreset,
-        apply_mujoco_actuator_delay,
-        extract_pd_tau_s,
-        resolve_servo_lag_config,
-        resolve_servo_lag_preset,
-        seed_mujoco_actuator_history,
+        SERVO_LAG_PRESETS as SERVO_LAG_PRESETS,
     )
-    from .sim_robot import SimRobot
+    from .servo_lag import (
+        ServoLagConfig as ServoLagConfig,
+    )
+    from .servo_lag import (
+        ServoLagFilter as ServoLagFilter,
+    )
+    from .sim_robot import SimRobot as SimRobot
     from .torque_monitor import (
-        ArmTorqueMonitor,
-        TorqueOverloadError,
-        TorqueOverloadEvent,
-        TorqueOverloadSummary,
-        TorqueOverloadWarning,
+        ArmTorqueMonitor as ArmTorqueMonitor,
+    )
+    from .torque_monitor import (
+        TorqueOverloadError as TorqueOverloadError,
+    )
+    from .torque_monitor import (
+        TorqueOverloadEvent as TorqueOverloadEvent,
+    )
+    from .torque_monitor import (
+        TorqueOverloadSummary as TorqueOverloadSummary,
+    )
+    from .torque_monitor import (
+        TorqueOverloadWarning as TorqueOverloadWarning,
     )
     from .trajectory import (
-        JointTrajectory,
-        plan_cartesian_line,
-        plan_joint_waypoints,
-        plan_ptp_lspb,
-        plan_ptp_quintic,
+        JointTrajectory as JointTrajectory,
     )
-    from .xarm_robot import XArmRobot
+    from .trajectory import (
+        plan_cartesian_line as plan_cartesian_line,
+    )
+    from .trajectory import (
+        plan_joint_waypoints as plan_joint_waypoints,
+    )
+    from .trajectory import (
+        plan_ptp_lspb as plan_ptp_lspb,
+    )
+    from .trajectory import (
+        plan_ptp_quintic as plan_ptp_quintic,
+    )
+    from .xarm_robot import XArmRobot as XArmRobot
 
 __version__ = "0.2.3"
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "SimRobot": (".sim_robot", "SimRobot"),
-    "XArmRobot": (".xarm_robot", "XArmRobot"),
-    "RobotInterface": (".robot_interface", "RobotInterface"),
-    "ARMS": (".robots", "ARMS"),
-    "ArmSpec": (".robots", "ArmSpec"),
-    "SCENES": (".robots", "SCENES"),
-    "resolve_arm_scene": (".config", "resolve_arm_scene"),
-    "MODELS_ROOT": (".robots", "MODELS_ROOT"),
-    "MODEL_CATEGORIES": (".robots", "MODEL_CATEGORIES"),
-    "WHEEL_EXCLUDED_CAMERAS": (".robots", "WHEEL_EXCLUDED_CAMERAS"),
-    "model_dir": (".robots", "model_dir"),
-    "resolve_model_path": (".compose", "resolve_model_path"),
-    "load_model": (".compose", "load_model"),
-    "available_models": (".compose", "available_models"),
-    "COMPOSED_MODELS": (".compose", "COMPOSED_MODELS"),
-    "compose_spec": (".compose", "compose_spec"),
-    "compose_model": (".compose", "compose_model"),
-    "export_model": (".compose", "export_model"),
-    "fk_pose": (".kinematics", "fk_pose"),
-    "solve_ik": (".kinematics", "solve_ik"),
-    "quat_error": (".kinematics", "quat_error"),
-    "site_jacobian": (".kinematics", "site_jacobian"),
-    "pose_jacobian": (".kinematics", "pose_jacobian"),
-    "solve_joint_velocity": (".kinematics", "solve_joint_velocity"),
-    "manipulability": (".kinematics", "manipulability"),
-    "JointTrajectory": (".trajectory", "JointTrajectory"),
-    "plan_ptp_quintic": (".trajectory", "plan_ptp_quintic"),
-    "plan_ptp_lspb": (".trajectory", "plan_ptp_lspb"),
-    "plan_joint_waypoints": (".trajectory", "plan_joint_waypoints"),
-    "plan_cartesian_line": (".trajectory", "plan_cartesian_line"),
-    "ArmDynamics": (".dynamics", "ArmDynamics"),
-    "attach_payload": (".dynamics", "attach_payload"),
-    "ArmTorqueMonitor": (".torque_monitor", "ArmTorqueMonitor"),
-    "TorqueOverloadError": (".torque_monitor", "TorqueOverloadError"),
-    "TorqueOverloadEvent": (".torque_monitor", "TorqueOverloadEvent"),
-    "TorqueOverloadSummary": (".torque_monitor", "TorqueOverloadSummary"),
-    "TorqueOverloadWarning": (".torque_monitor", "TorqueOverloadWarning"),
-    "ERROR_COLLISION": (".collision_detection", "ERROR_COLLISION"),
-    "C31_CREDIT_GOAL": (".collision_detection", "C31_CREDIT_GOAL"),
-    "C31_MIN_JOINT_SPEED_RAD_S": (".collision_detection", "C31_MIN_JOINT_SPEED_RAD_S"),
-    "C31_REFERENCE_FREQ_HZ": (".collision_detection", "C31_REFERENCE_FREQ_HZ"),
-    "C31_ROBOT_COEFFICIENTS": (".collision_detection", "C31_ROBOT_COEFFICIENTS"),
-    "C31_SENSITIVITY_TABLE": (".collision_detection", "C31_SENSITIVITY_TABLE"),
-    "C31_THEORY_TORQUE_RATIO": (".collision_detection", "C31_THEORY_TORQUE_RATIO"),
-    "MIN_COLLISION_SENSITIVITY": (".collision_detection", "MIN_COLLISION_SENSITIVITY"),
-    "MAX_COLLISION_SENSITIVITY": (".collision_detection", "MAX_COLLISION_SENSITIVITY"),
-    "DEFAULT_COLLISION_SENSITIVITY": (".collision_detection", "DEFAULT_COLLISION_SENSITIVITY"),
-    "CollisionSensitivityParams": (".collision_detection", "CollisionSensitivityParams"),
-    "RobotCollisionGroupSpec": (".collision_detection", "RobotCollisionGroupSpec"),
-    "CollisionJointCoefficients": (".collision_detection", "CollisionJointCoefficients"),
-    "CollisionCheckResult": (".collision_detection", "CollisionCheckResult"),
-    "BatchedCollisionCheckResult": (".collision_detection", "BatchedCollisionCheckResult"),
-    "CurrentCollisionDetector": (".collision_detection", "CurrentCollisionDetector"),
-    "BatchedCurrentCollisionDetector": (".collision_detection", "BatchedCurrentCollisionDetector"),
-    "resolve_joint_coefficients": (".collision_detection", "resolve_joint_coefficients"),
-    "ArmCollisionMonitor": (".collision_monitor", "ArmCollisionMonitor"),
-    "ArmCollisionMonitorConfig": (".collision_monitor", "ArmCollisionMonitorConfig"),
-    "CollisionMonitorError": (".collision_monitor", "CollisionMonitorError"),
-    "CollisionWarning": (".collision_monitor", "CollisionWarning"),
-    "collision_result_to_event_dict": (".collision_monitor", "collision_result_to_event_dict"),
-    "JointDynamicsSelection": (".joint_dynamics", "JointDynamicsSelection"),
-    "JointDynamicsValues": (".joint_dynamics", "JointDynamicsValues"),
-    "DynamicsCalibration": (".joint_dynamics", "DynamicsCalibration"),
-    "find_dynamics_calibration_yaml": (".joint_dynamics", "find_dynamics_calibration_yaml"),
-    "load_dynamics_calibration": (".joint_dynamics", "load_dynamics_calibration"),
-    "resolve_dynamics_calibration_path": (".joint_dynamics", "resolve_dynamics_calibration_path"),
-    "resolve_joint_dynamics": (".joint_dynamics", "resolve_joint_dynamics"),
-    "inject_joint_dynamics": (".joint_dynamics", "inject_joint_dynamics"),
-    "kt_output": (".joint_dynamics", "kt_output"),
-    "AI1500Reader": (".ft_sensor", "AI1500Reader"),
-    "FTSensorReader": (".ft_sensor", "FTSensorReader"),
-    "SensorReading": (".ft_sensor", "SensorReading"),
-    "apply_ft_sensor_wrench": (".ft_sensor", "apply_ft_sensor_wrench"),
-    "clear_ft_sensor_wrench": (".ft_sensor", "clear_ft_sensor_wrench"),
-    "is_hardware_ft_sensor_enabled": (".ft_sensor", "is_hardware_ft_sensor_enabled"),
-    "read_hardware_ft_sensor": (".ft_sensor", "read_hardware_ft_sensor"),
-    "read_hardware_ft_sensor_config": (".ft_sensor", "read_hardware_ft_sensor_config"),
-    "CollisionChecker": (".planning", "CollisionChecker"),
-    "plan_collision_free": (".planning", "plan_collision_free"),
-    "shortcut_path": (".planning", "shortcut_path"),
-    "PlanningError": (".planning", "PlanningError"),
-    "G2Controller": (".g2", "G2Controller"),
-    "BioGripperG2Controller": (".bio_g2", "BioGripperG2Controller"),
-    "RobotiqController": (".robotiq", "RobotiqController"),
-    "GripperActuationKind": (".grippers", "GripperActuationKind"),
-    "GRIPPER_SPECS": (".grippers", "GRIPPER_SPECS"),
-    "GripperSpec": (".grippers", "GripperSpec"),
-    "get_gripper_spec": (".grippers", "get_gripper_spec"),
-    "list_grippers": (".grippers", "list_grippers"),
-    "identify_gripper": (".grippers", "identify_gripper"),
-    "SimGripperProtocol": (".gripper_protocol", "SimGripperProtocol"),
-    "create_sim_gripper": (".gripper_protocol", "create_sim_gripper"),
-    "GraspError": (".grippers", "GraspError"),
-    "TaskConfig": (".config", "TaskConfig"),
-    "load_task_config": (".config", "load_task_config"),
-    "ConfigError": (".config", "ConfigError"),
-    "ModelResourceError": (".robots", "ModelResourceError"),
-    "MotionApproval": (".safety", "MotionApproval"),
-    "SafetyGateError": (".safety", "SafetyGateError"),
-    "KinematicsCalibration": (".calibration", "KinematicsCalibration"),
-    "load_kinematics_calibration": (".calibration", "load_kinematics_calibration"),
-    "CalibrationError": (".calibration", "CalibrationError"),
-    "AL0700_STROKE_MM": (".linear_motor", "AL0700_STROKE_MM"),
-    "DragChain": (".linear_motor", "DragChain"),
-    "RailConfig": (".linear_motor", "RailConfig"),
-    "RailController": (".linear_motor", "RailController"),
-    "RailSimulation": (".linear_motor", "RailSimulation"),
-    "RailViewer": (".linear_motor", "RailViewer"),
-    "create_rail_viewer": (".linear_motor", "create_rail_viewer"),
-    "has_linear_motor": (".linear_motor", "has_linear_motor"),
-    "move_to_rail_position": (".linear_motor", "move_to_rail_position"),
-    "SERVO_LAG_MODES": (".servo_lag", "SERVO_LAG_MODES"),
-    "SERVO_LAG_PRESETS": (".servo_lag", "SERVO_LAG_PRESETS"),
-    "ServoLagConfig": (".servo_lag", "ServoLagConfig"),
-    "ServoLagFilter": (".servo_lag", "ServoLagFilter"),
-    "ServoLagOutput": (".servo_lag", "ServoLagOutput"),
-    "ServoLagPreset": (".servo_lag", "ServoLagPreset"),
-    "apply_mujoco_actuator_delay": (".servo_lag", "apply_mujoco_actuator_delay"),
-    "extract_pd_tau_s": (".servo_lag", "extract_pd_tau_s"),
-    "resolve_servo_lag_config": (".servo_lag", "resolve_servo_lag_config"),
-    "resolve_servo_lag_preset": (".servo_lag", "resolve_servo_lag_preset"),
-    "seed_mujoco_actuator_history": (".servo_lag", "seed_mujoco_actuator_history"),
+_EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
+    ".sim_robot": ("SimRobot",),
+    ".xarm_robot": ("XArmRobot",),
+    ".robot_interface": ("RobotInterface",),
+    ".robots": (
+        "ARMS", "ArmSpec", "SCENES", "MODELS_ROOT", "MODEL_CATEGORIES",
+        "WHEEL_EXCLUDED_CAMERAS", "model_dir", "ModelResourceError",
+    ),
+    ".config": ("resolve_arm_scene", "TaskConfig", "load_task_config", "ConfigError"),
+    ".compose": (
+        "resolve_model_path", "load_model", "available_models", "COMPOSED_MODELS",
+        "compose_spec", "compose_model", "export_model",
+    ),
+    ".kinematics": (
+        "fk_pose", "solve_ik", "quat_error", "site_jacobian",
+        "pose_jacobian", "solve_joint_velocity", "manipulability",
+    ),
+    ".trajectory": (
+        "JointTrajectory", "plan_ptp_quintic", "plan_ptp_lspb",
+        "plan_joint_waypoints", "plan_cartesian_line",
+    ),
+    ".dynamics": ("ArmDynamics", "attach_payload"),
+    ".torque_monitor": (
+        "ArmTorqueMonitor", "TorqueOverloadError", "TorqueOverloadEvent",
+        "TorqueOverloadSummary", "TorqueOverloadWarning",
+    ),
+    ".collision_detection": ("ERROR_COLLISION", "CurrentCollisionDetector", "BatchedCurrentCollisionDetector"),
+    ".collision_monitor": (
+        "ArmCollisionMonitor", "ArmCollisionMonitorConfig", "CollisionMonitorError", "CollisionWarning",
+    ),
+    ".servo_lag": ("SERVO_LAG_PRESETS", "ServoLagConfig", "ServoLagFilter"),
+    ".joint_dynamics": (
+        "JointDynamicsSelection", "JointDynamicsValues", "DynamicsCalibration",
+        "load_dynamics_calibration", "resolve_joint_dynamics", "inject_joint_dynamics", "kt_output",
+    ),
+    ".ft_sensor": (
+        "AI1500Reader", "FTSensorReader", "SensorReading",
+        "apply_ft_sensor_wrench", "clear_ft_sensor_wrench",
+        "is_hardware_ft_sensor_enabled", "read_hardware_ft_sensor", "read_hardware_ft_sensor_config",
+    ),
+    ".planning": ("CollisionChecker", "plan_collision_free", "shortcut_path", "PlanningError"),
+    ".g2": ("G2Controller",),
+    ".bio_g2": ("BioGripperG2Controller",),
+    ".robotiq": ("RobotiqController",),
+    ".grippers": (
+        "GripperActuationKind", "GRIPPER_SPECS", "GripperSpec",
+        "get_gripper_spec", "list_grippers", "identify_gripper", "GraspError",
+    ),
+    ".gripper_protocol": ("SimGripperProtocol", "create_sim_gripper"),
+    ".safety": ("MotionApproval", "SafetyGateError"),
+    ".calibration": ("KinematicsCalibration", "load_kinematics_calibration", "CalibrationError"),
+    ".linear_motor": (
+        "AL0700_STROKE_MM", "DragChain", "RailConfig", "RailController",
+        "RailSimulation", "RailViewer", "create_rail_viewer", "has_linear_motor", "move_to_rail_position",
+    ),
 }
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    name: (mod, name)
+    for mod, names in _EXPORTS_BY_MODULE.items()
+    for name in names
+}
+
+__all__ = ["__version__", *_LAZY_EXPORTS]
 
 
 def __getattr__(name: str):
@@ -291,141 +365,3 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
-
-__all__ = [
-    "__version__",
-    # robots, models and runtime composition
-    "SimRobot",
-    "XArmRobot",
-    "RobotInterface",
-    "ARMS",
-    "ArmSpec",
-    "SCENES",
-    "resolve_arm_scene",
-    "MODELS_ROOT",
-    "MODEL_CATEGORIES",
-    "WHEEL_EXCLUDED_CAMERAS",
-    "model_dir",
-    "resolve_model_path",
-    "load_model",
-    "available_models",
-    "COMPOSED_MODELS",
-    "compose_spec",
-    "compose_model",
-    "export_model",
-    # kinematics
-    "fk_pose",
-    "solve_ik",
-    "quat_error",
-    "site_jacobian",
-    "pose_jacobian",
-    "solve_joint_velocity",
-    "manipulability",
-    # trajectories
-    "JointTrajectory",
-    "plan_ptp_quintic",
-    "plan_ptp_lspb",
-    "plan_joint_waypoints",
-    "plan_cartesian_line",
-    # dynamics
-    "ArmDynamics",
-    "attach_payload",
-    "ArmTorqueMonitor",
-    "TorqueOverloadError",
-    "TorqueOverloadEvent",
-    "TorqueOverloadSummary",
-    "TorqueOverloadWarning",
-    # C31 current-dynamics collision detection
-    "ERROR_COLLISION",
-    "C31_CREDIT_GOAL",
-    "C31_MIN_JOINT_SPEED_RAD_S",
-    "C31_REFERENCE_FREQ_HZ",
-    "C31_ROBOT_COEFFICIENTS",
-    "C31_SENSITIVITY_TABLE",
-    "C31_THEORY_TORQUE_RATIO",
-    "MIN_COLLISION_SENSITIVITY",
-    "MAX_COLLISION_SENSITIVITY",
-    "DEFAULT_COLLISION_SENSITIVITY",
-    "CollisionSensitivityParams",
-    "RobotCollisionGroupSpec",
-    "CollisionJointCoefficients",
-    "CollisionCheckResult",
-    "BatchedCollisionCheckResult",
-    "CurrentCollisionDetector",
-    "BatchedCurrentCollisionDetector",
-    "resolve_joint_coefficients",
-    "ArmCollisionMonitor",
-    "ArmCollisionMonitorConfig",
-    "CollisionMonitorError",
-    "CollisionWarning",
-    "collision_result_to_event_dict",
-    # servo lag
-    "SERVO_LAG_MODES",
-    "SERVO_LAG_PRESETS",
-    "ServoLagConfig",
-    "ServoLagFilter",
-    "ServoLagOutput",
-    "ServoLagPreset",
-    "apply_mujoco_actuator_delay",
-    "extract_pd_tau_s",
-    "resolve_servo_lag_config",
-    "resolve_servo_lag_preset",
-    "seed_mujoco_actuator_history",
-    "JointDynamicsSelection",
-    "JointDynamicsValues",
-    "DynamicsCalibration",
-    "find_dynamics_calibration_yaml",
-    "load_dynamics_calibration",
-    "resolve_dynamics_calibration_path",
-    "resolve_joint_dynamics",
-    "inject_joint_dynamics",
-    "kt_output",
-    # force/torque sensor
-    "AI1500Reader",
-    "FTSensorReader",
-    "SensorReading",
-    "apply_ft_sensor_wrench",
-    "clear_ft_sensor_wrench",
-    "is_hardware_ft_sensor_enabled",
-    "read_hardware_ft_sensor",
-    "read_hardware_ft_sensor_config",
-    # collision-free planning
-    "CollisionChecker",
-    "plan_collision_free",
-    "shortcut_path",
-    "PlanningError",
-    # grippers
-    "G2Controller",
-    "BioGripperG2Controller",
-    "RobotiqController",
-    "GripperActuationKind",
-    "GRIPPER_SPECS",
-    "GripperSpec",
-    "get_gripper_spec",
-    "list_grippers",
-    "identify_gripper",
-    "SimGripperProtocol",
-    "create_sim_gripper",
-    "GraspError",
-    # task configuration
-    "TaskConfig",
-    "load_task_config",
-    "ConfigError",
-    "ModelResourceError",
-    # hardware
-    "MotionApproval",
-    "SafetyGateError",
-    "KinematicsCalibration",
-    "load_kinematics_calibration",
-    "CalibrationError",
-    # linear motor
-    "AL0700_STROKE_MM",
-    "DragChain",
-    "RailConfig",
-    "RailController",
-    "RailSimulation",
-    "RailViewer",
-    "create_rail_viewer",
-    "has_linear_motor",
-    "move_to_rail_position",
-]

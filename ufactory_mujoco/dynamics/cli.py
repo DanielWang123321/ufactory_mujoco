@@ -18,13 +18,13 @@ import numpy as np
 
 from ..calibration import (
     KinematicsCalibration,
-    export_kinematics_calibration,
     fetch_robot_sn_from_ip,
     has_per_unit_kinematics_calibration,
     kinematics_suffix_from_sn,
     load_kinematics_calibration,
     parse_sn_model_code,
 )
+from ..controller_fk import export_kinematics_calibration
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
@@ -40,53 +40,23 @@ from ..safety import (
     SafetyGateError,
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
-    read_err_warn_code,
     resolve_xarm_ip,
 )
 from ._cli_args import (
-    _PD_HOLD_TORQUE_DEF as _PD_HOLD_TORQUE_DEF,
-)
-from ._cli_args import (
-    _add_shared_model_args as _add_shared_model_args,
-)
-from ._cli_args import (
-    _joint_dynamics_selection as _joint_dynamics_selection,
-)
-from ._cli_args import (
-    _parse_hardware_check_args as _parse_hardware_check_args,
-)
-from ._cli_args import (
-    _parse_ipv4 as _parse_ipv4,
-)
-from ._cli_args import (
-    _record_joint_dynamics as _record_joint_dynamics,
-)
-from ._cli_args import (
-    _resolve_strict_static_layers as _resolve_strict_static_layers,
-)
-from ._cli_args import (
-    _select_poses as _select_poses,
+    _PD_HOLD_TORQUE_DEF,
+    _add_shared_model_args,
+    _joint_dynamics_selection,
+    _parse_hardware_check_args,
+    _parse_ipv4,
+    _resolve_strict_static_layers,
+    _select_poses,
 )
 from ._cli_format import (
-    _display_float as _display_float,
-)
-from ._cli_format import (
-    _emit_hardware_check_reports as _emit_hardware_check_reports,
-)
-from ._cli_format import (
-    _static_analyses_from_results as _static_analyses_from_results,
-)
-from ._cli_format import (
-    print_compare_table as print_compare_table,
-)
-from ._cli_format import (
-    print_motion_current_summary as print_motion_current_summary,
-)
-from ._cli_format import (
-    print_safe_pose_table as print_safe_pose_table,
-)
-from ._cli_format import (
-    print_static_layer_summary as print_static_layer_summary,
+    _emit_hardware_check_reports,
+    print_compare_table,
+    print_safe_pose_table,
+    print_static_layer_summary,
+    write_and_print_dynamics_reports,
 )
 from .analysis import (
     build_dynamics_sample,
@@ -128,13 +98,10 @@ from .report import (
     SafePose,
     ValidationStatus,
     compare_report_records,
-    dynamics_report_paths,
     make_run_config,
     now_stamp,
     read_report_records,
     torque_summary,
-    write_csv_report,
-    write_jsonl_report,
 )
 from .rt30000 import RT30000Client, RT30000Recording
 from .session import read_controller_settings
@@ -986,12 +953,8 @@ def _prepare_hardware_check_scene(
 
 
 def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
-    from .session import (
-        MOVE_STRATEGIES,
-        MOVE_STRATEGY_DIRECT,
-        RealRobotSession,
-        RobotMotionError,
-    )
+    from ._session_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RobotMotionError
+    from .session import RealRobotSession
 
     args, runtime, strict_layers = _parse_hardware_check_args(
         argv, MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
@@ -1314,7 +1277,6 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     print_compare_table(results[:25], runtime_profile=runtime)
     _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
 
-    stamp = now_stamp()
     settle_steps = max(1, int(round(5.0 / float(ctx.model.opt.timestep))))
     run_config = make_run_config(
         robot_key=runtime.model.key,
@@ -1326,25 +1288,18 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         mode="sim",
     )
     run_config.robot_sn = resolved_sn or run_config.robot_sn
-    csv_path, jsonl_path, plot_path = dynamics_report_paths(
-        identity=run_config.robot_sn or runtime.model.key,
-        report=args.report,
-        jsonl_report=args.jsonl_report,
-        report_root=DEFAULT_REPORT_ROOT,
-        stamp=stamp,
-    )
-    _record_joint_dynamics(run_config, ctx)
-    write_csv_report(results, csv_path, runtime_profile=runtime)
-    write_jsonl_report(results, jsonl_path, run_config=run_config, model_issues=issues, runtime_profile=runtime)
-    plot_written = write_torque_plot(results, plot_path, runtime_profile=runtime)
     n_bad = sum(1 for r in results if r.status in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED})
-    print(f"Simulation samples: {len(results)}, unstable/saturated: {n_bad}")
-    print(f"CSV report  : {csv_path}")
-    print(f"JSONL report: {jsonl_path}")
-    if plot_written:
-        print(f"Torque plot : {plot_path}")
-    else:
-        print("Torque plot : skipped (no SDK torque data or matplotlib unavailable)")
+    write_and_print_dynamics_reports(
+        results=results,
+        args=args,
+        ctx=ctx,
+        runtime=runtime,
+        run_config=run_config,
+        model_issues=issues,
+        report_root=DEFAULT_REPORT_ROOT,
+        write_plot_fn=write_torque_plot,
+        summary_line=f"Simulation samples: {len(results)}, unstable/saturated: {n_bad}",
+    )
     if strict_static_fail:
         print("[FAIL] --strict-static: one or more L2/L3 layers exceeded thresholds")
         return 1
@@ -1364,11 +1319,9 @@ class SimCollisionResult:
 
 def _read_sim_collision_error_code(arm: Any) -> int | None:
     """Query live controller error code without relying on stale async report attributes."""
-    try:
-        err_code, _ = read_err_warn_code(arm)
-    except Exception:
-        return None
-    return err_code
+    from .session import _read_live_error_code
+
+    return _read_live_error_code(arm)
 
 
 def run_sim_collision_chain(
@@ -1477,13 +1430,13 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
 
 
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
-    from .session import (
+    from ._session_helpers import (
         MOVE_STRATEGIES,
         MOVE_STRATEGY_DIRECT,
-        RealRobotSession,
         RobotMotionError,
         read_controller_settings,
     )
+    from .session import RealRobotSession
 
     parser = argparse.ArgumentParser(
         description="xArm controller simulation-mode chained self-collision check for dynamics poses",

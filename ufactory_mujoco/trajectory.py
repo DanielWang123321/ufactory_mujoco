@@ -19,10 +19,9 @@ import mujoco
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from .grippers import GRIPPER_ACTUATOR_NAMES
+from ._arm_mapping import detect_arm_joint_indices
 from .joint_dynamics import arm_for_model_name, model_name
 from .kinematics import solve_ik_trajectory
-from .robots import ARMS
 
 _EPS = 1e-12
 
@@ -105,15 +104,23 @@ class JointTrajectory:
 
     def sample(self, t: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sample (q, qd, qdd) at continuous time t."""
-        t_clamped = float(np.clip(t, self.times[0], self.times[-1]))
-        q_val = np.empty(self.n_joints)
-        qd_val = np.empty(self.n_joints)
-        qdd_val = np.empty(self.n_joints)
-        for j in range(self.n_joints):
-            q_val[j] = np.interp(t_clamped, self.times, self.q[:, j])
-            qd_val[j] = np.interp(t_clamped, self.times, self.qd[:, j])
-            qdd_val[j] = np.interp(t_clamped, self.times, self.qdd[:, j])
-        return q_val, qd_val, qdd_val
+        times = self.times
+        t_clamped = float(np.clip(t, times[0], times[-1]))
+        if times.size == 1 or t_clamped <= times[0]:
+            return self.q[0].copy(), self.qd[0].copy(), self.qdd[0].copy()
+        if t_clamped >= times[-1]:
+            return self.q[-1].copy(), self.qd[-1].copy(), self.qdd[-1].copy()
+        hi = int(np.searchsorted(times, t_clamped, side="right"))
+        if hi >= times.size:
+            return self.q[-1].copy(), self.qd[-1].copy(), self.qdd[-1].copy()
+        lo = hi - 1
+        dt_seg = float(times[hi] - times[lo])
+        alpha = 0.0 if dt_seg <= 0.0 else (t_clamped - float(times[lo])) / dt_seg
+        return (
+            self.q[lo] + alpha * (self.q[hi] - self.q[lo]),
+            self.qd[lo] + alpha * (self.qd[hi] - self.qd[lo]),
+            self.qdd[lo] + alpha * (self.qdd[hi] - self.qdd[lo]),
+        )
 
     def concat(self, other: JointTrajectory, *, gap: float | None = None) -> JointTrajectory:
         """Concatenate another trajectory sequentially."""
@@ -176,6 +183,9 @@ def _normalize_quat_copy(quat: np.ndarray, name: str) -> np.ndarray:
     return arr
 
 
+_QUINTIC_ACC_COEFF = 10.0 / math.sqrt(3.0)
+
+
 def _compute_quintic_duration(
     delta_q: np.ndarray,
     max_vel: np.ndarray,
@@ -191,7 +201,7 @@ def _compute_quintic_duration(
         return 0.0
 
     t_v = np.max(1.875 * abs_d / max_vel)
-    t_a = np.max(np.sqrt(5.7735 * abs_d / max_acc))
+    t_a = np.max(np.sqrt(_QUINTIC_ACC_COEFF * abs_d / max_acc))
     return float(max(t_v, t_a))
 
 
@@ -329,24 +339,19 @@ def plan_ptp_lspb(
         v_cruise = d_i / (actual_duration - t_a)
         t_dec = actual_duration - t_a
 
-        for k, tk in enumerate(t):
-            if tk <= t_a:
-                pos = 0.5 * a * (tk**2)
-                vel = a * tk
-                acc = a
-            elif tk <= t_dec:
-                pos = 0.5 * a * (t_a**2) + v_cruise * (tk - t_a)
-                vel = v_cruise
-                acc = 0.0
-            else:
-                tau = actual_duration - tk
-                pos = d_i - 0.5 * a * (tau**2)
-                vel = a * tau
-                acc = -a
-
-            q[k, i] = q0[i] + sgn * pos
-            qd[k, i] = sgn * vel
-            qdd[k, i] = sgn * acc
+        in_acc = t <= t_a
+        in_cruise = (~in_acc) & (t <= t_dec)
+        tau = actual_duration - t
+        pos = np.where(
+            in_acc,
+            0.5 * a * (t**2),
+            np.where(in_cruise, 0.5 * a * (t_a**2) + v_cruise * (t - t_a), d_i - 0.5 * a * (tau**2)),
+        )
+        vel = np.where(in_acc, a * t, np.where(in_cruise, v_cruise, a * tau))
+        acc = np.where(in_acc, a, np.where(in_cruise, 0.0, -a))
+        q[:, i] = q0[i] + sgn * pos
+        qd[:, i] = sgn * vel
+        qdd[:, i] = sgn * acc
 
     return JointTrajectory(times=t, q=q, qd=qd, qdd=qdd)
 
@@ -383,26 +388,8 @@ def _spline_peak_ratios(
 
 def _arm_qpos_columns(model: mujoco.MjModel) -> np.ndarray:
     """Return arm joint qpos column indices for arbitrary MuJoCo models."""
-    arm_key = arm_for_model_name(model_name(model))
-    if arm_key is not None and arm_key in ARMS:
-        expected_dof = ARMS[arm_key].dof
-        jids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}") for i in range(expected_dof)]
-        if all(jid >= 0 for jid in jids):
-            return np.array([int(model.jnt_qposadr[j]) for j in jids], dtype=int)
-    single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
-    cols: list[int] = []
-    seen: set[int] = set()
-    for i in range(model.nu):
-        if model.actuator(i).name in GRIPPER_ACTUATOR_NAMES:
-            break
-        if int(model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-            jid = int(model.actuator_trnid[i, 0])
-            if int(model.jnt_type[jid]) in single_dof and jid not in seen:
-                seen.add(jid)
-                cols.append(int(model.jnt_qposadr[jid]))
-    if cols:
-        return np.array(sorted(cols), dtype=int)
-    return np.arange(model.nq, dtype=int)
+    qpos_ids, _ = detect_arm_joint_indices(model, robot_key=arm_for_model_name(model_name(model)))
+    return qpos_ids
 
 
 def plan_joint_waypoints(
@@ -545,17 +532,14 @@ def plan_cartesian_line(
     vel_local = np.zeros(3, dtype=np.float64)
     if quat1 is not None:
         quat1_n = _normalize_quat_copy(quat1, "quat1")
-        q0_conj = np.array([quat0_n[0], -quat0_n[1], -quat0_n[2], -quat0_n[3]], dtype=np.float64)
-        q_delta_local = np.empty(4, dtype=np.float64)
-        mujoco.mju_mulQuat(q_delta_local, q0_conj, quat1_n)  # conj(quat0) * quat1
-        mujoco.mju_quat2Vel(vel_local, q_delta_local, 1.0)
+        mujoco.mju_subQuat(vel_local, quat1_n, quat0_n)  # log(conj(quat0) * quat1)
         rot_dist = float(np.linalg.norm(vel_local))
 
     # Time parameterization for Cartesian motion
     t_lin_v = 1.875 * lin_dist / max_lin_vel
-    t_lin_a = math.sqrt(5.7735 * lin_dist / max_lin_acc)
+    t_lin_a = math.sqrt(_QUINTIC_ACC_COEFF * lin_dist / max_lin_acc)
     t_rot_v = 1.875 * rot_dist / max_rot_vel
-    t_rot_a = math.sqrt(5.7735 * rot_dist / max_rot_acc)
+    t_rot_a = math.sqrt(_QUINTIC_ACC_COEFF * rot_dist / max_rot_acc)
     dur = max(t_lin_v, t_lin_a, t_rot_v, t_rot_a, dt)
 
     n_steps = max(1, int(math.ceil(dur / dt)))

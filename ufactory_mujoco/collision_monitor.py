@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -31,7 +30,11 @@ from typing import Any, Literal
 import mujoco
 import numpy as np
 
-from ._arm_mapping import resolve_actuator_physical_order
+from ._arm_mapping import (
+    joint_limits_for_ids,
+    resolve_actuator_physical_order,
+    resolve_joint_actuators,
+)
 from ._sim_step import ArmStepSnapshot
 from .collision_detection import (
     C31_MIN_JOINT_SPEED_RAD_S,
@@ -41,6 +44,8 @@ from .collision_detection import (
     CollisionCheckResult,
     CollisionJointCoefficients,
     CurrentCollisionDetector,
+    _validate_finite_float,
+    _validate_int_in_range,
     resolve_joint_coefficients,
 )
 from .compose import load_model
@@ -135,27 +140,11 @@ def collision_result_to_event_dict(
 
 
 def _validate_sensitivity(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(
-            f"sensitivity must be an integer in [{MIN_COLLISION_SENSITIVITY}, {MAX_COLLISION_SENSITIVITY}], "
-            f"got {type(value).__name__}"
-        )
-    iv = int(value)
-    if not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
-        raise ValueError(
-            f"sensitivity must lie in [{MIN_COLLISION_SENSITIVITY}, {MAX_COLLISION_SENSITIVITY}], got {iv}"
-        )
-    return iv
+    return _validate_int_in_range(value, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY)
 
 
 def _validate_real(value: object, name: str, *, allow_zero: bool) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
-    fv = float(value)
-    if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
-        bound = "non-negative" if allow_zero else "positive"
-        raise ValueError(f"{name} must be finite and {bound}, got {value!r}")
-    return fv
+    return _validate_finite_float(value, name, allow_zero=allow_zero)
 
 
 @dataclass(frozen=True)
@@ -326,45 +315,18 @@ class ArmCollisionMonitor:
             except Exception:
                 self._canonical_arm = None
 
-        act_ids: list[int] = []
-        jnt_ids: list[int] = []
-        qpos_ids: list[int] = []
-        dof_ids: list[int] = []
-        jnt_names: list[str] = []
-        q_lo: list[float] = []
-        q_hi: list[float] = []
-
-        for raw_aid in actuator_ids:
-            aid = int(raw_aid)
-            if not (0 <= aid < int(model.nu)):
-                raise IndexError(f"Actuator id {aid} out of range [0, {model.nu})")
-            if int(model.actuator_trntype[aid]) != int(mujoco.mjtTrn.mjTRN_JOINT):
-                continue
-            jid = int(model.actuator_trnid[aid, 0])
-            act_ids.append(aid)
-            jnt_ids.append(jid)
-            qpos_ids.append(int(model.jnt_qposadr[jid]))
-            dof_ids.append(int(model.jnt_dofadr[jid]))
-            jnt_names.append(model.joint(jid).name or f"joint_{jid}")
-            if int(model.jnt_limited[jid]):
-                q_lo.append(float(model.jnt_range[jid, 0]))
-                q_hi.append(float(model.jnt_range[jid, 1]))
-            else:
-                q_lo.append(-np.inf)
-                q_hi.append(np.inf)
-
-        self._act_ids = np.asarray(act_ids, dtype=np.intp)
-        self._jnt_ids = np.asarray(jnt_ids, dtype=np.intp)
-        self._qpos_ids = np.asarray(qpos_ids, dtype=np.intp)
-        self._dof_ids = np.asarray(dof_ids, dtype=np.intp)
-        self._joint_names = tuple(jnt_names)
-        self._q_lo = np.asarray(q_lo, dtype=np.float64)
-        self._q_hi = np.asarray(q_hi, dtype=np.float64)
-        self._dof = len(act_ids)
+        resolved = resolve_joint_actuators(model, actuator_ids)
+        self._act_ids = resolved.act_ids
+        self._jnt_ids = resolved.jnt_ids
+        self._qpos_ids = resolved.qpos_ids
+        self._dof_ids = resolved.dof_ids
+        self._joint_names = resolved.joint_names
+        self._q_lo, self._q_hi = joint_limits_for_ids(model, self._jnt_ids)
+        self._dof = int(self._act_ids.size)
 
         phys_order = resolve_actuator_physical_order(
             model,
-            act_ids,
+            self._act_ids.tolist(),
             robot_key=self._canonical_arm,
         )
 

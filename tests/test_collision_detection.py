@@ -6,6 +6,12 @@ import numpy as np
 import pytest
 
 from ufactory_mujoco import (
+    ERROR_COLLISION,
+    BatchedCurrentCollisionDetector,
+    CurrentCollisionDetector,
+    kt_output,
+)
+from ufactory_mujoco.collision_detection import (
     C31_CREDIT_GOAL,
     C31_MIN_JOINT_SPEED_RAD_S,
     C31_REFERENCE_FREQ_HZ,
@@ -13,13 +19,9 @@ from ufactory_mujoco import (
     C31_SENSITIVITY_TABLE,
     C31_THEORY_TORQUE_RATIO,
     DEFAULT_COLLISION_SENSITIVITY,
-    ERROR_COLLISION,
     MAX_COLLISION_SENSITIVITY,
     MIN_COLLISION_SENSITIVITY,
-    BatchedCurrentCollisionDetector,
     CollisionJointCoefficients,
-    CurrentCollisionDetector,
-    kt_output,
     resolve_joint_coefficients,
 )
 

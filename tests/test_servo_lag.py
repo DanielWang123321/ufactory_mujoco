@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-from pathlib import Path
-
 import mujoco
 import numpy as np
 import pytest
@@ -17,16 +13,15 @@ from ufactory_mujoco import (
     ServoLagConfig,
     ServoLagFilter,
     SimRobot,
-    apply_mujoco_actuator_delay,
     compose_spec,
     resolve_model_path,
+)
+from ufactory_mujoco.servo_lag import (
+    apply_mujoco_actuator_delay,
     resolve_servo_lag_config,
     resolve_servo_lag_preset,
     seed_mujoco_actuator_history,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-_LOCAL_RECORDING_ENV = "UFACTORY_SERVO_LAG_RECORDING_DIR"
 
 
 def test_presets_and_config_validation() -> None:
@@ -255,45 +250,6 @@ def test_b07_bool_mask_reset_and_b08_unrecognized_model_guard() -> None:
     with SimRobot(spec, timestep=0.002, servo_lag=explicit_zero) as r_zero:
         assert r_zero.model.nhistory == 0
         assert r_zero.servo_lag_filter is not None
-
-
-@pytest.mark.skipif(not os.environ.get(_LOCAL_RECORDING_ENV), reason="optional local recording env unset")
-def test_optional_local_recording_replay_improves_tracking_with_lead_compensation() -> None:
-    run = Path(os.environ[_LOCAL_RECORDING_ENV])
-    if not (run / "raw_timeseries.npz").is_file():
-        pytest.skip(f"recording missing raw_timeseries.npz: {run}")
-    _ = json.loads((run / "manifest.json").read_text())
-    z = np.load(run / "raw_timeseries.npz")
-    ts = (z["timestamp_us"] - z["timestamp_us"][0]) * 1e-6
-    dt = 0.002
-    t = np.arange(0.0, ts[-1], dt)
-    cmd = np.stack([np.interp(t, ts, z["target_q"][:, j]) for j in range(6)], 1)
-    act = np.stack([np.interp(t, ts, z["actual_q"][:, j]) for j in range(6)], 1)
-
-    def replay_rmse(lag_mode: str | None, compensate: bool = True) -> float:
-        robot = SimRobot("xarm6", timestep=dt, servo_lag=None if lag_mode is None else ServoLagConfig(
-            mode=lag_mode,  # type: ignore[arg-type]
-            compensate_pd_lag=compensate,
-        ))
-        robot.set_joint_positions(cmd[0])
-        robot.data.qpos[:6] = cmd[0]
-        robot.data.ctrl[:6] = cmd[0]
-        if robot.servo_lag_filter is not None:
-            robot.servo_lag_filter.reset(initial_q=cmd[0])
-        mujoco.mj_forward(robot.model, robot.data)
-        qs = np.empty_like(cmd)
-        for k in range(len(cmd)):
-            robot.set_joint_positions(cmd[k])
-            robot.step()
-            qs[k] = robot.get_joint_positions()
-        trim = int(3.0 / dt)
-        return float(np.degrees(np.sqrt(np.mean((qs[trim:-trim] - act[trim:-trim]) ** 2))))
-
-    rmse_bare = replay_rmse(None)
-    rmse_stacked = replay_rmse("delay_lpf", compensate=False)
-    rmse_lead = replay_rmse("delay_lpf", compensate=True)
-    assert rmse_stacked > rmse_bare * 2.0
-    assert rmse_lead < rmse_bare * 0.65
 
 
 def test_seed_mujoco_actuator_history_strictly_ascending_at_nonzero_time() -> None:

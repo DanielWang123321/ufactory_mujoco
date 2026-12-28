@@ -257,23 +257,11 @@ class RobotInterface(ABC):
             eval_data=self.eval_data,
         )
         qpos_ids = getattr(self, "_arm_qpos_ids", slice(None, self.n_arm))
-        q_arm = np.asarray(traj_full.q[:, qpos_ids], dtype=np.float64)
-        dt = float(self.model.opt.timestep)
-        if q_arm.shape[0] > 1:
-            qd_arm = np.gradient(q_arm, dt, axis=0)
-            qdd_arm = np.gradient(qd_arm, dt, axis=0)
-            qd_arm[0] = 0.0
-            qd_arm[-1] = 0.0
-            qdd_arm[0] = 0.0
-            qdd_arm[-1] = 0.0
-        else:
-            qd_arm = np.zeros_like(q_arm)
-            qdd_arm = np.zeros_like(q_arm)
         arm_traj = JointTrajectory(
             times=traj_full.times,
-            q=q_arm,
-            qd=qd_arm,
-            qdd=qdd_arm,
+            q=np.asarray(traj_full.q[:, qpos_ids], dtype=np.float64),
+            qd=np.asarray(traj_full.qd[:, qpos_ids], dtype=np.float64),
+            qdd=np.asarray(traj_full.qdd[:, qpos_ids], dtype=np.float64),
         )
         return arm_traj, ok
 

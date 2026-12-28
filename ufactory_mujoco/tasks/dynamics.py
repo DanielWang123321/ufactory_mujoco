@@ -20,6 +20,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from ufactory_mujoco._sdk import parse_tcp_load
 from ufactory_mujoco.calibration import (
     apply_calibration_to_model,
     has_per_unit_kinematics_calibration,
@@ -48,7 +49,7 @@ from ufactory_mujoco.safety import (
     tool_stack_for_gripper_key,
 )
 from ufactory_mujoco.sim_robot import SimRobot, _quintic
-from ufactory_mujoco.trajectory import plan_ptp_quintic
+from ufactory_mujoco.trajectory import _QUINTIC_ACC_COEFF, plan_ptp_quintic
 from ufactory_mujoco.xarm_robot import XArmRobot
 
 from ._common import write_report
@@ -730,25 +731,11 @@ def run_hardware_dynamics_validation(
             state = hw_robot.read_state()
             q_now, _qd_now, tau_real = hw_robot.get_joint_states()
             load_raw = state.get("tcp_load") if isinstance(state, dict) else None
-            if not isinstance(load_raw, (list, tuple)) or len(load_raw) < 2:
+            parsed_load = parse_tcp_load(load_raw, require_non_negative=True)
+            if parsed_load is None:
                 raise SafetyGateError(f"controller tcp_load is unreadable or invalid: {load_raw!r}")
-            raw_mass, raw_com = load_raw[0], load_raw[1]
-            if isinstance(raw_mass, (bool, np.bool_)) or not isinstance(raw_mass, (int, float, np.number)):
-                raise SafetyGateError(f"controller tcp_load mass is unreadable or invalid: {load_raw!r}")
-            mass_kg = float(raw_mass)
-            if not bool(np.isfinite(mass_kg)) or mass_kg < 0.0:
-                raise SafetyGateError(f"controller tcp_load mass must be finite and >= 0: {load_raw!r}")
-            if not isinstance(raw_com, (list, tuple, np.ndarray)) or len(raw_com) != 3:
-                raise SafetyGateError(f"controller tcp_load CoM is unreadable or invalid: {load_raw!r}")
-            if any(isinstance(v, (bool, np.bool_)) for v in raw_com):
-                raise SafetyGateError(f"controller tcp_load CoM contains boolean: {load_raw!r}")
-            try:
-                com_mm_arr = np.asarray(raw_com, dtype=float)
-            except (TypeError, ValueError) as exc:
-                raise SafetyGateError(f"controller tcp_load CoM is non-numeric: {load_raw!r}") from exc
-            if com_mm_arr.shape != (3,) or not bool(np.all(np.isfinite(com_mm_arr))):
-                raise SafetyGateError(f"controller tcp_load CoM must be 3 finite values: {load_raw!r}")
-            com_m = (com_mm_arr / 1000.0).tolist()
+            mass_kg, com_mm_list = parsed_load
+            com_m = (np.asarray(com_mm_list, dtype=float) / 1000.0).tolist()
             offset_xyz_norm_mm = float(np.linalg.norm(np.asarray(settled_tcp_offset[:3], dtype=float)))
             ft_enabled = is_hardware_ft_sensor_enabled(hw_robot._arm)
             model_has_ft = has_ft_sensor(hw_robot.model)
@@ -838,7 +825,7 @@ def run_hardware_dynamics_validation(
             def _seg(a: np.ndarray, b: np.ndarray) -> np.ndarray:
                 disp = float(np.max(np.abs(b - a)))
                 t_v = disp * 1.875 / MAX_DYNAMICS_MOVE_SPEED_RAD_S
-                t_a = float(np.sqrt(5.7735 * disp / 4.0))
+                t_a = float(np.sqrt(_QUINTIC_ACC_COEFF * disp / 4.0))
                 dur = max(0.6, t_v, t_a)
                 return plan_ptp_quintic(a, b, duration=dur, dt=0.02).q
 

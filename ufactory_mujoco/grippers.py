@@ -382,20 +382,6 @@ def _measured_jaw_pad_gap_mm(
     return float(abs(np.dot(right_center - left_center, normal)) * 1000.0)
 
 
-def g2_pad_centers(
-    model: mujoco.MjModel,
-    data: mujoco.MjData,
-    geometry: G2LinkageGeometry = G2_LINKAGE_GEOMETRY,
-    *,
-    left_body: str = "left_finger",
-    right_body: str = "right_finger",
-) -> tuple[np.ndarray, np.ndarray]:
-    """World-frame inner pad centers of Gripper G2."""
-    return _jaw_pad_centers(
-        model, data, geometry.pad_inner_y_m, geometry.pad_center_z_m, left_body, right_body
-    )
-
-
 def measured_g2_pad_gap_mm(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -407,19 +393,6 @@ def measured_g2_pad_gap_mm(
     """Actual pad separation (mm) along the Gripper G2 closing normal in world frame."""
     return _measured_jaw_pad_gap_mm(
         model, data, geometry.pad_inner_y_m, geometry.pad_center_z_m, left_body, right_body
-    )
-
-
-def robotiq_pad_centers(
-    model: mujoco.MjModel,
-    data: mujoco.MjData,
-    variant: str = "robotiq_2f_85",
-) -> tuple[np.ndarray, np.ndarray]:
-    """World-frame inner pad centers of Robotiq 2F-85 or 2F-140."""
-    spec = get_robotiq_spec(variant)
-    g = spec.linkage
-    return _jaw_pad_centers(
-        model, data, g.pad_inner_y_m, g.pad_center_z_m, f"{spec.prefix}_left_finger", f"{spec.prefix}_right_finger"
     )
 
 

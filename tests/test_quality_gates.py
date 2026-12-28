@@ -19,6 +19,19 @@ def _load_script(name: str):
     return mod
 
 
+def test_shared_smoke_script_and_ci_wiring() -> None:
+    """scripts/smoke_examples.sh exists, is valid bash, and CI invokes it directly."""
+    import subprocess
+
+    smoke = ROOT / "scripts" / "smoke_examples.sh"
+    assert smoke.is_file()
+    res = subprocess.run(["bash", "-n", str(smoke)], cwd=ROOT, text=True, capture_output=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+
+    ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "bash scripts/smoke_examples.sh" in ci_text
+
+
 def test_architecture_ast_has_no_violations():
     arch = _load_script("check_architecture")
     assert arch.check_architecture() == []
@@ -101,7 +114,6 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
             workers=2,
             python=py_path,
             skip_mypy=True,
-            check_external_links=False,
             keep_going=False,
         )
 
@@ -145,3 +157,41 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     release_needs = ci["jobs"]["release"]["needs"]
     assert "compat-mujoco-401" in release_needs
+
+
+def test_accept_installed_checksums_and_release_notes(tmp_path: Path):
+    """accept_installed release helpers validate version/archives, emit SHA256SUMS, and render notes."""
+    import zipfile
+
+    ai = _load_script("accept_installed")
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "ufactory_mujoco"\nversion = "9.8.7"\n', encoding="utf-8")
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(
+        "# Changelog\n\n## [9.8.7] - 2026-12-28\n\nRelease overview.\n\n### Added\n- Feature X\n",
+        encoding="utf-8",
+    )
+    whl = dist_dir / "ufactory_mujoco-9.8.7-py3-none-any.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr("ufactory_mujoco/models/dummy.xml", "<mujoco/>")
+    sdist = dist_dir / "ufactory_mujoco-9.8.7.tar.gz"
+    sdist.write_bytes(b"fake-sdist")
+
+    notes = tmp_path / "release_notes.md"
+    ai.prepare_release_notes(
+        dist_dir,
+        tag="v9.8.7",
+        notes_path=notes,
+        pyproject_path=pyproject,
+        changelog_path=changelog,
+        repo="org/repo",
+    )
+    sums = (dist_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+    assert whl.name in sums and sdist.name in sums
+    rendered = notes.read_text(encoding="utf-8")
+    assert "Release overview." in rendered and "Feature X" in rendered and whl.name in rendered
+
+    with pytest.raises(SystemExit):
+        ai.write_checksums(dist_dir, pyproject_path=pyproject, expected_version="9.8.8")
