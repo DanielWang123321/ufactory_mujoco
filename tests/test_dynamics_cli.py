@@ -1401,4 +1401,3 @@ def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypa
     none_arm.tcp_load = None
     s_none = _init_manual_session(none_arm)
     s_none.print_config()
-

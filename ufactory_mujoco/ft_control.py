@@ -45,8 +45,13 @@ FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE = 0, 1, 2
 FT_MODES = (FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE)
 FT_COORD_BASE, FT_COORD_TOOL = 0, 1
 FT_SENSOR_ARMS = ("xarm5", "xarm6", "xarm7", "uf850")
-# xArm Python SDK 1.18.4: APIState.RES_TIMEOUT == 3 (command outcome unknown).
-_SDK_TIMEOUT_CODE = 3
+# xArm Python SDK 1.18.4 UxbusState codes that prove the controller explicitly rejected
+# a command without starting motion: 9=STATE_NOT_READY, 10=INVALID, 12=ERR_PARAM.
+# All other non-zero codes (e.g. 1=ERR_CODE, 2=WAR_CODE, 3=ERR_TOUT, 4=ERR_LENG,
+# 5=ERR_NUM, 6=ERR_PROT, 7=ERR_FUN, 8=ERR_NOTTCP, 11=ERR_OTHER, negative, or None)
+# leave the command outcome uncertain and trigger fail-closed STOP / mode-0 fallback.
+_IDENTIFY_LOAD_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
+_SET_MODE_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
 
 # xArm Python SDK 1.18.4 parameter bounds.
 ADMITTANCE_M_LINEAR_BOUNDS = (0.02, 1.0)
@@ -130,9 +135,9 @@ def _extract_sdk_code(result: Any) -> tuple[int | None, Any]:
     return _strict_int(result), None
 
 
-def _is_uncertain_sdk_code(code: int | None) -> bool:
-    """Return True when an SDK return code indicates an unknown command outcome."""
-    return code is None or code == _SDK_TIMEOUT_CODE or code < 0
+def _is_explicit_reject_sdk_code(code: int | None, *, allowed_reject_codes: frozenset[int]) -> bool:
+    """Return True only when ``code`` proves the controller rejected the command."""
+    return code is not None and code in allowed_reject_codes
 
 
 def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
@@ -345,12 +350,15 @@ class XArmFTSensor:
                     "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
                     "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
                 )
-            if _is_uncertain_sdk_code(code):
+            if code != 0:
+                if _is_explicit_reject_sdk_code(
+                    code, allowed_reject_codes=_IDENTIFY_LOAD_EXPLICIT_REJECT_CODES
+                ):
+                    explicit_reject = True
+                    raise SafetyGateError(f"iden_ft_sensor_load_offset failed with SDK code {code}")
                 raise SafetyGateError(
                     f"iden_ft_sensor_load_offset outcome unknown (response={raw!r}, code={code!r})"
                 )
-            if code != 0:
-                explicit_reject = True
             return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
         except BaseException as exc:
             if not explicit_reject:
@@ -409,7 +417,9 @@ class XArmFTSensor:
             raw_mode = self.arm.set_ft_sensor_mode(target)
             mode_code, _ = _extract_sdk_code(raw_mode)
             if mode_code != 0:
-                explicit_reject = not _is_uncertain_sdk_code(mode_code)
+                explicit_reject = _is_explicit_reject_sdk_code(
+                    mode_code, allowed_reject_codes=_SET_MODE_EXPLICIT_REJECT_CODES
+                )
                 raise SafetyGateError(
                     f"set_ft_sensor_mode({target}) failed with SDK code {raw_mode!r}"
                 )
@@ -523,17 +533,29 @@ def _connect(ip: str) -> Any:
 
 
 def _stream(sensor: XArmFTSensor, duration_s: float, rate_hz: float) -> list[dict[str, Any]]:
+    start = time.monotonic()
+    deadline = start + duration_s
     samples = [sensor.read_wrench()]
+    if duration_s <= 0.0:
+        return samples
     period = 1.0 / rate_hz
-    deadline = time.monotonic() + duration_s
-    while time.monotonic() < deadline:
-        time.sleep(period)
+    next_tick = start + period
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        sleep_s = min(max(0.0, next_tick - now), deadline - now)
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+        now_after = time.monotonic()
+        if now_after >= deadline:
+            break
         samples.append(sensor.read_wrench())
+        next_tick = max(next_tick + period, time.monotonic())
     return samples
 
 
 def _run(args: argparse.Namespace, arm: Any) -> dict[str, Any]:
-    verify_controller_robot(arm, args.robot)
     sensor = XArmFTSensor(arm, robot=args.robot)
     out: dict[str, Any] = {"command": args.command, "robot": args.robot}
     if args.command == "status":
@@ -620,7 +642,7 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
         return 1
     motion_cmd = False
     try:
-        verify_controller_robot(arm, args.robot)
+        verify_controller_robot(arm, args.robot, strict=True)
         motion_cmd = args.command in _MOTION_COMMANDS
         result = _run(args, arm)
     except BaseException as exc:

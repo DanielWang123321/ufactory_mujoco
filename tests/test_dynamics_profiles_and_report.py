@@ -1004,4 +1004,3 @@ def test_m05_jsonable_and_jsonl_sanitize_numpy_non_finite(tmp_path):
     for line in raw_lines:
         assert "NaN" not in line and "Infinity" not in line
         json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"bad constant {c}")))
-

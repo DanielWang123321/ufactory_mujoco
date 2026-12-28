@@ -508,6 +508,7 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
     class _MinimalArm:
         def __init__(self, *, use_rpc: bool = True, rpc_code: int = 0, report_type: str = "rich") -> None:
             self.connected = True
+            self.axis = 6
             self.device_type = 6
             self.serial_number = SYNTHETIC_XARM6_SN
             self.error_code = 0
@@ -1259,3 +1260,137 @@ def test_b04_overload_raise_does_not_skip_c31_update_on_arm() -> None:
             results[ov_mode] = (float(np.max(last.credits)), robot.collision_monitor.is_latched)
     assert results["raise"][1] is True and results["ignore"][1] is True
     assert results["raise"][0] == pytest.approx(results["ignore"][0], abs=1e-9)
+
+
+def test_a06_reordered_actuators_preserve_c31_servo_lag_and_velocity_ik() -> None:
+    """A06: swapping J1/J6 actuator declarations keeps C31, servo lag, mujoco_delay, and velocity IK identical."""
+    import re
+    from pathlib import Path
+
+    from ufactory_mujoco import ArmCollisionMonitor, SimRobot
+    from ufactory_mujoco.compose import load_spec
+
+    def _reordered_xarm6(swapped: bool) -> mujoco.MjSpec:
+        spec = load_spec("xarm6")
+        spec.meshdir = str(Path(spec.modelfiledir) / spec.meshdir)
+        xml = spec.to_xml()
+        acts = re.findall(r'    <general name="act.*', xml)
+        assert len(acts) == 6
+        if swapped:
+            xml = xml.replace(acts[0], "__SWAP__").replace(acts[5], acts[0]).replace("__SWAP__", acts[5])
+        return mujoco.MjSpec.from_string(xml)
+
+    results = []
+    for swapped in (False, True):
+        cfg = ArmCollisionMonitorConfig(sensitivity=5, mode="record")
+        with SimRobot(
+            _reordered_xarm6(swapped),
+            start=[0.0, 0.3, -0.8, 0.0, 0.0, 0.0],
+            timestep=0.002,
+            servo_lag="delay_lpf",
+            collision_monitor_config=cfg,
+            viewer=False,
+        ) as robot:
+            j6_idx = list(robot._arm_dof_ids).index(int(robot.model.joint("joint6").dofadr[0]))
+            assert j6_idx == 5
+            assert robot.collision_monitor.detector.joint_coefficients.torque_scale[j6_idx] == pytest.approx(0.5)
+            assert robot.servo_lag_filter is not None
+            assert robot.servo_lag_filter.config.lpf_tau_ms[j6_idx] == pytest.approx(62.0)
+
+            twist = np.array([0.01, 0.0, 0.01, 0.0, 0.01, 0.0])
+            np.testing.assert_allclose(
+                robot.solve_tcp_velocity(twist),
+                robot.solve_tcp_velocity(twist, q=robot.get_joint_positions()),
+                atol=1e-12,
+            )
+
+        with SimRobot(
+            _reordered_xarm6(swapped),
+            start=[0.0, 0.3, -0.8, 0.0, 0.0, 0.0],
+            timestep=0.002,
+            collision_monitor_config=cfg,
+            viewer=False,
+        ) as robot_cl:
+            q = robot_cl.get_joint_positions()
+            robot_cl.data.qfrc_applied[5] = 3.5
+            first_hit = None
+            traj = []
+            for step_i in range(1, 101):
+                q[5] += 0.001
+                robot_cl.set_joint_positions(q)
+                robot_cl.step()
+                traj.append(robot_cl.data.qpos.copy())
+                res = robot_cl.collision_monitor.last_result
+                if res is not None and res.triggered and first_hit is None:
+                    first_hit = step_i
+            results.append((first_hit, np.asarray(traj)))
+
+    assert results[0][0] == 75 and results[1][0] == 75
+    np.testing.assert_allclose(results[0][1], results[1][1], atol=1e-12)
+
+    # Direct ArmCollisionMonitor construction with reordered actuator_ids still assigns small-joint coeff to joint6.
+    swapped_model = _reordered_xarm6(True).compile()
+    mon_direct = ArmCollisionMonitor(
+        swapped_model,
+        list(range(6)),
+        robot_key="xarm6",
+        config=ArmCollisionMonitorConfig(sensitivity=5, mode="record"),
+    )
+    assert mon_direct._joint_names[0] == "joint6"
+    assert mon_direct.detector.joint_coefficients.torque_scale[0] == pytest.approx(0.5)
+    assert mon_direct.detector.joint_coefficients.torque_scale[5] == pytest.approx(1.0)
+
+    # Duplicate actuator driving the same joint raises ValueError explicitly.
+    dup_xml = """<mujoco model="dup_arm">
+      <worldbody><body name="b1"><joint name="joint1" type="hinge"/><geom type="sphere" size="0.05"/></body></worldbody>
+      <actuator>
+        <position name="a1" joint="joint1" kp="10"/>
+        <position name="a2" joint="joint1" kp="10"/>
+      </actuator>
+    </mujoco>"""
+    with pytest.raises(ValueError, match="ambiguous arm actuator mapping"):
+        SimRobot(mujoco.MjModel.from_xml_string(dup_xml), viewer=False)
+
+
+def test_a10_overload_warning_as_error_still_observes_and_latches_c31() -> None:
+    """A10: escalating TorqueOverloadWarning to error still delivers the step snapshot to C31 on arm & rail."""
+    from ufactory_mujoco import RailSimulation, SimRobot, TorqueOverloadWarning
+
+    for mode in ("ignore", "warn", "raise"):
+        with (
+            SimRobot(
+                "xarm6",
+                start=[0.0, 0.3, -0.8, 0.0, 0.0, 0.0],
+                timestep=0.002,
+                collision_sensitivity=5,
+                overload_mode=mode,
+                overload_min_steps=75,
+                viewer=False,
+            ) as robot,
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", TorqueOverloadWarning)
+            robot.set_joint_positions(np.array([0.0, -0.2, -0.8, 0.0, 0.0, 0.0]))
+            robot.data.qfrc_applied[1] = 250.0
+            with pytest.raises(CollisionMonitorError):
+                for _ in range(75):
+                    robot.step()
+            assert robot.collision_monitor.step_count == 75
+            assert robot.collision_monitor.is_latched is True
+
+    # Also verify RailSimulation under -W error TorqueOverloadWarning.
+    with (
+        RailSimulation(
+            "xarm6_with_al0700",
+            collision_sensitivity=5,
+            overload_mode="warn",
+            overload_min_steps=1,
+        ) as rail,
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", TorqueOverloadWarning)
+        j2_aid = int(rail.torque_monitor._act_ids[1])
+        rail.model.actuator_forcerange[j2_aid] = [-1.0, 1.0]
+        with pytest.raises(TorqueOverloadWarning):
+            rail.step()
+        assert rail.collision_monitor.step_count == 1

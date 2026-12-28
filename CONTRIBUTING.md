@@ -39,6 +39,7 @@ CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 | :--- | :--- |
 | `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 26-module core-domain `mypy`, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
 | `test` | full `pytest -n 2 --dist=loadfile` on Python 3.14 and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus headless example smoke checks via `scripts/smoke_examples.sh` |
+| `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility gate covering C31 collision monitoring, servo lag, and version guards |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
 | `release` | `v*` tag pushes only: after all checks pass, verifies tag parity with `pyproject.toml`, writes `SHA256SUMS.txt`, and creates/updates a Draft GitHub Release with wheel, sdist, checksums, and extracted changelog notes |

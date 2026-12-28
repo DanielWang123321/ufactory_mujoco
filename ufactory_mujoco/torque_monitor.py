@@ -162,6 +162,19 @@ class ArmTorqueMonitor:
         self._max_ff_utilization = 0.0
         self._per_joint_overload_steps: dict[str, int] = {name: 0 for name in self._joint_names}
         self._peak_event: TorqueOverloadEvent | None = None
+        self._pending_notification: tuple[Literal["warn", "raise"], str, TorqueOverloadEvent] | None = None
+
+    def flush_pending(self) -> None:
+        """Emit any deferred overload warning or error recorded by ``check_step(..., emit=False)``."""
+        pending = self._pending_notification
+        self._pending_notification = None
+        if pending is None:
+            return
+        kind, msg, event = pending
+        if kind == "warn":
+            warnings.warn(msg, TorqueOverloadWarning, skip_file_prefixes=(_PACKAGE_DIR,))
+        else:
+            raise TorqueOverloadError(msg, event=event)
 
     def check_step(
         self,
@@ -169,6 +182,7 @@ class ArmTorqueMonitor:
         *,
         tau_ff: np.ndarray | None = None,
         tau_ff_order: Literal["actuator", "dof"] | None = None,
+        emit: bool = True,
     ) -> TorqueOverloadEvent | None:
         """Inspect one completed physics step and enforce ``self.mode``.
 
@@ -337,7 +351,13 @@ class ArmTorqueMonitor:
                 f"[{step_peak_event.limit_low:.3f}, {step_peak_event.limit_high:.3f}] Nm "
                 f"({step_peak_event.utilization * 100.0:.1f}% limit, excess={step_peak_event.excess:.4g} Nm)."
             )
-            if should_warn:
+            if not emit:
+                self._pending_notification = (
+                    "warn" if should_warn else "raise",
+                    msg,
+                    step_peak_event,
+                )
+            elif should_warn:
                 warnings.warn(msg, TorqueOverloadWarning, skip_file_prefixes=(_PACKAGE_DIR,))
             else:
                 raise TorqueOverloadError(msg, event=step_peak_event)

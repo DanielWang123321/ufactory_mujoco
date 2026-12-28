@@ -376,13 +376,16 @@ class ControllerIdentityTests(unittest.TestCase):
             verify_controller_robot(fake, "xarm6")
         with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
             verify_hardware_identity_and_calibration(fake, robot="xarm6", calibration_path=CALIB_PATH)
+        # Strict default refuses unreadable or unmapped device types outside CONTROLLER_DEVICE_TYPES.
+        for unmapped in (None, 0, 8, 11, 13, 99):
+            fake.device_type = unmapped
+            with self.assertRaisesRegex(SafetyGateError, "unknown or unreadable"):
+                verify_controller_robot(fake, "xarm6")
         fake.device_type = None
         err = io.StringIO()
         with redirect_stderr(err):
-            self.assertIsNone(verify_controller_robot(fake, "xarm6"))
+            self.assertIsNone(verify_controller_robot(fake, "xarm6", strict=False))
         self.assertIn("[WARN]", err.getvalue())
-        with self.assertRaisesRegex(SafetyGateError, "unknown or unreadable"):
-            verify_controller_robot(fake, "xarm6", strict=True)
         fake.device_type, fake.axis = 7, 7
         with self.assertRaisesRegex(SafetyGateError, "DOF"):
             verify_controller_robot(fake, "xarm6")
@@ -1638,3 +1641,43 @@ def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt(
             XArmRobot("192.0.2.1", robot="xarm6", read_only=True)
     assert ("disconnect", ()) in ki_arm.calls
 
+
+def test_a18_read_tcp_offset_settled_accepts_sdk_normal_and_rich_and_rejects_real():
+    """A18: xArm SDK 1.18.4 normal & rich packets both settle tcp_offset; real report type is rejected."""
+    import contextlib
+    import struct
+    from types import SimpleNamespace
+
+    from ufactory_mujoco.calibration import CalibrationError, read_tcp_offset_settled
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        from xarm.wrapper import XArmAPI
+
+    for report_type, pkt_len in (("normal", 145), ("rich", 245)):
+        arm = XArmAPI(do_not_open=True, report_type=report_type, is_radian=True)
+        inner = arm._arm
+        inner.arm_cmd = SimpleNamespace()
+        inner._stream_report = SimpleNamespace(connected=True, close=lambda: None)
+        inner._is_sync = True
+        inner._version_number = [2, 8, 0]
+        inner._is_old_protocol = False
+        arm.get_err_warn_code = lambda: (0, [0, 0])
+
+        # Before any packet arrives, both normal and rich must fail closed on timeout=0.
+        with pytest.raises(CalibrationError, match="initial report"):
+            read_tcp_offset_settled(arm, timeout_s=0.0)
+
+        packet = bytearray(pkt_len)
+        struct.pack_into(">IB", packet, 0, pkt_len, 2)
+        struct.pack_into("<f", packet, 99, 75.0)
+        struct.pack_into("<f", packet, 115, 1.0)
+        inner._handle_report_data(bytes(packet))
+        offset = read_tcp_offset_settled(arm, timeout_s=0.0)
+        np.testing.assert_allclose(offset, [0.0, 0.0, 75.0, 0.0, 0.0, 0.0], atol=1e-5)
+
+    # Real report stream does not carry tcp_offset and must be refused immediately.
+    arm_real = XArmAPI(do_not_open=True, report_type="real", is_radian=True)
+    arm_real._arm._stream_report = SimpleNamespace(connected=True, close=lambda: None)
+    arm_real.get_err_warn_code = lambda: (0, [0, 0])
+    with pytest.raises(CalibrationError, match="report stream type 'real'"):
+        read_tcp_offset_settled(arm_real, timeout_s=0.0)

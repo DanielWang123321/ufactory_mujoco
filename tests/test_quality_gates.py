@@ -86,3 +86,62 @@ def test_publish_workflow_uses_oidc_without_static_tokens():
         publish_steps = [s for s in job["steps"] if "gh-action-pypi-publish" in str(s.get("uses", ""))]
         assert len(publish_steps) == 1
         assert "password" not in publish_steps[0].get("with", {})
+
+
+def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch):
+    """N05: _build_steps checks xdist in --python target interpreter rather than the launcher."""
+    import argparse
+    import subprocess
+
+    qc = _load_script("quality_check")
+
+    def _make_args(py_path: str) -> argparse.Namespace:
+        return argparse.Namespace(
+            mode="fast",
+            workers=2,
+            python=py_path,
+            skip_mypy=True,
+            check_external_links=False,
+            keep_going=False,
+        )
+
+    # Direction 1: launcher has xdist, target does NOT -> no -n flag.
+    monkeypatch.setattr(
+        qc.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=1),
+    )
+    steps_no = dict(qc._build_steps(_make_args("/fake/py_without_xdist")))
+    assert "-n" not in steps_no["pytest-fast"]
+
+    # Direction 2: launcher does NOT have xdist, target DOES -> includes -n 2 --dist=loadfile.
+    monkeypatch.setattr(qc.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(
+        qc.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0),
+    )
+    steps_yes = dict(qc._build_steps(_make_args("/fake/py_with_xdist")))
+    assert "-n" in steps_yes["pytest-fast"] and "--dist=loadfile" in steps_yes["pytest-fast"]
+
+
+def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
+    """N03, N04, A17: verify publish tag/HEAD commit parity, isolated wheel import check, and CI release.needs."""
+    import yaml
+
+    pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+    build_steps = pub["jobs"]["build-and-verify"]["steps"]
+    verify_step = next(s for s in build_steps if s.get("name") == "Verify version parity and CHANGELOG entry")
+    verify_run = verify_step["run"]
+    assert "refs/tags/" in verify_run and "HEAD^{commit}" in verify_run
+    assert "GITHUB_REF_TYPE" in verify_step["env"]
+
+    smoke_step = next(s for s in build_steps if s.get("name") == "Clean-venv wheel install smoke check")
+    smoke_run = smoke_step["run"]
+    assert "/tmp/publish-smoke-cwd" in smoke_run
+    assert "python -I -c" in smoke_run
+    assert "is_relative_to" in smoke_run
+
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    release_needs = ci["jobs"]["release"]["needs"]
+    assert "compat-mujoco-401" in release_needs

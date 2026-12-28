@@ -674,3 +674,43 @@ def test_task_cli_rejects_dynamics_options_on_the_controller(monkeypatch, tmp_pa
         "--headless", "--report", str(tmp_path / "r2.json"),
     ])
     assert rc_dir == 2
+
+
+def test_n02_bare_filename_prefers_calibration_dir_over_cwd_while_dot_slash_selects_cwd(monkeypatch, tmp_path):
+    """N02: bare filename searches calibration_dir before CWD; './demo.yaml' explicitly selects CWD."""
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_ENV, raising=False)
+    monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_DIR_ENV, raising=False)
+    cwd_dir = tmp_path / "cwd"
+    chosen_dir = tmp_path / "chosen"
+    empty_dir = tmp_path / "empty"
+    cwd_dir.mkdir()
+    chosen_dir.mkdir()
+    empty_dir.mkdir()
+
+    # Same filename AND same serial number, different damping values to distinguish which file won.
+    p_cwd = write_synthetic_dynamics_calibration_yaml(
+        cwd_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN, filename="demo.yaml"
+    )
+    p_chosen = write_synthetic_dynamics_calibration_yaml(
+        chosen_dir, "xarm6", serial_number=SYNTHETIC_XARM6_SN, filename="demo.yaml"
+    )
+    data_chosen = yaml.safe_load(p_chosen.read_text(encoding="utf-8"))
+    data_chosen["joints"]["joint1"]["damping"] = 12.345
+    p_chosen.write_text(yaml.safe_dump(data_chosen, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+
+    sel_bare = jd.selection_from_args(None, "demo.yaml", robot="xarm6", calibration_dir=chosen_dir)
+    assert sel_bare.calibration is not None
+    assert Path(sel_bare.calibration.source_path) == p_chosen.resolve()
+    assert sel_bare.physical_values("xarm6").damping[0] == pytest.approx(12.345)
+
+    sel_explicit_cwd = jd.selection_from_args(None, "./demo.yaml", robot="xarm6", calibration_dir=chosen_dir)
+    assert sel_explicit_cwd.calibration is not None
+    assert Path(sel_explicit_cwd.calibration.source_path) == p_cwd.resolve()
+    assert sel_explicit_cwd.physical_values("xarm6").damping[0] != pytest.approx(12.345)
+
+    # When search directories contain no match, bare filename falls back to CWD.
+    sel_fallback = jd.selection_from_args(None, "demo.yaml", robot="xarm6", calibration_dir=empty_dir)
+    assert sel_fallback.calibration is not None
+    assert Path(sel_fallback.calibration.source_path) == p_cwd.resolve()

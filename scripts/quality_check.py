@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Typed core-domain modules checked by mypy in CI and local quality runs.
 CORE_MYPY_TARGETS: tuple[str, ...] = (
+    "ufactory_mujoco/_arm_mapping.py",
     "ufactory_mujoco/_gripper_math.py",
     "ufactory_mujoco/_rotations.py",
     "ufactory_mujoco/_sdk.py",
@@ -61,6 +62,30 @@ def _run_step(name: str, cmd: list[str]) -> tuple[bool, float]:
     return proc.returncode == 0, elapsed
 
 
+def _interpreter_has_module(python_exe: str, module_name: str) -> bool:
+    """Return True when ``module_name`` is importable in the target ``python_exe`` environment."""
+    try:
+        same_interp = Path(python_exe).resolve() == Path(sys.executable).resolve()
+    except OSError:
+        same_interp = python_exe == sys.executable
+    if same_interp:
+        return importlib.util.find_spec(module_name) is not None
+    try:
+        proc = subprocess.run(
+            [
+                python_exe,
+                "-c",
+                f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module_name!r}) else 1)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
 def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
     py = args.python
     steps: list[tuple[str, list[str]]] = [
@@ -80,7 +105,7 @@ def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
         if args.mode == "fast":
             pytest_cmd.extend(["-m", "not slow"])
         if args.workers > 1:
-            if importlib.util.find_spec("xdist") is not None:
+            if _interpreter_has_module(py, "xdist"):
                 pytest_cmd.extend(["-n", str(args.workers), "--dist=loadfile"])
             else:
                 print(

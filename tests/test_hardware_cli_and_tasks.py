@@ -920,4 +920,3 @@ def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, cap
     )
     assert rep_conflict["success"] is False
     assert any("mutually exclusive" in f for f in rep_conflict["failures"])
-

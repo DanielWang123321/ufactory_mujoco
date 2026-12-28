@@ -253,6 +253,34 @@ def _raise_if_tcp_offset_unreported(arm: object, *, sdk_version: str | None = No
     _raise_if_offset_unreported(arm, field_name="tcp_offset", sdk_version=sdk_version, sync_rpc=sync_rpc)
 
 
+def _positive_finite_float(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and float(value) > 0.0
+    )
+
+
+def _normal_report_packet_received(obj: object) -> bool:
+    """Return True when SDK ``normal`` report stream shows at least one processed packet.
+
+    In xArm Python SDK 1.18.4, ``__handle_report_normal`` / ``__handle_report_normal_old``
+    populate ``tcp_offset`` and ``tcp_load`` and flip ``_is_first_report`` to ``False`` while
+    updating ``_last_update_state_time`` and ``_max_report_interval``, without ever setting
+    ``_first_report_over`` (which is only set by the ``rich`` / polling report paths).
+    """
+    if bool(getattr(obj, "_first_report_over", False)):
+        return True
+    if hasattr(obj, "_is_first_report") and getattr(obj, "_is_first_report", True) is not False:
+        return False
+    has_timing = any(
+        _positive_finite_float(getattr(obj, attr, None))
+        for attr in ("_last_update_state_time", "_last_update_err_time", "_max_report_interval")
+    )
+    return has_timing
+
+
 def _report_stream_status(arm: object) -> tuple[bool, bool, str | None]:
     """Return ``(has_status_fields, ready, disabled_reason)`` for controller report readiness."""
     inner = getattr(arm, "_arm", None)
@@ -268,14 +296,29 @@ def _report_stream_status(arm: object) -> tuple[bool, bool, str | None]:
             has_fields = True
             if obj._enable_report is False:
                 return True, False, "controller report stream is disabled (_enable_report=False)"
+        report_type = getattr(obj, "_report_type", getattr(obj, "report_type", None))
+        if isinstance(report_type, str) and report_type.strip().lower() == "real":
+            return True, False, "controller report stream type 'real' does not include tcp_offset or tcp_load"
     for obj in (arm, inner):
         if obj is None:
             continue
-        for attr in ("reported", "_first_report_over"):
-            if hasattr(obj, attr):
-                has_fields = True
-                if not bool(getattr(obj, attr)):
+        if hasattr(obj, "reported"):
+            has_fields = True
+            if not bool(getattr(obj, "reported", False)):
+                return True, False, None
+        report_type = getattr(obj, "_report_type", getattr(obj, "report_type", None))
+        is_normal = isinstance(report_type, str) and report_type.strip().lower() == "normal"
+        if hasattr(obj, "_first_report_over"):
+            has_fields = True
+            if is_normal:
+                if not _normal_report_packet_received(obj):
                     return True, False, None
+            elif not bool(getattr(obj, "_first_report_over", False)):
+                return True, False, None
+        elif is_normal and hasattr(obj, "_is_first_report"):
+            has_fields = True
+            if not _normal_report_packet_received(obj):
+                return True, False, None
     return has_fields, True, None
 
 

@@ -187,3 +187,91 @@ def test_create_sim_gripper_fallback_and_anonymous_actuator():
         assert robot.get_gripper_position() == pytest.approx(0.5)
         with pytest.raises(ValueError, match="speed_percent=0"):
             robot.set_gripper(0.5, speed_percent=0.0)
+
+
+def test_n01_sim_gripper_enforces_c31_collision_latch_across_backends() -> None:
+    """N01: robot.sim_gripper.set_gap / set_position obey the same C31 latch gate as SimRobot."""
+    import numpy as np
+
+    from ufactory_mujoco import CollisionMonitorError
+
+    recipes = (
+        "xarm6_with_gripper",
+        "xarm6_with_bio_gripper",
+        "xarm6_with_robotiq_2f_85",
+        "lite6_with_gripper",
+    )
+    for recipe_name in recipes:
+        with SimRobot(recipe_name, collision_sensitivity=5, collision_rebound=False, viewer=False) as robot:
+            sg = robot.sim_gripper
+            assert sg is not None and sg.has_actuator
+            robot.open_gripper(wait=False)
+            robot.settle(0.05)
+
+            # Force C31 latch on joint1.
+            body_id = robot.model.body("link1").id
+            robot.data.xfrc_applied[body_id, 5] = -25.0
+            target = robot.get_joint_positions()
+            target[0] -= 0.4
+            with pytest.raises(CollisionMonitorError):
+                robot.move_joints(target, duration=1.0)
+            assert robot.collision_monitor.is_latched
+            robot.data.xfrc_applied[:] = 0.0
+
+            aid = robot.gripper_actuator_id
+            assert aid is not None
+            saved_ctrl = float(robot.data.ctrl[aid])
+            saved_forcerange = robot.model.actuator_forcerange[aid].copy()
+            saved_gap = sg.get_gap(measured=False)
+            saved_pos = sg.get_position()
+
+            with pytest.raises(CollisionMonitorError):
+                sg.set_gap(sg.spec.closed_gap_m + 0.005, speed_percent=50.0, force_percent=40.0)
+            with pytest.raises(CollisionMonitorError):
+                sg.set_position(0.8, speed_percent=50.0, force_percent=40.0)
+
+            assert float(robot.data.ctrl[aid]) == pytest.approx(saved_ctrl)
+            np.testing.assert_allclose(robot.model.actuator_forcerange[aid], saved_forcerange)
+            assert sg.get_gap(measured=False) == pytest.approx(saved_gap)
+            assert sg.get_position() == pytest.approx(saved_pos)
+
+            before_measured = sg.get_gap(measured=True)
+            robot.clean_collision_error()
+            robot.settle(0.1)
+            assert abs(sg.get_gap(measured=True) - before_measured) < 0.003
+
+
+def test_c31_pauses_preexisting_gripper_travel_and_resumes_on_new_command() -> None:
+    """Boundary 1 (Plan A): C31 pauses in-flight calibrated jaw travel while holding grip; new command resumes."""
+    from ufactory_mujoco import CollisionMonitorError
+
+    for recipe_name in ("xarm6_with_gripper", "xarm6_with_bio_gripper"):
+        with SimRobot(recipe_name, collision_sensitivity=5, collision_rebound=True, viewer=False) as robot:
+            sg = robot.sim_gripper
+            assert sg is not None
+            robot.open_gripper(wait=True)
+            open_gap = robot.get_gripper_gap(measured=True)
+            close_target = sg.spec.closed_gap_m + 0.005
+            robot.set_gripper_gap(close_target, speed_percent=20.0)
+
+            body_id = robot.model.body("link1").id
+            robot.data.xfrc_applied[body_id, 5] = -25.0
+            q_goal = robot.get_joint_positions()
+            q_goal[0] -= 0.4
+            with pytest.raises(CollisionMonitorError):
+                robot.move_joints(q_goal, duration=1.0)
+            robot.data.xfrc_applied[:] = 0.0
+
+            gap_at_latch = robot.get_gripper_gap(measured=True)
+            assert gap_at_latch > close_target + 0.01
+            robot.clean_collision_error()
+            robot.settle(0.2)
+            # Without a new gripper command, paused jaw stays near latch position (does not keep closing).
+            gap_after_clear = robot.get_gripper_gap(measured=True)
+            assert abs(gap_after_clear - gap_at_latch) < 0.003
+
+            # Explicit new command after clearing error resumes motion cleanly.
+            robot.set_gripper_gap(close_target)
+            robot.settle(0.25)
+            assert robot.get_gripper_gap(measured=True) < gap_after_clear - 0.005
+            assert open_gap > gap_after_clear

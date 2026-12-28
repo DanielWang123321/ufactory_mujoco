@@ -14,6 +14,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from ._arm_mapping import resolve_model_arm_mapping, resolve_spec_arm_actuator_names
 from ._sim_step import ft_sensor_needs_reset, step_with_arm_feedforward
 from .bio_g2 import BioG2ControlOutput, BioGripperG2Controller
 from .collision_monitor import (
@@ -32,7 +33,6 @@ from .gripper_protocol import (
     create_sim_gripper,
 )
 from .grippers import (
-    GRIPPER_ACTUATOR_NAMES,
     GripperSpec,
     bilateral_finger_contact,
     bodies_in_contact,
@@ -53,7 +53,13 @@ from .servo_lag import (
     resolve_servo_lag_config,
     seed_mujoco_actuator_history,
 )
-from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
+from .torque_monitor import (
+    ArmTorqueMonitor,
+    OverloadMode,
+    TorqueOverloadError,
+    TorqueOverloadSummary,
+    TorqueOverloadWarning,
+)
 from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
 
@@ -126,11 +132,7 @@ class SimRobot(RobotInterface):
             if timestep is not None:
                 spec.option.timestep = float(timestep)
             arm_guess = arm_for_model_name(spec.modelname)
-            arm_acts = [
-                a.name
-                for a in spec.actuators
-                if int(a.trntype) == int(mujoco.mjtTrn.mjTRN_JOINT) and a.name not in GRIPPER_ACTUATOR_NAMES
-            ]
+            arm_acts = resolve_spec_arm_actuator_names(spec, robot_key=arm_guess)
             if arm_acts:
                 lag_pre = resolve_servo_lag_config(lag_requested, robot_key=arm_guess, dof=len(arm_acts))
                 apply_mujoco_actuator_delay(spec, arm_acts, lag_pre, dt_s=float(spec.option.timestep))
@@ -161,35 +163,14 @@ class SimRobot(RobotInterface):
             site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "link_tcp")
         self._site = site_id
 
-        # --- Detect gripper actuator and collect explicit arm joint/actuator indices ---
-        self._gripper_actuator_id: int | None = None
-        self._gripper_ctrl_range: np.ndarray | None = None
-        arm_act_ids: list[int] = []
-        arm_jnt_ids: list[int] = []
-        arm_qpos_ids: list[int] = []
-        arm_dof_ids: list[int] = []
-
-        for i in range(self.model.nu):
-            name = self.model.actuator(i).name
-            if name in GRIPPER_ACTUATOR_NAMES and self._gripper_actuator_id is None:
-                self._gripper_actuator_id = i
-                self._gripper_ctrl_range = self.model.actuator(i).ctrlrange.copy()
-                continue
-            if int(self.model.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-                jnt_id = int(self.model.actuator_trnid[i, 0])
-                if int(self.model.jnt_type[jnt_id]) in (
-                    int(mujoco.mjtJoint.mjJNT_HINGE),
-                    int(mujoco.mjtJoint.mjJNT_SLIDE),
-                ):
-                    arm_act_ids.append(i)
-                    arm_jnt_ids.append(jnt_id)
-                    arm_qpos_ids.append(int(self.model.jnt_qposadr[jnt_id]))
-                    arm_dof_ids.append(int(self.model.jnt_dofadr[jnt_id]))
-
-        self._arm_act_ids = np.asarray(arm_act_ids, dtype=np.intp)
-        self._arm_jnt_ids = np.asarray(arm_jnt_ids, dtype=np.intp)
-        self._arm_qpos_ids = np.asarray(arm_qpos_ids, dtype=np.intp)
-        self._arm_dof_ids = np.asarray(arm_dof_ids, dtype=np.intp)
+        # --- Detect gripper actuator and collect canonical physical-axis arm indices ---
+        arm_mapping, self._gripper_actuator_id, self._gripper_ctrl_range = resolve_model_arm_mapping(
+            self.model, robot_key=arm
+        )
+        self._arm_act_ids = arm_mapping.act_ids
+        self._arm_jnt_ids = arm_mapping.jnt_ids
+        self._arm_qpos_ids = arm_mapping.qpos_ids
+        self._arm_dof_ids = arm_mapping.dof_ids
         self._n_arm_actuators: int = int(len(self._arm_act_ids))
         self._n_arm_qpos: int = int(len(self._arm_qpos_ids))
         self._n_arm_dof: int = int(len(self._arm_dof_ids))
@@ -276,6 +257,7 @@ class SimRobot(RobotInterface):
             open_ctrl=self._gripper_open_ctrl,
             close_ctrl=self._gripper_close_ctrl,
             n_arm_qpos=self._n_arm_qpos,
+            motion_gate=self._assert_no_collision_latch,
         )
 
         mujoco.mj_forward(self.model, self.data)
@@ -448,6 +430,8 @@ class SimRobot(RobotInterface):
             self._sim_gripper.step(float(self.model.opt.timestep))
 
     def _on_collision_hold(self, data: mujoco.MjData) -> None:
+        if self._sim_gripper is not None:
+            self._sim_gripper.pause_for_collision()
         if self._servo_lag_filter is None or self._n_arm_actuators == 0:
             return
         q_hold = np.array(data.ctrl[self._arm_act_ids], dtype=np.float64, copy=True)
@@ -507,7 +491,6 @@ class SimRobot(RobotInterface):
             lag_out = self._servo_lag_filter.step(self._arm_cmd_q, dt_s=float(self.model.opt.timestep))
             self.data.ctrl[self._arm_act_ids] = lag_out.ctrl_q
         capture = self._collision_monitor.active
-        torque_errors: list[BaseException] = []
         snapshot = step_with_arm_feedforward(
             self.model,
             self.data,
@@ -515,7 +498,7 @@ class SimRobot(RobotInterface):
             before_step2=self._update_gripper_controllers,
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
-            out_torque_error=torque_errors,
+            defer_torque_emit=True,
         )
         collision_exc: CollisionMonitorError | None = None
         if (
@@ -534,11 +517,12 @@ class SimRobot(RobotInterface):
                 self._sync(force=True)
                 collision_exc = exc
         if collision_exc is not None:
-            if torque_errors:
-                collision_exc.add_note(f"concurrent torque overload: {torque_errors[0]}")
+            try:
+                self._torque_monitor.flush_pending()
+            except (TorqueOverloadError, TorqueOverloadWarning) as torque_exc:
+                collision_exc.add_note(f"concurrent torque overload: {torque_exc}")
             raise collision_exc
-        if torque_errors:
-            raise torque_errors[0]
+        self._torque_monitor.flush_pending()
         if self._ft_sensor is not None:
             needs_reset = ft_sensor_needs_reset(
                 self._ft_sensor, float(self.data.time), float(self.model.opt.timestep)

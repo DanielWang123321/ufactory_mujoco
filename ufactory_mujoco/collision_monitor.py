@@ -31,6 +31,7 @@ from typing import Any, Literal
 import mujoco
 import numpy as np
 
+from ._arm_mapping import resolve_actuator_physical_order
 from ._sim_step import ArmStepSnapshot
 from .collision_detection import (
     C31_MIN_JOINT_SPEED_RAD_S,
@@ -38,7 +39,9 @@ from .collision_detection import (
     MAX_COLLISION_SENSITIVITY,
     MIN_COLLISION_SENSITIVITY,
     CollisionCheckResult,
+    CollisionJointCoefficients,
     CurrentCollisionDetector,
+    resolve_joint_coefficients,
 )
 from .compose import load_model
 from .joint_dynamics import arm_for_model_name, kt_output, model_name, profile_values
@@ -359,11 +362,36 @@ class ArmCollisionMonitor:
         self._q_hi = np.asarray(q_hi, dtype=np.float64)
         self._dof = len(act_ids)
 
+        phys_order = resolve_actuator_physical_order(
+            model,
+            act_ids,
+            robot_key=self._canonical_arm,
+        )
+
         kt: np.ndarray | None = None
+        joint_coeffs: CollisionJointCoefficients | None = None
         if self._canonical_arm is not None and self._dof > 0:
             raw_kt = kt_output(self._canonical_arm)
             if raw_kt.shape == (self._dof,):
-                kt = raw_kt
+                kt = raw_kt[list(phys_order)].copy() if phys_order is not None else raw_kt
+            base_coeffs = resolve_joint_coefficients(self._canonical_arm, self._dof)
+            if phys_order is not None:
+                order_idx = list(phys_order)
+                joint_coeffs = CollisionJointCoefficients(
+                    torque_scale=base_coeffs.torque_scale[order_idx].copy(),
+                    time_scale=base_coeffs.time_scale[order_idx].copy(),
+                    is_small_joint=base_coeffs.is_small_joint[order_idx].copy(),
+                )
+            else:
+                joint_coeffs = base_coeffs
+        elif phys_order is not None and self._dof > 0:
+            base_coeffs = resolve_joint_coefficients(self._robot_key, self._dof)
+            order_idx = list(phys_order)
+            joint_coeffs = CollisionJointCoefficients(
+                torque_scale=base_coeffs.torque_scale[order_idx].copy(),
+                time_scale=base_coeffs.time_scale[order_idx].copy(),
+                is_small_joint=base_coeffs.is_small_joint[order_idx].copy(),
+            )
 
         self._detector = CurrentCollisionDetector(
             self._robot_key,
@@ -371,6 +399,7 @@ class ArmCollisionMonitor:
             sensitivity=self._config.sensitivity if self._dof > 0 else 0,
             kt_output_nm_per_a=kt if (kt is not None and kt.shape == (max(1, self._dof),)) else None,
             min_speed_rad_s=self._config.min_speed_rad_s,
+            joint_coefficients=joint_coeffs if (joint_coeffs is not None and self._dof > 0) else None,
         )
         self._rebound_enabled = bool(self._config.rebound_enabled)
 

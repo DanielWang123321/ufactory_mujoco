@@ -38,6 +38,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref != '' && inputs.ref || '' }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-python@v5
         with:
@@ -50,30 +52,66 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
           INPUT_REF: ${{ github.event.inputs.ref || '' }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
           TARGET_INDEX: ${{ github.event_name == 'release' && 'pypi' || inputs.target }}
         run: |
           python - <<'PY'
           import os
           from pathlib import Path
           import re
+          import subprocess
           import tomllib
 
           pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           pkg_version = pyproject["project"]["version"]
           print(f"pyproject.toml version: {pkg_version}")
 
-          expected_tag = ""
-          if os.environ["EVENT_NAME"] == "release":
-              expected_tag = os.environ["RELEASE_TAG"]
-          elif os.environ["INPUT_REF"].startswith("v"):
-              expected_tag = os.environ["INPUT_REF"]
-          elif os.environ["GITHUB_REF_NAME"].startswith("v"):
-              expected_tag = os.environ["GITHUB_REF_NAME"]
+          event_name = os.environ["EVENT_NAME"]
+          target_index = os.environ["TARGET_INDEX"]
+          input_ref = os.environ["INPUT_REF"].strip()
+          workflow_ref_name = os.environ["GITHUB_REF_NAME"].strip()
+          workflow_ref_type = os.environ.get("GITHUB_REF_TYPE", "").strip()
 
-          if os.environ["TARGET_INDEX"] == "pypi":
+          def _normalize_tag_ref(raw: str) -> str:
+              if raw.startswith("refs/tags/"):
+                  return raw[len("refs/tags/") :]
+              return raw
+
+          expected_tag = ""
+          if event_name == "release":
+              expected_tag = _normalize_tag_ref(os.environ["RELEASE_TAG"].strip())
+          elif input_ref:
+              if input_ref.startswith("refs/heads/"):
+                  expected_tag = ""
+              else:
+                  candidate = _normalize_tag_ref(input_ref)
+                  if candidate.startswith("v"):
+                      expected_tag = candidate
+          elif workflow_ref_type == "tag" and workflow_ref_name.startswith("v"):
+              expected_tag = workflow_ref_name
+
+          if target_index == "pypi":
               if not expected_tag.startswith("v"):
                   raise SystemExit(
-                      f"Publishing to PyPI requires a 'v<version>' release tag, got {expected_tag!r}"
+                      "Publishing to PyPI requires an explicit 'v<version>' release tag ref "
+                      f"(input_ref={input_ref!r}, workflow_ref={workflow_ref_name!r}, ref_type={workflow_ref_type!r})"
+                  )
+              tag_commit = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{expected_tag}^{{commit}}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if tag_commit.returncode != 0:
+                  raise SystemExit(
+                      f"Tag ref 'refs/tags/{expected_tag}' does not exist as a git tag: {tag_commit.stderr.strip()}"
+                  )
+              head_commit = subprocess.check_output(
+                  ["git", "rev-parse", "--verify", "HEAD^{commit}"], text=True
+              ).strip()
+              resolved_tag_commit = tag_commit.stdout.strip()
+              if resolved_tag_commit != head_commit:
+                  raise SystemExit(
+                      f"Tag {expected_tag!r} points to {resolved_tag_commit}, but checked-out HEAD is {head_commit}"
                   )
               tag_version = expected_tag[1:]
               if pkg_version != tag_version:
@@ -83,9 +121,9 @@ jobs:
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           heading_re = re.compile(rf"^## \[{re.escape(pkg_version)}\](?:\s*-.*)?$", re.MULTILINE)
-          if heading_re.search(changelog) is None and os.environ["TARGET_INDEX"] == "pypi":
+          if heading_re.search(changelog) is None and target_index == "pypi":
               raise SystemExit(f"Missing CHANGELOG.md section for version {pkg_version!r}")
-          print("Version and CHANGELOG verification passed.")
+          print("Version, tag commit, and CHANGELOG verification passed.")
           PY
 
       - name: Install build and verification tools
@@ -135,11 +173,16 @@ jobs:
 
       - name: Clean-venv wheel install smoke check
         run: |
+          rm -rf /tmp/publish-smoke-venv /tmp/publish-smoke-cwd
           python -m venv /tmp/publish-smoke-venv
           /tmp/publish-smoke-venv/bin/python -m pip install -q --upgrade pip
           /tmp/publish-smoke-venv/bin/pip install -q dist/*.whl
-          /tmp/publish-smoke-venv/bin/ufactory-mujoco --help >/dev/null
-          /tmp/publish-smoke-venv/bin/python -c "import ufactory_mujoco as um; m = um.load_model('xarm6'); assert m.nq == 6; print('Installed smoke OK:', um.__version__)"
+          mkdir -p /tmp/publish-smoke-cwd
+          (
+            cd /tmp/publish-smoke-cwd
+            env -u PYTHONPATH /tmp/publish-smoke-venv/bin/ufactory-mujoco --help >/dev/null
+            env -u PYTHONPATH /tmp/publish-smoke-venv/bin/python -I -c "from pathlib import Path; import ufactory_mujoco as um; mod = Path(um.__file__).resolve(); venv = Path('/tmp/publish-smoke-venv').resolve(); assert mod.is_relative_to(venv), f'expected wheel import under {venv}, got {mod}'; m = um.load_model('xarm6'); assert m.nq == 6; print('Installed smoke OK:', um.__version__, mod)"
+          )
 
       - name: Upload verified distributions
         uses: actions/upload-artifact@v4

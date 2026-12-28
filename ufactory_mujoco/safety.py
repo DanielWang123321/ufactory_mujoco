@@ -307,11 +307,13 @@ def robot_name_for_controller(axis: int | None, device_type: int | None) -> str 
     return matches[0] if len(matches) == 1 else None
 
 
-def verify_controller_robot(arm: Any, robot: str, *, strict: bool = False) -> str | None:
+def verify_controller_robot(arm: Any, robot: str, *, strict: bool = True) -> str | None:
     """Refuse a controller whose axis count or model (``device_type``) differs from ``robot``.
 
-    Returns the arm key the controller reports. An unknown or unreadable model returns ``None``
-    with a warning that ``robot`` is trusted; ``strict=True`` refuses it instead.
+    Returns the arm key the controller reports. By default (``strict=True``), any controller
+    outside the five models mapped in ``CONTROLLER_DEVICE_TYPES`` (or with an unreadable
+    ``axis``/``device_type``) is refused with ``SafetyGateError`` before any write. Passing
+    ``strict=False`` explicitly warns and returns ``None`` for unknown/unreadable models.
     """
     robot_key = canonical_robot_key(robot)
     expected_dof = ARMS[robot_key].dof

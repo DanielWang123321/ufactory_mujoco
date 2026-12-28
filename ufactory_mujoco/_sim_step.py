@@ -45,6 +45,7 @@ def step_with_arm_feedforward(
     torque_monitor: Any = None,
     capture_snapshot: bool = False,
     out_torque_error: list[BaseException] | None = None,
+    defer_torque_emit: bool = False,
 ) -> ArmStepSnapshot | None:
     """Advance MuJoCo by one step with current-step gravity-compensation feedforward on ``arm_dofs``.
 
@@ -131,14 +132,16 @@ def step_with_arm_feedforward(
             tau_ff_full = np.zeros(int(model.nv), dtype=np.float64)
             if has_dofs and tau_ff is not None:
                 tau_ff_full[arm_dofs] = tau_ff
-            if out_torque_error is None:
+            if defer_torque_emit:
+                torque_monitor.check_step(data, tau_ff=tau_ff_full, tau_ff_order="dof", emit=False)
+            elif out_torque_error is None:
                 torque_monitor.check_step(data, tau_ff=tau_ff_full, tau_ff_order="dof")
             else:
-                from .torque_monitor import TorqueOverloadError
+                from .torque_monitor import TorqueOverloadError, TorqueOverloadWarning
 
                 try:
                     torque_monitor.check_step(data, tau_ff=tau_ff_full, tau_ff_order="dof")
-                except TorqueOverloadError as exc:
+                except (TorqueOverloadError, TorqueOverloadWarning) as exc:
                     out_torque_error.append(exc)
     finally:
         if has_dofs and prev_applied is not None and tau_ff is not None and injected is not None:

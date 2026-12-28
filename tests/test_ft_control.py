@@ -563,3 +563,111 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
             XArmFTSensor(arm_m_rej).set_mode(FT_MODE_FORCE, confirm_real=True)
     assert ("set_state", 4) not in arm_m_rej.calls
     assert ("set_ft_sensor_mode", 0) not in arm_m_rej.calls
+
+
+def test_a03_stream_respects_monotonic_deadline_for_low_rate_and_slow_reads():
+    """A03: low sampling rate (0.01 Hz), slow first read, and duration=0 never exceed requested active duration."""
+    import ufactory_mujoco.ft_control as ft_mod
+
+    class _VirtualClock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, dt: float) -> None:
+            self.now += dt
+
+    for cmd in ("force-test", "admittance-test"):
+        clock = _VirtualClock()
+        arm = FakeFTArm()
+        mode_times: list[tuple[int, float]] = []
+        orig_mode = arm.set_ft_sensor_mode
+
+        def _record_mode(mode, _orig=orig_mode, _mt=mode_times, _clk=clock):
+            _mt.append((mode, _clk.now))
+            return _orig(mode)
+
+        arm.set_ft_sensor_mode = _record_mode  # type: ignore[method-assign]
+        with patch.object(ft_mod, "time", clock), patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            argv = [
+                cmd, "--robot", "xarm6", "--ip", "192.0.2.1",
+                "--duration", "2", "--rate-hz", "0.01", "--confirm-real",
+            ]
+            rc = main(argv, connect=lambda _ip, _a=arm: _a)
+        assert rc == 0
+        assert mode_times[-1][0] == 0
+        assert mode_times[-1][1] - mode_times[0][1] == pytest.approx(2.0, abs=1e-6)
+
+    # Slow first read exceeding duration exits immediately without extra reads or sleeps.
+    clock_slow = _VirtualClock()
+    arm_slow = FakeFTArm()
+    read_count = {"n": 0}
+    orig_get_ft = arm_slow.get_ft_sensor_data
+
+    def _slow_read(*args, **kwargs):
+        read_count["n"] += 1
+        clock_slow.now += 2.5
+        return orig_get_ft(*args, **kwargs)
+
+    arm_slow.get_ft_sensor_data = _slow_read  # type: ignore[method-assign]
+    with patch.object(ft_mod, "time", clock_slow):
+        samples = ft_mod._stream(XArmFTSensor(arm_slow), duration_s=2.0, rate_hz=20.0)
+    assert len(samples) == 1 and read_count["n"] == 2  # one read_wrench() = raw + ext query
+
+    # Zero duration takes exactly one sample without sleeping.
+    clock_zero = _VirtualClock()
+    with patch.object(ft_mod, "time", clock_zero):
+        samples0 = ft_mod._stream(XArmFTSensor(FakeFTArm()), duration_s=0.0, rate_hz=0.01)
+    assert len(samples0) == 1 and clock_zero.now == 0.0
+
+
+def test_a04_strict_identity_refuses_unmapped_or_unreadable_models_with_zero_writes():
+    """A04: all ft-sensor commands refuse unmapped/unreadable device_type with zero writes (not even STOP)."""
+    for unmapped in (None, 0, 8, 11, 13, 99):
+        for argv in (
+            ["force-test", "--robot", "xarm6", "--ip", "192.0.2.1", "--duration", "0", "--confirm-real"],
+            ["status", "--robot", "xarm6", "--ip", "192.0.2.1"],
+        ):
+            arm = FakeFTArm()
+            arm.device_type = unmapped
+            assert main(argv, connect=lambda _ip, _a=arm: _a) == 1
+            assert arm.names() == ["disconnect"]
+
+
+def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
+    """A05: SDK codes 1-8 and 11 (including 6=ERR_PROT, 7=ERR_FUN) are uncertain and trigger STOP + mode 0."""
+    for uncertain_code in (1, 2, 3, 4, 5, 6, 7, 8, 11, -1):
+        arm_id = FakeFTArm(iden_code=uncertain_code)
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError):
+                XArmFTSensor(arm_id).identify_load_offset(confirm_real=True)
+        assert ("set_state", 4) in arm_id.calls
+
+        arm_m = FakeFTArm()
+        arm_m.set_ft_sensor_mode = (  # type: ignore[method-assign]
+            lambda m, _c=uncertain_code, _a=arm_m: (_a._log("set_ft_sensor_mode", m), _c if m != 0 else 0)[1]
+        )
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError):
+                XArmFTSensor(arm_m).set_mode(FT_MODE_FORCE, confirm_real=True)
+        assert ("set_state", 4) in arm_m.calls
+        assert ("set_ft_sensor_mode", 0) in arm_m.calls
+
+    for reject_code in (9, 10, 12):
+        arm_id_r = FakeFTArm(iden_code=reject_code)
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError):
+                XArmFTSensor(arm_id_r).identify_load_offset(confirm_real=True)
+        assert ("set_state", 4) not in arm_id_r.calls
+
+        arm_m_r = FakeFTArm()
+        arm_m_r.set_ft_sensor_mode = (  # type: ignore[method-assign]
+            lambda m, _c=reject_code, _a=arm_m_r: (_a._log("set_ft_sensor_mode", m), _c if m != 0 else 0)[1]
+        )
+        with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
+            with pytest.raises(SafetyGateError):
+                XArmFTSensor(arm_m_r).set_mode(FT_MODE_FORCE, confirm_real=True)
+        assert ("set_state", 4) not in arm_m_r.calls
+        assert ("set_ft_sensor_mode", 0) not in arm_m_r.calls

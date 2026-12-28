@@ -27,7 +27,13 @@ from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
 from .grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, identify_gripper
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
-from .torque_monitor import ArmTorqueMonitor, OverloadMode, TorqueOverloadSummary
+from .torque_monitor import (
+    ArmTorqueMonitor,
+    OverloadMode,
+    TorqueOverloadError,
+    TorqueOverloadSummary,
+    TorqueOverloadWarning,
+)
 
 AL0700_STROKE_MM = 700.0
 AL0700_SLIDE_JOINT = "al0700_slide"
@@ -646,14 +652,13 @@ class RailSimulation:
         self._collision_monitor.assert_not_latched(self.data, phase="rail.step")
         self.rail.update()
         capture = self._collision_monitor.active
-        torque_errors: list[BaseException] = []
         snapshot = step_with_arm_feedforward(
             self.model,
             self.data,
             self._arm_dofs,
             torque_monitor=self._torque_monitor,
             capture_snapshot=capture,
-            out_torque_error=torque_errors,
+            defer_torque_emit=True,
         )
         if not (np.isfinite(self.data.qpos).all() and np.isfinite(self.data.qvel).all()):
             raise RuntimeError("Non-finite simulation state")
@@ -668,11 +673,12 @@ class RailSimulation:
             except Exception as exc:
                 collision_exc = exc
         if collision_exc is not None:
-            if torque_errors:
-                collision_exc.add_note(f"concurrent torque overload: {torque_errors[0]}")
+            try:
+                self._torque_monitor.flush_pending()
+            except (TorqueOverloadError, TorqueOverloadWarning) as torque_exc:
+                collision_exc.add_note(f"concurrent torque overload: {torque_exc}")
             raise collision_exc
-        if torque_errors:
-            raise torque_errors[0]
+        self._torque_monitor.flush_pending()
         if self.ft_sensor is not None:
             if ft_sensor_needs_reset(self.ft_sensor, float(self.data.time), float(self.model.opt.timestep)):
                 self.ft_sensor.reset()

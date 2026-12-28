@@ -51,6 +51,7 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.robotiq": 1,
     "ufactory_mujoco.joint_dynamics": 1,
     # Layer 2: composed gripper protocols, kinematics, planning, calibration, stepping
+    "ufactory_mujoco._arm_mapping": 2,
     "ufactory_mujoco.grippers": 2,
     "ufactory_mujoco.gripper_protocol": 2,
     "ufactory_mujoco.kinematics": 2,

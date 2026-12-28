@@ -478,13 +478,20 @@ def resolve_dynamics_calibration_path(
         return found
 
     candidate = Path(text).expanduser()
-    if candidate.is_file():
-        return candidate.resolve()
-    if not candidate.is_absolute() and len(candidate.parts) == 1:
+    is_bare_filename = (
+        not candidate.is_absolute()
+        and "/" not in text
+        and "\\" not in text
+        and not text.startswith("~")
+        and len(candidate.parts) == 1
+    )
+    if is_bare_filename:
         for root in _dynamics_calibration_search_dirs(calibration_dir):
             alt = root / candidate.name
             if alt.is_file():
                 return alt.resolve()
+    if candidate.is_file():
+        return candidate.resolve()
     return candidate.resolve()
 
 

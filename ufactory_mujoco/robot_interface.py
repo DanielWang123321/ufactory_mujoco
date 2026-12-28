@@ -210,13 +210,13 @@ class RobotInterface(ABC):
         arr = np.asarray(q, dtype=np.float64)
         if arr.ndim != 1 or not np.all(np.isfinite(arr)):
             raise ValueError(f"{name} must be a finite 1-D array, got shape {arr.shape}")
-        if len(arr) == self.model.nq:
-            return arr.copy()
         qpos_ids = getattr(self, "_arm_qpos_ids", slice(None, self.n_arm))
         if len(arr) == self.n_arm:
             full = self.data.qpos.copy()
             full[qpos_ids] = arr
             return full
+        if len(arr) == self.model.nq:
+            return arr.copy()
         raise ValueError(
             f"{name} must have length {self.n_arm} (n_arm) or {self.model.nq} (nq), got {len(arr)}"
         )

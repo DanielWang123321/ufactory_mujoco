@@ -1019,4 +1019,3 @@ def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
                 )
         assert fake.is_simulation_robot is True
         assert ("set_simulation_robot", (False,)) not in fake.calls
-

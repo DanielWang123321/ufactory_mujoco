@@ -19,7 +19,10 @@ import numpy.typing as npt
 from .._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from ..calibration import CalibrationError, canonical_robot_key, read_tcp_offset_settled
 from ..safety import (
+    REPORT_STATE_DECEL_STOP,
     REPORT_STATE_IN_MOTION,
+    REPORT_STATE_PAUSED,
+    REPORT_STATE_SLEEPING,
     REPORT_STATE_STOPPING,
     ControllerSimApproval,
     MotionApproval,
@@ -726,14 +729,21 @@ class RealRobotSession:
 
         do_leave_sim = False
         did_ready_wait = False
-        stop_confirmed = True
+        stop_confirmed = False
+        allow_sc_restore = False
         primary_exc: BaseException | None = None
         if started:
             sim_requested = bool(getattr(self, "_sim_collision_sim_requested", False))
             sc_requested = bool(getattr(self, "_sim_collision_sc_requested", False))
             require_sim = bool(sim_requested or getattr(self, "_sim_collision_active", False))
             do_leave_sim = bool(leave_simulation) and sim_requested and (before.simulation_robot is False)
+            need_sc_restore = bool(
+                restore_self_collision
+                and before.self_collision_detection is not None
+                and (sc_requested or do_leave_sim)
+            )
             did_write_sc = False
+            sc_restore_failed = False
             was_stopped_before_cleanup = False
             sim_lost_before_cleanup = False
             try:
@@ -749,11 +759,12 @@ class RealRobotSession:
                         self._stopped = True
                         problems.extend(stop_errors)
                         problems.append("unrestored simulation_robot (original=False)")
-                        if restore_self_collision and sc_requested and before.self_collision_detection is not None:
+                        if need_sc_restore:
                             problems.append(
                                 f"unrestored self_collision_detection (original={before.self_collision_detection})"
                             )
                     else:
+                        allow_sc_restore = True
                         try:
                             _check_config_code(
                                 "set_simulation_robot(False)",
@@ -762,16 +773,44 @@ class RealRobotSession:
                             self.wait_for_simulation_robot(False, timeout_s=simulation_timeout_s)
                         except Exception as exc:
                             problems.append(f"leaving simulation mode failed: {exc}")
+                elif sim_lost_before_cleanup:
+                    # Simulation mode was lost unexpectedly (controller may now be in real mode):
+                    # request STOP fail-closed and refuse to disable self-collision detection.
+                    self._stopped = True
+                    stop_confirmed, stop_errors = confirm_controller_stopped(
+                        arm, timeout_s=min(1.0, max(0.0, float(simulation_timeout_s))), poll_s=SETTLE_POLL_S
+                    )
+                    if not stop_confirmed:
+                        problems.extend(stop_errors)
+                    if need_sc_restore:
+                        problems.append(
+                            f"unrestored self_collision_detection (original={before.self_collision_detection})"
+                        )
+                else:
+                    # Remaining in simulation mode (or no sim change requested): only restore
+                    # self-collision when entry state is confirmed valid (no invalid get_state/errors).
+                    invalid_entry_state = any(
+                        "controller state invalid before cleanup" in p
+                        or "reading error_code before cleanup raised" in p
+                        or "reading simulation flag before cleanup raised" in p
+                        for p in entry_problems
+                    )
+                    if invalid_entry_state:
+                        self._stopped = True
+                        if need_sc_restore:
+                            problems.append(
+                                f"unrestored self_collision_detection (original={before.self_collision_detection})"
+                            )
+                    else:
+                        stop_confirmed = True
+                        allow_sc_restore = True
             except BaseException as exc:
                 primary_exc = exc
+                if not stop_confirmed:
+                    self._stopped = True
                 raise
             finally:
-                if (
-                    stop_confirmed
-                    and restore_self_collision
-                    and before.self_collision_detection is not None
-                    and (sc_requested or do_leave_sim)
-                ):
+                if allow_sc_restore and need_sc_restore:
                     try:
                         current_sc = read_self_collision_detection_flag(arm)
                     except Exception as exc:
@@ -788,6 +827,7 @@ class RealRobotSession:
                             did_write_sc = True
                         except Exception as exc:
                             problems.append(f"restoring self-collision detection failed: {exc}")
+                            sc_restore_failed = True
                 if stop_confirmed:
                     sim_left = True
                     if do_leave_sim:
@@ -795,21 +835,30 @@ class RealRobotSession:
                             sim_left = read_simulation_robot_flag(arm) is False
                         except Exception:
                             sim_left = False
-                    if sim_left:
-                        self._sim_collision_active = False
-                        self._sim_collision_sim_requested = False
+                    sc_done = (not need_sc_restore) or (allow_sc_restore and not sc_restore_failed)
+                    if do_leave_sim:
+                        if sim_left:
+                            self._sim_collision_sim_requested = False
+                        else:
+                            self._stopped = True
+                            if not any("unrestored simulation_robot" in p for p in problems):
+                                problems.append("unrestored simulation_robot (original=False)")
+                    if sc_done:
                         self._sim_collision_sc_requested = False
+                    elif need_sc_restore and not any("unrestored self_collision_detection" in p for p in problems):
+                        problems.append(
+                            f"unrestored self_collision_detection (original={before.self_collision_detection})"
+                        )
+                    if sim_left and sc_done:
+                        self._sim_collision_active = False
                         self._sim_collision_c22_stopped = False
-                    else:
-                        self._stopped = True
-                        if not any("unrestored simulation_robot" in p for p in problems):
-                            problems.append("unrestored simulation_robot (original=False)")
                 if primary_exc is not None and problems and hasattr(primary_exc, "add_note"):
                     primary_exc.add_note(
                         "cleanup problems during finish_simulation_collision_check: " + "; ".join(problems)
                     )
             if (
                 stop_confirmed
+                and allow_sc_restore
                 and restore_ready
                 and (do_leave_sim or did_write_sc)
                 and not problems
@@ -858,7 +907,7 @@ class RealRobotSession:
         return state, None
 
     def _check_restore_state_gate(self, arm: Any) -> str | None:
-        """Return an abort reason when latest state is unreadable, STOP (4), or in motion (1)."""
+        """Allow automatic config restore only in stationary ready (2) or expected post-config stop (5)."""
         state, err = self._read_restore_state(arm)
         if err is not None or state is None:
             return (
@@ -872,6 +921,16 @@ class RealRobotSession:
             return (
                 f"skipped controller config restore because controller is still in motion (state=1) "
                 f"({format_arm_status(arm)})"
+            )
+        if state == REPORT_STATE_PAUSED:
+            return (
+                f"skipped controller config restore because controller is paused (state=3) "
+                f"({format_arm_status(arm)})"
+            )
+        if state not in (REPORT_STATE_SLEEPING, REPORT_STATE_DECEL_STOP):
+            return (
+                f"skipped controller config restore because controller state is unsupported/unknown "
+                f"(state={state}; {format_arm_status(arm)})"
             )
         return None
 
@@ -942,10 +1001,74 @@ class RealRobotSession:
             except Exception:
                 return None
 
+        def _report_timestamp() -> float | None:
+            inner = getattr(arm, "_arm", None)
+            for obj in (arm, inner):
+                if obj is None:
+                    continue
+                ts = getattr(obj, "_last_report_time", None)
+                if not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(float(ts)):
+                    return float(ts)
+            return None
+
+        def _readback_matches(field_name: str, expected: Any, settings: ControllerSettings | None) -> bool:
+            if settings is None:
+                return False
+            if field_name == "report_tau_or_i":
+                return settings.report_tau_or_i == expected
+            actual = getattr(settings, field_name, None)
+            if actual is None or len(actual) != len(expected):
+                return False
+            return bool(np.allclose(actual, expected, atol=1e-3))
+
+        def _verify_uncertain_restore(
+            field_name: str,
+            expected: Any,
+            *,
+            write_ts: float,
+            prev_report_ts: float | None,
+            timeout_s: float = 0.5,
+        ) -> bool:
+            """Confirm an uncertain write was restored using a readback provably newer than the write."""
+            if field_name == "report_tau_or_i":
+                settings = _current_settings()
+                if _readback_matches(field_name, expected, settings):
+                    return True
+                readback_val = None if settings is None else settings.report_tau_or_i
+                errors.append(
+                    f"unconfirmed {field_name} restore (readback={readback_val!r}, "
+                    f"expected={expected!r}; verify manually)"
+                )
+                return False
+
+            has_report_ts = prev_report_ts is not None
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            max_polls = 20
+            polls = 0
+            while True:
+                settings = _current_settings()
+                cur_ts = _report_timestamp() if has_report_ts else None
+                fresh = (
+                    (cur_ts is not None and cur_ts > write_ts and (prev_report_ts is None or cur_ts > prev_report_ts))
+                    if has_report_ts
+                    else True
+                )
+                if fresh and _readback_matches(field_name, expected, settings):
+                    return True
+                polls += 1
+                if time.monotonic() >= deadline or polls >= max_polls:
+                    break
+                time.sleep(min(0.05, SETTLE_POLL_S))
+            last_val = None if settings is None else getattr(settings, field_name, None)
+            reason = "no fresh report after write" if has_report_ts and not fresh else f"readback={last_val!r}"
+            errors.append(
+                f"unconfirmed {field_name} restore ({reason}, expected={list(expected)!r}; verify manually)"
+            )
+            return False
+
         grav_desc = "unreadable" if snap.gravity_direction is None else repr(list(snap.gravity_direction))
         load_desc = "unreadable" if snap.tcp_load is None else repr(snap.tcp_load)
         tau_desc = "unreadable" if snap.report_tau_or_i is None else repr(snap.report_tau_or_i)
-        live_settings = _current_settings() if uncertain else None
         tracked_uncertain = getattr(self, "_uncertain_config_fields", None)
         if tracked_uncertain is None:
             tracked_uncertain = set()
@@ -972,44 +1095,42 @@ class RealRobotSession:
             if snap.tcp_offset is None:
                 errors.append("unrestored tcp_offset (original=unreadable; verify manually)")
             else:
-                already_ok = (
-                    "tcp_offset" in uncertain
-                    and live_settings is not None
-                    and live_settings.tcp_offset is not None
-                    and len(live_settings.tcp_offset) == 6
-                    and bool(np.allclose(live_settings.tcp_offset, snap.tcp_offset, atol=1e-3))
+                aborted = _abort_if_stopped_before_write(
+                    [
+                        f"unrestored tcp_offset (original={list(snap.tcp_offset)!r})",
+                        *(_describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=False)),
+                    ]
                 )
-                if already_ok:
+                if aborted is not None:
+                    return aborted
+                prev_ts = _report_timestamp()
+                write_ts = time.monotonic()
+                off_ok = _try_restore(
+                    "restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset))
+                )
+                try:
+                    self.ensure_ready(MODE_POSITION)
+                except Exception as exc:
+                    remaining: list[str] = []
+                    if mod_dyn:
+                        remaining.extend(
+                            [
+                                f"unrestored gravity_direction (original={grav_desc})",
+                                f"unrestored tcp_load (original={load_desc})",
+                                f"unrestored report_tau_or_i (original={tau_desc})",
+                            ]
+                        )
+                    return _abort_after_ready_failure("set_tcp_offset", exc, remaining)
+                if off_ok and "tcp_offset" in uncertain:
+                    off_ok = _verify_uncertain_restore(
+                        "tcp_offset",
+                        tuple(snap.tcp_offset),
+                        write_ts=write_ts,
+                        prev_report_ts=prev_ts,
+                    )
+                if off_ok:
                     self._modified_tcp_offset = False
                     tracked_uncertain.discard("tcp_offset")
-                else:
-                    aborted = _abort_if_stopped_before_write(
-                        [
-                            f"unrestored tcp_offset (original={list(snap.tcp_offset)!r})",
-                            *(_describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=False)),
-                        ]
-                    )
-                    if aborted is not None:
-                        return aborted
-                    off_ok = _try_restore(
-                        "restore set_tcp_offset", lambda: arm.set_tcp_offset(list(snap.tcp_offset))
-                    )
-                    try:
-                        self.ensure_ready(MODE_POSITION)
-                    except Exception as exc:
-                        remaining: list[str] = []
-                        if mod_dyn:
-                            remaining.extend(
-                                [
-                                    f"unrestored gravity_direction (original={grav_desc})",
-                                    f"unrestored tcp_load (original={load_desc})",
-                                    f"unrestored report_tau_or_i (original={tau_desc})",
-                                ]
-                            )
-                        return _abort_after_ready_failure("set_tcp_offset", exc, remaining)
-                    if off_ok:
-                        self._modified_tcp_offset = False
-                        tracked_uncertain.discard("tcp_offset")
         if mod_dyn:
             dyn_ok = True
             if "gravity_direction" in mod_dyn_fields:
@@ -1017,46 +1138,43 @@ class RealRobotSession:
                     errors.append("unrestored gravity_direction (original=unreadable; verify manually)")
                     dyn_ok = False
                 else:
-                    already_ok = (
-                        "gravity_direction" in uncertain
-                        and live_settings is not None
-                        and live_settings.gravity_direction is not None
-                        and len(live_settings.gravity_direction) == 3
-                        and bool(
-                            np.allclose(live_settings.gravity_direction, snap.gravity_direction, atol=1e-3)
-                        )
+                    aborted = _abort_if_stopped_before_write(
+                        [
+                            f"unrestored gravity_direction (original={grav_desc})",
+                            f"unrestored tcp_load (original={load_desc})",
+                            f"unrestored report_tau_or_i (original={tau_desc})",
+                        ]
                     )
-                    if already_ok:
-                        tracked_uncertain.discard("gravity_direction")
-                    else:
-                        aborted = _abort_if_stopped_before_write(
+                    if aborted is not None:
+                        return aborted
+                    prev_ts = _report_timestamp()
+                    write_ts = time.monotonic()
+                    grav_ok = _try_restore(
+                        "restore set_gravity_direction",
+                        lambda: arm.set_gravity_direction(list(snap.gravity_direction)),
+                    )
+                    try:
+                        self.ensure_ready(MODE_POSITION)
+                    except Exception as exc:
+                        return _abort_after_ready_failure(
+                            "set_gravity_direction",
+                            exc,
                             [
-                                f"unrestored gravity_direction (original={grav_desc})",
                                 f"unrestored tcp_load (original={load_desc})",
                                 f"unrestored report_tau_or_i (original={tau_desc})",
-                            ]
+                            ],
                         )
-                        if aborted is not None:
-                            return aborted
-                        grav_ok = _try_restore(
-                            "restore set_gravity_direction",
-                            lambda: arm.set_gravity_direction(list(snap.gravity_direction)),
+                    if grav_ok and "gravity_direction" in uncertain:
+                        grav_ok = _verify_uncertain_restore(
+                            "gravity_direction",
+                            tuple(snap.gravity_direction),
+                            write_ts=write_ts,
+                            prev_report_ts=prev_ts,
                         )
-                        if not grav_ok:
-                            dyn_ok = False
-                        else:
-                            tracked_uncertain.discard("gravity_direction")
-                        try:
-                            self.ensure_ready(MODE_POSITION)
-                        except Exception as exc:
-                            return _abort_after_ready_failure(
-                                "set_gravity_direction",
-                                exc,
-                                [
-                                    f"unrestored tcp_load (original={load_desc})",
-                                    f"unrestored report_tau_or_i (original={tau_desc})",
-                                ],
-                            )
+                    if not grav_ok:
+                        dyn_ok = False
+                    else:
+                        tracked_uncertain.discard("gravity_direction")
             if "tcp_load" in mod_dyn_fields:
                 if snap.tcp_load is None:
                     errors.append("unrestored tcp_load (original=unreadable; verify manually)")
@@ -1064,65 +1182,64 @@ class RealRobotSession:
                 else:
                     weight, com = snap.tcp_load
                     expected_flat = (weight, *com)
-                    already_ok = (
-                        "tcp_load" in uncertain
-                        and live_settings is not None
-                        and live_settings.tcp_load is not None
-                        and len(live_settings.tcp_load) == len(expected_flat)
-                        and bool(np.allclose(live_settings.tcp_load, expected_flat, atol=1e-3))
+                    aborted = _abort_if_stopped_before_write(
+                        [
+                            f"unrestored tcp_load (original={load_desc})",
+                            f"unrestored report_tau_or_i (original={tau_desc})",
+                        ]
                     )
-                    if already_ok:
-                        tracked_uncertain.discard("tcp_load")
+                    if aborted is not None:
+                        return aborted
+                    prev_ts = _report_timestamp()
+                    write_ts = time.monotonic()
+                    load_ok = _try_restore(
+                        "restore set_tcp_load", lambda: arm.set_tcp_load(weight, list(com))
+                    )
+                    try:
+                        self.ensure_ready(MODE_POSITION)
+                    except Exception as exc:
+                        return _abort_after_ready_failure(
+                            "set_tcp_load",
+                            exc,
+                            [f"unrestored report_tau_or_i (original={tau_desc})"],
+                        )
+                    if load_ok and "tcp_load" in uncertain:
+                        load_ok = _verify_uncertain_restore(
+                            "tcp_load",
+                            expected_flat,
+                            write_ts=write_ts,
+                            prev_report_ts=prev_ts,
+                        )
+                    if not load_ok:
+                        dyn_ok = False
                     else:
-                        aborted = _abort_if_stopped_before_write(
-                            [
-                                f"unrestored tcp_load (original={load_desc})",
-                                f"unrestored report_tau_or_i (original={tau_desc})",
-                            ]
-                        )
-                        if aborted is not None:
-                            return aborted
-                        load_ok = _try_restore(
-                            "restore set_tcp_load", lambda: arm.set_tcp_load(weight, list(com))
-                        )
-                        if not load_ok:
-                            dyn_ok = False
-                        else:
-                            tracked_uncertain.discard("tcp_load")
-                        try:
-                            self.ensure_ready(MODE_POSITION)
-                        except Exception as exc:
-                            return _abort_after_ready_failure(
-                                "set_tcp_load",
-                                exc,
-                                [f"unrestored report_tau_or_i (original={tau_desc})"],
-                            )
+                        tracked_uncertain.discard("tcp_load")
             if "report_tau_or_i" in mod_dyn_fields:
                 if snap.report_tau_or_i is None:
                     errors.append("unrestored report_tau_or_i (original=unreadable; verify manually)")
                     dyn_ok = False
                 else:
-                    already_ok = (
-                        "report_tau_or_i" in uncertain
-                        and live_settings is not None
-                        and live_settings.report_tau_or_i == snap.report_tau_or_i
+                    aborted = _abort_if_stopped_before_write(
+                        [f"unrestored report_tau_or_i (original={tau_desc})"]
                     )
-                    if already_ok:
-                        tracked_uncertain.discard("report_tau_or_i")
+                    if aborted is not None:
+                        return aborted
+                    write_ts = time.monotonic()
+                    tau_ok = _try_restore(
+                        f"restore set_report_tau_or_i({snap.report_tau_or_i})",
+                        lambda: arm.set_report_tau_or_i(snap.report_tau_or_i),
+                    )
+                    if tau_ok and "report_tau_or_i" in uncertain:
+                        tau_ok = _verify_uncertain_restore(
+                            "report_tau_or_i",
+                            snap.report_tau_or_i,
+                            write_ts=write_ts,
+                            prev_report_ts=None,
+                        )
+                    if not tau_ok:
+                        dyn_ok = False
                     else:
-                        aborted = _abort_if_stopped_before_write(
-                            [f"unrestored report_tau_or_i (original={tau_desc})"]
-                        )
-                        if aborted is not None:
-                            return aborted
-                        tau_ok = _try_restore(
-                            f"restore set_report_tau_or_i({snap.report_tau_or_i})",
-                            lambda: arm.set_report_tau_or_i(snap.report_tau_or_i),
-                        )
-                        if not tau_ok:
-                            dyn_ok = False
-                        else:
-                            tracked_uncertain.discard("report_tau_or_i")
+                        tracked_uncertain.discard("report_tau_or_i")
             if dyn_ok:
                 self._modified_dynamics = False
                 mod_fields_attr = getattr(self, "_modified_dyn_fields", None)

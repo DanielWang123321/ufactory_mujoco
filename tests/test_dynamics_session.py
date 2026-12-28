@@ -2362,3 +2362,206 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
     g_errs = s_h03g.restore_controller_config(preserve_stop=False)
     assert any("gravity_direction" in e for e in g_errs)
 
+
+def test_a01_a02_a09_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_whitelist(monkeypatch):
+    """A01, A02, A09: fail-closed STOP interrupt/sim-lost, fresh readback restore, and restore state whitelist."""
+    import time
+    from typing import Any
+
+    from ufactory_mujoco.dynamics._session_helpers import (
+        ControllerConfigSnapshot,
+        ControllerSettings,
+        read_controller_settings,
+    )
+
+    before_false = ControllerSettings(
+        tcp_offset=(0.0,) * 6,
+        gravity_direction=(0.0, 0.0, -1.0),
+        tcp_load=(0.0, 0.0, 0.0, 0.0),
+        report_tau_or_i=0,
+        self_collision_detection=False,
+        simulation_robot=False,
+    )
+
+    # A01-1: KeyboardInterrupt during set_state(4) or get_state() polling keeps self-collision ON & pending flags.
+    for ki_stage in ("stop_call", "poll_call"):
+        arm = make_mock_arm_api()
+        arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm.is_simulation_robot = False
+        arm.self_collision_params = [0, 0]
+        arm.set_simulation_robot.side_effect = (
+            lambda on_off=False, _a=arm: setattr(_a, "is_simulation_robot", bool(on_off)) or 0
+        )
+        arm.set_self_collision_detection.side_effect = (
+            lambda val, _a=arm: setattr(_a, "self_collision_params", [int(bool(val)), 0]) or 0
+        )
+        arm.set_state.side_effect = lambda st=0, _a=arm: setattr(_a, "state", 2 if st == 0 else st) or 0
+        arm.get_state.side_effect = lambda _a=arm: (0, _a.state)
+        arm.motion_enable.return_value = 0
+        arm.set_mode.return_value = 0
+
+        s = _init_manual_session(arm)
+        s.unlock_controller_sim(authorize_controller_sim(arm, robot="xarm6", confirm_controller_sim=True)[0])
+        s.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+        arm.set_simulation_robot.reset_mock()
+        arm.set_self_collision_detection.reset_mock()
+
+        if ki_stage == "stop_call":
+            def _ki_stop(st=0):
+                if st == 4:
+                    raise KeyboardInterrupt("stop interrupted")
+                return 0
+            arm.set_state.side_effect = _ki_stop
+        else:
+            call_count = {"n": 0}
+            def _ki_poll(_cc=call_count):
+                _cc["n"] += 1
+                if _cc["n"] >= 2:
+                    raise KeyboardInterrupt("poll interrupted")
+                return (0, 2)
+            arm.get_state.side_effect = _ki_poll
+
+        with pytest.raises(KeyboardInterrupt):
+            s.finish_simulation_collision_check(before_false, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+        arm.set_simulation_robot.assert_not_called()
+        arm.set_self_collision_detection.assert_not_called()
+        assert arm.self_collision_params[0] == 1
+        assert s._sim_collision_sim_requested is True
+        assert s._sim_collision_sc_requested is True
+        assert s._stopped is True
+
+    # A01-2: authorized while sim=False, sim becomes True before configure, then lost while state=1 before cleanup.
+    arm_lost = make_mock_arm_api()
+    arm_lost.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_lost.is_simulation_robot = False
+    arm_lost.self_collision_params = [0, 0]
+    arm_lost.set_self_collision_detection.side_effect = (
+        lambda val: setattr(arm_lost, "self_collision_params", [int(bool(val)), 0]) or 0
+    )
+    arm_lost.set_state.side_effect = lambda st=0: setattr(arm_lost, "state", 2 if st == 0 else st) or 0
+    arm_lost.get_state.side_effect = lambda: (0, arm_lost.state)
+    arm_lost.motion_enable.return_value = 0
+    arm_lost.set_mode.return_value = 0
+    s_lost = _init_manual_session(arm_lost)
+    s_lost.unlock_controller_sim(authorize_controller_sim(arm_lost, robot="xarm6", confirm_controller_sim=True)[0])
+    arm_lost.is_simulation_robot = True
+    before_sim_true = read_controller_settings(arm_lost)
+    s_lost.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+    arm_lost.set_self_collision_detection.reset_mock()
+    arm_lost.set_state.reset_mock()
+    arm_lost.is_simulation_robot = False
+    arm_lost.state = 1
+    probs_lost = s_lost.finish_simulation_collision_check(
+        before_sim_true, simulation_timeout_s=0.0, settle_timeout_s=0.0
+    )
+    assert any("lost simulation mode" in p for p in probs_lost)
+    assert any("unrestored self_collision_detection" in p for p in probs_lost)
+    arm_lost.set_state.assert_called_with(4)
+    arm_lost.set_self_collision_detection.assert_not_called()
+    assert arm_lost.self_collision_params[0] == 1
+    assert s_lost._sim_collision_sc_requested is True
+    assert s_lost._stopped is True
+
+    # A02: stale cached report after write timeout (code 3) must NOT skip restore across offset/load/gravity;
+    # when a report timestamp exists, fresh readback newer than the write is required before clearing pending flags.
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda _s: None)
+    for field in ("tcp_offset", "gravity_direction", "tcp_load"):
+        arm_d = make_mock_arm_api()
+        arm_d.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm_d.tcp_offset = [0.0, 0.0, 75.0, 0.0, 0.0, 0.0]
+        arm_d.gravity_direction = [0.0, 1.0, 0.0]
+        arm_d.tcp_load = [1.2, [0.0, 0.0, 30.0]]
+        arm_d.get_report_tau_or_i.return_value = (0, 1)
+        arm_d.motion_enable.return_value = 0
+        arm_d.set_mode.return_value = 0
+        arm_d.set_state.side_effect = lambda st=0, _a=arm_d: setattr(_a, "state", 2 if st == 0 else st) or 0
+        arm_d.get_state.side_effect = lambda _a=arm_d: (0, _a.state)
+        arm_d._last_report_time = time.monotonic() - 1.0
+        actual: dict[str, Any] = {
+            "tcp_offset": list(arm_d.tcp_offset),
+            "gravity_direction": list(arm_d.gravity_direction),
+            "tcp_load": [1.2, [0.0, 0.0, 30.0]],
+        }
+
+        def _make_writer(fname: str, target_field: str = field, _act=actual):
+            def _write(*a, **_kw):
+                val = [a[0], list(a[1])] if fname == "tcp_load" else list(a[0])
+                _act[fname] = val
+                is_zero_cmd = val in ([0, 0, 0, 0, 0, 0], [0.0, 0.0, -1.0], [0, [0, 0, 0]])
+                return 3 if (fname == target_field and is_zero_cmd) else 0
+            return _write
+
+        arm_d.set_tcp_offset.side_effect = _make_writer("tcp_offset")
+        arm_d.set_gravity_direction.side_effect = _make_writer("gravity_direction")
+        arm_d.set_tcp_load.side_effect = _make_writer("tcp_load")
+        arm_d.set_report_tau_or_i.return_value = 0
+
+        s_d = _init_manual_session(arm_d)
+        s_d.unlock_motion(authorize_dynamics_hardware_check(arm_d, robot="xarm6", confirm_real=True))
+        with pytest.raises(RuntimeError, match="failed with code 3"):
+            s_d.configure_for_dynamics(clear_tcp_offset=(field == "tcp_offset"))
+        # Stale report timestamp never advances -> restore still writes back original value,
+        # AND retains pending uncertain flag with manual verification notice.
+        errs_stale = s_d.restore_controller_config(preserve_stop=False)
+        assert any("no fresh report after write" in e and field in e for e in errs_stale)
+        assert field in s_d._uncertain_config_fields
+        if field == "tcp_offset":
+            assert actual["tcp_offset"] == [0.0, 0.0, 75.0, 0.0, 0.0, 0.0]
+        elif field == "gravity_direction":
+            assert actual["gravity_direction"] == [0.0, 1.0, 0.0]
+        else:
+            assert actual["tcp_load"] == [1.2, [0.0, 0.0, 30.0]]
+
+        # Once a fresh report arrives after the write, second restore confirms and clears flags.
+        def _advance_report(fname: str, _a=arm_d, _act=actual):
+            def _write(*a, **_kw):
+                val = [a[0], list(a[1])] if fname == "tcp_load" else list(a[0])
+                _act[fname] = val
+                setattr(_a, fname, val)
+                _a._last_report_time = time.monotonic() + 1.0
+                return 0
+            return _write
+
+        arm_d.set_tcp_offset.side_effect = _advance_report("tcp_offset")
+        arm_d.set_gravity_direction.side_effect = _advance_report("gravity_direction")
+        arm_d.set_tcp_load.side_effect = _advance_report("tcp_load")
+        assert s_d.restore_controller_config(preserve_stop=False) == []
+        assert field not in s_d._uncertain_config_fields
+
+    # A09: paused (3) and unknown (99) states are rejected with zero writes; states 2 and 5 are allowed.
+    for blocked_state, expect_substr in ((3, "paused (state=3)"), (99, "state=99")):
+        arm_st = make_mock_arm_api()
+        arm_st.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm_st.state = blocked_state
+        arm_st.get_state.side_effect = lambda _s=blocked_state: (0, _s)
+        s_st = _init_manual_session(arm_st)
+        s_st._config_snapshot = ControllerConfigSnapshot(
+            tcp_offset=[0.0, 0.0, 75.0, 0.0, 0.0, 0.0],
+            gravity_direction=[0.0, 0.0, -1.0],
+            tcp_load=(0.5, [0.0, 0.0, 20.0]),
+            report_tau_or_i=1,
+        )
+        s_st._modified_tcp_offset = True
+        s_st._modified_dynamics = True
+        errs_st = s_st.restore_controller_config(preserve_stop=False)
+        assert any(expect_substr in e for e in errs_st)
+        assert any("unrestored tcp_offset" in e for e in errs_st)
+        arm_st.set_tcp_offset.assert_not_called()
+        arm_st.motion_enable.assert_not_called()
+        assert s_st._modified_tcp_offset is True
+
+    for allowed_state in (2, 5):
+        arm_ok = make_mock_arm_api()
+        arm_ok.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm_ok.state = allowed_state
+        arm_ok.set_state.side_effect = lambda st=0, _a=arm_ok: setattr(_a, "state", 2 if st == 0 else st) or 0
+        arm_ok.get_state.side_effect = lambda _a=arm_ok: (0, _a.state)
+        arm_ok.motion_enable.return_value = 0
+        arm_ok.set_mode.return_value = 0
+        arm_ok.set_tcp_offset.return_value = 0
+        s_ok = _init_manual_session(arm_ok)
+        s_ok.unlock_motion(authorize_dynamics_hardware_check(arm_ok, robot="xarm6", confirm_real=True))
+        s_ok._config_snapshot = ControllerConfigSnapshot(tcp_offset=[0.0, 0.0, 75.0, 0.0, 0.0, 0.0])
+        s_ok._modified_tcp_offset = True
+        assert s_ok.restore_controller_config(preserve_stop=False) == []
+        arm_ok.set_tcp_offset.assert_called_once()
