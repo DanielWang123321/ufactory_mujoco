@@ -44,9 +44,6 @@ from ufactory_mujoco.calibration import (
     pose_tcp_to_flange,
     tcp_mm_rpy_to_flange_m_quat,
 )
-from ufactory_mujoco.calibration import (
-    read_tcp_offset_settled as _orig_read_tcp_offset_settled,
-)
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
 from ufactory_mujoco.preflight import make_checker, preflight_pick_place
@@ -1563,9 +1560,9 @@ def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
 
 
 
-def test_m04_get_robot_sn_and_old_sdk_error_rpc_fail_closed() -> None:
-    """M04: get_robot_sn rejects malformed/non-int responses; old SDK error RPC failures fail closed."""
-    from ufactory_mujoco.calibration import CalibrationError, get_robot_sn, read_tcp_offset
+def test_m04_get_robot_sn_validation_and_xarm_sdk_min_version_gate(monkeypatch) -> None:
+    """M04: get_robot_sn rejects malformed/non-int responses; XArmRobot rejects SDK < 1.18.20."""
+    from ufactory_mujoco.calibration import CalibrationError, get_robot_sn
 
     for bad_res in (
         ["XI130505L56A01"],
@@ -1580,26 +1577,14 @@ def test_m04_get_robot_sn_and_old_sdk_error_rpc_fail_closed() -> None:
         with pytest.raises(CalibrationError):
             get_robot_sn(arm)
 
-    for bad_err_rpc in (
-        lambda: (_ for _ in ()).throw(RuntimeError("rpc timeout")),
-        lambda: (9, [0, 0]),
-        lambda: (0, None),
-        lambda: (0, [True, 0]),
-        lambda: "malformed",
-    ):
-        arm = FakeXArmAPI()
-        arm.error_code = 0
-        arm.get_err_warn_code = bad_err_rpc  # type: ignore[method-assign]
-        with pytest.raises(CalibrationError):
-            read_tcp_offset(arm, sdk_version="1.18.4")
-        with pytest.raises(CalibrationError):
-            _orig_read_tcp_offset_settled(arm, timeout_s=0.0, sdk_version="1.18.4")
+    # Externally constructed xarm.* handle is also gated by xarm-python-sdk >= 1.18.20.
+    class _FakeRealSdkHandle(FakeXArmAPI):
+        pass
 
-    # SDK >= 1.18.15 skips the old-SDK freeze guard.
-    arm_new = FakeXArmAPI()
-    arm_new.error_code = 12
-    arm_new.get_err_warn_code = lambda: (_ for _ in ()).throw(RuntimeError("not called"))  # type: ignore[method-assign]
-    np.testing.assert_allclose(read_tcp_offset(arm_new, sdk_version="1.18.15"), arm_new.tcp_offset)
+    _FakeRealSdkHandle.__module__ = "xarm.wrapper"
+    monkeypatch.setattr("ufactory_mujoco._sdk.installed_xarm_sdk_version", lambda: "1.18.19")
+    with pytest.raises(SafetyGateError, match="1.18.20"):
+        XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=_FakeRealSdkHandle())
 
 
 
@@ -1642,7 +1627,7 @@ def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt(
 
 
 def test_a18_read_tcp_offset_settled_accepts_sdk_normal_and_rich_and_rejects_real():
-    """A18: xArm SDK 1.18.4 normal & rich packets both settle tcp_offset; real report type is rejected."""
+    """A18: xArm SDK >= 1.18.20 normal & rich packets settle tcp_offset (even on error 1-17); real is rejected."""
     import contextlib
     import struct
     from types import SimpleNamespace
@@ -1650,7 +1635,8 @@ def test_a18_read_tcp_offset_settled_accepts_sdk_normal_and_rich_and_rejects_rea
     from ufactory_mujoco.calibration import CalibrationError, read_tcp_offset_settled
 
     with contextlib.redirect_stdout(io.StringIO()):
-        from xarm.wrapper import XArmAPI
+        xarm_wrapper = pytest.importorskip("xarm.wrapper")
+        XArmAPI = xarm_wrapper.XArmAPI
 
     for report_type, pkt_len in (("normal", 145), ("rich", 245)):
         arm = XArmAPI(do_not_open=True, report_type=report_type, is_radian=True)
@@ -1666,11 +1652,14 @@ def test_a18_read_tcp_offset_settled_accepts_sdk_normal_and_rich_and_rejects_rea
         with pytest.raises(CalibrationError, match="initial report"):
             read_tcp_offset_settled(arm, timeout_s=0.0)
 
+        # SDK >= 1.18.20 updates tcp_offset even while controller error 1-17 (e.g. 14) is active.
         packet = bytearray(pkt_len)
         struct.pack_into(">IB", packet, 0, pkt_len, 2)
+        packet[89] = 14
         struct.pack_into("<f", packet, 99, 75.0)
         struct.pack_into("<f", packet, 115, 1.0)
         inner._handle_report_data(bytes(packet))
+        assert arm.error_code == 14
         offset = read_tcp_offset_settled(arm, timeout_s=0.0)
         np.testing.assert_allclose(offset, [0.0, 0.0, 75.0, 0.0, 0.0, 0.0], atol=1e-5)
 

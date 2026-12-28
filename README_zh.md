@@ -14,8 +14,8 @@
 # 纯仿真（PyPI）
 pip install ufactory_mujoco
 
-# 可选：真机控制与 sdk-sim
-pip install xarm-python-sdk
+# 可选：真机控制与 sdk-sim（要求 xarm-python-sdk >= 1.18.20）
+pip install "ufactory_mujoco[real]"   # 或：pip install "xarm-python-sdk>=1.18.20"
 ```
 
 运行 `examples/` 脚本、使用仅源码相机模型（`gemini_305`、`zed_x_nano`）或参与开发，请以 `--depth 1` 克隆仓库后执行 `pip install -e .`（测试依赖在 `[test]`）。完整依赖与检查命令见 [pyproject.toml](pyproject.toml) 和 [CONTRIBUTING.md](CONTRIBUTING.md)。

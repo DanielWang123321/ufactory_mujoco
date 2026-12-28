@@ -20,7 +20,7 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ._sdk import connect_xarm_sdk
+from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, ensure_xarm_sdk_version
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
 )
@@ -201,7 +201,7 @@ def _connect_xarm_sdk(ip: str) -> Any:
         sleep_fn=time.sleep,
         import_error_cls=SafetyGateError,
         connect_error_cls=SafetyGateError,
-        import_error_msg="xArm-Python-SDK ('xarm') is required to connect to a real robot",
+        import_error_msg=f"xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to connect to a real robot",
         connect_error_msg=f"cannot connect to xArm controller at {ip}",
     )
 
@@ -244,6 +244,8 @@ class XArmRobot(RobotInterface):
         self._approval: MotionApproval | None = None
         self._calibration: KinematicsCalibration | None = None
         self._owns_connection = arm_api is None
+        if arm_api is not None and type(arm_api).__module__.startswith("xarm."):
+            ensure_xarm_sdk_version(error_cls=SafetyGateError)
         self._arm = _connect_xarm_sdk(self.ip) if arm_api is None else arm_api
         self._motion_prepared_mode: int | None = None
         self._has_prepared_motion: bool = False

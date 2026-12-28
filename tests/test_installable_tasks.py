@@ -272,7 +272,8 @@ class TaskPackagingTests(unittest.TestCase):
                          ["requirements-lock.txt"])
         parsed = tomllib.loads((ROOT / "pyproject.toml").read_text())
         project = parsed["project"]
-        self.assertEqual(set(project["optional-dependencies"]), {"test"})
+        self.assertEqual(set(project["optional-dependencies"]), {"real", "test"})
+        self.assertEqual(project["optional-dependencies"]["real"], ["xarm-python-sdk>=1.18.20"])
         self.assertEqual(ufactory_mujoco.__version__, project["version"])
         self.assertEqual(parsed["tool"]["pytest"]["ini_options"]["pythonpath"], [".", "tests"])
 

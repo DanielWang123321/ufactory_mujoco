@@ -41,7 +41,14 @@ from ._rotations import (
     rotation_vector,
     rpy_to_matrix,
 )
-from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
+from ._sdk import (
+    MIN_XARM_SDK_VERSION_STR,
+    connect_xarm_sdk,
+    disconnect_xarm_sdk,
+    ensure_xarm_sdk_version,
+    read_err_warn_code,
+    strict_int,
+)
 from .calibration import (
     CalibrationError,
     canonical_robot_key,
@@ -404,23 +411,64 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
     return flange_fk
 
 
+# xarm-python-sdk 1.18.20 (xarm/x3/base.py:1906) still skips updating ``_world_offset`` while
+# servo errors 10-17 are active; fail closed when reading world_offset under those errors.
+_WORLD_OFFSET_UNREPORTED_ERROR_CODES = range(10, 18)
+
+
+def _raise_if_world_offset_unreported(arm: Any, *, sync_rpc: bool = False) -> None:
+    if hasattr(arm, "error_code"):
+        raw_err = arm.error_code
+        if raw_err is not None and strict_int(raw_err) is None:
+            raise CalibrationError(f"unreadable controller error_code {raw_err!r} before reading world_offset")
+    err_code: int
+    if sync_rpc:
+        try:
+            err_code, _ = read_err_warn_code(
+                arm,
+                label="get_err_warn_code() before reading world_offset",
+                error_cls=CalibrationError,
+            )
+        except CalibrationError:
+            raise
+        except Exception as exc:
+            raise CalibrationError(
+                f"failed to query controller error state before reading world_offset: {exc}"
+            ) from exc
+    else:
+        raw_err = getattr(arm, "error_code", 0)
+        err_code = 0 if raw_err is None else (strict_int(raw_err) or 0)
+    cached_code = strict_int(getattr(arm, "error_code", 0) or 0)
+    if err_code in _WORLD_OFFSET_UNREPORTED_ERROR_CODES or cached_code in _WORLD_OFFSET_UNREPORTED_ERROR_CODES:
+        code = err_code if err_code in _WORLD_OFFSET_UNREPORTED_ERROR_CODES else cached_code
+        raise CalibrationError(
+            f"controller error code {code}: xarm-python-sdk does not report world_offset while servo error 10-17 "
+            "is active; clear the error in UFACTORY Studio and retry"
+        )
+
+
 def read_world_offset(
     arm: Any,
     *,
     timeout_s: float = 2.0,
     poll_s: float = 0.05,
-    sdk_version: str | None = None,
 ) -> np.ndarray:
     """Controller world offset ``[mm, rad]``, waiting up to ``timeout_s`` for a settled report."""
-    return read_controller_offset_settled(
+    if float(timeout_s) < 0.0:
+        raise ValueError("timeout_s must be >= 0")
+    if float(poll_s) <= 0.0:
+        raise ValueError("poll_s must be > 0")
+    _raise_if_world_offset_unreported(arm, sync_rpc=True)
+    values = read_controller_offset_settled(
         arm,
         field_name="world_offset",
         timeout_s=timeout_s,
         poll_s=poll_s,
-        sdk_version=sdk_version,
         confirm_nonzero=False,
         allow_missing=True,
     )
+    _raise_if_world_offset_unreported(arm, sync_rpc=False)
+    return values
 
 
 def export_controller_fk_calibration(
@@ -450,10 +498,19 @@ def export_controller_fk_calibration(
                 connect_error_msg=f"cannot connect to {robot_ip}: controller is not connected",
             )
         except ImportError:
-            print("[Failed] xArm-Python-SDK ('xarm') is required to read the controller", file=sys.stderr)
+            print(
+                f"[Failed] xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to read the controller",
+                file=sys.stderr,
+            )
             return 1
         except Exception as exc:
             print(f"[Failed] cannot connect to {robot_ip}: {exc}", file=sys.stderr)
+            return 1
+    elif type(arm).__module__.startswith("xarm."):
+        try:
+            ensure_xarm_sdk_version(error_cls=CalibrationError)
+        except CalibrationError as exc:
+            print(f"[Failed] {exc}", file=sys.stderr)
             return 1
     try:
         return _export(arm, Path(output_dir), suffix=suffix, force=force,

@@ -14,8 +14,8 @@ Requires Python **3.12–3.14** and **MuJoCo >= 4.0, < 5** (`< 4.0.0` is not sup
 # Pure simulation (PyPI)
 pip install ufactory_mujoco
 
-# Optional: real-robot control and sdk-sim
-pip install xarm-python-sdk
+# Optional: real-robot control and sdk-sim (xarm-python-sdk >= 1.18.20)
+pip install "ufactory_mujoco[real]"   # or: pip install "xarm-python-sdk>=1.18.20"
 ```
 
 For `examples/` scripts, source-only cameras (`gemini_305`, `zed_x_nano`), or development, clone the repo with `--depth 1` and run `pip install -e .` (test tools are in `[test]`). See [pyproject.toml](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/pyproject.toml) and [CONTRIBUTING.md](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/CONTRIBUTING.md) for full dependencies and checks.

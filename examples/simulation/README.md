@@ -65,7 +65,7 @@ For standalone parts (grippers, `robotiq_mounting`, depth cameras, `camera_stand
 
 ## Real Robot
 
-Hardware modes need `pip install xarm-python-sdk` and (for `sdk-sim` / `real` tasks) a per-unit calibration exported into gitignored `calibrations/`. For full calibration lookup order, TCP offset checks, and safety gates across every entry point, see [Real-Robot Modes and Safety Gates](../../ufactory_mujoco/README.md#real-robot-modes-and-safety-gates). Replace the IP below with your controller's.
+Hardware modes need `pip install "xarm-python-sdk>=1.18.20"` (or `pip install "ufactory_mujoco[real]"`) and (for `sdk-sim` / `real` tasks) a per-unit calibration exported into gitignored `calibrations/`. For full calibration lookup order, TCP offset checks, and safety gates across every entry point, see [Real-Robot Modes and Safety Gates](../../ufactory_mujoco/README.md#real-robot-modes-and-safety-gates). Replace the IP below with your controller's.
 
 ```bash
 # 1. Export this arm's calibration to calibrations/<arm>_kinematics_<SN_LAST6>.yaml

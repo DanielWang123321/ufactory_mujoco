@@ -855,9 +855,12 @@ def wire_fake_sdk_session(monkeypatch, arm):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    from ufactory_mujoco._sdk import MIN_XARM_SDK_VERSION_STR
+
     wrapper_mod = types.ModuleType("xarm.wrapper")
     wrapper_mod.XArmAPI = lambda ip, is_radian=True: arm  # type: ignore[attr-defined]
     xarm_mod = types.ModuleType("xarm")
+    xarm_mod.__version__ = MIN_XARM_SDK_VERSION_STR  # type: ignore[attr-defined]
     xarm_mod.wrapper = wrapper_mod  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "xarm", xarm_mod)
     monkeypatch.setitem(sys.modules, "xarm.wrapper", wrapper_mod)

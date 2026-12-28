@@ -67,14 +67,7 @@ def test_check_controller_tcp_offset_z_blocks_nonzero_offset_below_table(monkeyp
     reasons = dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6))
     assert reasons == ["home: EE z -60.00 mm <= 0.00 mm"]
 
-    # Legacy SDK (< 1.18.15) error 1..17 freezing tcp_offset fails closed
     arm.tcp_offset = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    arm.error_code = 14
-    monkeypatch.setattr("ufactory_mujoco.calibration._installed_xarm_sdk_version", lambda: "1.18.4")
-    err_reasons = dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6))
-    assert len(err_reasons) == 1 and "error code 14" in err_reasons[0]
-
-    arm.error_code = 0
     assert dyn_cli._check_controller_tcp_offset_z(session, poses, np.zeros(6)) == []
 
 

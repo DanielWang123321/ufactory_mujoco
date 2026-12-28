@@ -3,14 +3,93 @@
 from __future__ import annotations
 
 import math
+import re
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from importlib import metadata
 from typing import Any
 
 import numpy as np
 
 REPORT_STATE_STOPPING = 4
+
+MIN_XARM_SDK_VERSION: tuple[int, int, int] = (1, 18, 20)
+MIN_XARM_SDK_VERSION_STR: str = "1.18.20"
+
+_SDK_VERSION_RE = re.compile(
+    r"^\s*[vV]?"
+    r"(?P<major>\d+)\.(?P<minor>\d+)(?:\.(?P<patch>\d+))?"
+    r"(?:\.\d+)*"
+    r"(?P<pre>(?:[.-]?(?:a|b|rc|alpha|beta|dev))\d*)?"
+    r"(?:\.post\d+)?"
+    r"(?:\+[0-9A-Za-z._-]+)?"
+    r"\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_sdk_version_key(version_str: str | None) -> tuple[tuple[int, int, int], int] | None:
+    """Parse version string into ``((major, minor, patch), release_rank)`` (0=pre/dev, 1=final/post)."""
+    if not version_str:
+        return None
+    match = _SDK_VERSION_RE.match(str(version_str))
+    if match is None:
+        return None
+    triple = (
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch") or 0),
+    )
+    release_rank = 0 if match.group("pre") else 1
+    return triple, release_rank
+
+
+def parse_sdk_version(version_str: str | None) -> tuple[int, int, int] | None:
+    """Parse an ``xarm-python-sdk`` version string into ``(major, minor, patch)``, or ``None``."""
+    parsed = _parse_sdk_version_key(version_str)
+    return None if parsed is None else parsed[0]
+
+
+def installed_xarm_sdk_version() -> str | None:
+    """Resolve installed ``xarm-python-sdk`` version from loaded ``xarm`` module or package metadata."""
+    mod = sys.modules.get("xarm")
+    if mod is not None:
+        ver = getattr(mod, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+        if getattr(mod, "__file__", None) is None:
+            return None
+    for dist_name in ("xarm-python-sdk", "xArm-Python-SDK"):
+        try:
+            return metadata.version(dist_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return None
+
+
+def ensure_xarm_sdk_version(
+    *,
+    error_cls: type[Exception] = RuntimeError,
+    sdk_version: str | None = None,
+) -> str:
+    """Verify installed ``xarm-python-sdk >= 1.18.20`` (fail-closed on older or unreadable versions)."""
+    resolved = sdk_version if sdk_version is not None else installed_xarm_sdk_version()
+    key = _parse_sdk_version_key(resolved)
+    if key is None or resolved is None:
+        raise error_cls(
+            f"unable to determine installed xarm-python-sdk version ({resolved!r}); "
+            f"xarm-python-sdk >= {MIN_XARM_SDK_VERSION_STR} is required "
+            f'(run: pip install -U "xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR}")'
+        )
+    if key < (MIN_XARM_SDK_VERSION, 1):
+        raise error_cls(
+            f"xarm-python-sdk {resolved} is unsupported; "
+            f"xarm-python-sdk >= {MIN_XARM_SDK_VERSION_STR} is required "
+            f'(run: pip install -U "xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR}")'
+        )
+    return resolved.strip()
 
 
 def strict_int(value: Any) -> int | None:
@@ -184,7 +263,9 @@ def connect_xarm_sdk(
     sleep_fn: Callable[[float], Any] = time.sleep,
     import_error_cls: type[Exception] = RuntimeError,
     connect_error_cls: type[Exception] = ConnectionError,
-    import_error_msg: str = "xarm-python-sdk ('xarm') is required to connect to an xArm controller",
+    import_error_msg: str = (
+        f"xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to connect to an xArm controller"
+    ),
     connect_error_msg: str | None = None,
     arm_factory: Callable[..., Any] | None = None,
 ) -> Any:
@@ -194,6 +275,10 @@ def connect_xarm_sdk(
             from xarm.wrapper import XArmAPI
         except ImportError as exc:
             raise import_error_cls(import_error_msg) from exc
+        version_error_cls: type[Exception] = (
+            import_error_cls if issubclass(import_error_cls, RuntimeError) else RuntimeError
+        )
+        ensure_xarm_sdk_version(error_cls=version_error_cls)
         factory: Callable[..., Any] = XArmAPI
     else:
         factory = arm_factory

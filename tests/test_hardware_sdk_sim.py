@@ -25,7 +25,6 @@ from _helpers import (
 )
 
 from ufactory_mujoco import (
-    CalibrationError,
     CollisionChecker,
     JointTrajectory,
     SafetyGateError,
@@ -301,24 +300,15 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             self.assertEqual(prepare_arm_for_motion(fake, mode=0, dof=6), 2)
         self.assertIn("motion_enable", [c[0] for c in fake.calls])
 
-        # Legacy xarm-python-sdk < 1.18.15 raises CalibrationError when error 1..17 freezes tcp_offset
+        # With xarm-python-sdk >= 1.18.20 enforced at connect time, tcp_offset reads directly even under error 1..17
         err_arm = FakeXArmAPI()
         err_arm.error_code = 14
-        err_arm.tcp_offset = [0.0] * 6
-        with self.assertRaisesRegex(CalibrationError, "1.18.15"):
-            read_tcp_offset(err_arm, sdk_version="1.18.4")
-        with self.assertRaisesRegex(CalibrationError, "error code 14"):
-            _orig_read_tcp_offset_settled(err_arm, timeout_s=0.05, poll_s=0.01, sdk_version="1.18.14")
-        # Synchronous RPC check catches connect-time error 1..17 even when cached error_code is 0
-        race_arm = FakeXArmAPI()
-        race_arm.error_code = 0
-        race_arm.get_err_warn_code = lambda: (0, (3, 0))  # type: ignore[method-assign]
-        with self.assertRaisesRegex(CalibrationError, "error code 3"):
-            read_tcp_offset(race_arm, sdk_version="1.18.4")
-        # Fixed in >= 1.18.15 and outside 1..17
-        np.testing.assert_allclose(read_tcp_offset(err_arm, sdk_version="1.18.15"), np.zeros(6))
-        err_arm.error_code = 19
-        np.testing.assert_allclose(read_tcp_offset(err_arm, sdk_version="1.18.4"), np.zeros(6))
+        err_arm.tcp_offset = [0.0, 0.0, 75.0, 0.0, 0.0, 0.0]
+        np.testing.assert_allclose(read_tcp_offset(err_arm), err_arm.tcp_offset)
+        np.testing.assert_allclose(
+            _orig_read_tcp_offset_settled(err_arm, timeout_s=0.05, poll_s=0.01),
+            err_arm.tcp_offset,
+        )
 
 
 
@@ -622,6 +612,57 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     monkeypatch.setattr(builtins, "__import__", _no_xarm)
     with pytest.raises(SafetyGateError, match="missing sdk"):
         connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError, import_error_msg="missing sdk")
+    monkeypatch.undo()
+
+    # Minimum xarm-python-sdk >= 1.18.20 runtime gate (fail-closed before constructing XArmAPI)
+    import sys
+    import types
+
+    from ufactory_mujoco._sdk import ensure_xarm_sdk_version, parse_sdk_version
+
+    assert parse_sdk_version("1.18.20") == (1, 18, 20)
+    assert parse_sdk_version("v1.19.0.post1") == (1, 19, 0)
+    assert parse_sdk_version("unknown") is None
+
+    for ok_ver in ("1.18.20", "v1.18.20", "1.18.20.post1", "1.18.21", "1.18.21rc1", "1.19.0", "2.0.0"):
+        assert ensure_xarm_sdk_version(sdk_version=ok_ver) == ok_ver
+
+    for bad_ver in ("1.18.4", "1.18.15", "1.18.19", "1.17.99", "1.18", "1.18.20rc1", "1.18.20.dev0", "1.18.20a1", ""):
+        with pytest.raises(RuntimeError, match="1.18.20"):
+            ensure_xarm_sdk_version(sdk_version=bad_ver)
+    with pytest.raises(SafetyGateError, match="1.18.20"):
+        ensure_xarm_sdk_version(error_cls=SafetyGateError, sdk_version="not-a-version")
+
+    constructed = []
+    wrapper_mod = types.ModuleType("xarm.wrapper")
+
+    def _recording_api(ip, is_radian=True):
+        constructed.append((ip, is_radian))
+        return _ConnectedArm(ip, is_radian=is_radian)
+
+    wrapper_mod.XArmAPI = _recording_api  # type: ignore[attr-defined]
+    xarm_mod = types.ModuleType("xarm")
+    xarm_mod.wrapper = wrapper_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "xarm", xarm_mod)
+    monkeypatch.setitem(sys.modules, "xarm.wrapper", wrapper_mod)
+
+    # Unreadable version (no __version__ on stub) fails closed before constructing XArmAPI
+    with pytest.raises(SafetyGateError, match="unable to determine"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    assert constructed == []
+
+    # Old version fails closed with SafetyGateError / RuntimeError (never ImportError) before constructing XArmAPI
+    xarm_mod.__version__ = "1.18.19"  # type: ignore[attr-defined]
+    with pytest.raises(SafetyGateError, match="1.18.19"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    with pytest.raises(RuntimeError, match="1.18.19"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=ImportError)
+    assert constructed == []
+
+    # Supported version (>= 1.18.20) proceeds to connect
+    xarm_mod.__version__ = "1.18.20"  # type: ignore[attr-defined]
+    connected = connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    assert connected.connected is True and constructed == [("192.0.2.1", True)]
     monkeypatch.undo()
 
     # 2. Pure evaluate_sdk_sim_replay evaluates extra_failures and passes clean replays

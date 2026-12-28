@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from .._sdk import connect_xarm_sdk, disconnect_xarm_sdk, read_controller_state
+from .._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, disconnect_xarm_sdk, read_controller_state
 from ..calibration import CalibrationError, canonical_robot_key, read_tcp_offset_settled
 from ..safety import (
     REPORT_STATE_DECEL_STOP,
@@ -222,11 +222,10 @@ def controller_tool_z_issues(
     *,
     timeout_s: float = 2.0,
     poll_s: float = 0.05,
-    sdk_version: str | None = None,
 ) -> list[str]:
     """Return targets whose controller-FK TCP is at or below ``z <= 0`` when ``tcp_offset`` is non-zero."""
     try:
-        tcp_offset = read_tcp_offset_settled(arm, timeout_s=timeout_s, poll_s=poll_s, sdk_version=sdk_version)
+        tcp_offset = read_tcp_offset_settled(arm, timeout_s=timeout_s, poll_s=poll_s)
     except (CalibrationError, RuntimeError) as exc:
         return [str(exc)]
     if not any(abs(float(v)) > 1e-6 for v in tcp_offset):
@@ -320,7 +319,9 @@ class RealRobotSession:
             sleep_fn=time.sleep,
             import_error_cls=RuntimeError,
             connect_error_cls=ConnectionError,
-            import_error_msg="xarm-python-sdk ('xarm') is required to connect to an xArm controller",
+            import_error_msg=(
+                f"xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to connect to an xArm controller"
+            ),
             connect_error_msg=f"Failed to connect to xArm at {ip}",
         )
         if robot_key is not None:

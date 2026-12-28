@@ -65,7 +65,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 真机
 
-真机模式需要 `pip install xarm-python-sdk`，其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全门规则见[真机模式与安全门](../../ufactory_mujoco/README_zh.md#真机模式与安全门)。请将下方 IP 替换为自己的控制器地址。
+真机模式需要 `pip install "xarm-python-sdk>=1.18.20"`（或 `pip install "ufactory_mujoco[real]"`），其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全门规则见[真机模式与安全门](../../ufactory_mujoco/README_zh.md#真机模式与安全门)。请将下方 IP 替换为自己的控制器地址。
 
 ```bash
 # 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml

@@ -289,26 +289,36 @@ def test_p2_20_export_timeout_forwarding_and_setconst_preserves_qpos(tmp_path):
     np.testing.assert_allclose(data.qpos, custom_q, atol=1e-12)
 
 
-def test_m04_read_world_offset_unreported_error_guard():
-    """M04: read_world_offset fails closed under error_code 1..17 on SDK < 1.18.15 and passes on >= 1.18.15."""
+def test_m04_read_world_offset_unreported_error_guard(monkeypatch, tmp_path, capsys):
+    """W2: read_world_offset fails closed under servo error 10..17 (SDK 1.18.20 base.py:1906) and RPC errors."""
+    import sys
+    import types
+
     from ufactory_mujoco.calibration import CalibrationError
     from ufactory_mujoco.controller_fk import read_world_offset
 
     class _WorldArm:
-        def __init__(self, err: int):
-            self.error_code = err
+        def __init__(self, err: int, *, cached_err: int | None = None):
+            self.error_code = err if cached_err is None else cached_err
+            self._rpc_err = err
             self.world_offset = [0.0] * 6
 
         def get_err_warn_code(self):
-            return 0, (self.error_code, 0)
+            return 0, (self._rpc_err, 0)
 
-    for err in (1, 10, 17):
+    # Servo errors 10..17 (cached or RPC-reported) fail closed.
+    for err in (10, 14, 17):
         with pytest.raises(CalibrationError, match="world_offset"):
-            read_world_offset(_WorldArm(err), timeout_s=0.0, sdk_version="1.18.4")
-        vals = read_world_offset(_WorldArm(err), timeout_s=0.0, sdk_version="1.18.15")
+            read_world_offset(_WorldArm(err), timeout_s=0.0)
+        with pytest.raises(CalibrationError, match="world_offset"):
+            read_world_offset(_WorldArm(err, cached_err=0), timeout_s=0.0)
+
+    # E-stop (1..3), 0, and errors >= 18 are not frozen in SDK 1.18.20.
+    for err in (0, 1, 2, 3, 18, 22):
+        vals = read_world_offset(_WorldArm(err), timeout_s=0.0)
         np.testing.assert_allclose(vals, np.zeros(6))
 
-    # RPC error triggers fail-closed on old SDK.
+    # RPC error or non-int error_code fails closed.
     class _BrokenRpcArm:
         error_code = 0
         world_offset = [0.0] * 6
@@ -317,4 +327,20 @@ def test_m04_read_world_offset_unreported_error_guard():
             raise RuntimeError("link lost")
 
     with pytest.raises(CalibrationError, match="world_offset"):
-        read_world_offset(_BrokenRpcArm(), timeout_s=0.0, sdk_version="1.18.4")
+        read_world_offset(_BrokenRpcArm(), timeout_s=0.0)
+
+    bad_attr_arm = _WorldArm(0)
+    bad_attr_arm.error_code = True  # type: ignore[assignment]
+    with pytest.raises(CalibrationError, match="unreadable controller error_code"):
+        read_world_offset(bad_attr_arm, timeout_s=0.0)
+
+    # export_controller_fk_calibration rejects xarm-python-sdk < 1.18.20 before opening XArmAPI.
+    wrapper_mod = types.ModuleType("xarm.wrapper")
+    wrapper_mod.XArmAPI = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not connect"))  # type: ignore[attr-defined]
+    xarm_mod = types.ModuleType("xarm")
+    xarm_mod.__version__ = "1.18.19"  # type: ignore[attr-defined]
+    xarm_mod.wrapper = wrapper_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "xarm", xarm_mod)
+    monkeypatch.setitem(sys.modules, "xarm.wrapper", wrapper_mod)
+    assert export_controller_fk_calibration("192.0.2.1", tmp_path, settle_timeout_s=0.0) == 1
+    assert "1.18.20" in capsys.readouterr().err

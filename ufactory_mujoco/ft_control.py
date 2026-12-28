@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
+from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, disconnect_xarm_sdk
 from ._sdk import extract_sdk_code as _extract_sdk_code
 from ._sdk import safe_stop_controller as _safe_stop
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
@@ -498,7 +498,7 @@ def _connect(ip: str) -> Any:
         sleep_fn=time.sleep,
         import_error_cls=SafetyGateError,
         connect_error_cls=SafetyGateError,
-        import_error_msg="xArm-Python-SDK ('xarm') is required to connect to a real robot",
+        import_error_msg=f"xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to connect to a real robot",
         connect_error_msg=f"cannot connect to xArm controller at {ip}",
     )
 
