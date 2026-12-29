@@ -18,7 +18,13 @@ import numpy as np
 import numpy.typing as npt
 
 from .. import safety as _safety
-from .._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, disconnect_xarm_sdk, read_controller_state
+from .._sdk import (
+    MIN_XARM_SDK_VERSION_STR,
+    connect_xarm_sdk,
+    disconnect_xarm_sdk,
+    parse_tcp_load,
+    read_controller_state,
+)
 from ..calibration import (
     CalibrationError,
     canonical_robot_key,
@@ -63,7 +69,6 @@ from ._session_helpers import (
     _describe_unrestored_config,
     _float_tuple,
     _parse_tcp_load_flat,
-    _parse_tcp_load_nested,
     _read_report_tau_or_i,
     _validate_joint_vector,
     build_motion_waypoints,
@@ -146,10 +151,6 @@ def format_arm_status(arm: Any) -> str:
         except Exception as exc:
             parts.append(f"get_state()=err({type(exc).__name__}: {exc})")
     return ", ".join(parts)
-
-
-def _read_err_warn(arm: Any) -> tuple[int, int]:
-    return read_err_warn_code(arm)
 
 
 def _read_live_error_code(arm: Any) -> int | None:
@@ -609,7 +610,7 @@ class RealRobotSession:
                 "configure_for_dynamics refused: controller reported an enabled F/T sensor after precheck"
             )
         raw_load = getattr(self.arm, "tcp_load", None)
-        live_load = _parse_tcp_load_nested(raw_load)
+        live_load = parse_tcp_load(raw_load)
         if preflight_checked:
             if live_load is None or not math.isfinite(live_load[0]) or live_load[0] < 0.0:
                 raise SafetyGateError(
@@ -1074,13 +1075,9 @@ class RealRobotSession:
             problems.append(f"reading controller settings after cleanup failed: {exc}")
         return problems + changes
 
-    def _read_restore_state(self, arm: Any) -> tuple[int | None, str | None]:
-        """Single strict controller-state read for ``restore_controller_config``."""
-        return read_controller_state(arm, label="restore get_state()")
-
     def _check_restore_state_gate(self, arm: Any) -> str | None:
         """Allow automatic config restore only in stationary ready (2) or expected post-config stop (5)."""
-        state, err = self._read_restore_state(arm)
+        state, err = read_controller_state(arm, label="restore get_state()")
         if err is not None or state is None:
             return (
                 f"skipped controller config restore because controller state is unreadable/invalid "
@@ -1138,7 +1135,7 @@ class RealRobotSession:
             errors.extend(unrestored)
             return errors
         try:
-            err_code, warn_code = _read_err_warn(arm)
+            err_code, warn_code = read_err_warn_code(arm)
         except Exception as exc:
             errors.append(
                 f"skipped controller config restore because reading error/warning failed ({exc})"
@@ -1602,14 +1599,10 @@ class RealRobotSession:
             return None
         return np.asarray(tau[: self.dof], dtype=np.float64)
 
-    def get_joint_currents(self) -> np.ndarray:
-        """Read per-joint servo current from the SDK report stream."""
-        return np.asarray(self.arm.currents[: self.dof], dtype=np.float64)
-
     def read_joint_currents(self) -> np.ndarray | None:
-        """``get_joint_currents``, or None when the SDK has no finite current telemetry."""
+        """Read per-joint servo current from the SDK report stream, or None if unavailable/non-finite."""
         try:
-            current = self.get_joint_currents()
+            current = np.asarray(self.arm.currents[: self.dof], dtype=np.float64)
         except (AttributeError, TypeError, ValueError):
             return None
         if current.shape != (self.dof,) or not np.all(np.isfinite(current)):

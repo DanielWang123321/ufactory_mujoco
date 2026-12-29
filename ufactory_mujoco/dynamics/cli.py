@@ -115,16 +115,6 @@ REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[2] / "calibrations"
 DEFAULT_KINEMATICS_SUFFIX_ENV = "XARM_KINEMATICS_SUFFIX"
 
 
-def _start_rt30000_stream(ip: str) -> RT30000Client:
-    client = RT30000Client(ip)
-    client.start()
-    return client
-
-
-def _fetch_robot_sn_from_ip(ip: str) -> str:
-    return fetch_robot_sn_from_ip(ip)
-
-
 def _find_kinematics_yaml(
     suffix: str,
     robot_name: str,
@@ -162,20 +152,20 @@ def _resolve_calibration(
     resolved_sn: str | None = None
     if nominal_model:
         if ip:
-            resolved_sn = _fetch_robot_sn_from_ip(ip)
+            resolved_sn = fetch_robot_sn_from_ip(ip)
         return None, None, resolved_sn
 
     if kinematics_yaml is not None:
         yaml_path = Path(kinematics_yaml).expanduser().resolve()
         if ip:
-            resolved_sn = _fetch_robot_sn_from_ip(ip)
+            resolved_sn = fetch_robot_sn_from_ip(ip)
             _validate_sn_calibration(resolved_sn, robot_name, yaml_path, None, force_kinematics)
         calib = load_kinematics_calibration(yaml_path, robot=robot_name, serial_number=resolved_sn)
         return calib, str(yaml_path), resolved_sn
 
     suffix = (kinematics_suffix or "").strip() or (os.environ.get(DEFAULT_KINEMATICS_SUFFIX_ENV) or "").strip() or None
     if ip:
-        resolved_sn = _fetch_robot_sn_from_ip(ip)
+        resolved_sn = fetch_robot_sn_from_ip(ip)
         if suffix is None:
             sn_suffix = kinematics_suffix_from_sn(resolved_sn)
             if has_per_unit_kinematics_calibration(resolved_sn, robot_name) or _find_kinematics_yaml(
@@ -268,14 +258,6 @@ def _run_sim_samples(
     return out
 
 
-def _sdk_path_z_reasons(
-    session, start_q: Sequence[float], target_q: Sequence[float], z_min_mm: float, steps: int = 10
-) -> list[str]:
-    from .session import sdk_path_z_reasons
-
-    return sdk_path_z_reasons(session, start_q, target_q, z_min_mm=z_min_mm, steps=steps)
-
-
 def _check_controller_tcp_offset_z(
     session,
     safe_poses: Sequence[SafePose],
@@ -298,7 +280,7 @@ def _hardware_path_reasons_by_waypoint(
     z_min_mm: float,
     move_strategy: str,
 ) -> list[str]:
-    from .session import build_motion_waypoints
+    from .session import build_motion_waypoints, sdk_path_z_reasons
 
     start_arr = np.asarray(start_q, dtype=np.float64).reshape(-1)
     target_arr = np.asarray(target_q, dtype=np.float64).reshape(-1)
@@ -317,7 +299,7 @@ def _hardware_path_reasons_by_waypoint(
         segment_reasons.extend(check_joint_limit_path(segment_start, waypoint, joint_lower, joint_upper))
         if not segment_reasons:
             segment_reasons.extend(check_mujoco_path_safety(ctx, segment_start, waypoint, z_min_mm=z_min_mm))
-            segment_reasons.extend(_sdk_path_z_reasons(session, segment_start, waypoint, z_min_mm))
+            segment_reasons.extend(sdk_path_z_reasons(session, segment_start, waypoint, z_min_mm=z_min_mm))
         if segment_reasons:
             reasons.extend(f"waypoint {i}/{len(waypoints)} [{move_strategy}]: {r}" for r in segment_reasons)
             break
@@ -1109,7 +1091,8 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
 
             if args.torque_source == TORQUE_SOURCE_CURRENT:
                 try:
-                    rt_stream = _start_rt30000_stream(args.ip)
+                    rt_stream = RT30000Client(args.ip)
+                    rt_stream.start()
                 except Exception as exc:
                     rt_connect_error = str(exc)
                     print(f"[WARN] Port 30000 stream unavailable ({exc}); motion-segment check will be skipped")
@@ -1706,10 +1689,9 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
                 primary_exc.cleanup_errors = list(cleanup_errors)
             except Exception:
                 pass
-            if hasattr(primary_exc, "add_note"):
-                primary_exc.add_note(
-                    "Cleanup errors (controller state may remain altered): " + "; ".join(cleanup_errors)
-                )
+            primary_exc.add_note(
+                "Cleanup errors (controller state may remain altered): " + "; ".join(cleanup_errors)
+            )
             if getattr(primary_exc, "args", None) and isinstance(primary_exc.args[0], str):
                 primary_exc.args = (
                     f"{primary_exc.args[0]} | cleanup errors: {'; '.join(cleanup_errors)}",

@@ -856,26 +856,6 @@ class ArmCollisionMonitor:
             raise err from rebound_error
         raise err
 
-    def collision_event_dict(
-        self,
-        result: CollisionCheckResult,
-        *,
-        phase: str = "",
-        step: int | None = None,
-        time_s: float | None = None,
-    ) -> dict[str, Any]:
-        """Serialize ``result`` using this monitor's rebound setting (frozen when latched)."""
-        is_latched_result = result is self._latched_collision
-        rebound_flag = self._latched_rebound_enabled if is_latched_result else self._rebound_enabled
-        resolved_phase = phase or (self._latched_phase if is_latched_result else "")
-        return collision_result_to_event_dict(
-            result,
-            rebound_enabled=rebound_flag,
-            phase=resolved_phase,
-            step=step,
-            time_s=time_s,
-        )
-
 
 __all__ = [
     "ArmCollisionMonitor",

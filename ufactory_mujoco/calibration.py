@@ -31,7 +31,7 @@ from ._rotations import pose_to_se3, se3_to_pose
 from ._rotations import rpy_to_matrix as rpy_to_matrix
 from ._sdk import open_xarm_sdk, parse_tcp_load
 from ._sdk import strict_int as _strict_int
-from .robots import ARMS, ConfigError, resolve_robot_alias
+from .robots import ARMS, ConfigError, is_valid_serial_number, resolve_robot_alias
 
 _CALIBRATION_ROOT_KEYS = frozenset({"schema_version", "robot_key", "serial_number", "units", "joints"})
 _JOINT_AXIS_KEYS = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
@@ -95,10 +95,9 @@ def has_per_unit_kinematics_calibration(sn: str, robot_name: str) -> bool:
 
 def kinematics_suffix_from_sn(sn: str) -> str:
     """Return the last 6 characters of a valid robot serial number."""
-    cleaned = (sn or "").strip()
-    if len(cleaned) < 8:
+    if not is_valid_serial_number(sn):
         raise CalibrationError(f"invalid or incomplete serial number: {sn!r}")
-    return cleaned[-6:]
+    return sn.strip()[-6:]
 
 
 def get_robot_sn(arm: Any) -> str:
@@ -114,7 +113,7 @@ def get_robot_sn(arm: Any) -> str:
     if code != 0 or not isinstance(sn, str):
         raise CalibrationError(f"failed to read valid serial number from controller (code={raw_code!r}, sn={sn!r})")
     sn_text = sn.strip().rstrip("\x00")
-    if len(sn_text) < 8:
+    if not is_valid_serial_number(sn_text):
         raise CalibrationError(f"failed to read valid serial number from controller (code={code}, sn={sn!r})")
     return sn_text
 
@@ -205,9 +204,6 @@ def wait_for_report_ready(arm: object, *, timeout_s: float = 2.0, poll_s: float 
         time.sleep(poll_s)
 
 
-_wait_for_report_ready = wait_for_report_ready
-
-
 def _read_offset_attr_raw(arm: Any, field_name: str, *, allow_missing: bool = False) -> np.ndarray:
     raw = getattr(arm, field_name, None)
     if raw is None:
@@ -239,7 +235,7 @@ def read_controller_offset_settled(
         raise ValueError("timeout_s must be >= 0")
     if float(poll_s) <= 0.0:
         raise ValueError("poll_s must be > 0")
-    _wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
+    wait_for_report_ready(arm, timeout_s=timeout_s, poll_s=poll_s)
     deadline = time.monotonic() + float(timeout_s)
     offset = _read_offset_attr_raw(arm, field_name, allow_missing=allow_missing)
     while True:
@@ -393,7 +389,7 @@ def load_kinematics_calibration(
             )
 
     file_sn = str(data["serial_number"]).strip()
-    if file_sn != "NOMINAL" and len(file_sn) < 8:
+    if file_sn != "NOMINAL" and not is_valid_serial_number(file_sn):
         raise CalibrationError(f"{path}: serial_number must be complete (>= 8 chars), got {file_sn!r}")
     if serial_number is not None:
         expected_sn = str(serial_number).strip()

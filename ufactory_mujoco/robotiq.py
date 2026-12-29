@@ -19,10 +19,10 @@ from ._gripper_math import (
 from ._gripper_math import (
     FourBarLinkageGeometry,
     _FourBarServoController,
-    four_bar_drive_for_gap_m_vec,
-    four_bar_pad_gap_m_vec,
 )
-from .g2 import checked
+from ._gripper_math import (
+    checked_scalar as checked,
+)
 
 ROBOTIQ_2F_85_PREFIX = "robotiq_2f_85"
 ROBOTIQ_2F_140_PREFIX = "robotiq_2f_140"
@@ -98,7 +98,6 @@ class RobotiqSpec:
     """Variant specification and conversions for one Robotiq 2F adaptive gripper."""
 
     adapter: str
-    display_name: str
     prefix: str
     closed_gap_mm: float
     open_gap_mm: float
@@ -166,7 +165,6 @@ class RobotiqSpec:
 
 ROBOTIQ_2F_85_SPEC = RobotiqSpec(
     adapter="robotiq_2f_85",
-    display_name="Robotiq 2F-85",
     prefix=ROBOTIQ_2F_85_PREFIX,
     closed_gap_mm=ROBOTIQ_2F_85_CLOSED_GAP_MM,
     open_gap_mm=ROBOTIQ_2F_85_OPEN_GAP_MM,
@@ -179,7 +177,6 @@ ROBOTIQ_2F_85_SPEC = RobotiqSpec(
 
 ROBOTIQ_2F_140_SPEC = RobotiqSpec(
     adapter="robotiq_2f_140",
-    display_name="Robotiq 2F-140",
     prefix=ROBOTIQ_2F_140_PREFIX,
     closed_gap_mm=ROBOTIQ_2F_140_CLOSED_GAP_MM,
     open_gap_mm=ROBOTIQ_2F_140_OPEN_GAP_MM,
@@ -320,20 +317,6 @@ class RobotiqModel:
 # ----------------------------------------------------------------------
 # Vectorized NumPy controller
 # ----------------------------------------------------------------------
-
-def robotiq_drive_for_gap_m(
-    gap_m: np.ndarray,
-    geometry: RobotiqLinkageGeometry,
-    max_gap_m: float,
-) -> np.ndarray:
-    """Vectorized inverse linkage: pad gap (m) -> drive joint angle (rad)."""
-    return four_bar_drive_for_gap_m_vec(gap_m, geometry, max_gap_m)
-
-
-def robotiq_pad_gap_m(drive_rad: np.ndarray, geometry: RobotiqLinkageGeometry) -> np.ndarray:
-    """Vectorized forward linkage: drive joint angle (rad) -> pad gap (m)."""
-    return four_bar_pad_gap_m_vec(drive_rad, geometry)
-
 
 class RobotiqController(_FourBarServoController):
     """Calibrated Robotiq 2F-85 / 2F-140 servo; every state and output is ``(num_envs,)``."""

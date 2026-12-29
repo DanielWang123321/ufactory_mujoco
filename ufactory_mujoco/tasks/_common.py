@@ -8,7 +8,7 @@ import json
 import math
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -487,6 +487,51 @@ def write_collision_task_report(
         ),
     )
     exc._report_written = True
+
+
+@contextmanager
+def track_sim_task_report(
+    robot: Any,
+    config: Any,
+    *,
+    report: Any,
+    report_path: str | None,
+    cycles: int,
+    results: list[dict],
+    task_name: str,
+):
+    """Track active collision phase and write either a collision or completion task report."""
+    phase = {"active": ""}
+    try:
+        yield phase
+    except CollisionMonitorError as exc:
+        write_collision_task_report(
+            exc,
+            report_path=report_path,
+            report=report,
+            config=config,
+            cycles=cycles,
+            results=results,
+            task_name=task_name,
+            robot=robot,
+            active_phase=phase["active"],
+            table_z=scene_table_z(robot.model),
+        )
+        raise
+    else:
+        write_report(
+            report_path,
+            task_report(
+                report,
+                config,
+                False,
+                cycles,
+                results,
+                task=task_name,
+                joint_dynamics=getattr(robot, "joint_dynamics_record", None),
+                table_z=scene_table_z(robot.model),
+            ),
+        )
 
 
 def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:

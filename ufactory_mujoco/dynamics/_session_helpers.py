@@ -96,10 +96,6 @@ def _parse_tcp_load_flat(raw_load: Any) -> tuple[float, ...] | None:
     return (weight, com[0], com[1], com[2])
 
 
-def _parse_tcp_load_nested(raw_load: Any) -> tuple[float, list[float]] | None:
-    return parse_tcp_load(raw_load)
-
-
 def _parse_fixed_float_list(raw: Any, length: int) -> list[float] | None:
     if isinstance(raw, (list, tuple)) and len(raw) >= length:
         try:
@@ -292,7 +288,7 @@ class ControllerConfigSnapshot:
 def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
     raw = _read_raw_controller_readings(arm, include_simulation_robot=False)
     return ControllerConfigSnapshot(
-        tcp_load=_parse_tcp_load_nested(raw.raw_tcp_load),
+        tcp_load=parse_tcp_load(raw.raw_tcp_load),
         tcp_offset=_parse_fixed_float_list(raw.raw_tcp_offset, 6),
         gravity_direction=_parse_fixed_float_list(raw.raw_gravity_direction, 3),
         report_tau_or_i=raw.report_tau_or_i,

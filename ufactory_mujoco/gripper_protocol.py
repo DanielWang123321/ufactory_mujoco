@@ -31,9 +31,6 @@ from .bio_g2 import (
     MIN_GAP_MM as BIO_G2_MIN_GAP_MM,
 )
 from .bio_g2 import (
-    RIGHT_JOINT as BIO_G2_RIGHT_JOINT,
-)
-from .bio_g2 import (
     BioG2ControlOutput,
     BioGripperG2Controller,
     MuJoCoBioG2Adapter,
@@ -50,6 +47,7 @@ from .g2 import (
     gripper_g2_sim_drive_to_gap_m,
 )
 from .grippers import (
+    GRIPPER_SPECS,
     GripperActuationKind,
     GripperSpec,
     drive_to_gap,
@@ -70,14 +68,9 @@ from .robotiq import (
 SimGripperOutput = ControlOutput | BioG2ControlOutput
 
 _STANDARD_ARM_JOINT_RE = re.compile(r"^joint[1-9][0-9]*$")
-_LITE6_FINGER_JOINT = "finger_joint1"
 _KNOWN_GRIPPER_JOINTS: dict[str, str] = {
-    "left_driver_joint": "gripper_g2",
-    BIO_G2_RIGHT_JOINT: "bio_gripper_g2",
+    **{spec.drive_joint_name: spec.name for spec in GRIPPER_SPECS.values() if spec.drive_joint_name},
     BIO_G2_LEFT_JOINT: "bio_gripper_g2",
-    _LITE6_FINGER_JOINT: "lite6_gripper",
-    "robotiq_2f_85_drive_joint": "robotiq_2f_85",
-    "robotiq_2f_140_drive_joint": "robotiq_2f_140",
 }
 
 
@@ -138,20 +131,6 @@ def _validate_gripper_actuator(
                 raise ValueError(
                     f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
                     f"{spec.name} drive joint {spec.drive_joint_name!r}"
-                )
-        elif spec.name == "lite6_gripper":
-            lite_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, _LITE6_FINGER_JOINT)
-            if lite_jid >= 0 and target_jid != lite_jid:
-                raise ValueError(
-                    f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
-                    f"{_LITE6_FINGER_JOINT!r}"
-                )
-        elif spec.name == "bio_gripper_g2":
-            bio_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, BIO_G2_RIGHT_JOINT)
-            if bio_jid >= 0 and target_jid != bio_jid:
-                raise ValueError(
-                    f"actuator {aid} ({act_name!r}) targets {target_jname!r} instead of "
-                    f"{BIO_G2_RIGHT_JOINT!r}"
                 )
     elif trntype != int(mujoco.mjtTrn.mjTRN_TENDON):
         raise ValueError(
@@ -496,11 +475,10 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         *,
         motion_gate: Callable[[str], None] | None = None,
     ) -> None:
-        aid = _validate_gripper_actuator(model, spec, actuator_id)
         self._model = model
         self._data = data
         self._spec = spec
-        self._actuator_id = aid
+        self._actuator_id = int(actuator_id)
         self._motion_gate = motion_gate
         self.adapter = MuJoCoBioG2Adapter(model, data, self._actuator_id)
         qr, _, ql, _ = self.adapter.state()
@@ -579,7 +557,6 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         n_arm_qpos: int = 0,
         motion_gate: Callable[[str], None] | None = None,
     ) -> None:
-        aid = _validate_gripper_actuator(model, spec, actuator_id)
         open_f = checked(open_ctrl, -math.inf, math.inf, "open_ctrl")
         close_f = checked(close_ctrl, -math.inf, math.inf, "close_ctrl")
         if abs(close_f - open_f) < 1e-12:
@@ -589,7 +566,7 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         self._model = model
         self._data = data
         self._spec = spec
-        self._actuator_id = aid
+        self._actuator_id = int(actuator_id)
         self._open_ctrl = open_f
         self._close_ctrl = close_f
         self._n_arm_qpos = int(n_arm_qpos)
@@ -638,8 +615,6 @@ class DirectActuatorSimGripper(_MotionGateMixin):
     def get_gap(self, *, measured: bool = False) -> float:
         if not measured:
             return position_to_gap(self._spec, self.get_position())
-        if self._spec.name == "bio_gripper_g2":
-            return measured_bio_g2_gap_m(self._model, self._data)
         if int(self._model.actuator_trntype[self._actuator_id]) == int(mujoco.mjtTrn.mjTRN_JOINT):
             jnt_id = int(self._model.actuator_trnid[self._actuator_id, 0])
             drive_qpos = float(self._data.qpos[int(self._model.jnt_qposadr[jnt_id])])

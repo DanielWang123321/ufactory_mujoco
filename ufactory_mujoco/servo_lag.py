@@ -99,12 +99,8 @@ def _validate_mode(mode: object) -> ServoLagMode:
     if not isinstance(mode, str):
         raise ValueError(f"servo lag mode must be a string in {SERVO_LAG_MODES}, got {mode!r}")
     norm = mode.strip().lower()
-    if norm == "off":
-        return "off"
-    if norm == "delay_lpf":
-        return "delay_lpf"
-    if norm == "mujoco_delay":
-        return "mujoco_delay"
+    if norm in SERVO_LAG_MODES:
+        return norm
     raise ValueError(f"unsupported servo lag mode {mode!r}; expected one of {SERVO_LAG_MODES}")
 
 
@@ -112,12 +108,8 @@ def _validate_interp(interp: object) -> ServoLagInterp:
     if not isinstance(interp, str):
         raise ValueError(f"interp must be one of {tuple(SERVO_LAG_INTERP_MAP)}, got {interp!r}")
     norm = interp.strip().lower()
-    if norm == "zoh":
-        return "zoh"
-    if norm == "linear":
-        return "linear"
-    if norm == "cubic":
-        return "cubic"
+    if norm in SERVO_LAG_INTERP_MAP:
+        return norm  # type: ignore[return-value]
     raise ValueError(f"unsupported interp {interp!r}; expected one of {tuple(SERVO_LAG_INTERP_MAP)}")
 
 

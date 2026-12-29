@@ -22,15 +22,26 @@ def checked_scalar(value: float, low: float, high: float, name: str) -> float:
     return numeric
 
 
-def four_bar_pad_gap_m(linkage: Any, drive_rad: float) -> float:
-    """Full two-pad separation (m) for a drive joint angle (rad)."""
-    q = checked_scalar(drive_rad, -math.inf, math.inf, "drive_rad")
+def _pad_gap_m_raw(linkage: Any, q: float) -> float:
     return 2.0 * (
         linkage.base_joint_y_m
         + linkage.finger_joint_y_m * math.cos(q)
         - linkage.finger_joint_z_m * math.sin(q)
         + linkage.pad_inner_y_m
     )
+
+
+def _drive_for_gap_m_raw(
+    linkage: Any, gap_m: float, *, radius_m: float, phase_rad: float
+) -> float:
+    cosine = (gap_m / 2.0 - linkage.base_joint_y_m - linkage.pad_inner_y_m) / radius_m
+    angle = math.acos(max(-1.0, min(1.0, cosine))) - phase_rad
+    return max(linkage.drive_lower_rad, min(linkage.drive_upper_rad, angle))
+
+
+def four_bar_pad_gap_m(linkage: Any, drive_rad: float) -> float:
+    """Full two-pad separation (m) for a drive joint angle (rad)."""
+    return _pad_gap_m_raw(linkage, checked_scalar(drive_rad, -math.inf, math.inf, "drive_rad"))
 
 
 def four_bar_gap_jacobian_m_per_rad(linkage: Any, drive_rad: float) -> float:
@@ -42,23 +53,16 @@ def four_bar_gap_jacobian_m_per_rad(linkage: Any, drive_rad: float) -> float:
 def four_bar_drive_for_gap_m(linkage: Any, gap_m: float, *, range_tol_m: float = 0.0) -> float:
     """Inverse 4-bar linkage: pad gap (m) -> drive joint angle (rad)."""
     gap = checked_scalar(gap_m, -math.inf, math.inf, "gap_m")
-    lo = four_bar_pad_gap_m(linkage, linkage.drive_upper_rad) - range_tol_m
-    hi = four_bar_pad_gap_m(linkage, linkage.drive_lower_rad) + range_tol_m
+    lo = _pad_gap_m_raw(linkage, linkage.drive_upper_rad) - range_tol_m
+    hi = _pad_gap_m_raw(linkage, linkage.drive_lower_rad) + range_tol_m
     if not lo <= gap <= hi:
         raise ValueError("calibration gap is outside the collision pads' physical range")
-    cosine = (gap / 2.0 - linkage.base_joint_y_m - linkage.pad_inner_y_m) / linkage.radius_m
-    q = math.acos(max(-1.0, min(1.0, cosine))) - linkage.phase_rad
-    return max(linkage.drive_lower_rad, min(linkage.drive_upper_rad, q))
+    return _drive_for_gap_m_raw(linkage, gap, radius_m=linkage.radius_m, phase_rad=linkage.phase_rad)
 
 
 def four_bar_pad_gap_mm_scalar(linkage: Any, q: float) -> float:
     """Scalar forward 4-bar linkage (unvalidated hot loop): drive angle (rad) -> pad gap (mm)."""
-    return 2000.0 * (
-        linkage.base_joint_y_m
-        + linkage.finger_joint_y_m * math.cos(q)
-        - linkage.finger_joint_z_m * math.sin(q)
-        + linkage.pad_inner_y_m
-    )
+    return 1000.0 * _pad_gap_m_raw(linkage, q)
 
 
 def four_bar_drive_for_gap_mm_scalar(
@@ -71,9 +75,7 @@ def four_bar_drive_for_gap_mm_scalar(
 ) -> float:
     """Scalar inverse 4-bar linkage (unvalidated hot loop): pad gap (mm) -> drive angle (rad)."""
     clamped_gap = min(max_gap_m, max(0.0, gap_mm / 1000.0))
-    cosine = (clamped_gap / 2.0 - linkage.base_joint_y_m - linkage.pad_inner_y_m) / radius_m
-    angle = math.acos(min(1.0, max(-1.0, cosine))) - phase_rad
-    return min(linkage.drive_upper_rad, max(linkage.drive_lower_rad, angle))
+    return _drive_for_gap_m_raw(linkage, clamped_gap, radius_m=radius_m, phase_rad=phase_rad)
 
 
 def four_bar_pad_gap_m_vec(drive_rad: np.ndarray, linkage: Any) -> np.ndarray:

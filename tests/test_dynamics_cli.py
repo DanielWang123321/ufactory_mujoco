@@ -42,7 +42,7 @@ ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
 
 
 def test_cli_hardware_check_aborts_before_motion_when_tcp_offset_fails_z_precheck(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
     fake_session.arm.get_forward_kinematics.return_value = (0, [207.0, 0.0, -60.0, 3.14, 0.0, 0.0])
@@ -100,7 +100,7 @@ def test_hold_current_only_is_strictly_read_only_and_rejects_conflicting_flags(m
         )
     assert exc_clear.value.code == 2
 
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.82, [0.0, 0.0, 48.0]]
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
@@ -119,7 +119,7 @@ def test_hold_current_only_is_strictly_read_only_and_rejects_conflicting_flags(m
 def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(monkeypatch, tmp_path):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.82, [0.0, 0.0, 48.0]]
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: fake_session)
@@ -205,7 +205,7 @@ def test_cli_hardware_check_blocks_nonzero_tcp_load_and_session_restores_config(
 
 def test_cli_hardware_check_authorizes_before_controller_writes(monkeypatch, tmp_path):
     calib_path = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: SYNTHETIC_XARM6_SN)
 
     # Prepare both autospec sessions before monkeypatching RealRobotSession
     bad_session = make_mock_real_session()
@@ -253,7 +253,7 @@ def test_cli_hardware_check_authorizes_before_controller_writes(monkeypatch, tmp
 def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(monkeypatch, tmp_path):
     from ufactory_mujoco.dynamics.session import RealRobotSample
 
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.tcp_offset = [0.0] * 6
@@ -397,7 +397,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
 
 
 def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.tcp_offset = [0.0] * 6
@@ -454,7 +454,7 @@ def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, 
     from ufactory_mujoco.dynamics.session import RealRobotSample
 
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.tcp_offset = [0.0] * 6
@@ -510,7 +510,7 @@ def test_ctrl_c_preserves_stop_and_reports_unrestored_config(monkeypatch, tmp_pa
 
     arm.set_servo_angle.side_effect = interrupt_on_move
     _wire_fake_sdk_session(monkeypatch, arm)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
@@ -543,7 +543,7 @@ def test_ctrl_c_preserves_stop_and_reports_unrestored_config(monkeypatch, tmp_pa
 
 
 def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.tcp_offset = [0.0] * 6
@@ -749,7 +749,7 @@ def test_r02_cli_hardware_check_ctrl_c_during_return_home_preserves_stop(monkeyp
 
     arm.set_servo_angle.side_effect = servo_move
     _wire_fake_sdk_session(monkeypatch, arm)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
@@ -898,7 +898,7 @@ def test_r08_ctrl_c_disconnects_and_reports_snapshot_when_status_reads_raise(mon
 
         arm.set_servo_angle.side_effect = interrupt_move
         _wire_fake_sdk_session(monkeypatch, arm)
-        monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+        monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
         capsys.readouterr()
         rc = dyn_cli.cli_hardware_check(
@@ -1006,14 +1006,14 @@ def test_p0_hardware_pre_motion_error_restores_config_and_snapshot_checks(monkey
     from ufactory_mujoco.dynamics.session import (
         ControllerConfigSnapshot,
         _capture_controller_snapshot,
-        _read_err_warn,
     )
+    from ufactory_mujoco.safety import read_err_warn_code
 
-    # 1) _read_err_warn fails closed on non-zero SDK return code
+    # 1) read_err_warn_code fails closed on non-zero SDK return code
     bad_ew_arm = make_mock_arm_api()
     bad_ew_arm.get_err_warn_code.return_value = (-1, [0, 0])
     with pytest.raises(SafetyGateError, match="failed with SDK code"):
-        _read_err_warn(bad_ew_arm)
+        read_err_warn_code(bad_ew_arm)
 
     # 2) _capture_controller_snapshot drops non-finite fields to None
     nan_arm = make_mock_arm_api()
@@ -1051,7 +1051,7 @@ def test_p0_hardware_pre_motion_error_restores_config_and_snapshot_checks(monkey
     arm_pre.set_report_tau_or_i.return_value = 0
     arm_pre.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
     _wire_fake_sdk_session(monkeypatch, arm_pre)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     def _boom(*_a, **_kw):
         raise RuntimeError("pre-motion boom")
 
@@ -1075,7 +1075,7 @@ def test_p0_hardware_pre_motion_error_restores_config_and_snapshot_checks(monkey
 def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
     from ufactory_mujoco.dynamics import ArmDynamics
 
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.get_report_tau_or_i.return_value = (0, 1)
@@ -1108,7 +1108,7 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
 
 
 def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr(
         dyn_cli,
         "_run_sim_samples",
@@ -1129,7 +1129,7 @@ def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
 
 def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp_path):
     """dynamics-hardware-check and dynamics-sim-check accept --no-calibration and reject conflicts."""
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.get_report_tau_or_i.return_value = (0, 0)
@@ -1216,7 +1216,7 @@ def test_m02_waypoint1_drift_stops_and_restore_failure_fails_cli(monkeypatch, tm
     fake_session.sample_at_hold.side_effect = PreMotionCheckError("drift wp1", step_index=1)
     fake_session.restore_controller_config.return_value = ["restore set_tcp_load returned 1"]
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
     monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", tmp_path / "reports")
     monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **kw: [])
     monkeypatch.setattr(dyn_cli, "_validate_hardware_preconditions", lambda *a, **kw: True)
@@ -1295,10 +1295,10 @@ def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypa
     """M09-1/M09-4/L04/L05: dry-run skips SN fetch; monkeypatching cli globals works; init KI & print_config."""
     from ufactory_mujoco.dynamics.session import RealRobotSession
 
-    # M09-1: --ip with --dry-run must NOT call _fetch_robot_sn_from_ip.
+    # M09-1: --ip with --dry-run must NOT call fetch_robot_sn_from_ip.
     monkeypatch.setattr(
         dyn_cli,
-        "_fetch_robot_sn_from_ip",
+        "fetch_robot_sn_from_ip",
         lambda _ip: (_ for _ in ()).throw(AssertionError("dry-run must not connect for SN")),
     )
     custom_root = tmp_path / "mp_reports"
@@ -1579,7 +1579,7 @@ def test_restore_type_error_does_not_retry_without_preserve_stop(monkeypatch, tm
     fake_session.restore_controller_config.side_effect = TypeError("boom inside restore")
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
     monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", tmp_path / "reports")
     monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **kw: [])
     monkeypatch.setattr(dyn_cli, "_validate_hardware_preconditions", lambda *a, **kw: True)

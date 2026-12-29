@@ -18,8 +18,10 @@ EXT_NOISE_STD = np.array([0.030548, 0.028681, 0.024360, 0.000480, 0.000512, 0.00
 RANGE = np.array([400.0, 400.0, 400.0, 20.0, 20.0, 20.0], dtype=float)
 OVERLOAD = 1.5 * RANGE
 
-_SENSOR_PAIRS: tuple[tuple[str, str], ...] = (("ft_sensor_force", "ft_sensor_torque"),)
-_WRENCH_TARGETS: tuple[tuple[str, str], ...] = (("ft_sensor_output", "ft_sensor_site"),)
+_FORCE_SENSOR_NAME = "ft_sensor_force"
+_TORQUE_SENSOR_NAME = "ft_sensor_torque"
+_WRENCH_BODY_NAME = "ft_sensor_output"
+_WRENCH_SITE_NAME = "ft_sensor_site"
 
 
 def _as_vector6(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
@@ -55,27 +57,25 @@ class SensorReading:
 
 
 def _find_sensor_names(model: mujoco.MjModel) -> tuple[str, str] | None:
-    for force_name, torque_name in _SENSOR_PAIRS:
-        f_idx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, force_name)
-        t_idx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, torque_name)
-        if (
-            f_idx >= 0
-            and t_idx >= 0
-            and model.sensor_dim[f_idx] == 3
-            and model.sensor_dim[t_idx] == 3
-            and int(model.sensor_type[f_idx]) == int(mujoco.mjtSensor.mjSENS_FORCE)
-            and int(model.sensor_type[t_idx]) == int(mujoco.mjtSensor.mjSENS_TORQUE)
-        ):
-            return force_name, torque_name
+    f_idx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, _FORCE_SENSOR_NAME)
+    t_idx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, _TORQUE_SENSOR_NAME)
+    if (
+        f_idx >= 0
+        and t_idx >= 0
+        and model.sensor_dim[f_idx] == 3
+        and model.sensor_dim[t_idx] == 3
+        and int(model.sensor_type[f_idx]) == int(mujoco.mjtSensor.mjSENS_FORCE)
+        and int(model.sensor_type[t_idx]) == int(mujoco.mjtSensor.mjSENS_TORQUE)
+    ):
+        return _FORCE_SENSOR_NAME, _TORQUE_SENSOR_NAME
     return None
 
 
 def _find_wrench_target(model: mujoco.MjModel) -> tuple[int, int] | None:
-    for body_name, site_name in _WRENCH_TARGETS:
-        body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
-        site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site_name)
-        if body_id >= 0 and site_id >= 0:
-            return int(body_id), int(site_id)
+    body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, _WRENCH_BODY_NAME)
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, _WRENCH_SITE_NAME)
+    if body_id >= 0 and site_id >= 0:
+        return int(body_id), int(site_id)
     return None
 
 
@@ -128,11 +128,10 @@ def apply_ft_sensor_wrench(
 
 def clear_ft_sensor_wrench(model: mujoco.MjModel, data: mujoco.MjData) -> None:
     """Clear any external wrench applied to the FT sensor output body."""
-    for body_name, _site_name in _WRENCH_TARGETS:
-        b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
-        if b >= 0:
-            data.xfrc_applied[b] = 0.0
-            return
+    b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, _WRENCH_BODY_NAME)
+    if b >= 0:
+        data.xfrc_applied[b] = 0.0
+        return
     raise ValueError("FT sensor output body is missing")
 
 

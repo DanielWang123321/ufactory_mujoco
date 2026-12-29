@@ -69,6 +69,7 @@ def print_compare_table(
         f"{'Worst':>6} {'abs Nm':>9} {'rel':>7} {'N':>4} {'Warn':>4}{band_head}"
     )
     print("-" * (110 if banded else 96))
+    failures: list[tuple[DynamicsSample, dict[str, Any]]] = []
     for r in results:
         summary = torque_summary(r, runtime_profile=runtime_profile)
         band_cell = ""
@@ -83,18 +84,14 @@ def print_compare_table(
             f"{_display_float(summary['worst_rel_err'], width=7, precision=4)} "
             f"{summary['n_real_samples']:4d} {summary['warning_count']:4d}{band_cell}"
         )
+        if summary["status"] != ValidationStatus.PASS.value:
+            failures.append((r, summary))
 
-    failures = [
-        r
-        for r in results
-        if torque_summary(r, runtime_profile=runtime_profile)["status"] != ValidationStatus.PASS.value
-    ]
     if not failures:
         return
 
     print("\n--- Non-PASS pose details ---")
-    for r in failures:
-        summary = torque_summary(r, runtime_profile=runtime_profile)
+    for r, summary in failures:
         reason = summary["status_reason"] or "non-PASS"
         print(f"\n[{r.pose}] {summary['status']}: {reason}")
         print(
@@ -244,10 +241,7 @@ def write_and_print_dynamics_reports(
         report_root=eff_report_root,
         stamp=stamp,
     )
-    if torque_source is None:
-        _record_joint_dynamics(run_config, ctx)
-    else:
-        _record_joint_dynamics(run_config, ctx, torque_source=torque_source)
+    _record_joint_dynamics(run_config, ctx, torque_source=torque_source)
     write_csv_report(results, csv_path, runtime_profile=runtime)
     write_jsonl_report(
         results,

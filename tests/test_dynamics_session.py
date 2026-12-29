@@ -1453,7 +1453,7 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_con
 
         arm.set_servo_angle.side_effect = _fail_servo
         _wire_fake_sdk_session(monkeypatch, arm)
-        monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+        monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
 
         cli_args = [
             "--robot", "xarm6",
@@ -1502,7 +1502,7 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_con
 
     arm_pre.get_joint_states.side_effect = _pre_drift
     _wire_fake_sdk_session(monkeypatch, arm_pre)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     rc_pre = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6",
@@ -1536,7 +1536,7 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_con
 
     arm_rh.set_servo_angle.side_effect = _rh_fail
     _wire_fake_sdk_session(monkeypatch, arm_rh)
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     rc_rh = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6",

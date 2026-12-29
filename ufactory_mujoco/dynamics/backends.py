@@ -432,18 +432,12 @@ def mujoco_pd_hold_torque_at_q(
     )
 
 
-def mujoco_ee_xyz_mm_at_q(ctx: MujocoProbeContext, q: Sequence[float]) -> tuple[float, float, float]:
-    """Return flange ``attachment_site`` world (x, y, z) in mm at ``q``."""
+def mujoco_ee_z_mm_at_q(ctx: MujocoProbeContext, q: Sequence[float]) -> float:
+    """Return flange ``attachment_site`` world Z in mm at ``q``."""
     ctx.fk_data.qpos[: ctx.dof] = np.asarray(q, dtype=np.float64).reshape(ctx.dof)
     ctx.fk_data.qvel[:] = 0.0
     mujoco.mj_kinematics(ctx.model, ctx.fk_data)
-    pos = ctx.fk_data.site_xpos[ctx.ee_site_id]
-    return float(pos[0] * 1000.0), float(pos[1] * 1000.0), float(pos[2] * 1000.0)
-
-
-def mujoco_ee_z_mm_at_q(ctx: MujocoProbeContext, q: Sequence[float]) -> float:
-    """Return flange ``attachment_site`` world Z in mm at ``q``."""
-    return mujoco_ee_xyz_mm_at_q(ctx, q)[2]
+    return float(ctx.fk_data.site_xpos[ctx.ee_site_id][2] * 1000.0)
 
 
 def compute_ee_z_table_from_sim(

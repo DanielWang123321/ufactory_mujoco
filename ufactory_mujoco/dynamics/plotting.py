@@ -14,10 +14,6 @@ from .report import DynamicsSample, has_sdk_torque, joint_torque_rows
 
 def torque_plot_layout(dof: int) -> tuple[int, int]:
     """Select subplot grid rows/cols for ``dof`` joints."""
-    if dof == 6:
-        return 2, 3
-    if dof == 7:
-        return 3, 3
     return max(1, int(math.ceil(dof / 3))), 3
 
 

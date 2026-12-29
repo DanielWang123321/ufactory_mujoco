@@ -489,8 +489,8 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
     stream.error = None
     stream.stop.return_value = rec
 
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
-    monkeypatch.setattr(dyn_cli, "_start_rt30000_stream", lambda ip: stream)
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "RT30000Client", lambda ip: stream)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: session)
 
     csv_out = tmp_path / "out.csv"
@@ -506,6 +506,7 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
     assert "Motor-current motion check" in out_text
     assert "informational only" in out_text
     assert "Overall: PASS" in out_text
+    stream.start.assert_called_once()
     stream.stop.assert_called_once()
     assert npz_out.is_file() and len(RT30000Recording.from_npz(npz_out)) == len(rec)
 
@@ -524,13 +525,13 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     kt = jd.kt_output("xarm6")
     session = fake_hardware_session(lambda q: gravity.gravity(q) / kt, tau_for_pose=gravity.gravity)
 
-    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: session)
 
     def _refuse(_ip):
         raise ConnectionRefusedError("port 30000 closed")
 
-    monkeypatch.setattr(dyn_cli, "_start_rt30000_stream", _refuse)
+    monkeypatch.setattr(dyn_cli, "RT30000Client", _refuse)
     jsonl_cur = tmp_path / "cur.jsonl"
     rc = dyn_cli.cli_hardware_check([
         "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0",
@@ -544,11 +545,11 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     mc = [r["data"] for r in cur_rows if r["type"] == "motion_current_check"]
     assert len(mc) == 1 and mc[0]["status"] == "unavailable"
 
-    # estimated mode never touches _start_rt30000_stream and writes no motion_current_check
+    # estimated mode never touches RT30000Client and writes no motion_current_check
     monkeypatch.setattr(
         dyn_cli,
-        "_start_rt30000_stream",
-        lambda _ip: pytest.fail("_start_rt30000_stream should not run in estimated mode"),
+        "RT30000Client",
+        lambda _ip: pytest.fail("RT30000Client should not run in estimated mode"),
     )
     jsonl_est = tmp_path / "est.jsonl"
     rc_est = dyn_cli.cli_hardware_check([

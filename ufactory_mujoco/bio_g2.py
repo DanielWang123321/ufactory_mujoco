@@ -12,7 +12,7 @@ from typing import Protocol
 import mujoco
 import numpy as np
 
-from .g2 import checked
+from ._gripper_math import checked_scalar as checked
 
 BIO_G2_KP = 16000.0
 BIO_G2_KV = 40.0
@@ -172,7 +172,6 @@ class MuJoCoBioG2Adapter:
 
         # Allow integral preload + velocity feedforward bias beyond nominal [0, 0.0395] m stroke.
         self.model.actuator_ctrllimited[self.actuator_id] = 0
-        self.last_servo = (float(self.data.qpos[self.right_qpos_adr]), 0.0)
 
     def state(self) -> tuple[float, float, float, float]:
         qr = float(self.data.qpos[self.right_qpos_adr])
@@ -188,7 +187,6 @@ class MuJoCoBioG2Adapter:
     def servo(self, position_m: float, velocity_m_s: float) -> None:
         pos = float(position_m)
         vel = float(velocity_m_s)
-        self.last_servo = (pos, vel)
         vel_bias = (self.parameters.kv_n_s_m / self.parameters.kp_n_m) * vel
         self.data.ctrl[self.actuator_id] = pos + vel_bias
 

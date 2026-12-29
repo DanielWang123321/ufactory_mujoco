@@ -35,7 +35,7 @@ import mujoco
 import numpy as np
 import yaml
 
-from .robots import ARMS, CONFIGS_ROOT, RECIPES, ConfigError, resolve_robot_alias
+from .robots import ARMS, CONFIGS_ROOT, RECIPES, ConfigError, is_valid_serial_number, resolve_robot_alias
 
 PROFILE_COMPENSATED = "compensated"
 PROFILE_RAW = "raw"
@@ -255,8 +255,9 @@ def load_dynamics_calibration(
         raise JointDynamicsError(f"{resolved}: robot_key mismatch (file={file_robot!r}, expected={expected!r})")
 
     serial = data.get("serial_number")
-    if not isinstance(serial, str) or len(serial.strip()) < 8:
+    if not is_valid_serial_number(serial):
         raise JointDynamicsError(f"{resolved}: serial_number must be a complete hardware serial number")
+    assert isinstance(serial, str)
     serial = serial.strip()
     if serial_number is not None and str(serial_number).strip() and serial != str(serial_number).strip():
         raise JointDynamicsError(
@@ -423,7 +424,7 @@ def find_dynamics_calibration_yaml(
     """
     key = canonical_arm_key(robot)
     sn = (serial_number or "").strip()
-    if len(sn) < 8:
+    if not is_valid_serial_number(sn):
         return None
     filenames = (
         f"dynamics_calibration_{sn}.yaml",
@@ -469,7 +470,7 @@ def resolve_dynamics_calibration_path(
             raise JointDynamicsError("--dynamics-calibration auto needs a known robot")
         key = canonical_arm_key(robot)
         sn = (serial_number or "").strip()
-        if len(sn) < 8:
+        if not is_valid_serial_number(sn):
             hint = auto_sn_hint or (
                 "connect with --ip, supply a kinematic calibration YAML, or pass an explicit file path"
             )
@@ -498,8 +499,6 @@ def resolve_dynamics_calibration_path(
             alt = root / candidate.name
             if alt.is_file():
                 return alt.resolve()
-    if candidate.is_file():
-        return candidate.resolve()
     return candidate.resolve()
 
 

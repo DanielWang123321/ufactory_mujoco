@@ -106,11 +106,6 @@ def _attach_payload(model_path: str | Path | mujoco.MjSpec, mass: float, com, si
     return spec.compile()
 
 
-def _detect_arm_indices(model: mujoco.MjModel, robot: str | None) -> tuple[np.ndarray, np.ndarray]:
-    """Identify qpos and dof indices of the arm joints, excluding rails, grippers and free objects."""
-    return detect_arm_joint_indices(model, robot_key=robot)
-
-
 def _trajectory_dq_nv(model: mujoco.MjModel, q: np.ndarray, dt: float, order: int) -> np.ndarray:
     """Finite-difference tangent velocity ``qd`` of shape ``(N, nv)`` for ``(N, nq)`` configurations."""
     n_steps = q.shape[0]
@@ -156,7 +151,7 @@ class ArmDynamics:
         self.nv = self.model.nv
         #: package arm key from the model name (None for unknown models)
         self.robot = arm_for_model_name(model_name(self.model))
-        self._arm_qpos_idx, self._arm_dof_idx = _detect_arm_indices(self.model, self.robot)
+        self._arm_qpos_idx, self._arm_dof_idx = detect_arm_joint_indices(self.model, robot_key=self.robot)
         self._arm_dof_ix = np.ix_(self._arm_dof_idx, self._arm_dof_idx)
         arm_mask = np.zeros(self.nv, dtype=bool)
         arm_mask[self._arm_dof_idx] = True

@@ -131,16 +131,22 @@ def _read_defaults_and_presets() -> tuple[dict[str, Any], dict[str, dict[str, di
     return raw, presets
 
 
-def get_task_preset(task: str, robot: str) -> dict[str, Any]:
-    """Return a copy of the built-in preset overlay for ``(task, robot)``."""
-    _, presets = _read_defaults_and_presets()
+def _lookup_preset_entry(
+    presets: Mapping[str, Any], task: str, robot: str
+) -> Mapping[str, Any]:
     task_map = presets.get(task)
     if not isinstance(task_map, dict) or robot not in task_map:
         raise ConfigError(f"unknown task preset: {task}/{robot}")
     entry = task_map[robot]
     if not isinstance(entry, dict):
         raise ConfigError(f"preset {task}/{robot} must be a mapping")
-    return _preset_overlay(task, robot, entry)
+    return entry
+
+
+def get_task_preset(task: str, robot: str) -> dict[str, Any]:
+    """Return a copy of the built-in preset overlay for ``(task, robot)``."""
+    _, presets = _read_defaults_and_presets()
+    return _preset_overlay(task, robot, _lookup_preset_entry(presets, task, robot))
 
 
 def _preset_overlay(task: str, robot: str, entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -306,11 +312,9 @@ def load_task_config(
                 raise ConfigError(f"invalid preset {preset!r}; expected 'task/robot'")
         else:
             task, robot = preset
-        task_map = presets.get(task)
-        if not isinstance(task_map, dict) or robot not in task_map:
-            raise ConfigError(f"unknown task preset: {task}/{robot}")
-        preset_key = (task, robot, task_map[robot])
-        layers.append((f"preset:{task}/{robot}", _preset_overlay(task, robot, task_map[robot])))
+        entry = _lookup_preset_entry(presets, task, robot)
+        preset_key = (task, robot, entry)
+        layers.append((f"preset:{task}/{robot}", _preset_overlay(task, robot, entry)))
     later: list[tuple[str | None, Mapping[str, Any]]] = []
     if overlay is not None:
         overlay_paths = [Path(overlay)] if isinstance(overlay, str | Path) else [Path(p) for p in overlay]

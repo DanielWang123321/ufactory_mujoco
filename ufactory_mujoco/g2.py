@@ -446,10 +446,13 @@ def sdk_position_mm(raw_position: float) -> float:
     return math.sin(math.radians(numeric / 18.28 - 8.33)) * 110 + 16
 
 
+def _speed_mm_s_raw(sp: float) -> float:
+    return max(15.0, 2.25 * sp) if sp > 0.0 else 0.0
+
+
 def speed_mm_s(speed_percent: float) -> float:
     """Map speed percent (0..100) to jaw speed in mm/s (0 stays 0, otherwise at least 15 mm/s)."""
-    speed = checked(speed_percent, 0, 100, "speed_percent")
-    return max(15.0, 225.0 * speed / 100.0) if speed else 0.0
+    return _speed_mm_s_raw(checked(speed_percent, 0, 100, "speed_percent"))
 
 
 def sdk_speed_rpm(speed_mm_s_val: float) -> int:
@@ -649,7 +652,7 @@ class G2Controller(_FourBarServoController):
         return np.where(percent > 0, np.maximum(2.25 * percent, 15.0), 0.0).astype(percent.dtype, copy=False)
 
     def _speed_mm_s_scalar(self, sp: float) -> float:
-        return max(2.25 * sp, 15.0) if sp > 0.0 else 0.0
+        return _speed_mm_s_raw(sp)
 
     @staticmethod
     def sdk_speed_rpm(speed_mm_s: np.ndarray) -> np.ndarray:

@@ -118,13 +118,11 @@ def validate_fk_ik_with_controller(
     xml_path = model_dir(robot_key) / f"{robot_key}.xml"
     model = mujoco.MjModel.from_xml_path(str(xml_path))
     data = mujoco.MjData(model)
-    eval_data = mujoco.MjData(model)
     if calib is not None:
         apply_calibration_to_model(model, calib, data)
-        mujoco.mj_setConst(model, eval_data)
     else:
         mujoco.mj_forward(model, data)
-    mujoco.mj_forward(model, eval_data)
+    eval_data = data
 
     tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
     current_q = read_measured_arm_joint_positions(arm, dof)

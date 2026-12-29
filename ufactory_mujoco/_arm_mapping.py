@@ -16,11 +16,11 @@ import numpy as np
 import numpy.typing as npt
 
 from .grippers import GRIPPER_ACTUATOR_NAMES
-from .robots import ARMS
+from .robots import AL0700_ACTUATOR, AL0700_SLIDE_JOINT, ARMS
 
 _STANDARD_JOINT_RE = re.compile(r"^joint([1-9][0-9]*)$")
-_RAIL_ACTUATOR_NAMES: frozenset[str] = frozenset({"al0700_position"})
-_RAIL_JOINT_NAMES: frozenset[str] = frozenset({"al0700_slide"})
+_RAIL_ACTUATOR_NAMES: frozenset[str] = frozenset({AL0700_ACTUATOR})
+_RAIL_JOINT_NAMES: frozenset[str] = frozenset({AL0700_SLIDE_JOINT})
 _KNOWN_GRIPPER_JOINT_NAMES: frozenset[str] = frozenset(
     {
         "finger_joint1",
@@ -60,7 +60,6 @@ class ArmJointMapping:
     qpos_ids: npt.NDArray[np.intp]
     dof_ids: npt.NDArray[np.intp]
     joint_names: tuple[str, ...]
-    canonical_indices: tuple[int, ...] | None
 
 
 def _canonical_arm_dof(robot_key: str | None) -> tuple[str, int] | None:
@@ -77,6 +76,35 @@ def _parse_standard_joint_index(joint_name: str) -> int | None:
     if match is None:
         return None
     return int(match.group(1)) - 1
+
+
+def _order_by_joint_name(
+    entries: list[Any],
+    get_name: Any,
+    *,
+    robot_key: str | None,
+    fallback_key: Any,
+) -> list[Any]:
+    canon = _canonical_arm_dof(robot_key)
+    if canon is not None:
+        arm_key, expected_dof = canon
+        by_name = {get_name(item): item for item in entries}
+        expected_joints = [f"joint{i}" for i in range(1, expected_dof + 1)]
+        missing = [j for j in expected_joints if j not in by_name]
+        extra = [j for j in by_name if j not in expected_joints]
+        if missing or extra:
+            raise ValueError(
+                f"arm model {arm_key!r} cannot be uniquely mapped to joint1..joint{expected_dof}: "
+                f"missing={missing}, extra={extra}"
+            )
+        return [by_name[j] for j in expected_joints]
+
+    parsed = [_parse_standard_joint_index(get_name(item)) for item in entries]
+    if all(idx is not None for idx in parsed):
+        indices = [int(idx) for idx in parsed if idx is not None]
+        if sorted(indices) == list(range(len(entries))):
+            return [item for _, item in sorted(zip(indices, entries, strict=True), key=lambda pair: pair[0])]
+    return sorted(entries, key=fallback_key)
 
 
 def resolve_spec_arm_actuator_names(spec: Any, *, robot_key: str | None = None) -> list[str]:
@@ -108,28 +136,13 @@ def resolve_spec_arm_actuator_names(spec: Any, *, robot_key: str | None = None) 
     if not entries:
         return []
 
-    canon = _canonical_arm_dof(robot_key)
-    if canon is not None:
-        arm_key, expected_dof = canon
-        expected_joints = [f"joint{i}" for i in range(1, expected_dof + 1)]
-        missing = [j for j in expected_joints if j not in by_joint]
-        extra = [j for j in by_joint if j not in expected_joints]
-        if missing or extra:
-            raise ValueError(
-                f"arm model {arm_key!r} cannot be uniquely mapped to joint1..joint{expected_dof}: "
-                f"missing={missing}, extra={extra}"
-            )
-        return [by_joint[j] for j in expected_joints]
-
-    parsed = [_parse_standard_joint_index(j) for j, _ in entries]
-    if all(idx is not None for idx in parsed):
-        indices = [int(idx) for idx in parsed if idx is not None]
-        if sorted(indices) == list(range(len(entries))):
-            ordered = sorted(zip(indices, entries, strict=True), key=lambda pair: pair[0])
-            return [act_name for _, (_, act_name) in ordered]
-
-    entries.sort(key=lambda pair: joint_order[pair[0]])
-    return [act_name for _, act_name in entries]
+    ordered = _order_by_joint_name(
+        entries,
+        lambda pair: pair[0],
+        robot_key=robot_key,
+        fallback_key=lambda pair: joint_order[pair[0]],
+    )
+    return [act_name for _, act_name in ordered]
 
 
 def resolve_model_arm_mapping(
@@ -187,36 +200,14 @@ def resolve_model_arm_mapping(
 
     if not entries:
         empty = np.empty(0, dtype=np.intp)
-        return ArmJointMapping(empty, empty, empty, empty, (), None), gripper_actuator_id, gripper_ctrl_range
+        return ArmJointMapping(empty, empty, empty, empty, ()), gripper_actuator_id, gripper_ctrl_range
 
-    canon = _canonical_arm_dof(robot_key)
-    canonical_indices: tuple[int, ...] | None = None
-    if canon is not None:
-        arm_key, expected_dof = canon
-        by_name = {jname: item for item in entries for jname in (item[2],)}
-        expected_joints = [f"joint{i}" for i in range(1, expected_dof + 1)]
-        missing = [j for j in expected_joints if j not in by_name]
-        extra = [j for j in by_name if j not in expected_joints]
-        if missing or extra:
-            raise ValueError(
-                f"arm model {arm_key!r} cannot be uniquely mapped to joint1..joint{expected_dof}: "
-                f"missing={missing}, extra={extra}"
-            )
-        ordered_entries = [by_name[j] for j in expected_joints]
-        canonical_indices = tuple(range(expected_dof))
-    else:
-        parsed = [_parse_standard_joint_index(item[2]) for item in entries]
-        if all(idx is not None for idx in parsed):
-            indices = [int(idx) for idx in parsed if idx is not None]
-            if sorted(indices) == list(range(len(entries))):
-                ordered_entries = [
-                    item for _, item in sorted(zip(indices, entries, strict=True), key=lambda pair: pair[0])
-                ]
-                canonical_indices = tuple(range(len(entries)))
-            else:
-                ordered_entries = sorted(entries, key=lambda item: item[3])
-        else:
-            ordered_entries = sorted(entries, key=lambda item: item[3])
+    ordered_entries = _order_by_joint_name(
+        entries,
+        lambda item: item[2],
+        robot_key=robot_key,
+        fallback_key=lambda item: item[3],
+    )
 
     mapping = ArmJointMapping(
         act_ids=np.asarray([item[0] for item in ordered_entries], dtype=np.intp),
@@ -224,7 +215,6 @@ def resolve_model_arm_mapping(
         qpos_ids=np.asarray([item[3] for item in ordered_entries], dtype=np.intp),
         dof_ids=np.asarray([item[4] for item in ordered_entries], dtype=np.intp),
         joint_names=tuple(item[2] for item in ordered_entries),
-        canonical_indices=canonical_indices,
     )
     return mapping, gripper_actuator_id, gripper_ctrl_range
 
@@ -337,7 +327,6 @@ def resolve_joint_actuators(
         qpos_ids=np.asarray(qpos_ids, dtype=np.intp),
         dof_ids=np.asarray(dof_ids, dtype=np.intp),
         joint_names=tuple(joint_names),
-        canonical_indices=None,
     )
 
 

@@ -17,6 +17,7 @@ import numpy as np
 
 from . import viewer as viewer_mod
 from ._arm_mapping import resolve_model_arm_mapping
+from ._gripper_math import checked_scalar
 from ._sim_step import (
     _ArmMonitorsMixin,
     run_post_step_monitors,
@@ -32,11 +33,10 @@ from .compose import compose_spec, initial_keyframe, load_model
 from .ft_sensor import AI1500Reader, SensorReading, has_ft_sensor
 from .grippers import GripperSpec, identify_gripper
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection
+from .robots import AL0700_ACTUATOR, AL0700_SLIDE_JOINT
 from .torque_monitor import ArmTorqueMonitor, OverloadMode
 
 AL0700_STROKE_MM = 700.0
-AL0700_SLIDE_JOINT = "al0700_slide"
-AL0700_ACTUATOR = "al0700_position"
 AL0700_DRAG_CHAIN_MESH = "al0700_part_35"
 
 AL0700_ROTATION = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=float)
@@ -50,15 +50,7 @@ _ZERO_EXTENSION = 0.220
 
 
 def _finite(value: float, name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be finite")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be finite") from exc
-    if not math.isfinite(numeric):
-        raise ValueError(f"{name} must be finite")
-    return numeric
+    return checked_scalar(value, -math.inf, math.inf, name)
 
 
 @dataclass(frozen=True)

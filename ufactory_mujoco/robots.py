@@ -56,6 +56,13 @@ def model_dir(name: str, root: Path | None = None) -> Path:
 
 SCENES = ("scene", "obstacles", "pick_place", "box_pack")
 TASK_SCENES = ("pick_place", "box_pack")
+AL0700_ACTUATOR = "al0700_position"
+AL0700_SLIDE_JOINT = "al0700_slide"
+
+
+def is_valid_serial_number(sn: object) -> bool:
+    """Return True when ``sn`` is a non-empty string with at least 8 stripped characters."""
+    return isinstance(sn, str) and len(sn.strip()) >= 8
 
 
 class ConfigError(ValueError):
@@ -166,7 +173,7 @@ def combo_name(robot: str, gripper: str) -> str:
 # Composite recipes
 # ----------------------------------------------------------------------------
 
-CAMERAS = ("d405", "d435", "gemini_305", "zed_x_nano")
+CAMERAS = MODEL_CATEGORIES["cameras"]
 # Third-party camera CAD excluded from PyPI wheel/sdist builds; available in source checkouts
 # or via UFACTORY_MUJOCO_MODELS.
 WHEEL_EXCLUDED_CAMERAS: tuple[str, ...] = ("gemini_305", "zed_x_nano")

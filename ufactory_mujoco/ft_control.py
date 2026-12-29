@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from ._gripper_math import checked_scalar
 from ._sdk import (
     MIN_XARM_SDK_VERSION_STR,
     connect_xarm_sdk,
@@ -59,8 +60,7 @@ FT_SENSOR_ARMS = ("xarm5", "xarm6", "xarm7", "uf850")
 # All other non-zero codes (e.g. 1=ERR_CODE, 2=WAR_CODE, 3=ERR_TOUT, 4=ERR_LENG,
 # 5=ERR_NUM, 6=ERR_PROT, 7=ERR_FUN, 8=ERR_NOTTCP, 11=ERR_OTHER, negative, or None)
 # leave the command outcome uncertain and trigger fail-closed STOP / mode-0 fallback.
-_IDENTIFY_LOAD_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
-_SET_MODE_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
+_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
 
 # xArm Python SDK 1.18.20 parameter bounds.
 ADMITTANCE_M_LINEAR_BOUNDS = (0.02, 1.0)
@@ -97,12 +97,7 @@ FT_SENSOR_ERROR_DESCRIPTIONS = {
 
 
 def _finite(value: Any, name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, not a boolean")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return number
+    return checked_scalar(value, -math.inf, math.inf, name)
 
 
 def _vector(values: Sequence[Any], size: int, name: str) -> tuple[float, ...]:
@@ -352,18 +347,16 @@ class XArmFTSensor:
         try:
             raw = self.arm.iden_ft_sensor_load_offset()
             code, _payload = _extract_sdk_code(raw)
-            if code == 10:
-                explicit_reject = True
-                raise SafetyGateError(
-                    "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result invalid): "
-                    "leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, J7 0-180 deg at "
-                    "J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling on the sensor"
-                )
             if code != 0:
-                if _is_explicit_reject_sdk_code(
-                    code, allowed_reject_codes=_IDENTIFY_LOAD_EXPLICIT_REJECT_CODES
-                ):
+                if _is_explicit_reject_sdk_code(code, allowed_reject_codes=_EXPLICIT_REJECT_CODES):
                     explicit_reject = True
+                    if code == 10:
+                        raise SafetyGateError(
+                            "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result "
+                            "invalid): leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, "
+                            "J7 0-180 deg at J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling "
+                            "on the sensor"
+                        )
                     raise SafetyGateError(f"iden_ft_sensor_load_offset failed with SDK code {code}")
                 raise SafetyGateError(
                     f"iden_ft_sensor_load_offset outcome unknown (response={raw!r}, code={code!r})"
@@ -435,7 +428,7 @@ class XArmFTSensor:
             mode_code, _ = _extract_sdk_code(raw_mode)
             if mode_code != 0:
                 explicit_reject = _is_explicit_reject_sdk_code(
-                    mode_code, allowed_reject_codes=_SET_MODE_EXPLICIT_REJECT_CODES
+                    mode_code, allowed_reject_codes=_EXPLICIT_REJECT_CODES
                 )
                 raise SafetyGateError(
                     f"set_ft_sensor_mode({target}) failed with SDK code {raw_mode!r}"

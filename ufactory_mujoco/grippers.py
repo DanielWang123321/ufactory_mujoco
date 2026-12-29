@@ -64,16 +64,6 @@ def vacuum_io_pins(hardware_version: int) -> tuple[int, int]:
     except KeyError as exc:
         raise ValueError(f"unsupported vacuum gripper hardware_version={hardware_version}; expected 1 or 2") from exc
 
-# MJCF actuator names that drive a gripper (excluded from the arm joints).
-GRIPPER_ACTUATOR_NAMES = (
-    "gripper",
-    "gripper_motor",
-    "finger_actuator",
-    "robotiq_2f_85_motor",
-    "robotiq_2f_140_motor",
-)
-
-
 class GripperActuationKind(StrEnum):
     """Actuation taxonomy shared by the gripper capability registry and simulation backends."""
 
@@ -101,7 +91,6 @@ class GripperSpec:
     drive_range_rad: tuple[float, float] = (0.0, 0.0)
     sim_supports_zero_speed_pause: bool = False
     hardware_supports_zero_speed_pause: bool = False
-    supports_speed_force: bool = False
     has_calibrated_sim_servo: bool = False
     drive_joint_name: str = ""
     force_percent_min: float = 0.0
@@ -126,7 +115,6 @@ _JAWS = (
         drive_range_rad=(GRIPPER_G2_SIM_OPEN_DRIVE, GRIPPER_G2_SIM_CLOSE_DRIVE),
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
-        supports_speed_force=True,
         has_calibrated_sim_servo=True,
         drive_joint_name="left_driver_joint",
         force_percent_min=1.0,
@@ -144,8 +132,8 @@ _JAWS = (
         drive_range_rad=(BIO_G2_STROKE_M, 0.0),
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
-        supports_speed_force=True,
         has_calibrated_sim_servo=True,
+        drive_joint_name="bio_gripper_g2_right_finger_joint",
         force_percent_min=1.0,
         actuation_kind=GripperActuationKind.LEAD_SCREW_PARALLEL,
         supports_grasp_sim=False,
@@ -162,8 +150,8 @@ _JAWS = (
         drive_range_rad=(0.0089, 0.0),
         sim_supports_zero_speed_pause=False,
         hardware_supports_zero_speed_pause=False,
-        supports_speed_force=False,
         has_calibrated_sim_servo=False,
+        drive_joint_name="finger_joint1",
         force_percent_min=0.0,
         actuation_kind=GripperActuationKind.PNEUMATIC_BINARY,
         supports_grasp_sim=True,
@@ -179,7 +167,6 @@ _JAWS = (
         drive_range_rad=(ROBOTIQ_2F_85_SIM_OPEN_DRIVE, ROBOTIQ_2F_85_SIM_CLOSE_DRIVE),
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
-        supports_speed_force=True,
         has_calibrated_sim_servo=True,
         drive_joint_name="robotiq_2f_85_drive_joint",
         force_percent_min=0.0,
@@ -197,7 +184,6 @@ _JAWS = (
         drive_range_rad=(ROBOTIQ_2F_140_SIM_OPEN_DRIVE, ROBOTIQ_2F_140_SIM_CLOSE_DRIVE),
         sim_supports_zero_speed_pause=True,
         hardware_supports_zero_speed_pause=False,
-        supports_speed_force=True,
         has_calibrated_sim_servo=True,
         drive_joint_name="robotiq_2f_140_drive_joint",
         force_percent_min=0.0,
@@ -225,6 +211,11 @@ _VACUUMS = (
 
 GRIPPER_SPECS: Mapping[str, GripperSpec] = MappingProxyType(
     {spec.name: spec for spec in (*_JAWS, *_VACUUMS)}
+)
+
+# MJCF actuator names that drive a gripper (excluded from the arm joints).
+GRIPPER_ACTUATOR_NAMES: tuple[str, ...] = tuple(
+    dict.fromkeys(act for spec in (*_JAWS, *_VACUUMS) for act in spec.actuator_names)
 )
 
 
