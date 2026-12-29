@@ -209,8 +209,8 @@ def test_run_sim_collision_chain_records_order_and_failure():
     arm.error_code = 0
     session = _init_manual_session(arm)
 
-    def move_to(q, *, speed_rad_s, wait, move_strategy):
-        del speed_rad_s, wait, move_strategy
+    def move_to(q, *, speed_rad_s, move_strategy):
+        del speed_rad_s, move_strategy
         if float(np.asarray(q)[0]) == 0.2:
             raise RobotMotionError(
                 "collision",
@@ -555,7 +555,7 @@ def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeyp
 
 
 
-def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
+def test_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
 
@@ -616,7 +616,7 @@ def test_r01_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
 
 
 
-def test_r03_sim_collision_aborts_chain_on_external_stop_or_sim_loss(monkeypatch, tmp_path):
+def test_sim_collision_aborts_chain_on_external_stop_or_sim_loss(monkeypatch, tmp_path):
     arm_stop = _make_sim_session_mock_arm()
     arm_lost = _make_sim_session_mock_arm()
 
@@ -662,7 +662,7 @@ def test_r03_sim_collision_aborts_chain_on_external_stop_or_sim_loss(monkeypatch
 
 
 
-def test_r04_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
+def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
     clock = {"t": 0.0}
 
     def fake_monotonic() -> float:
@@ -766,34 +766,11 @@ def test_r04_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path)
 
 
 
-def test_r07_move_to_rejects_async_axis_sequential_and_checks_single_wait_false(monkeypatch):
+def test_axis_sequential_move_to_checks_inter_segment_drift(monkeypatch):
     from ufactory_mujoco.dynamics.session import PreMotionCheckError
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
-
-    arm = make_mock_arm_api()
-    arm.motion_enable.return_value = 0
-    arm.set_mode.return_value = 0
-    arm.set_state.return_value = 0
-    arm.set_servo_angle.return_value = 0
-    arm.get_joint_states.return_value = (0, [[0.0] * 6, [0.0] * 6, [0.0] * 6])
-    session = _init_manual_session(arm, unlock_dynamics=True)
-
-    with pytest.raises(ValueError, match="axis-sequential"):
-        session.move_to(
-            np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]),
-            speed_rad_s=0.1,
-            wait=False,
-            move_strategy="axis-sequential",
-        )
-    arm.set_servo_angle.assert_not_called()
-    arm.motion_enable.assert_not_called()
-
-    # Single-waypoint wait=False still runs normally and enforces drift check
-    assert session.move_to(np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), speed_rad_s=0.1, wait=False) == 0
-    assert arm.set_servo_angle.call_count == 1
-    assert arm.set_servo_angle.call_args.kwargs["wait"] is False
 
     # Synchronous axis-sequential checks J3 drift between segment 1 and segment 2
     arm_seq = make_mock_arm_api()
@@ -814,14 +791,13 @@ def test_r07_move_to_rejects_async_axis_sequential_and_checks_single_wait_false(
         s_seq.move_to(
             np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]),
             speed_rad_s=0.1,
-            wait=True,
             move_strategy="axis-sequential",
         )
     assert arm_seq.set_servo_angle.call_count == 1
 
 
 
-def test_r09_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monkeypatch, tmp_path, capsys):
+def test_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monkeypatch, tmp_path, capsys):
     from ufactory_mujoco.dynamics.session import ControllerConfigSnapshot, read_controller_settings
 
     bad_responses = ((0, 4.0), None, (0, 2.9))
@@ -1009,7 +985,7 @@ def test_r09_invalid_live_get_state_fails_closed_across_cleanup_and_restore(monk
 
 
 
-def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypatch, tmp_path):
+def test_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypatch, tmp_path):
     cases = [
         (init_sc, drop_val, stage)
         for init_sc in (False, True)
@@ -1105,7 +1081,7 @@ def test_r10_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypa
 
 
 
-def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, tmp_path, capsys):
+def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, tmp_path, capsys):
     from ufactory_mujoco.dynamics.session import read_controller_settings
 
     # Pre-create all mock arms before _wire_fake_sdk_session
@@ -1260,7 +1236,7 @@ def test_r11_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatc
     assert s_fok.finish_simulation_collision_check(before_fok, settle_timeout_s=0.0) == []
 
 
-def test_h1_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
+def test_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
 
@@ -1332,7 +1308,7 @@ def test_h1_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
 
 
 
-def test_m3_session_settings_and_snapshot_share_low_level_readers():
+def test_session_settings_and_snapshot_share_low_level_readers():
     from types import SimpleNamespace
 
     from ufactory_mujoco.dynamics.session import (
@@ -1575,7 +1551,7 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_without_restoring_con
 
 
 
-def test_h01_sim_collision_axis_sequential_and_return_to_physical_pose(monkeypatch, tmp_path):
+def test_sim_collision_axis_sequential_and_return_to_physical_pose(monkeypatch, tmp_path):
     """H01: controller sim reads virtual servo angles (not stationary physical encoders)."""
     arm = _make_sim_session_mock_arm()
     arm2 = _make_sim_session_mock_arm()
@@ -1654,7 +1630,7 @@ def test_h01_sim_collision_axis_sequential_and_return_to_physical_pose(monkeypat
 
 
 
-def test_h02_sim_collision_sdk_c22_error_codes_delayed_attr_and_pre_homing(monkeypatch, tmp_path, capsys):
+def test_sim_collision_sdk_c22_error_codes_delayed_attr_and_pre_homing(monkeypatch, tmp_path, capsys):
     """H02: live get_err_warn_code resolves C22 even when SDK returns 1/-9 and arm.error_code lags."""
     import csv
 
@@ -1810,7 +1786,7 @@ def test_h02_sim_collision_sdk_c22_error_codes_delayed_attr_and_pre_homing(monke
 
 
 
-def test_h04_session_latches_stop_on_initial_enable_window_and_aborts_restore(monkeypatch):
+def test_session_latches_stop_on_initial_enable_window_and_aborts_restore(monkeypatch):
     """H04: initial enable-window STOP latches _stopped; restore aborts without clearing STOP via gravity/load."""
     from ufactory_mujoco.dynamics.session import ControllerConfigSnapshot
 
@@ -1898,7 +1874,7 @@ def test_h04_session_latches_stop_on_initial_enable_window_and_aborts_restore(mo
 
 
 
-def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monkeypatch):
+def test_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monkeypatch):
     """M03: property errors and second KeyboardInterrupt do not skip self-collision restore or flag reset."""
     from ufactory_mujoco.dynamics._session_helpers import ControllerSettings
 
@@ -2012,7 +1988,7 @@ def test_m03_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monke
 
 
 
-def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
+def test_session_stop_confirm_and_config_restore(monkeypatch):
     """H01, B10, H03: STOP confirmation gate, STOP between state reads, and uncertain config write tracking."""
     from ufactory_mujoco.dynamics._session_helpers import ControllerConfigSnapshot, ControllerSettings
 
@@ -2154,7 +2130,7 @@ def test_h01_b10_h03_session_stop_confirm_and_config_restore(monkeypatch):
     assert any("gravity_direction" in e for e in g_errs)
 
 
-def test_a01_a02_a09_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_whitelist(monkeypatch):
+def test_sim_cleanup_interrupt_sim_lost_delayed_restore_and_state_whitelist(monkeypatch):
     """A01, A02, A09: fail-closed STOP interrupt/sim-lost, fresh readback restore, and restore state whitelist."""
     import time
     from typing import Any
@@ -2603,7 +2579,7 @@ def test_uncertain_restore_rejects_torn_frame_and_missing_timestamp(monkeypatch)
     assert "tcp_offset" in s_no_ts._uncertain_config_fields
 
 
-def test_c3_uncertain_restore_requires_completed_sync_report_callback(monkeypatch):
+def test_uncertain_restore_requires_completed_sync_report_callback(monkeypatch):
     """C3: Frame-start timestamps alone, async callback pools, old protocol, and delayed SDK callbacks fail closed."""
     import io
     import struct
@@ -2794,7 +2770,7 @@ def test_c3_uncertain_restore_requires_completed_sync_report_callback(monkeypatc
             assert "tcp_offset" in s_partial._uncertain_config_fields
 
 
-def test_c4_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
+def test_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
     """C4: Post-ready config drift, read failure, or STOP confirmation failure keeps arm stopped and flags pending."""
     from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
 
@@ -2888,7 +2864,7 @@ def test_c4_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
     assert s3._sim_collision_sc_requested is True
 
 
-def test_c5_repeated_configure_and_retry_preserve_initial_baseline_snapshot(monkeypatch):
+def test_repeated_configure_and_retry_preserve_initial_baseline_snapshot(monkeypatch):
     """C5: Repeated configure_for_dynamics calls and retries keep the pre-session baseline snapshot intact."""
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     arm = make_mock_arm_api()
@@ -2938,7 +2914,7 @@ def test_c5_repeated_configure_and_retry_preserve_initial_baseline_snapshot(monk
     assert arm.report_tau == 1
 
 
-def test_p1_1_merge_baseline_refreshes_untouched_fields_on_retry(monkeypatch):
+def test_merge_baseline_refreshes_untouched_fields_on_retry(monkeypatch):
     """P1-1: Retrying configure_for_dynamics keeps touched baselines while refreshing untouched fields."""
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
 
@@ -2997,7 +2973,7 @@ def test_p1_1_merge_baseline_refreshes_untouched_fields_on_retry(monkeypatch):
     assert arm_b.tcp_offset == [0.0, 0.0, 50.0, 0.0, 0.0, 0.0]
 
 
-def test_p1_2_verify_uncertain_restore_uses_latest_completed_frame(monkeypatch):
+def test_verify_uncertain_restore_uses_latest_completed_frame(monkeypatch):
     """P1-2: Uncertain restore validates only the newest completed post-write frame."""
     import time
 
@@ -3056,7 +3032,7 @@ def test_p1_2_verify_uncertain_restore_uses_latest_completed_frame(monkeypatch):
     assert "tcp_offset" not in s_ok._uncertain_config_fields
 
 
-def test_p1_3_partial_restore_trims_restored_dyn_fields_and_filters_unrestored(monkeypatch):
+def test_partial_restore_trims_restored_dyn_fields_and_filters_unrestored(monkeypatch):
     """P1-3: Partial restore drops succeeded dyn fields and filters abort reports to modified fields."""
     from ufactory_mujoco.dynamics._session_helpers import ControllerConfigSnapshot
 
@@ -3120,7 +3096,7 @@ def test_p1_3_partial_restore_trims_restored_dyn_fields_and_filters_unrestored(m
     assert not any("unrestored report_tau_or_i" in e for e in errs_b)
 
 
-def test_p1_4_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
+def test_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
     """P1-4: Post-sim ready restore failure stops the arm even when settings read back unchanged."""
     from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
 

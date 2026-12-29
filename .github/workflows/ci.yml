@@ -124,7 +124,6 @@ jobs:
       - name: Run offline SDK packet, signature, and gate tests
         run: |
           python -m pytest tests/test_hardware_robot_gate.py tests/test_controller_fk.py tests/test_ft_control.py -v
-          python -m pytest tests/test_collision_monitor.py -k test_xarm_api -v
 
   build:
     runs-on: ubuntu-latest

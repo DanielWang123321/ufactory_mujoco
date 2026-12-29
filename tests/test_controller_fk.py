@@ -11,6 +11,7 @@ import pytest
 from _helpers import SYNTHETIC_XARM6_SN, write_synthetic_calibration_yaml
 
 from ufactory_mujoco import load_kinematics_calibration
+from ufactory_mujoco._rotations import pose_to_se3
 from ufactory_mujoco.calibration import (
     apply_calibration_to_model,
     matrix_to_rpy,
@@ -27,8 +28,6 @@ from ufactory_mujoco.controller_fk import (
     export_kinematics_calibration,
     identify_from_controller_fk,
     load_nominal_chain,
-    matrix_rpy,
-    pose_mm_rad_to_matrix,
     rotation_angle,
     rotation_vector,
     sweep_angles,
@@ -112,9 +111,9 @@ def test_compensated_joint1_tilt_is_identified_where_register8_misses_millimetre
     chain = load_nominal_chain("uf850")
     tilt = axis_angle_matrix(np.array([0.0, 1.0, 0.0]), math.radians(0.18))
     controller_origins = chain.origins.copy()
-    controller_origins[0, 3:] = matrix_rpy(tilt @ rpy_to_matrix(*chain.origins[0, 3:]))
+    controller_origins[0, 3:] = tuple(float(v) for v in matrix_to_rpy(tilt @ rpy_to_matrix(*chain.origins[0, 3:])))
     controller_origins[1, :3] = tilt.T @ chain.origins[1, :3]
-    controller_origins[1, 3:] = matrix_rpy(tilt.T @ rpy_to_matrix(*chain.origins[1, 3:]))
+    controller_origins[1, 3:] = tuple(float(v) for v in matrix_to_rpy(tilt.T @ rpy_to_matrix(*chain.origins[1, 3:])))
     register8_like = controller_origins.copy()
     register8_like[1] = chain.origins[1]  # joint 2 copied without the compensation
 
@@ -159,9 +158,9 @@ def test_sweep_angles_cover_one_sided_joints_and_reject_tiny_ranges():
 
 
 @pytest.mark.parametrize("rpy", [(0.3, -0.2, 1.1), (1.2, math.pi / 2, 0.4), (-0.7, -math.pi / 2, 0.0)])
-def test_matrix_rpy_round_trips_including_gimbal_lock(rpy):
+def test_matrix_to_rpy_round_trips_including_gimbal_lock(rpy):
     rotation = rpy_to_matrix(*rpy)
-    assert rotation_angle(rpy_to_matrix(*matrix_rpy(rotation)), rotation) < 1e-12
+    assert rotation_angle(rpy_to_matrix(*matrix_to_rpy(rotation)), rotation) < 1e-12
 
 
 class FakeArm:
@@ -187,8 +186,8 @@ class FakeArm:
             return 1, []
         flange = self.flange(np.asarray(angles))
         flange[:3, 3] *= 1000.0
-        tcp = flange @ pose_mm_rad_to_matrix(self.tcp_offset)
-        return 0, [*tcp[:3, 3], *matrix_rpy(tcp[:3, :3])]
+        tcp = flange @ pose_to_se3(self.tcp_offset)
+        return 0, [*tcp[:3, 3], *(float(v) for v in matrix_to_rpy(tcp[:3, :3]))]
 
 
 def test_controller_flange_fk_removes_the_tcp_offset():
@@ -246,8 +245,6 @@ def test_calibration_rpy_gimbal_lock_and_rotation_vector_pi():
     ):
         rot = rpy_to_matrix(roll, pitch, yaw)
         np.testing.assert_allclose(rpy_to_matrix(*matrix_to_rpy(rot)), rot, atol=1e-8)
-        np.testing.assert_allclose(rpy_to_matrix(*matrix_rpy(rot)), rot, atol=1e-8)
-        assert tuple(float(v) for v in matrix_to_rpy(rot)) == matrix_rpy(rot)
         quat = rpy_to_quat_wxyz(roll, pitch, yaw)
         np.testing.assert_allclose(rpy_to_matrix(*quat_wxyz_to_rpy(quat)), rot, atol=1e-8)
         np.testing.assert_allclose(rpy_to_matrix(*quat_wxyz_to_rpy(-quat)), rot, atol=1e-8)

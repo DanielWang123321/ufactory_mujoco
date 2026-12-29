@@ -434,12 +434,6 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
             atol=1e-12,
         )
         np.testing.assert_allclose(checker.data.qpos[6:8], checker.model.key_qpos[kid, 6:8], atol=1e-12)
-        new_tail = checker.data.qpos[checker.n_arm_qpos:].copy()
-        new_tail[0] = 0.01
-        checker.set_non_arm_qpos(new_tail)
-        self.assertAlmostEqual(float(checker.data.qpos[checker.n_arm_qpos]), 0.01, places=12)
-        with self.assertRaises(ValueError):
-            checker.set_non_arm_qpos([0.0])
 
     def test_shortcut_path_rejects_invalid_check_res(self):
         checker = CollisionChecker(PLANAR_XML)
@@ -498,8 +492,8 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
         )
         res_open = strict_g2.collision_and_distance(ready, safety_margin=0.01)
         tail = strict_g2.data.qpos[strict_g2.n_arm_qpos:].copy()
-        closed_tail = np.full_like(tail, 0.85)
-        strict_g2.set_non_arm_qpos(closed_tail)
+        strict_g2.data.qpos[strict_g2.n_arm_qpos:] = np.full_like(tail, 0.85)
+        mujoco.mj_forward(strict_g2.model, strict_g2.data)
         res_closed = strict_g2.collision_and_distance(ready, safety_margin=0.01)
         self.assertEqual(
             res_closed,

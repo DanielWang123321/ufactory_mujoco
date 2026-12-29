@@ -191,15 +191,6 @@ def test_kinematics_validation_default_poses_within_joint_limits(robot_key: str)
 
 
 
-def test_uf850_default_validation_ready_pose_aligns_with_runtime():
-    from ufactory_mujoco.kinematics_validation import default_validation_poses
-
-    runtime = get_robot_runtime_profile("uf850")
-    poses = dict(default_validation_poses("uf850"))
-    np.testing.assert_allclose(poses["ready"], np.asarray(runtime.arm.default_qpos, dtype=np.float64))
-
-
-
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
 def test_mjcf_dynamics_static_checks_have_no_errors(robot_key: str):
     runtime = get_robot_runtime_profile(robot_key)

@@ -58,7 +58,6 @@ from ..safety import (
 )
 from ._session_helpers import (
     DEFAULT_GRAVITY_DIRECTION,
-    MOVE_STRATEGY_AXIS_SEQUENTIAL,
     MOVE_STRATEGY_DIRECT,
     ControllerConfigSnapshot,
     ControllerSettings,
@@ -323,8 +322,6 @@ class RealRobotSession:
         *,
         dof: int = 6,
         home_qpos: Sequence[float] | None = None,
-        is_radian: bool = True,
-        motion_mode: int = MODE_POSITION,
         robot_key: str | None = None,
         arm: Any | None = None,
     ) -> None:
@@ -335,7 +332,7 @@ class RealRobotSession:
             home_qpos if home_qpos is not None else np.zeros(self.dof, dtype=np.float64),
             dtype=np.float64,
         )
-        self._motion_mode = motion_mode
+        self._motion_mode = MODE_POSITION
         self._robot_key = canonical_robot_key(robot_key) if robot_key is not None else None
         self.read_only = True
         self._motion_approval: MotionApproval | None = None
@@ -358,7 +355,7 @@ class RealRobotSession:
             return
         self.arm = connect_xarm_sdk(
             ip,
-            is_radian=is_radian,
+            is_radian=True,
             retry_connect=False,
             pre_check_sleep_s=0.5,
             sleep_fn=time.sleep,
@@ -1665,7 +1662,6 @@ class RealRobotSession:
         q: Sequence[float] | npt.NDArray[Any],
         *,
         speed_rad_s: float = DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S,
-        wait: bool = True,
         move_strategy: str = MOVE_STRATEGY_DIRECT,
         expected_start_q: Sequence[float] | npt.NDArray[Any] | None = None,
         max_start_drift_rad: float = DEFAULT_MAX_START_DRIFT_RAD,
@@ -1675,11 +1671,6 @@ class RealRobotSession:
         limit = float(max_start_drift_rad)
         if not (math.isfinite(limit) and limit >= 0.0):
             raise ValueError("max_start_drift_rad must be finite and >= 0")
-        if not wait and move_strategy == MOVE_STRATEGY_AXIS_SEQUENTIAL:
-            raise ValueError(
-                "move_to(..., wait=False) is not supported with move_strategy='axis-sequential': "
-                "subsequent segment start poses cannot be verified asynchronously; use wait=True"
-            )
         try:
             target = _validate_joint_vector(q, dof=self.dof, exact_length=True, label="target joint command")
         except RuntimeError as exc:
@@ -1710,11 +1701,6 @@ class RealRobotSession:
         if not waypoints:
             self._require_motion_authorized("move_to no-op")
             return 0
-        if not wait and len(waypoints) > 1:
-            raise ValueError(
-                f"move_to(..., wait=False) is not supported for multi-waypoint motion "
-                f"({len(waypoints)} waypoints); use wait=True"
-            )
 
         sim_only = (not self.motion_unlocked) and self.simulation_unlocked
         for i, waypoint in enumerate(waypoints, start=1):
@@ -1761,7 +1747,7 @@ class RealRobotSession:
                     angle=waypoint.tolist(),
                     speed=checked_speed,
                     mvtime=0,
-                    wait=wait,
+                    wait=True,
                     is_radian=True,
                     radius=None,
                 )
@@ -1810,41 +1796,39 @@ class RealRobotSession:
             except BaseException:
                 self.stop()
                 raise
-            if wait:
-                stopped_or_invalid, state_reason = _inspect_controller_stop_state(self.arm)
-                if stopped_or_invalid:
-                    if state_reason == "controller is in STOP state (4)":
-                        self._stopped = True
-                    # Preserve normal self-collision error_code=22 reporting in sim-collision check
-                    # so run_sim_collision_chain() records error_code=22 and writes the CSV report
-                    # instead of crashing on an unexpected STOP exception.
-                    sim_collision_active = self._sim_collision_active
-                    live_err = _read_live_error_code(self.arm) if sim_collision_active else None
-                    if live_err is None:
-                        live_err = _strict_int(getattr(self.arm, "error_code", 0))
-                    if (
-                        sim_collision_active
-                        and live_err == 22
-                        and state_reason == "controller is in STOP state (4)"
-                    ):
-                        self._sim_collision_c22_stopped = True
-                        raise RobotMotionError(
-                            f"self-collision (error_code=22) at waypoint {i}/{len(waypoints)} "
-                            f"({format_arm_status(self.arm)})",
-                            code=22,
-                            waypoint_index=i,
-                            waypoint_count=len(waypoints),
-                            target_q=target,
-                            waypoint_q=waypoint,
-                        )
-                    if state_reason != "controller is in STOP state (4)":
-                        self.stop()
-                    raise SafetyGateError(
-                        f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
-                        f"{state_reason} ({format_arm_status(self.arm)})"
+            stopped_or_invalid, state_reason = _inspect_controller_stop_state(self.arm)
+            if stopped_or_invalid:
+                if state_reason == "controller is in STOP state (4)":
+                    self._stopped = True
+                # Preserve normal self-collision error_code=22 reporting in sim-collision check
+                # so run_sim_collision_chain() records error_code=22 and writes the CSV report
+                # instead of crashing on an unexpected STOP exception.
+                sim_collision_active = self._sim_collision_active
+                live_err = _read_live_error_code(self.arm) if sim_collision_active else None
+                if live_err is None:
+                    live_err = _strict_int(getattr(self.arm, "error_code", 0))
+                if (
+                    sim_collision_active
+                    and live_err == 22
+                    and state_reason == "controller is in STOP state (4)"
+                ):
+                    self._sim_collision_c22_stopped = True
+                    raise RobotMotionError(
+                        f"self-collision (error_code=22) at waypoint {i}/{len(waypoints)} "
+                        f"({format_arm_status(self.arm)})",
+                        code=22,
+                        waypoint_index=i,
+                        waypoint_count=len(waypoints),
+                        target_q=target,
+                        waypoint_q=waypoint,
                     )
-        if wait:
-            self._motion_outcome_uncertain = False
+                if state_reason != "controller is in STOP state (4)":
+                    self.stop()
+                raise SafetyGateError(
+                    f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
+                    f"{state_reason} ({format_arm_status(self.arm)})"
+                )
+        self._motion_outcome_uncertain = False
         return 0
 
     def sample_at_hold(
@@ -1861,7 +1845,6 @@ class RealRobotSession:
     ) -> RealRobotSample:
         move_kwargs: dict[str, Any] = {
             "speed_rad_s": speed_rad_s,
-            "wait": True,
             "move_strategy": move_strategy,
         }
         if expected_start_q is not None:
@@ -1893,7 +1876,6 @@ class RealRobotSession:
     ) -> None:
         move_kwargs: dict[str, Any] = {
             "speed_rad_s": speed_rad_s,
-            "wait": True,
             "move_strategy": move_strategy,
         }
         if expected_start_q is not None:

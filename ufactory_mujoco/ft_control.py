@@ -268,7 +268,7 @@ class XArmFTSensor:
         if is_xarm_sdk_instance(self.arm):
             ensure_xarm_sdk_version(error_cls=SafetyGateError)
             if self.robot is not None:
-                verify_controller_robot(self.arm, self.robot, strict=True)
+                verify_controller_robot(self.arm, self.robot)
             else:
                 axis = _reported_positive_int(getattr(self.arm, "axis", None))
                 device_type = _reported_positive_int(getattr(self.arm, "device_type", None))
@@ -283,7 +283,7 @@ class XArmFTSensor:
                         f"connected controller {reported} does not support the AI1500 F/T sensor "
                         f"(expected one of {', '.join(FT_SENSOR_ARMS)})"
                     )
-                verify_controller_robot(self.arm, reported, strict=True)
+                verify_controller_robot(self.arm, reported)
         self._sdk_write_gate_verified = True
 
     # -- read-only (no get_ft_sensor_error) --
@@ -652,7 +652,7 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
         return 1
     motion_cmd = False
     try:
-        verify_controller_robot(arm, args.robot, strict=True)
+        verify_controller_robot(arm, args.robot)
         motion_cmd = args.command in _MOTION_COMMANDS
         result = _run(args, arm)
     except BaseException as exc:

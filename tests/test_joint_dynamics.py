@@ -157,7 +157,6 @@ def test_synthetic_unit_file_loads_with_robot_and_serial_checks():
     assert calib.robot_key == "xarm7" and calib.raw_robot_key == "xarm7_1305"
     assert calib.serial_number == SYNTHETIC_XARM7_SN
     assert calib.source == "synthetic_unit_test"
-    assert calib.temperatures_c_ref == (30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0)
     assert calib.joints["joint1"] == jd.JointDynamicsOverride(
         damping=raw["joints"]["joint1"]["damping"],
         frictionloss=raw["joints"]["joint1"]["frictionloss"],
@@ -181,7 +180,6 @@ def test_synthetic_unit_file_loads_with_robot_and_serial_checks():
         (lambda d: d["joints"]["joint1"].update(damping=-1.0), "non-negative"),
         (lambda d: d["joints"]["joint1"].update(damping=float("nan")), "non-negative"),
         (lambda d: d["joints"]["joint1"].update(damping=True), "must be a number"),
-        (lambda d: d.update(temperatures_c_ref=[30.0]), "temperatures_c_ref"),
     ],
 )
 def test_unit_file_rejections(tmp_path, mutate, match):

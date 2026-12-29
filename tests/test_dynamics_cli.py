@@ -361,8 +361,8 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     arm.error_code = 0
     session = _init_manual_session(arm)
 
-    def move_to(q, *, speed_rad_s, wait, move_strategy):
-        del speed_rad_s, wait, move_strategy
+    def move_to(q, *, speed_rad_s, move_strategy):
+        del speed_rad_s, move_strategy
         val = float(np.asarray(q)[0])
         if val == 0.2:
             arm.error_code = 22

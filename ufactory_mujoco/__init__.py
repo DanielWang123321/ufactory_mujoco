@@ -51,7 +51,6 @@ if TYPE_CHECKING:
     from .dynamics import ArmDynamics as ArmDynamics, attach_payload as attach_payload
     from .ft_sensor import (
         AI1500Reader as AI1500Reader,
-        FTSensorReader as FTSensorReader,
         SensorReading as SensorReading,
         apply_ft_sensor_wrench as apply_ft_sensor_wrench,
         clear_ft_sensor_wrench as clear_ft_sensor_wrench,
@@ -98,7 +97,6 @@ if TYPE_CHECKING:
         RailController as RailController,
         RailSimulation as RailSimulation,
         RailViewer as RailViewer,
-        create_rail_viewer as create_rail_viewer,
         has_linear_motor as has_linear_motor,
         move_to_rail_position as move_to_rail_position,
     )
@@ -181,7 +179,7 @@ _EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "load_dynamics_calibration", "resolve_joint_dynamics", "inject_joint_dynamics", "kt_output",
     ),
     ".ft_sensor": (
-        "AI1500Reader", "FTSensorReader", "SensorReading",
+        "AI1500Reader", "SensorReading",
         "apply_ft_sensor_wrench", "clear_ft_sensor_wrench",
         "is_hardware_ft_sensor_enabled", "read_hardware_ft_sensor", "read_hardware_ft_sensor_config",
     ),
@@ -198,7 +196,7 @@ _EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
     ".calibration": ("KinematicsCalibration", "load_kinematics_calibration", "CalibrationError"),
     ".linear_motor": (
         "AL0700_STROKE_MM", "DragChain", "RailConfig", "RailController",
-        "RailSimulation", "RailViewer", "create_rail_viewer", "has_linear_motor", "move_to_rail_position",
+        "RailSimulation", "RailViewer", "has_linear_motor", "move_to_rail_position",
     ),
 }
 

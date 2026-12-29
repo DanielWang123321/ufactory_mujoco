@@ -17,7 +17,6 @@ from _helpers import SYNTHETIC_XARM6_SN, synthetic_calibration_path
 from ufactory_mujoco import (
     ERROR_COLLISION,
     ArmCollisionMonitorConfig,
-    ArmDynamics,
     CollisionMonitorError,
     CollisionWarning,
     RailSimulation,
@@ -252,44 +251,10 @@ def test_ultra_low_speed_pressing_suppressed_by_speed_gate() -> None:
         assert max_diff > 15.0
 
 
-def test_set_tcp_load_matches_attach_payload_and_detects_unmodeled_payload() -> None:
+def test_unmodeled_payload_triggers_c31() -> None:
     sel = JointDynamicsSelection(profile=PROFILE_COMPENSATED)
-    com = [0.01, -0.02, 0.05]
     mass = 4.0
-
-    # Numerical equivalence: parallel-axis set_tcp_load vs attach_payload
-    ref_dyn = ArmDynamics("xarm6", payload=(mass, com), joint_dynamics=sel)
-    with SimRobot("xarm6", joint_dynamics=sel, collision_sensitivity=3) as robot:
-        mon = robot.collision_monitor
-        mon.set_tcp_load(mass, com)
-        mon._ensure_dynamics_model()
-        assert mon._dyn_model is not None and mon._dyn_data is not None
-        rng = np.random.default_rng(7)
-        for _ in range(10):
-            q = rng.uniform(-0.8, 0.8, size=6)
-            qd = rng.uniform(-1.0, 1.0, size=6)
-            qdd = rng.uniform(-2.0, 2.0, size=6)
-            tau_ref = ref_dyn.inverse_dynamics(q, qd, qdd)
-            d = mon._dyn_data
-            d.qpos[:6] = q
-            d.qvel[:6] = qd
-            d.qacc[:6] = qdd
-            d.qfrc_applied[:] = 0.0
-            d.ctrl[:] = 0.0
-            mujoco.mj_inverse(mon._dyn_model, d)
-            np.testing.assert_allclose(d.qfrc_inverse[:6], tau_ref, rtol=0.0, atol=1e-9)
-
-        # Restoring mass=0 returns exact unloaded inverse dynamics.
-        unloaded_dyn = ArmDynamics("xarm6", joint_dynamics=sel)
-        mon.set_tcp_load(0.0, [0.0, 0.0, 0.0])
-        q = np.array([0.1, 0.4, -0.5, 0.2, 0.3, -0.1])
-        d.qpos[:6] = q
-        d.qvel[:] = 0.0
-        d.qacc[:] = 0.0
-        mujoco.mj_inverse(mon._dyn_model, d)
-        np.testing.assert_allclose(d.qfrc_inverse[:6], unloaded_dyn.gravity(q), rtol=0.0, atol=1e-10)
-
-    # Positive case: physical 4 kg payload against nominal 0 kg model triggers C31 (keep link6 well above floor).
+    com = [0.01, -0.02, 0.05]
     phys_model = attach_payload("xarm6", mass, com, joint_dynamics=sel)
     q0 = np.array([0.0, 0.1, -0.3, 0.0, 0.0, 0.0])
     q1 = np.array([0.0, 0.6, -0.6, 0.0, 0.0, 0.0])
@@ -304,20 +269,6 @@ def test_set_tcp_load_matches_attach_payload_and_detects_unmodeled_payload() -> 
         with pytest.raises(CollisionMonitorError) as exc_info:
             robot_mismatch.move_joints(q1, duration=1.5)
         assert exc_info.value.error_code == ERROR_COLLISION == 31
-
-    # Negative control: informing nominal monitor of the 4 kg payload yields zero false triggers.
-    with SimRobot(
-        phys_model,
-        start=q0,
-        joint_dynamics=None,
-        overload_mode="ignore",
-        collision_sensitivity=3,
-        collision_dynamics_model="xarm6",
-    ) as robot_modeled:
-        robot_modeled.collision_monitor.set_tcp_load(mass, com)
-        robot_modeled.move_joints(q1, duration=1.5)
-        assert not robot_modeled.collision_monitor.is_latched
-        assert np.max(robot_modeled.collision_monitor.detector.credits) == pytest.approx(0.0)
 
 
 def test_latch_gates_reset_rebound_lock_hook_isolation_and_modes() -> None:
@@ -563,47 +514,14 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
             self.is_collision_rebound = on
             return 0
 
-    # Read-only RPC read works and writes are refused.
+    # Read-only session refuses collision setting writes.
     rpc_arm = _MinimalArm(use_rpc=True)
     with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rpc_arm) as ro:
-        assert ro.get_collision_sensitivity() == 2
-        assert ro.get_collision_rebound() is False
-        assert rpc_arm.writes == []
         with pytest.raises(SafetyGateError):
             ro.set_collision_sensitivity(4)
         with pytest.raises(SafetyGateError):
             ro.set_collision_rebound(True)
         assert rpc_arm.writes == []
-
-    # RPC error fails closed.
-    err_arm = _MinimalArm(use_rpc=True, rpc_code=-8)
-    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=err_arm) as ro_err:
-        with pytest.raises(SafetyGateError, match="-8"):
-            ro_err.get_collision_sensitivity()
-        with pytest.raises(SafetyGateError, match="-8"):
-            ro_err.get_collision_rebound()
-
-    # Rich-report fallback works only when report_type == "rich" and packet length >= 574.
-    rich_arm = _MinimalArm(use_rpc=False, report_type="rich")
-    rich_arm.collision_sensitivity = 4
-    rich_arm.is_collision_rebound = True
-    rich_arm.report_data_size = 574
-    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rich_arm) as ro_rich:
-        assert ro_rich.get_collision_sensitivity() == 4
-        assert ro_rich.get_collision_rebound() is True
-
-    rich_short = _MinimalArm(use_rpc=False, report_type="rich")
-    rich_short.collision_sensitivity = 3
-    rich_short.is_collision_rebound = False
-    rich_short.report_data_size = 245
-    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rich_short) as ro_short:
-        assert ro_short.get_collision_sensitivity() == 3
-        assert ro_short.get_collision_rebound() is None
-
-    normal_arm = _MinimalArm(use_rpc=False, report_type="normal")
-    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=normal_arm) as ro_norm:
-        assert ro_norm.get_collision_sensitivity() is None
-        assert ro_norm.get_collision_rebound() is None
 
     # Unlocked session validates inputs and forwards writes.
     rw_arm = _MinimalArm(use_rpc=True)
@@ -624,8 +542,6 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
             ("set_collision_sensitivity", (5, False)),
             ("set_collision_rebound", True),
         ]
-        assert rw.get_collision_sensitivity() == 5
-        assert rw.get_collision_rebound() is True
 
 
 def _disturb_link1(robot: SimRobot | RailSimulation) -> None:
@@ -808,8 +724,11 @@ def test_post_step_hook_and_rebound_failures_preserve_c31_and_reports(tmp_path: 
     # pick-place and box-pack keep error_code=31, preflight_ok=True, non-empty phase on rebound failure.
     class _MismatchFailedRebound(SimRobot):
         def __init__(self, *args, **kwargs):
+            kwargs.setdefault(
+                "collision_dynamics_model",
+                attach_payload("xarm6", 5.0, [0.0, 0.0, 0.021]),
+            )
             super().__init__(*args, **kwargs)
-            self.collision_monitor.set_tcp_load(5.0, [0.0, 0.0, 0.021])
 
         def _step_rebound(self) -> None:
             raise RuntimeError("injected rebound failure")
@@ -834,59 +753,6 @@ def test_post_step_hook_and_rebound_failures_preserve_c31_and_reports(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    "enabled,report_type",
-    [(False, "rich"), (True, "normal"), (True, "real"), (True, "rich")],
-)
-def test_xarm_api_unavailable_report_returns_none(enabled: bool, report_type: str) -> None:
-    sdk = pytest.importorskip("xarm.wrapper")
-    api = sdk.XArmAPI(do_not_open=True, enable_report=enabled, report_type=report_type)
-    reader = XArmRobot.__new__(XArmRobot)
-    reader._arm = api
-    assert not api.connected
-    assert (reader.get_collision_sensitivity(), reader.get_collision_rebound()) == (None, None)
-
-
-def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
-    import struct
-
-    sdk = pytest.importorskip("xarm.wrapper")
-    report_mod = pytest.importorskip("xarm.x3.report")
-
-    class _ConnectedStream:
-        connected = True
-
-    api = sdk.XArmAPI(do_not_open=True, enable_report=True, report_type="rich")
-    inner = api._arm
-    inner._stream = _ConnectedStream()
-    inner._stream_report = _ConnectedStream()
-    inner._first_report_over = True
-    inner._collision_sensitivity = 0
-    inner._is_collision_rebound = 0
-    reader = XArmRobot.__new__(XArmRobot)
-    reader._arm = api
-
-    # B09: short packet (245 bytes) has not reported collision rebound -> must return None (not False).
-    short_pkt = bytearray(245)
-    struct.pack_into(">I", short_pkt, 0, 245)
-    rd = report_mod.ReportDataStructure.create(30002, is_radian=True)
-    rd.update(bytes(short_pkt))
-    inner.report_data = rd
-    assert reader.get_collision_sensitivity() == 0
-    assert reader.get_collision_rebound() is None
-
-    # Full packet (>= 574 bytes) reports byte 573 explicitly as 0 (False) or 1 (True).
-    for byte_val, expected in ((0, False), (1, True)):
-        long_pkt = bytearray(574)
-        struct.pack_into(">I", long_pkt, 0, 574)
-        long_pkt[573] = byte_val
-        rd_long = report_mod.ReportDataStructure.create(30002, is_radian=True)
-        rd_long.update(bytes(long_pkt))
-        inner.report_data = rd_long
-        inner._is_collision_rebound = byte_val
-        assert reader.get_collision_rebound() is expected
-
-
-@pytest.mark.parametrize(
     "integrator",
     [
         mujoco.mjtIntegrator.mjINT_EULER,
@@ -894,11 +760,10 @@ def test_xarm_api_connected_rich_report_reads_zero_and_false() -> None:
         mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
     ],
 )
-@pytest.mark.parametrize("source", ["qacc", "finite_diff"])
 def test_free_space_j5_has_no_false_positive_across_integrators(
-    integrator: mujoco.mjtIntegrator, source: str
+    integrator: mujoco.mjtIntegrator,
 ) -> None:
-    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source=source)
+    cfg = ArmCollisionMonitorConfig(sensitivity=5)
     with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
         robot.model.opt.integrator = integrator
         robot.move_joints([0.0, 0.0, 0.0, 0.0, 1.25, 0.0], duration=0.85)
@@ -908,23 +773,8 @@ def test_free_space_j5_has_no_false_positive_across_integrators(
         assert float(np.max(last.credits)) == 0.0
 
 
-def test_finite_diff_rail_multi_dof_and_rk4_safety() -> None:
-    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source="finite_diff")
-    with RailSimulation(arm="xarm6", collision_monitor_config=cfg) as sim:
-        sim.model.opt.timestep = 0.004
-        sim.rail.set_target_mm(500.0, 800.0)
-        peak = 0.0
-        for k in range(220):
-            u = min(1.0, k / 212.0)
-            s = u**3 * (10.0 + u * (-15.0 + 6.0 * u))
-            sim.set_arm_target_rad("joint5", 1.25 * s)
-            sim.step()
-            last = sim.collision_monitor.last_result
-            if last is not None:
-                peak = max(peak, float(np.max(last.tau_diff_nm)))
-        assert not sim.collision_monitor.is_latched
-        assert peak < 1e-6
-
+def test_rk4_disables_invdiscrete() -> None:
+    cfg = ArmCollisionMonitorConfig(sensitivity=5)
     # RK4 must never enable mjENBL_INVDISCRETE (MuJoCo raises FatalError on RK4 + invdiscrete).
     with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
         robot.model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
@@ -1182,7 +1032,7 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
 
 def test_b03_rk4_free_space_no_false_positive_and_real_contact_triggers() -> None:
     """B03: RK4 stage-0 sampling eliminates false C31 on free-space motion while catching real disturbances/contacts."""
-    cfg = ArmCollisionMonitorConfig(sensitivity=5, qdd_source="finite_diff")
+    cfg = ArmCollisionMonitorConfig(sensitivity=5)
     with SimRobot("xarm6", timestep=0.004, collision_monitor_config=cfg) as robot:
         robot.model.opt.integrator = mujoco.mjtIntegrator.mjINT_RK4
         peak = 0.0

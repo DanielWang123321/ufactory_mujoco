@@ -28,7 +28,6 @@ from ._sdk import (
     is_xarm_sdk_instance,
     read_controller_state,
     require_controller_state,
-    require_sdk_reply,
 )
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
@@ -85,9 +84,6 @@ from .safety import (
     verify_hardware_identity_and_calibration,
 )
 from .trajectory import JointTrajectory
-
-# xArm Python SDK 1.18.20 parses is_collision_rebound only when rich report packets have >= 574 bytes.
-RICH_REPORT_COLLISION_REBOUND_MIN_BYTES = 574
 
 # Robotiq gFLT 0x09 ("no communication for at least 1 s") is reported by the first status poll
 # after an idle period and clears once polling resumes (2F-85 on xArm 6, ufactory_genesis 0.3.10).
@@ -612,109 +608,6 @@ class XArmRobot(RobotInterface):
             "error_code": err,
             "warn_code": warn,
         }
-
-    def _rich_report_available(self) -> bool:
-        if hasattr(self._arm, "connected") and not bool(self._arm.connected):
-            return False
-        inner = getattr(self._arm, "_arm", None)
-        if inner is not None:
-            enable_report = getattr(self._arm, "enable_report", getattr(inner, "_enable_report", None))
-            if enable_report is False:
-                return False
-            report_type = getattr(self._arm, "report_type", getattr(inner, "_report_type", None))
-            if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
-                return False
-            if hasattr(inner, "reported") and not bool(inner.reported):
-                return False
-            if hasattr(inner, "_first_report_over") and not bool(inner._first_report_over):
-                return False
-            return True
-        enable_report = getattr(self._arm, "enable_report", getattr(self._arm, "_enable_report", True))
-        if not bool(enable_report):
-            return False
-        report_type = getattr(self._arm, "report_type", getattr(self._arm, "_report_type", None))
-        if not isinstance(report_type, str) or report_type.strip().lower() != "rich":
-            return False
-        if hasattr(self._arm, "reported") and not bool(self._arm.reported):
-            return False
-        if hasattr(self._arm, "_first_report_over") and not bool(self._arm._first_report_over):
-            return False
-        return True
-
-    def get_collision_sensitivity(self) -> int | None:
-        """Read controller C31 collision sensitivity (0..5) without modifying hardware state.
-
-        Queries ``get_collision_sensitivity()`` when available; otherwise reads the
-        rich-report ``collision_sensitivity`` attribute. Returns ``None`` when unavailable.
-        """
-        getter = getattr(self._arm, "get_collision_sensitivity", None)
-        if callable(getter):
-            code, val = require_sdk_reply(getter(), label="get_collision_sensitivity", error_cls=SafetyGateError)
-            if code != 0:
-                raise SafetyGateError(f"get_collision_sensitivity failed with SDK code {code}")
-            iv = _strict_int(val)
-            if iv is None or not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
-                raise SafetyGateError(f"get_collision_sensitivity returned invalid value {val!r}")
-            return iv
-        if self._rich_report_available() and hasattr(self._arm, "collision_sensitivity"):
-            raw = self._arm.collision_sensitivity
-            if raw is None:
-                return None
-            iv = _strict_int(raw)
-            if iv is None or not (MIN_COLLISION_SENSITIVITY <= iv <= MAX_COLLISION_SENSITIVITY):
-                raise SafetyGateError(f"collision_sensitivity report has invalid value {raw!r}")
-            return iv
-        return None
-
-    def _rich_report_rebound_reported(self) -> bool:
-        """True only when a rich report packet confirmed length >= 574 bytes (contains rebound byte)."""
-        if not self._rich_report_available():
-            return False
-        inner = getattr(self._arm, "_arm", None)
-        for obj in (self._arm, inner):
-            if obj is None:
-                continue
-            report_data = getattr(obj, "report_data", None)
-            if report_data is not None:
-                size = _strict_int(getattr(report_data, "data_size", None))
-                return size is not None and size >= RICH_REPORT_COLLISION_REBOUND_MIN_BYTES
-            explicit_size = _strict_int(getattr(obj, "report_data_size", None))
-            if explicit_size is not None:
-                return explicit_size >= RICH_REPORT_COLLISION_REBOUND_MIN_BYTES
-        return False
-
-    def get_collision_rebound(self) -> bool | None:
-        """Read controller C31 collision rebound switch without modifying hardware state.
-
-        Queries ``get_collision_rebound()`` when available; otherwise inspects rich-report
-        attributes ``is_collision_rebound`` / ``collision_rebound`` only when a report packet
-        of at least 574 bytes has been received. Returns ``None`` when unavailable.
-        """
-        getter = getattr(self._arm, "get_collision_rebound", None)
-        if callable(getter):
-            code, val = require_sdk_reply(getter(), label="get_collision_rebound", error_cls=SafetyGateError)
-            if code != 0:
-                raise SafetyGateError(f"get_collision_rebound failed with SDK code {code}")
-            if val is None:
-                return None
-            if isinstance(val, bool):
-                return val
-            iv = _strict_int(val)
-            if iv in (0, 1):
-                return bool(iv)
-            raise SafetyGateError(f"get_collision_rebound returned invalid value {val!r}")
-        if self._rich_report_rebound_reported():
-            for attr_name in ("is_collision_rebound", "collision_rebound"):
-                if hasattr(self._arm, attr_name):
-                    raw = getattr(self._arm, attr_name)
-                    if raw is not None:
-                        if isinstance(raw, bool):
-                            return raw
-                        iv = _strict_int(raw)
-                        if iv in (0, 1):
-                            return bool(iv)
-                        raise SafetyGateError(f"{attr_name} report has invalid value {raw!r}")
-        return None
 
     def set_collision_sensitivity(self, value: int, *, wait: bool = True) -> None:
         """Set controller C31 collision sensitivity (0..5); requires unlocked motion session."""

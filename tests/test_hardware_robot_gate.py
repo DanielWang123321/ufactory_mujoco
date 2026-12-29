@@ -382,7 +382,7 @@ class ControllerIdentityTests(unittest.TestCase):
         self.assertIsNone(robot_name_for_controller(6, 99))
         self.assertIsNone(robot_name_for_controller(7, 9))
 
-    def test_verify_controller_robot_refuses_other_models_and_warns_on_unknown(self):
+    def test_verify_controller_robot_refuses_other_and_unknown_models(self):
         fake = FakeXArmAPI()
         self.assertEqual(verify_controller_robot(fake, "xarm6_1305"), "xarm6")
         fake.device_type = 9
@@ -390,16 +390,11 @@ class ControllerIdentityTests(unittest.TestCase):
             verify_controller_robot(fake, "xarm6")
         with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
             verify_hardware_identity_and_calibration(fake, robot="xarm6", calibration_path=CALIB_PATH)
-        # Strict default refuses unreadable or unmapped device types outside CONTROLLER_DEVICE_TYPES.
+        # Always refuses unreadable or unmapped device types outside CONTROLLER_DEVICE_TYPES.
         for unmapped in (None, 0, 8, 11, 13, 99):
             fake.device_type = unmapped
             with self.assertRaisesRegex(SafetyGateError, "unknown or unreadable"):
                 verify_controller_robot(fake, "xarm6")
-        fake.device_type = None
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertIsNone(verify_controller_robot(fake, "xarm6", strict=False))
-        self.assertIn("[WARN]", err.getvalue())
         fake.device_type, fake.axis = 7, 7
         with self.assertRaisesRegex(SafetyGateError, "DOF"):
             verify_controller_robot(fake, "xarm6")

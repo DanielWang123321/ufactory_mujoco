@@ -156,17 +156,6 @@ def _minimal_rotation(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return axis_angle_matrix(cross / norm, math.atan2(norm, float(np.dot(a, b))))
 
 
-def matrix_rpy(rotation: np.ndarray) -> tuple[float, float, float]:
-    """Roll/pitch/yaw of ``rotation`` (R = Rz(yaw) Ry(pitch) Rx(roll)), exact at gimbal lock."""
-    roll, pitch, yaw = matrix_to_rpy(rotation)
-    return float(roll), float(pitch), float(yaw)
-
-
-def pose_mm_rad_to_matrix(pose: Sequence[float]) -> np.ndarray:
-    """``[x_mm, y_mm, z_mm, roll, pitch, yaw]`` (SDK convention) to a 4x4 transform in mm."""
-    return pose_to_se3(pose)
-
-
 def chain_pose(origins: np.ndarray, axes: np.ndarray, q: Sequence[float]) -> np.ndarray:
     """Chain FK: per joint, the fixed origin then a rotation ``q_i`` about the local axis."""
     pose = np.eye(4)
@@ -218,7 +207,7 @@ def load_nominal_chain(robot: str, model: mujoco.MjModel | None = None) -> Nomin
         previous_body = body
         rotation = np.empty(9)
         mujoco.mju_quat2Mat(rotation, model.body_quat[body])
-        origins.append([*model.body_pos[body], *matrix_rpy(rotation.reshape(3, 3))])
+        origins.append([*model.body_pos[body], *(float(v) for v in matrix_to_rpy(rotation.reshape(3, 3)))])
         axis = np.asarray(model.jnt_axis[jid], dtype=np.float64)
         axes.append(axis / np.linalg.norm(axis))
         lo, hi = model.jnt_range[jid] if bool(model.jnt_limited[jid]) else (-math.pi, math.pi)
@@ -311,7 +300,7 @@ def joint_origins_from_axes(
     origins, previous = [], np.eye(4)
     for frame in frames:
         relative = np.linalg.inv(previous) @ frame
-        origins.append([*relative[:3, 3], *matrix_rpy(relative[:3, :3])])
+        origins.append([*relative[:3, 3], *(float(v) for v in matrix_to_rpy(relative[:3, :3]))])
         previous = frame
     result = np.asarray(origins, dtype=np.float64)
     rebuilt = chain_pose(result, chain.axes, np.zeros(count))
@@ -399,7 +388,7 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
     ``tcp_offset`` is ``[x, y, z, roll, pitch, yaw]`` (mm, rad) as read from the controller; the
     SDK returns the TCP pose ``T_flange @ T_offset``.
     """
-    remove_offset = np.linalg.inv(pose_mm_rad_to_matrix(tcp_offset))
+    remove_offset = np.linalg.inv(pose_to_se3(tcp_offset))
     get_fk = arm.get_forward_kinematics
 
     def flange_fk(q: np.ndarray) -> np.ndarray:
@@ -407,7 +396,7 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
         values = np.asarray(pose, dtype=np.float64).reshape(-1)
         if int(code) != 0 or values.shape != (6,) or not np.all(np.isfinite(values)):
             raise RuntimeError(f"controller FK failed (SDK code={code})")
-        flange = pose_mm_rad_to_matrix(values) @ remove_offset
+        flange = pose_to_se3(values) @ remove_offset
         flange[:3, 3] /= 1000.0
         return flange
 

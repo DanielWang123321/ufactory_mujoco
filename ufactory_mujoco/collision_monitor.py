@@ -53,10 +53,8 @@ from .joint_dynamics import arm_for_model_name, model_name, profile_values
 logger = logging.getLogger(__name__)
 
 CollisionMode = Literal["raise", "warn", "record"]
-QddSource = Literal["qacc", "finite_diff"]
 
 _VALID_MODES: tuple[CollisionMode, ...] = ("raise", "warn", "record")
-_VALID_QDD_SOURCES: tuple[QddSource, ...] = ("qacc", "finite_diff")
 
 
 class CollisionWarning(RuntimeWarning):
@@ -149,8 +147,6 @@ class ArmCollisionMonitorConfig:
     mode: CollisionMode = "raise"
     include_friction: bool | None = None
     min_speed_rad_s: float = C31_MIN_JOINT_SPEED_RAD_S
-    qdd_source: QddSource = "qacc"
-    qdd_lpf_tau_s: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -180,13 +176,6 @@ class ArmCollisionMonitorConfig:
             self,
             "min_speed_rad_s",
             _validate_finite_float(self.min_speed_rad_s, "min_speed_rad_s", allow_zero=True),
-        )
-        if self.qdd_source not in _VALID_QDD_SOURCES:
-            raise ValueError(f"qdd_source must be one of {_VALID_QDD_SOURCES}, got {self.qdd_source!r}")
-        object.__setattr__(
-            self,
-            "qdd_lpf_tau_s",
-            _validate_finite_float(self.qdd_lpf_tau_s, "qdd_lpf_tau_s", allow_zero=True),
         )
 
 
@@ -218,14 +207,6 @@ def resolve_collision_monitor_config(
     return config
 
 
-def _find_tcp_site_id(model: mujoco.MjModel) -> int:
-    for name in ("attachment_site", "link_tcp"):
-        sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name)
-        if sid >= 0:
-            return sid
-    raise ValueError("Cannot apply tcp_load: dynamics model has no 'attachment_site' or 'link_tcp' site")
-
-
 def _clone_dynamics_source(source: Any) -> mujoco.MjModel:
     if isinstance(source, mujoco.MjModel):
         return copy.deepcopy(source)
@@ -239,42 +220,6 @@ def _clone_dynamics_source(source: Any) -> mujoco.MjModel:
         "dynamics_model must be MjModel, ArmDynamics, MjSpec, path, model name, or None; "
         f"got {type(source).__name__}"
     )
-
-
-def _parallel_axis_add_point_mass(
-    m0: float,
-    c0: np.ndarray,
-    i0_diag: np.ndarray,
-    q0: np.ndarray,
-    mp: float,
-    cp: np.ndarray,
-) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    """Combine a body's principal inertia with a point mass ``(mp, cp)`` in the same body frame."""
-    if mp == 0.0:
-        return m0, c0.copy(), i0_diag.copy(), q0.copy()
-    m_new = m0 + mp
-    c_new = (m0 * c0 + mp * cp) / m_new
-
-    r0 = np.empty(9, dtype=np.float64)
-    mujoco.mju_quat2Mat(r0, q0)
-    r0_mat = r0.reshape(3, 3)
-    i_new = (r0_mat * i0_diag[None, :]) @ r0_mat.T
-
-    eye3 = np.eye(3, dtype=np.float64)
-    if m0 > 0.0:
-        d0 = c0 - c_new
-        i_new += m0 * (float(np.dot(d0, d0)) * eye3 - np.outer(d0, d0))
-    dp = cp - c_new
-    i_new += mp * (float(np.dot(dp, dp)) * eye3 - np.outer(dp, dp))
-
-    i_new = 0.5 * (i_new + i_new.T)
-    evals, evecs = np.linalg.eigh(i_new)
-    evals = np.maximum(evals, 0.0)
-    if float(np.linalg.det(evecs)) < 0.0:
-        evecs[:, 0] = -evecs[:, 0]
-    iquat = np.empty(4, dtype=np.float64)
-    mujoco.mju_mat2Quat(iquat, evecs.ravel())
-    return m_new, c_new, evals, iquat
 
 
 class ArmCollisionMonitor:
@@ -292,7 +237,6 @@ class ArmCollisionMonitor:
         robot_key: str | None = None,
         config: ArmCollisionMonitorConfig | None = None,
         dynamics_model: Any | None = None,
-        tcp_load: tuple[float, Sequence[float]] | None = None,
         on_trigger: Callable[[CollisionCheckResult], None] | None = None,
         on_hold: Callable[[mujoco.MjData], None] | None = None,
     ) -> None:
@@ -355,22 +299,13 @@ class ArmCollisionMonitor:
         else:
             self._include_friction = bool(self._config.include_friction)
 
-        self._tcp_load: tuple[float, np.ndarray] | None = None
-        if tcp_load is not None:
-            self._tcp_load = self._validate_tcp_load(tcp_load[0], tcp_load[1])
-
         self._dyn_model: mujoco.MjModel | None = None
         self._dyn_data: mujoco.MjData | None = None
         self._dyn_qpos_ids: np.ndarray = np.empty(0, dtype=np.intp)
         self._dyn_dof_ids: np.ndarray = np.empty(0, dtype=np.intp)
         self._dyn_same_layout = False
-        self._dyn_site_id: int | None = None
-        self._dyn_site_body_id: int | None = None
-        self._dyn_base_inertial: tuple[float, np.ndarray, np.ndarray, np.ndarray] | None = None
 
         self._step_count = 0
-        self._prev_qd: np.ndarray | None = None
-        self._qdd_filt = np.zeros(max(1, self._dof), dtype=np.float64)
         self._in_rebound = False
         self._error_code = 0
         self._latched_collision: CollisionCheckResult | None = None
@@ -459,14 +394,6 @@ class ArmCollisionMonitor:
         )
 
     # -- configuration ------------------------------------------------------
-    @staticmethod
-    def _validate_tcp_load(mass_kg: float, com_m: Sequence[float]) -> tuple[float, np.ndarray]:
-        mass = _validate_finite_float(mass_kg, "mass_kg", allow_zero=True)
-        com = np.asarray(com_m, dtype=np.float64)
-        if com.shape != (3,) or not np.all(np.isfinite(com)):
-            raise ValueError(f"com_m must contain 3 finite coordinates (m), got {com.shape}")
-        return mass, com.copy()
-
     def set_sensitivity(self, value: int) -> None:
         """Set C31 sensitivity (0=off, 1..5=on), clearing accumulated credits."""
         sens = _validate_int_in_range(value, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY)
@@ -474,8 +401,6 @@ class ArmCollisionMonitor:
             self._detector.set_sensitivity(0)
             return
         self._detector.set_sensitivity(sens)
-        self._prev_qd = None
-        self._qdd_filt.fill(0.0)
         if sens > 0:
             self._ensure_dynamics_model()
 
@@ -484,12 +409,6 @@ class ArmCollisionMonitor:
         if not isinstance(enabled, bool):
             raise TypeError("rebound enabled flag must be a bool")
         self._rebound_enabled = enabled
-
-    def set_tcp_load(self, mass_kg: float, com_m: Sequence[float]) -> None:
-        """Update the point-mass payload modeled in the isolated inverse-dynamics clone."""
-        self._tcp_load = self._validate_tcp_load(mass_kg, com_m)
-        if self._dyn_model is not None:
-            self._apply_tcp_load_to_dyn_model()
 
     def _ensure_dynamics_model(self) -> None:
         if self._dyn_model is not None:
@@ -536,67 +455,19 @@ class ArmCollisionMonitor:
 
         self._dyn_model = dyn_model
         self._dyn_data = mujoco.MjData(dyn_model)
-        self._dyn_site_id = None
-        self._dyn_site_body_id = None
-        self._dyn_base_inertial = None
         self._sync_dyn_model_options()
-        if self._tcp_load is not None:
-            self._apply_tcp_load_to_dyn_model()
 
-    def _sync_dyn_model_options(self, dt_s: float | None = None) -> bool:
-        """Sync clone timestep/integrator and enable ``mjENBL_INVDISCRETE`` only for non-RK4 ``finite_diff``."""
+    def _sync_dyn_model_options(self, dt_s: float | None = None) -> None:
+        """Sync clone timestep and integrator with the live simulation model."""
         assert self._dyn_model is not None
         self._dyn_model.opt.timestep = float(self._model.opt.timestep if dt_s is None else dt_s)
-        integrator = int(self._model.opt.integrator)
-        self._dyn_model.opt.integrator = integrator
-        flag = int(mujoco.mjtEnableBit.mjENBL_INVDISCRETE)
-        use_invdiscrete = (
-            self._config.qdd_source == "finite_diff"
-            and integrator != int(mujoco.mjtIntegrator.mjINT_RK4)
-        )
-        if use_invdiscrete:
-            self._dyn_model.opt.enableflags |= flag
-        else:
-            self._dyn_model.opt.enableflags &= ~flag
-        return use_invdiscrete
-
-    def _apply_tcp_load_to_dyn_model(self) -> None:
-        assert self._dyn_model is not None and self._dyn_data is not None
-        assert self._tcp_load is not None
-        if self._dyn_site_id is None:
-            sid = _find_tcp_site_id(self._dyn_model)
-            bid = int(self._dyn_model.site_bodyid[sid])
-            self._dyn_site_id = sid
-            self._dyn_site_body_id = bid
-            self._dyn_base_inertial = (
-                float(self._dyn_model.body_mass[bid]),
-                np.array(self._dyn_model.body_ipos[bid], dtype=np.float64, copy=True),
-                np.array(self._dyn_model.body_inertia[bid], dtype=np.float64, copy=True),
-                np.array(self._dyn_model.body_iquat[bid], dtype=np.float64, copy=True),
-            )
-        assert self._dyn_site_body_id is not None and self._dyn_base_inertial is not None
-        sid = self._dyn_site_id
-        bid = self._dyn_site_body_id
-        m0, c0, i0_diag, q0 = self._dyn_base_inertial
-        mass_p, com_site = self._tcp_load
-
-        rot = np.empty(9, dtype=np.float64)
-        mujoco.mju_quat2Mat(rot, self._dyn_model.site_quat[sid])
-        com_body = np.asarray(self._dyn_model.site_pos[sid], dtype=np.float64) + rot.reshape(3, 3) @ com_site
-
-        m_new, c_new, i_new, q_new = _parallel_axis_add_point_mass(m0, c0, i0_diag, q0, mass_p, com_body)
-        self._dyn_model.body_mass[bid] = m_new
-        self._dyn_model.body_ipos[bid] = c_new
-        self._dyn_model.body_inertia[bid] = i_new
-        self._dyn_model.body_iquat[bid] = q_new
-        mujoco.mj_setConst(self._dyn_model, self._dyn_data)
+        self._dyn_model.opt.integrator = int(self._model.opt.integrator)
+        self._dyn_model.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_INVDISCRETE)
 
     # -- lifecycle ----------------------------------------------------------
     def reset(self) -> None:
-        """Clear credit integrators, velocity filter, and pending rebound WITHOUT releasing an active latch."""
+        """Clear credit integrators and pending rebound WITHOUT releasing an active latch."""
         self._detector.reset()
-        self._prev_qd = None
-        self._qdd_filt.fill(0.0)
         self._pending_rebound_collision = None
 
     def clean_error(self) -> None:
@@ -617,50 +488,20 @@ class ArmCollisionMonitor:
     def _compute_tau_theory(self, snapshot: ArmStepSnapshot) -> np.ndarray:
         self._ensure_dynamics_model()
         assert self._dyn_model is not None and self._dyn_data is not None
-        use_invdiscrete = self._sync_dyn_model_options(dt_s=snapshot.dt_s)
-
-        use_stage0 = bool(snapshot.rk4_stage0) or (
-            int(self._model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_RK4)
-        )
-        if self._config.qdd_source == "finite_diff" and not use_stage0:
-            if snapshot.qd_pre.shape[0] > int(np.max(self._dof_ids)):
-                raw_qdd = (snapshot.qd_post - snapshot.qd_pre[self._dof_ids]) / snapshot.dt_s
-            elif self._prev_qd is not None:
-                raw_qdd = (snapshot.qd_post - self._prev_qd) / snapshot.dt_s
-            else:
-                raw_qdd = np.zeros(self._dof, dtype=np.float64)
-            if self._config.qdd_lpf_tau_s > 0.0:
-                alpha = snapshot.dt_s / (self._config.qdd_lpf_tau_s + snapshot.dt_s)
-                self._qdd_filt = self._qdd_filt + alpha * (raw_qdd - self._qdd_filt)
-                qdd_arm = self._qdd_filt.copy()
-            else:
-                qdd_arm = raw_qdd
-        else:
-            qdd_arm = snapshot.qacc[self._dof_ids]
-        self._prev_qd = snapshot.qd_post.copy()
+        self._sync_dyn_model_options(dt_s=snapshot.dt_s)
 
         d = self._dyn_data
         if self._dyn_same_layout:
             d.qpos[:] = snapshot.q_pre
             d.qvel[:] = snapshot.qd_pre
-            if (
-                not use_stage0
-                and use_invdiscrete
-                and snapshot.qvel_post is not None
-                and snapshot.qvel_post.shape == snapshot.qd_pre.shape
-            ):
-                d.qacc[:] = (snapshot.qvel_post - snapshot.qd_pre) / snapshot.dt_s
-            else:
-                d.qacc[:] = snapshot.qacc
-            if self._config.qdd_source == "finite_diff" and not use_stage0:
-                d.qacc[self._dyn_dof_ids] = qdd_arm
+            d.qacc[:] = snapshot.qacc
         else:
             d.qpos[:] = self._dyn_model.qpos0
             d.qpos[self._dyn_qpos_ids] = snapshot.q_pre[self._qpos_ids]
             d.qvel[:] = 0.0
             d.qvel[self._dyn_dof_ids] = snapshot.qd_pre[self._dof_ids]
             d.qacc[:] = 0.0
-            d.qacc[self._dyn_dof_ids] = qdd_arm
+            d.qacc[self._dyn_dof_ids] = snapshot.qacc[self._dof_ids]
         d.qfrc_applied[:] = 0.0
         d.ctrl[:] = 0.0
         mujoco.mj_inverse(self._dyn_model, d)
@@ -863,7 +704,6 @@ __all__ = [
     "CollisionMode",
     "CollisionMonitorError",
     "CollisionWarning",
-    "QddSource",
     "collision_result_to_event_dict",
     "resolve_collision_monitor_config",
 ]

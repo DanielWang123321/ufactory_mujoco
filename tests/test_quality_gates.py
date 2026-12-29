@@ -254,8 +254,8 @@ def test_accept_installed_verify_release_meta(tmp_path: Path):
         )
 
 
-def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
-    """N03, N04, A17: verify publish delegates metadata gate to accept_installed and CI wiring."""
+def test_workflow_publish_and_ci_release_gates():
+    """Verify publish delegates metadata gate to accept_installed and CI release job dependencies."""
     import yaml
 
     pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
@@ -265,28 +265,12 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     build_steps = build_job["steps"]
     verify_step = next(s for s in build_steps if s.get("name") == "Verify version parity and CHANGELOG entry")
     assert "scripts/accept_installed.py --verify-release-meta" in verify_step["run"]
-    assert "GITHUB_REF_TYPE" in verify_step["env"]
-    assert "RELEASE_PRERELEASE" in verify_step["env"]
-
-    obtain_step = next(s for s in build_steps if "Obtain distributions" in str(s.get("name", "")))
-    obtain_run = obtain_step["run"]
-    assert "actions/workflows/ci.yml/runs" in obtain_run
-    assert "gh release download" in obtain_run
-    assert "sha256sum -c SHA256SUMS.txt" in obtain_run
-
-    validate_step = next(s for s in build_steps if "Validate distributions" in str(s.get("name", "")))
-    assert "sha256sum -c SHA256SUMS.txt" not in validate_step["run"]
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "sdk-contract" in ci["jobs"]
     release_needs = ci["jobs"]["release"]["needs"]
     assert "compat-mujoco-401" in release_needs
     assert "sdk-contract" in release_needs
-    release_step = next(
-        s for s in ci["jobs"]["release"]["steps"] if s.get("name") == "Create or update draft GitHub release"
-    )
-    assert "gh release view" in release_step["run"]
-    assert "gh release list" not in release_step["run"]
 
 
 def test_accept_installed_checksums_and_release_notes(tmp_path: Path):

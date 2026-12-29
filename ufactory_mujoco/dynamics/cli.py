@@ -1386,7 +1386,7 @@ def _evaluate_sim_collision_move(
         return res, c22, (True if c22 else abort)
 
     try:
-        session.move_to(target_q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
+        session.move_to(target_q, speed_rad_s=speed_rad_s, move_strategy=move_strategy)
     except SafetyGateError:
         raise
     except (RobotMotionError, RuntimeError) as exc:

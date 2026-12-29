@@ -56,6 +56,7 @@ _FIELDS = ("armature", "damping", "frictionloss")
 _CONFIG_ROOT_KEYS = frozenset({"schema_version", "source", "arms"})
 _CONFIG_ARM_KEYS = frozenset({"kt_output_nm_per_a", "profiles"})
 _CALIBRATION_ROOT_KEYS = frozenset(
+    # temperatures_c_ref kept as ignored optional schema-v1 metadata for existing calibration YAMLs.
     {"schema_version", "robot_key", "serial_number", "joints", "source", "temperatures_c_ref"}
 )
 
@@ -211,7 +212,6 @@ class DynamicsCalibration:
     sha256: str
     source_path: str
     source: str | None = None
-    temperatures_c_ref: tuple[float, ...] | None = None
 
     def validate_serial(self, serial_number: str | None) -> None:
         """Raise when a reported controller serial number differs from the calibration's."""
@@ -288,15 +288,6 @@ def load_dynamics_calibration(
             }
         )
 
-    temps: tuple[float, ...] | None = None
-    if data.get("temperatures_c_ref") is not None:
-        raw_temps = data["temperatures_c_ref"]
-        if isinstance(raw_temps, str | bytes) or not isinstance(raw_temps, Sequence) or len(raw_temps) != dof:
-            raise JointDynamicsError(f"{resolved}: temperatures_c_ref must have {dof} finite values")
-        temps = tuple(float(t) for t in raw_temps)
-        if not all(math.isfinite(t) for t in temps):
-            raise JointDynamicsError(f"{resolved}: temperatures_c_ref must contain only finite values")
-
     source = data.get("source")
     return DynamicsCalibration(
         robot_key=expected,
@@ -306,7 +297,6 @@ def load_dynamics_calibration(
         sha256=hashlib.sha256(raw_bytes).hexdigest(),
         source_path=str(resolved),
         source=None if source is None else str(source).strip(),
-        temperatures_c_ref=temps,
     )
 
 

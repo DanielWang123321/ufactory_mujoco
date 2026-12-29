@@ -24,9 +24,9 @@ from ufactory_mujoco import (
     DragChain,
     RailConfig,
     RailSimulation,
+    RailViewer,
     SimRobot,
     compose_model,
-    create_rail_viewer,
     has_linear_motor,
     model_dir,
     move_to_rail_position,
@@ -489,7 +489,7 @@ def test_viewer_upload_is_outside_lock_and_close_joins(monkeypatch) -> None:
     monkeypatch.setattr(viewer_mod, "configure_backend", lambda: None)
 
     sim = RailSimulation("al0700")
-    viewer = create_rail_viewer(sim)
+    viewer = RailViewer(sim)
     sim.data.qpos[sim.rail.qpos_address] = 0.35
     viewer.update_chain()
     viewer.close()

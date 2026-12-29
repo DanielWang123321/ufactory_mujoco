@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Sequence
 from pathlib import Path
 
 import mujoco
@@ -131,24 +130,6 @@ class CollisionChecker:
                 continue
             out.append((b1, b2, float(c.dist)))
         return out
-
-    def set_non_arm_qpos(self, qpos: Sequence[float]) -> None:
-        """Synchronize non-arm generalized coordinates (e.g. gripper jaws or objects)."""
-        arr = np.asarray(qpos, dtype=float).reshape(-1)
-        tail_len = self.model.nq - self.n_arm_qpos
-        if arr.shape == (self.model.nq,):
-            tail = arr[self.n_arm_qpos:]
-        elif arr.shape == (tail_len,):
-            tail = arr
-        else:
-            raise ValueError(
-                f"qpos must have shape ({tail_len},) or ({self.model.nq},), got {arr.shape}"
-            )
-        if not np.all(np.isfinite(tail)):
-            raise ValueError("non-arm qpos must be finite")
-        if tail_len > 0:
-            self.data.qpos[self.n_arm_qpos:] = tail
-            mujoco.mj_forward(self.model, self.data)
 
     def _resolve_safety_margin(self, safety_margin: float | None) -> float:
         margin = self.safety_margin if safety_margin is None else float(safety_margin)

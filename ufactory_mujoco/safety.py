@@ -197,7 +197,7 @@ def read_simulation_robot_flag(arm: Any) -> bool | None:
     return strict_bool_flag(getattr(arm, "is_simulation_robot", None))
 
 
-def is_controller_in_simulation_mode(arm: Any) -> bool:
+def _is_controller_in_simulation_mode(arm: Any) -> bool:
     """Return True only when ``arm.is_simulation_robot`` is explicitly readable and True."""
     return read_simulation_robot_flag(arm) is True
 
@@ -253,13 +253,12 @@ def robot_name_for_controller(axis: int | None, device_type: int | None) -> str 
     return matches[0] if len(matches) == 1 else None
 
 
-def verify_controller_robot(arm: Any, robot: str, *, strict: bool = True) -> str | None:
+def verify_controller_robot(arm: Any, robot: str) -> str:
     """Refuse a controller whose axis count or model (``device_type``) differs from ``robot``.
 
-    Returns the arm key the controller reports. By default (``strict=True``), any controller
-    outside the five models mapped in ``CONTROLLER_DEVICE_TYPES`` (or with an unreadable
-    ``axis``/``device_type``) is refused with ``SafetyGateError`` before any write. Passing
-    ``strict=False`` explicitly warns and returns ``None`` for unknown/unreadable models.
+    Returns the arm key the controller reports. Any controller outside the five models mapped
+    in ``CONTROLLER_DEVICE_TYPES`` (or with an unreadable ``axis``/``device_type``) is refused
+    with ``SafetyGateError`` before any write.
     """
     robot_key = canonical_robot_key(robot)
     expected_dof = ARMS[robot_key].dof
@@ -269,11 +268,10 @@ def verify_controller_robot(arm: Any, robot: str, *, strict: bool = True) -> str
     device_type = _reported_positive_int(getattr(arm, "device_type", None))
     reported = robot_name_for_controller(axis, device_type)
     if reported is None:
-        detail = f"controller model is unknown or unreadable (axis={axis}, device_type={device_type})"
-        if strict:
-            raise SafetyGateError(f"{detail}; refusing to treat it as {robot_key}")
-        print(f"[WARN] {detail}; trusting the selected robot {robot_key!r}", file=sys.stderr)
-        return None
+        raise SafetyGateError(
+            f"controller model is unknown or unreadable (axis={axis}, device_type={device_type}); "
+            f"refusing to treat it as {robot_key}"
+        )
     if reported != robot_key:
         raise SafetyGateError(
             f"controller reports {reported} (axis={axis}, device_type={device_type}) "
@@ -1125,9 +1123,9 @@ def run_sdk_simulation(
         _require_ok("set_simulation_robot(True)", arm.set_simulation_robot(True))
 
         deadline = time.monotonic() + 2.0
-        while not is_controller_in_simulation_mode(arm) and time.monotonic() < deadline:
+        while not _is_controller_in_simulation_mode(arm) and time.monotonic() < deadline:
             time.sleep(0.05)
-        if not is_controller_in_simulation_mode(arm):
+        if not _is_controller_in_simulation_mode(arm):
             raise SafetyGateError("controller did not confirm simulation mode (is_simulation_robot=False)")
 
         prepare_arm_for_motion(
@@ -1303,10 +1301,9 @@ def evaluate_sdk_sim_replay(
     physical_drift_tol_rad: float = 1e-3,
     config_sha256: str = "",
     program_sha256: str = "",
-    extra_failures: Sequence[str] = (),
 ) -> SdkSimEvidence:
     """Pure verdict builder evaluating recorded firmware vs shadow stream against replay tolerances."""
-    failures: list[str] = [str(f) for f in extra_failures]
+    failures: list[str] = []
     if firmware.shape != shadow.shape:
         failures.append(f"firmware shape {firmware.shape} != shadow shape {shadow.shape}")
 

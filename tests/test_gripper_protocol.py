@@ -338,8 +338,12 @@ def test_factory_default_lite6_span_actuator_validation_and_atomic_speed_resume(
 
 def test_custom_mjcf_arm_axis_mapping_is_invariant_to_gripper_actuator_order() -> None:
     """12 & S2: SimRobot, ArmDynamics, and trajectory agree across actuator orders and mixed joint names."""
+    from ufactory_mujoco._arm_mapping import detect_arm_joint_indices
     from ufactory_mujoco.dynamics.arm import ArmDynamics
-    from ufactory_mujoco.trajectory import _arm_qpos_columns
+    from ufactory_mujoco.joint_dynamics import arm_for_model_name, model_name
+
+    def _arm_qpos_columns(model: mujoco.MjModel):
+        return detect_arm_joint_indices(model, robot_key=arm_for_model_name(model_name(model)))[0]
 
     for order in ("abg", "agb", "gab", "gba", "bag", "bga"):
         bodies = "".join(f'<body><joint name="{j}"/><geom type="sphere" size="0.1"/></body>' for j in "abg")

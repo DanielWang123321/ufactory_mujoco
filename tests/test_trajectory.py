@@ -412,15 +412,15 @@ class SimRobotExecuteTrajectoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             single.concat(single)
 
-        # 3) plan_cartesian_line supports max_rot_acc & arm_only=True on gripper model (nq > n_arm)
+        # 3) plan_cartesian_line supports max_rot_acc on gripper model (nq > n_arm)
         m = mujoco.MjModel.from_xml_path(str(resolve_model_path(XARM6_GRIPPER_SCENE)))
         d = mujoco.MjData(m)
         p0, q0 = fk_pose(m, d, "attachment_site", m.qpos0.copy())
         q1 = _world_compound_rotate(q0, rot_z=0.5, rot_x=0.0)
-        t_fast_acc, ok1 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=10.0, arm_only=True)
-        t_slow_acc, ok2 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=0.5, arm_only=True)
+        t_fast_acc, ok1 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=10.0)
+        t_slow_acc, ok2 = plan_cartesian_line(p0, q0, p0, q1, m, max_rot_vel=5.0, max_rot_acc=0.5)
         self.assertTrue(ok1 and ok2)
-        self.assertEqual(t_fast_acc.n_joints, 6)
+        self.assertEqual(t_fast_acc.n_joints, m.nq)
         self.assertGreater(t_slow_acc.duration, t_fast_acc.duration)
 
     def test_z06_mutated_empty_trajectory_rejected_by_sim_robot(self):

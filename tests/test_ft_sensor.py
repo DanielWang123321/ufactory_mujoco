@@ -18,7 +18,6 @@ import pytest
 
 from ufactory_mujoco import (
     AI1500Reader,
-    FTSensorReader,
     SafetyGateError,
     SimRobot,
     apply_ft_sensor_wrench,
@@ -103,7 +102,7 @@ def test_mjcf_authoring_and_scene_step_contracts():
 
         data = _key_data(model)
         assert data.ncon == 0
-        reader = FTSensorReader(model, data)
+        reader = AI1500Reader(model, data)
         reader.update()
         for _ in range(50):
             mujoco.mj_step(model, data)
@@ -588,4 +587,3 @@ def test_f4_legacy_resolution_alias_removed():
 
     assert hasattr(ft_sensor, "ACCURACY_SPEC")
     assert not hasattr(ft_sensor, "RESOLUTION")
-    assert FTSensorReader is AI1500Reader

@@ -24,7 +24,18 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
 
 - `--nominal-urdf` CLI alias (use `--no-calibration` or `--nominal-model`).
 - Online `--source register8` calibration export (use `--source fk`).
-- Legacy compatibility aliases superseded in 0.3.0.
+- Legacy compatibility aliases superseded in 0.3.0: `FTSensorReader` (use `AI1500Reader`) and `create_rail_viewer` (use `RailViewer`).
+- Unused test-only public APIs and parameters:
+  - `CollisionChecker.set_non_arm_qpos`.
+  - `XArmRobot.get_collision_sensitivity`, `XArmRobot.get_collision_rebound`, and `RICH_REPORT_COLLISION_REBOUND_MIN_BYTES`.
+  - `ArmCollisionMonitor.set_tcp_load`, `ArmCollisionMonitor(..., tcp_load=...)`, `ArmCollisionMonitorConfig.qdd_source`, and `ArmCollisionMonitorConfig.qdd_lpf_tau_s` (inverse dynamics always uses `qacc`).
+  - `CurrentCollisionDetector` / `BatchedCurrentCollisionDetector` `credit_goal`, `theory_torque_ratio`, and `set_min_speed`.
+  - `plan_cartesian_line(..., arm_only=...)` and private helper `trajectory._arm_qpos_columns`.
+  - `dynamics.profiles.default_configs_named_tuple` and `ArmControlParams.default_qpos`.
+  - `RealRobotSession(..., is_radian=..., motion_mode=...)` and `RealRobotSession.move_to(..., wait=...)` (always radians, position mode, blocking `wait=True`).
+  - `safety.verify_controller_robot(..., strict=False)` (always strict), `safety.evaluate_sdk_sim_replay(..., extra_failures=...)`, and public `safety.is_controller_in_simulation_mode` (privatized).
+  - `DynamicsCalibration.temperatures_c_ref` field (still accepted as ignored legacy YAML metadata in schema v1).
+  - `controller_fk.matrix_rpy` and `controller_fk.pose_mm_rad_to_matrix` (use `_rotations.matrix_to_rpy` / `pose_to_se3`).
 
 ## [0.2.3] - 2026-12-18
 

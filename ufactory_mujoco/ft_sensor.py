@@ -407,6 +407,3 @@ def read_hardware_ft_sensor(arm: Any) -> SensorReading:
         ext=ext,
         source="hardware",
     )
-
-
-FTSensorReader = AI1500Reader

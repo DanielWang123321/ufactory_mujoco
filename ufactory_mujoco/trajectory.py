@@ -18,8 +18,6 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from ._arm_mapping import detect_arm_joint_indices
-from .joint_dynamics import arm_for_model_name, model_name
 from .kinematics import quat_path, quintic_s, solve_ik_trajectory
 
 _EPS = 1e-12
@@ -429,12 +427,6 @@ def _spline_peak_ratios(
     return v_ratio, a_ratio
 
 
-def _arm_qpos_columns(model: mujoco.MjModel) -> np.ndarray:
-    """Return arm joint qpos column indices for arbitrary MuJoCo models."""
-    qpos_ids, _ = detect_arm_joint_indices(model, robot_key=arm_for_model_name(model_name(model)))
-    return qpos_ids
-
-
 def plan_joint_waypoints(
     waypoints: np.ndarray,
     max_vel: float | np.ndarray = DEFAULT_MAX_JOINT_VEL,
@@ -544,12 +536,10 @@ def plan_cartesian_line(
     ik_pos_tol: float = 2e-4,
     ik_rot_tol: float = 1e-3,
     max_rot_acc: float = DEFAULT_MAX_ROT_ACC,
-    arm_only: bool = False,
 ) -> tuple[JointTrajectory, bool]:
     """Plan a Cartesian straight-line trajectory with SLERP orientation and IK.
 
-    By default returns full ``model.nq`` joint columns suitable for ``fk_pose``; pass
-    ``arm_only=True`` to slice to the arm joint columns for direct robot execution.
+    Returns full ``model.nq`` joint columns suitable for ``fk_pose``.
     ``ik_pos_tol`` (m) and ``ik_rot_tol`` (rad) bound the per-sample IK residual; a hardware
     joint stream uses tighter values than the defaults so the residual does not show up as jitter.
     Returns (JointTrajectory, ik_converged_and_continuous).
@@ -615,10 +605,6 @@ def plan_cartesian_line(
         adrs = model.jnt_qposadr[hinge_slide]
         if adrs.size > 0 and float(np.max(np.abs(np.diff(q_traj[:, adrs], axis=0)))) > 0.5:
             ok = False
-
-    if arm_only:
-        arm_cols = _arm_qpos_columns(model)
-        q_traj = q_traj[:, arm_cols]
 
     # Differentiate joint path to compute qd and qdd
     qd = np.gradient(q_traj, dt, axis=0)

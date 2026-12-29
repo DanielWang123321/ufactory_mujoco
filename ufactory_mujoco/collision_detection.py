@@ -279,19 +279,15 @@ def _validate_detector_common(
     *,
     sensitivity: int,
     kt_output_nm_per_a: Sequence[float] | FloatArray | None,
-    credit_goal: float,
     min_speed_rad_s: float,
-    theory_torque_ratio: float,
     joint_coefficients: CollisionJointCoefficients | None,
-) -> tuple[str, int, int, float, float, float, FloatArray | None, CollisionJointCoefficients]:
+) -> tuple[str, int, int, float, FloatArray | None, CollisionJointCoefficients]:
     key = str(robot_key)
     n_dof = _validate_int_in_range(dof, "dof", 1, 64)
     sens = _validate_int_in_range(
         sensitivity, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY
     )
-    goal = _validate_finite_float(credit_goal, "credit_goal", allow_zero=False)
     min_spd = _validate_finite_float(min_speed_rad_s, "min_speed_rad_s", allow_zero=True)
-    ratio = _validate_finite_float(theory_torque_ratio, "theory_torque_ratio", allow_zero=False)
 
     kt_arr: FloatArray | None
     if kt_output_nm_per_a is None:
@@ -323,7 +319,7 @@ def _validate_detector_common(
             is_small_joint=np.asarray(joint_coefficients.is_small_joint, dtype=np.bool_).copy(),
         )
 
-    return key, n_dof, sens, goal, min_spd, ratio, kt_arr, coeffs
+    return key, n_dof, sens, min_spd, kt_arr, coeffs
 
 
 class _BaseCurrentCollisionDetector:
@@ -338,18 +334,14 @@ class _BaseCurrentCollisionDetector:
         *,
         sensitivity: int = DEFAULT_COLLISION_SENSITIVITY,
         kt_output_nm_per_a: Sequence[float] | FloatArray | None = None,
-        credit_goal: float = C31_CREDIT_GOAL,
         min_speed_rad_s: float = C31_MIN_JOINT_SPEED_RAD_S,
-        theory_torque_ratio: float = C31_THEORY_TORQUE_RATIO,
         joint_coefficients: CollisionJointCoefficients | None = None,
     ) -> None:
         (
             self._robot_key,
             self._dof,
             self._sensitivity,
-            self._credit_goal,
             self._min_speed_rad_s,
-            self._theory_torque_ratio,
             self._kt_output_nm_per_a,
             self._joint_coefficients,
         ) = _validate_detector_common(
@@ -357,9 +349,7 @@ class _BaseCurrentCollisionDetector:
             dof,
             sensitivity=sensitivity,
             kt_output_nm_per_a=kt_output_nm_per_a,
-            credit_goal=credit_goal,
             min_speed_rad_s=min_speed_rad_s,
-            theory_torque_ratio=theory_torque_ratio,
             joint_coefficients=joint_coefficients,
         )
 
@@ -376,16 +366,8 @@ class _BaseCurrentCollisionDetector:
         return self._sensitivity
 
     @property
-    def credit_goal(self) -> float:
-        return self._credit_goal
-
-    @property
     def min_speed_rad_s(self) -> float:
         return self._min_speed_rad_s
-
-    @property
-    def theory_torque_ratio(self) -> float:
-        return self._theory_torque_ratio
 
     @property
     def joint_coefficients(self) -> CollisionJointCoefficients:
@@ -409,10 +391,6 @@ class _BaseCurrentCollisionDetector:
         )
         self.reset()
 
-    def set_min_speed(self, min_speed_rad_s: float) -> None:
-        """Update minimum joint speed gate (rad/s)."""
-        self._min_speed_rad_s = _validate_finite_float(min_speed_rad_s, "min_speed_rad_s", allow_zero=True)
-
 
 class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
     """Stateful per-joint C31 credit-accumulation collision detector."""
@@ -424,9 +402,7 @@ class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
         *,
         sensitivity: int = DEFAULT_COLLISION_SENSITIVITY,
         kt_output_nm_per_a: Sequence[float] | FloatArray | None = None,
-        credit_goal: float = C31_CREDIT_GOAL,
         min_speed_rad_s: float = C31_MIN_JOINT_SPEED_RAD_S,
-        theory_torque_ratio: float = C31_THEORY_TORQUE_RATIO,
         joint_coefficients: CollisionJointCoefficients | None = None,
     ) -> None:
         self._init_common(
@@ -434,9 +410,7 @@ class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
             dof,
             sensitivity=sensitivity,
             kt_output_nm_per_a=kt_output_nm_per_a,
-            credit_goal=credit_goal,
             min_speed_rad_s=min_speed_rad_s,
-            theory_torque_ratio=theory_torque_ratio,
             joint_coefficients=joint_coefficients,
         )
         self._credits = np.zeros(self._dof, dtype=np.float64)
@@ -527,23 +501,23 @@ class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
             k_time = float(time_scale[j])
 
             if diff_j > thr_lv1 + _TORQUE_THRESHOLD_EPS:
-                self._credits[j] += self._credit_goal * dt / (params.duration_lv1_s * k_time)
+                self._credits[j] += C31_CREDIT_GOAL * dt / (params.duration_lv1_s * k_time)
                 levels.append(1)
             elif (
                 diff_j > thr_lv2 + _TORQUE_THRESHOLD_EPS
-                and diff_j > self._theory_torque_ratio * float(abs_theory[j]) + _TORQUE_THRESHOLD_EPS
+                and diff_j > C31_THEORY_TORQUE_RATIO * float(abs_theory[j]) + _TORQUE_THRESHOLD_EPS
             ):
-                self._credits[j] += self._credit_goal * dt / (params.duration_lv2_s * k_time)
+                self._credits[j] += C31_CREDIT_GOAL * dt / (params.duration_lv2_s * k_time)
                 levels.append(2)
             elif diff_j > thr_lv2 + _TORQUE_THRESHOLD_EPS:
-                self._credits[j] += self._credit_goal * dt / (params.duration_lv3_s * k_time)
+                self._credits[j] += C31_CREDIT_GOAL * dt / (params.duration_lv3_s * k_time)
                 levels.append(3)
             else:
                 self._credits[j] = 0.0
                 levels.append(0)
 
         max_credit_joint = int(np.argmax(self._credits))
-        triggered = bool(np.any(self._credits >= self._credit_goal - _CREDIT_GOAL_EPS))
+        triggered = bool(np.any(self._credits >= C31_CREDIT_GOAL - _CREDIT_GOAL_EPS))
 
         trigger_joint: int | None = None
         rebound_joint: int | None = None
@@ -562,7 +536,7 @@ class CurrentCollisionDetector(_BaseCurrentCollisionDetector):
             rebound_direction = 1.0 if res_r > 0.0 else (-1.0 if res_r < 0.0 else 0.0)
             message = (
                 f"{self._robot_key} C31 collision detected (sensitivity={self._sensitivity}): "
-                f"joint{trigger_joint + 1} credit={self._credits[trigger_joint]:.2f}>={self._credit_goal:.1f}, "
+                f"joint{trigger_joint + 1} credit={self._credits[trigger_joint]:.2f}>={C31_CREDIT_GOAL:.1f}, "
                 f"rebound=joint{rebound_joint + 1} (dir={rebound_direction:+.0f}), "
                 f"|tau_diff|={tau_diff[rebound_joint]:.2f} Nm "
                 f"(theory={tau_theory[rebound_joint]:.2f}, meas={tau_meas[rebound_joint]:.2f} Nm)"
@@ -599,9 +573,7 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
         *,
         sensitivity: int = DEFAULT_COLLISION_SENSITIVITY,
         kt_output_nm_per_a: Sequence[float] | FloatArray | None = None,
-        credit_goal: float = C31_CREDIT_GOAL,
         min_speed_rad_s: float = C31_MIN_JOINT_SPEED_RAD_S,
-        theory_torque_ratio: float = C31_THEORY_TORQUE_RATIO,
         joint_coefficients: CollisionJointCoefficients | None = None,
     ) -> None:
         self._num_envs = _validate_positive_int(num_envs, "num_envs")
@@ -610,9 +582,7 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
             dof,
             sensitivity=sensitivity,
             kt_output_nm_per_a=kt_output_nm_per_a,
-            credit_goal=credit_goal,
             min_speed_rad_s=min_speed_rad_s,
-            theory_torque_ratio=theory_torque_ratio,
             joint_coefficients=joint_coefficients,
         )
         self._credits = np.zeros((self._num_envs, self._dof), dtype=np.float64)
@@ -707,7 +677,7 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
         moving = np.abs(qd_actual) > self._min_speed_rad_s
         thr_lv1 = (params.tau_lv1_nm * torque_scale)[None, :] + _TORQUE_THRESHOLD_EPS
         thr_lv2 = (params.tau_lv2_nm * torque_scale)[None, :] + _TORQUE_THRESHOLD_EPS
-        thr_ratio = self._theory_torque_ratio * np.abs(tau_theory) + _TORQUE_THRESHOLD_EPS
+        thr_ratio = C31_THEORY_TORQUE_RATIO * np.abs(tau_theory) + _TORQUE_THRESHOLD_EPS
 
         lv1 = moving & (tau_diff > thr_lv1)
         gt_lv2 = moving & (~lv1) & (tau_diff > thr_lv2)
@@ -719,9 +689,9 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
         active_levels[lv2] = 2
         active_levels[lv3] = 3
 
-        inc_lv1 = (self._credit_goal * dt / (params.duration_lv1_s * time_scale))[None, :]
-        inc_lv2 = (self._credit_goal * dt / (params.duration_lv2_s * time_scale))[None, :]
-        inc_lv3 = (self._credit_goal * dt / (params.duration_lv3_s * time_scale))[None, :]
+        inc_lv1 = (C31_CREDIT_GOAL * dt / (params.duration_lv1_s * time_scale))[None, :]
+        inc_lv2 = (C31_CREDIT_GOAL * dt / (params.duration_lv2_s * time_scale))[None, :]
+        inc_lv3 = (C31_CREDIT_GOAL * dt / (params.duration_lv3_s * time_scale))[None, :]
 
         active_any = lv1 | lv2 | lv3
         self._credits = np.where(active_any, self._credits, 0.0)
@@ -730,7 +700,7 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
         self._credits += np.where(lv3, inc_lv3, 0.0)
 
         max_credit_joint = np.argmax(self._credits, axis=1).astype(np.int64)
-        triggered = np.any(self._credits >= self._credit_goal - _CREDIT_GOAL_EPS, axis=1)
+        triggered = np.any(self._credits >= C31_CREDIT_GOAL - _CREDIT_GOAL_EPS, axis=1)
 
         error_code = np.where(triggered, ERROR_COLLISION, 0).astype(np.int32)
         trigger_joint = np.where(triggered, max_credit_joint, -1).astype(np.int64)

@@ -659,7 +659,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     assert connected.connected is True and constructed == [("192.0.2.1", True)]
     monkeypatch.undo()
 
-    # 2. Pure evaluate_sdk_sim_replay evaluates extra_failures and passes clean replays
+    # 2. Pure evaluate_sdk_sim_replay passes clean replays and rejects NaN drift
     calib = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
     checker = CollisionChecker("xarm6")
     apply_calibration_to_model(checker.model, calib, checker.data)
@@ -685,24 +685,6 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     )
     assert clean_ev.passed is True
     assert clean_ev.failures == ()
-
-    extra_ev = evaluate_sdk_sim_replay(
-        shadow=stream,
-        firmware=stream,
-        checker=checker,
-        fk_model=checker.model,
-        fk_data=fk_data,
-        site_name="attachment_site",
-        dof=6,
-        calib=calib,
-        serial_number=SN,
-        physical_drift=0.0,
-        config_sha256=cfg_sha,
-        program_sha256=prog_sha,
-        extra_failures=("cleanup failed",),
-    )
-    assert extra_ev.passed is False
-    assert "cleanup failed" in extra_ev.failures
 
     nan_drift_ev = evaluate_sdk_sim_replay(
         shadow=stream,

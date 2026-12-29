@@ -102,15 +102,8 @@ def load_dynamics_poses(robot_key: str, *, yaml_path: Path | None = None) -> lis
     return default
 
 
-def default_configs_named_tuple(
-    robot_key: str,
-    *,
-    yaml_path: Path | None = None,
-) -> NamedPoseTuple:
-    """Return immutable ``((name, q_tuple), ...)`` default poses."""
-    default = load_dynamics_poses(robot_key, yaml_path=yaml_path)
-    if not default:
-        return ()
+def _build_default_configs(robot_name: str, *, yaml_path: Path | None = None) -> NamedPoseTuple:
+    default = load_dynamics_poses(robot_name, yaml_path=yaml_path)
     return tuple((str(i), tuple(float(v) for v in q)) for i, q in enumerate(default))
 
 
@@ -267,7 +260,6 @@ class ArmControlParams:
     joint_names: tuple[str, ...]
     ee_site: str
     home_qpos: FloatTuple
-    default_qpos: FloatTuple
     kp: FloatTuple
     kv: FloatTuple
     effort_limits: FloatTuple
@@ -319,15 +311,6 @@ def _l2_err_limit_from_abs(abs_limits: FloatTuple) -> float:
     return max(2.0, math.sqrt(sum(v * v for v in abs_limits)))
 
 
-def _default_qpos(robot_name: str, dof: int) -> FloatTuple:
-    if robot_name == "xarm6":
-        return (0.0, -0.5, 0.0, 0.0, 0.5, 0.0)
-    if robot_name == "lite6":
-        return (0.0, -0.6, 0.0, 0.0, 0.6, 0.0)
-    base = (0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0)
-    return base[:dof] if len(base) >= dof else (*base, *([0.0] * (dof - len(base))))
-
-
 def _extract_mjcf_arm_params(robot_name: str, model_path: Path, dof: int, ee_site: str) -> ArmControlParams:
     m = mujoco.MjModel.from_xml_path(str(model_path))
     efforts = tuple(float(abs(v)) for v in m.actuator_forcerange[:dof, 1])
@@ -337,7 +320,6 @@ def _extract_mjcf_arm_params(robot_name: str, model_path: Path, dof: int, ee_sit
         joint_names=tuple(f"joint{i}" for i in range(1, dof + 1)),
         ee_site=ee_site,
         home_qpos=tuple(0.0 for _ in range(dof)),
-        default_qpos=_default_qpos(robot_name, dof),
         kp=kp,
         kv=kv,
         effort_limits=efforts,
@@ -362,7 +344,7 @@ def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
     abs_limits = abs_err_limits_from_efforts(arm.effort_limits)
     l2_limit = _l2_err_limit_from_abs(abs_limits)
     dyn = DynamicsValidationParams(
-        default_configs=default_configs_named_tuple(robot_name),
+        default_configs=_build_default_configs(robot_name),
         abs_err_limits=abs_limits,
         l2_err_limit=l2_limit,
         sim_internal_abs_limits=tuple(0.5 for _ in arm.effort_limits),

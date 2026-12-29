@@ -646,11 +646,6 @@ class RailViewer(viewer_mod.PassiveViewer):
         self.sync()
 
 
-def create_rail_viewer(simulation: RailSimulation) -> RailViewer:
-    """Create a ``RailViewer`` bound to ``simulation``."""
-    return RailViewer(simulation)
-
-
 def move_to_rail_position(
     simulation: RailSimulation,
     target_mm: float,

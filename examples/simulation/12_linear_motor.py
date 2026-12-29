@@ -30,7 +30,7 @@ import numpy as np
 from ufactory_mujoco import (
     ModelResourceError,
     RailSimulation,
-    create_rail_viewer,
+    RailViewer,
     move_to_rail_position,
 )
 from ufactory_mujoco.robots import RAIL_ARMS
@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("No DISPLAY; use --headless or run from a desktop terminal")
 
         if not args.headless:
-            viewer = create_rail_viewer(sim)
+            viewer = RailViewer(sim)
 
         targets = [700.0, 0.0] * args.round_trips if args.round_trips else [args.position_mm]
         for target in targets:
