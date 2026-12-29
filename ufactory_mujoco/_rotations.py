@@ -1,31 +1,21 @@
-"""Shared SO(3) rotation helpers (zero package dependencies)."""
+"""Shared SO(3) rotation helpers backed by MuJoCo and NumPy."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
 
+import mujoco
 import numpy as np
-
-
-def _skew(vector: np.ndarray) -> np.ndarray:
-    x, y, z = (float(v) for v in vector)
-    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64)
 
 
 def rpy_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
     """Convert roll-pitch-yaw (rad) to a 3x3 rotation matrix ``Rz(yaw) @ Ry(pitch) @ Rx(roll)``."""
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return np.array(
-        [
-            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-            [-sp, cp * sr, cp * cr],
-        ],
-        dtype=np.float64,
-    )
+    q = np.empty(4, dtype=np.float64)
+    mat = np.empty(9, dtype=np.float64)
+    mujoco.mju_euler2Quat(q, np.array([float(roll), float(pitch), float(yaw)], dtype=np.float64), "XYZ")
+    mujoco.mju_quat2Mat(mat, q)
+    return mat.reshape(3, 3)
 
 
 def matrix_to_rpy(rot: np.ndarray) -> np.ndarray:
@@ -44,27 +34,24 @@ def matrix_to_rpy(rot: np.ndarray) -> np.ndarray:
 
 def axis_angle_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
     """Rotation by ``angle`` about the unit vector ``axis`` (Rodrigues)."""
-    k = _skew(np.asarray(axis, dtype=np.float64))
-    return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+    q = np.empty(4, dtype=np.float64)
+    mat = np.empty(9, dtype=np.float64)
+    ax = np.ascontiguousarray(axis, dtype=np.float64).reshape(3)
+    mujoco.mju_axisAngle2Quat(q, ax, float(angle))
+    mujoco.mju_quat2Mat(mat, q)
+    return mat.reshape(3, 3)
 
 
 def rotation_vector(rotation: np.ndarray) -> np.ndarray:
     """Inverse of ``axis_angle_matrix`` (including pi rotations)."""
-    r = np.asarray(rotation, dtype=np.float64)
-    vee = 0.5 * np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
-    sin_angle = float(np.linalg.norm(vee))
-    cos_angle = (float(np.trace(r)) - 1.0) / 2.0
-    angle = math.atan2(sin_angle, cos_angle)
-    if sin_angle < 1e-12:
-        if cos_angle >= 0.0:
-            return np.zeros(3)
-        sym = 0.5 * (r + r.T) + np.eye(3)
-        col = sym[:, int(np.argmax(np.diag(sym)))]
-        norm = float(np.linalg.norm(col))
-        if norm <= 0.0:
-            return np.array([angle, 0.0, 0.0])
-        return (col / norm) * angle
-    return vee / sin_angle * angle
+    r = np.ascontiguousarray(rotation, dtype=np.float64).reshape(9)
+    q = np.empty(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(q, r)
+    if q[0] < 0.0:
+        q = -q
+    vel = np.empty(3, dtype=np.float64)
+    mujoco.mju_quat2Vel(vel, q, 1.0)
+    return vel
 
 
 def rotation_angle(a: np.ndarray, b: np.ndarray) -> float:

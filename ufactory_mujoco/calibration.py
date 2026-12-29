@@ -423,16 +423,9 @@ def load_kinematics_calibration(
 
 def rpy_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
     """Convert extrinsic XYZ (URDF/xArm) roll-pitch-yaw (rad) to quaternion ``[w, x, y, z]``."""
-    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
-    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
-    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
-    quat = np.array([
-        cr * cp * cy + sr * sp * sy,
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-    ], dtype=np.float64)
-    return quat / np.linalg.norm(quat)
+    quat = np.empty(4, dtype=np.float64)
+    mujoco.mju_euler2Quat(quat, np.array([float(roll), float(pitch), float(yaw)], dtype=np.float64), "XYZ")
+    return quat
 
 
 def quat_wxyz_to_rpy(quat: Sequence[float] | np.ndarray) -> np.ndarray:
