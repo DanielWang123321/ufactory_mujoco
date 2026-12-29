@@ -14,6 +14,7 @@ import numpy as np
 from .calibration import apply_calibration_to_model
 from .kinematics import fk_pose, solve_ik_trajectory, tcp_line_targets
 from .planning import CollisionChecker, PlanningError, _edge_free, plan_collision_free
+from .trajectory import JointTrajectory, plan_joint_waypoints
 
 if TYPE_CHECKING:
     from .sim_robot import SimRobot
@@ -29,6 +30,10 @@ _BOX_PACK_PREFIXES = ("cube",)
 _BASE_BODIES = ("link_base",)
 _FINGER_PAIR = ("uflite_finger1", "uflite_finger2")
 _CHECK_RES = 0.02
+# Default joint-space detour limits shared by task preflight and simulation execution.
+DETOUR_MAX_VEL = float(np.deg2rad(90.0))
+DETOUR_MAX_ACC = 3.5
+_DETOUR_DEFAULT_DT = 0.002
 # Waypoints of one SimRobot.move_tcp straight line (its default ``steps``).
 _LINE_STEPS = 50
 
@@ -138,12 +143,14 @@ class PhaseResult:
 
 @dataclass
 class SegmentPlan:
-    """One arm motion. ``detour`` is true when RRT replaced the straight line."""
+    """One arm motion. ``detour`` is true when a joint-space move replaced the TCP straight line."""
 
     phase: str
     waypoints: np.ndarray
     detour: bool
     reason: str | None = None
+    trajectory: JointTrajectory | None = None
+    trajectory_method: str | None = None
 
 
 @dataclass
@@ -186,6 +193,56 @@ def _segment_blocked(checker: CollisionChecker, q0: np.ndarray, q1: np.ndarray) 
     return not _edge_free(checker, q0, q1, _CHECK_RES, None)
 
 
+def _robot_dt(robot: Any) -> float:
+    model = getattr(robot, "model", None)
+    opt = getattr(model, "opt", None)
+    dt = getattr(opt, "timestep", None)
+    return float(dt) if dt is not None and np.isfinite(dt) and dt > 0.0 else _DETOUR_DEFAULT_DT
+
+
+def _trajectory_valid(
+    traj: JointTrajectory,
+    checker: CollisionChecker,
+    *,
+    limit_margin: float = 0.0,
+) -> str | None:
+    """Return None when every sample of ``traj`` stays within joint limits and collision-free."""
+    lo = checker.q_lo + limit_margin
+    hi = checker.q_hi - limit_margin
+    if np.any(traj.q < lo[None, :] - 1e-9) or np.any(traj.q > hi[None, :] + 1e-9):
+        return "joint_limit"
+    for q in traj.q:
+        if checker.in_collision(q):
+            return "collision"
+    return None
+
+
+def plan_detour_trajectory(
+    waypoints: np.ndarray,
+    checker: CollisionChecker,
+    *,
+    max_vel: float | np.ndarray = DETOUR_MAX_VEL,
+    max_acc: float | np.ndarray = DETOUR_MAX_ACC,
+    dt: float = _DETOUR_DEFAULT_DT,
+    limit_margin: float = 0.0,
+) -> tuple[JointTrajectory | None, str | None, str | None]:
+    """Time-parameterize detour ``waypoints`` and verify every sample against limits and collisions.
+
+    Tries smooth ``spline`` first and falls back to straight-line ``stop`` when the spline cuts a
+    corner into collision or overshoots a joint limit. Returns ``(traj, method, reason)``.
+    """
+    last_reason: str | None = None
+    for method in ("spline", "stop"):
+        traj = plan_joint_waypoints(
+            waypoints, max_vel=max_vel, max_acc=max_acc, dt=dt, method=method
+        )
+        reason = _trajectory_valid(traj, checker, limit_margin=limit_margin)
+        if reason is None:
+            return traj, method, None
+        last_reason = reason
+    return None, None, last_reason or "collision"
+
+
 def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
                  seed: int = 0) -> tuple[np.ndarray, str | None]:
     """Return arm waypoints and a failure reason."""
@@ -195,7 +252,7 @@ def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
     if not _segment_blocked(checker, q0, q1):
         return ends, None
     try:
-        path = plan_collision_free(q0, q1, checker=checker, seed=seed)
+        path = plan_collision_free(q0, q1, checker=checker, check_res=_CHECK_RES, seed=seed)
     except PlanningError:
         return ends, "collision"
     return path, None
@@ -218,7 +275,7 @@ def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker,
     if not _segment_blocked(checker, q0, q1):
         return ends, None, True
     try:
-        path = plan_collision_free(q0, q1, checker=checker, seed=seed)
+        path = plan_collision_free(q0, q1, checker=checker, check_res=_CHECK_RES, seed=seed)
     except PlanningError:
         return ends, "collision", False
     return path, None, True
@@ -305,10 +362,23 @@ def _check_grasp_phase(name: str, spec, grasp_gap_m: float, *, allow_vacuum: boo
     return PhaseResult(name, "ok", None)
 
 
-def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
-             checker: CollisionChecker, segments: dict[str, SegmentPlan], line=None) -> list[str | None]:
+def _connect(
+    phase: str,
+    pairs: list[tuple[str, np.ndarray, np.ndarray]],
+    checker: CollisionChecker,
+    segments: dict[str, SegmentPlan],
+    line=None,
+    *,
+    detour_max_vel: float = DETOUR_MAX_VEL,
+    detour_max_acc: float = DETOUR_MAX_ACC,
+    dt: float = _DETOUR_DEFAULT_DT,
+) -> list[str | None]:
     """Plan ``pairs``. ``line(q0, q1)`` gives the joints along a TCP straight line; deploy moves
-    (``approach_deploy*``) are joint moves and keep the joint straight-line check."""
+    (``approach_deploy*``) are joint moves and keep the joint straight-line check.
+
+    Detour segments are time-parameterized and verified sample-by-sample so execution runs the
+    exact trajectory checked during preflight.
+    """
     reasons = []
     for name, q0, q1 in pairs:
         if line is None or name.startswith("approach_deploy"):
@@ -316,7 +386,17 @@ def _connect(phase: str, pairs: list[tuple[str, np.ndarray, np.ndarray]],
             detour = waypoints.shape[0] > 2
         else:
             waypoints, reason, detour = plan_line_segment(q0, q1, checker, line(q0, q1))
-        segments[name] = SegmentPlan(phase, waypoints, detour, reason)
+        traj: JointTrajectory | None = None
+        method: str | None = None
+        if reason is None and detour:
+            traj, method, reason = plan_detour_trajectory(
+                waypoints,
+                checker,
+                max_vel=detour_max_vel,
+                max_acc=detour_max_acc,
+                dt=dt,
+            )
+        segments[name] = SegmentPlan(phase, waypoints, detour, reason, traj, method)
         reasons.append(reason)
     return reasons
 
@@ -348,9 +428,17 @@ def _plan_cycle_phases(
     grasp_phase_name: str,
     drop_phase_name: str,
     extra_drop_reasons: tuple[str | None, ...] = (),
+    detour_max_vel: float = DETOUR_MAX_VEL,
+    detour_max_acc: float = DETOUR_MAX_ACC,
+    dt: float = _DETOUR_DEFAULT_DT,
 ) -> list[PhaseResult]:
     """Plan the 6 manipulation cycle phases (approach, grasp, lift, transport, drop, return)."""
     phases: list[PhaseResult] = []
+    connect_kw = {
+        "detour_max_vel": detour_max_vel,
+        "detour_max_acc": detour_max_acc,
+        "dt": dt,
+    }
 
     approach_reasons: list[str | None] = []
     if home_q is None or pre_q is None or grasp_q is None:
@@ -360,7 +448,7 @@ def _plan_cycle_phases(
             (f"approach_deploy{tag}", q_start, home_q),
             (f"approach_pre{tag}", home_q, pre_q),
             (f"approach_grasp{tag}", pre_q, grasp_q),
-        ], checker, segments, line))
+        ], checker, segments, line, **connect_kw))
     phases.append(_phase(f"接近{tag}", approach_reasons))
 
     phases.append(_check_grasp_phase(grasp_phase_name, spec, grasp_gap_m, allow_vacuum=allow_vacuum))
@@ -370,7 +458,7 @@ def _plan_cycle_phases(
         if q0 is None or q1 is None:
             phases.append(PhaseResult(phase_name, "fail", "ik"))
             return
-        reasons = _connect(base_name, [(phase_name, q0, q1)], checker, segments, line)
+        reasons = _connect(base_name, [(phase_name, q0, q1)], checker, segments, line, **connect_kw)
         phases.append(_phase(phase_name, reasons))
 
     motion("抬起", grasp_q, home_q)
@@ -383,7 +471,7 @@ def _plan_cycle_phases(
     else:
         drop_reasons.extend(_connect(drop_base, [
             (drop_phase_name, above_q, drop_q),
-        ], checker, segments, line))
+        ], checker, segments, line, **connect_kw))
     drop_reasons.extend(extra_drop_reasons)
     phases.append(_phase(drop_phase_name, drop_reasons))
 
@@ -394,7 +482,7 @@ def _plan_cycle_phases(
         return_reasons.extend(_connect("回位", [
             (f"return_up{tag}", drop_q, above_q),
             (f"return_home{tag}", above_q, home_q),
-        ], checker, segments, line))
+        ], checker, segments, line, **connect_kw))
     phases.append(_phase(f"回位{tag}", return_reasons))
     return phases
 
@@ -442,6 +530,9 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
         line=line,
         grasp_phase_name="闭合",
         drop_phase_name="放置",
+        detour_max_vel=DETOUR_MAX_VEL,
+        detour_max_acc=DETOUR_MAX_ACC,
+        dt=_robot_dt(robot),
     )
     by_name = {phase.name: phase for phase in phases}
     ordered = [by_name[name] for name in PHASES]
@@ -481,6 +572,8 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
     phases: list[PhaseResult] = []
     spec = robot._gripper_spec
     q_prev = np.asarray(robot.get_joint_positions(), dtype=float)
+    speed_scale = float(task.speed_scale)
+    dt = _robot_dt(robot)
 
     for i in range(cycles):
         tag = f"#{i + 1}"
@@ -515,6 +608,9 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
             grasp_phase_name=f"抓取{tag}",
             drop_phase_name=f"释放{tag}",
             extra_drop_reasons=extra_drop,
+            detour_max_vel=DETOUR_MAX_VEL * speed_scale,
+            detour_max_acc=DETOUR_MAX_ACC * speed_scale,
+            dt=dt,
         ))
         if home_arm is not None:
             q_prev = home_arm

@@ -338,6 +338,59 @@ def _line_samples(model: mujoco.MjModel, data: mujoco.MjData, site: str, base_qp
     return q_arm, p0, p1, dev, rot_err
 
 
+def _detour_samples(
+    way: np.ndarray,
+    checker: CollisionChecker,
+    states: _FingerStates,
+    *,
+    jaw: bool,
+    spec: GripperSpec | None,
+    fingers: str,
+    grasp_gap: float,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    max_speed: float,
+    dt: float,
+) -> np.ndarray:
+    """Compile a hardware detour segment: try smooth ``spline``, falling back to ``stop``.
+
+    Returns the first candidate passing joint speed, acceleration, joint-limit margin, and
+    finger-state collision checks; if neither passes, returns the ``stop`` samples so downstream
+    full-stream gates report the failing check and sample index.
+    """
+    if jaw and spec is not None:
+        states.apply(float(spec.open_gap_m) if fingers == "open" else grasp_gap)
+    else:
+        states.apply(None)
+    q_last = way
+    try:
+        for method in ("spline", "stop"):
+            q_seg = plan_joint_waypoints(
+                way,
+                max_vel=0.8 * max_speed,
+                max_acc=DETOUR_MAX_ACC_RAD_S2,
+                dt=dt,
+                method=method,
+            ).q
+            q_last = q_seg
+            steps = np.abs(np.diff(q_seg, axis=0))
+            if steps.size and float(np.max(steps)) / dt > max_speed * 1.05:
+                continue
+            if (
+                len(q_seg) > 2
+                and float(np.max(np.abs(np.diff(q_seg, n=2, axis=0)))) / dt**2 > MAX_JOINT_ACC_RAD_S2
+            ):
+                continue
+            if np.any((q_seg < lo) | (q_seg > hi)):
+                continue
+            if any(checker.in_collision(q) for q in q_seg):
+                continue
+            return q_seg
+    finally:
+        states.apply(None)
+    return q_last
+
+
 def compile_hardware_program(robot: Any, report: Any, task: Any, checker: CollisionChecker, *,
                              dt: float = HARDWARE_DT_S) -> HardwareProgram:
     """Compile preflight ``report`` into a checked :class:`HardwareProgram` for ``robot``.
@@ -362,6 +415,12 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     base_qpos = np.asarray(robot.eval_data.qpos, dtype=np.float64).copy()
     site = robot._tcp_site_name()
     max_speed = float(robot.max_joint_speed_rad_s)
+    lo = checker.q_lo[:n] + JOINT_LIMIT_MARGIN_RAD
+    hi = checker.q_hi[:n] - JOINT_LIMIT_MARGIN_RAD
+    spec = getattr(robot, "_gripper_spec", None)
+    states = _FingerStates(checker, spec)
+    jaw = spec is not None and spec.kind == "jaw"
+    grasp_gap = float(task.grasp_gap_m)
 
     preposition = np.asarray(report.segments[names[0]].waypoints, dtype=np.float64)[:, :n].copy()
     q_cur = preposition[-1].copy()
@@ -377,7 +436,19 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         if seg.detour:
             way = w.copy()
             way[0] = q_cur
-            q_seg = plan_joint_waypoints(way, max_vel=0.8 * max_speed, max_acc=DETOUR_MAX_ACC_RAD_S2, dt=dt).q
+            q_seg = _detour_samples(
+                way,
+                checker,
+                states,
+                jaw=jaw,
+                spec=spec,
+                fingers=fingers,
+                grasp_gap=grasp_gap,
+                lo=lo,
+                hi=hi,
+                max_speed=max_speed,
+                dt=dt,
+            )
             full = base_qpos.copy()
             pts = np.empty((len(q_seg), 3))
             for i, q in enumerate(q_seg):
@@ -414,8 +485,6 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         if acc > MAX_JOINT_ACC_RAD_S2:
             raise SafetyGateError(
                 f"hardware program peak joint acceleration {acc:.3f} rad/s^2 exceeds {MAX_JOINT_ACC_RAD_S2:g} rad/s^2")
-    lo = checker.q_lo[:n] + JOINT_LIMIT_MARGIN_RAD
-    hi = checker.q_hi[:n] - JOINT_LIMIT_MARGIN_RAD
     outside_pre = (preposition < lo) | (preposition > hi)
     if np.any(outside_pre):
         wp, joint = (int(v) for v in np.argwhere(outside_pre)[0])
@@ -430,10 +499,6 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
             f"hardware program comes within {JOINT_LIMIT_MARGIN_RAD:g} rad of a joint limit "
             f"(sample {sample}, joint{joint + 1})")
 
-    spec = getattr(robot, "_gripper_spec", None)
-    states = _FingerStates(checker, spec)
-    jaw = spec is not None and spec.kind == "jaw"
-    grasp_gap = float(task.grasp_gap_m)
     floor = mujoco.mj_name2id(checker.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
     tool_geoms = _tool_collision_geoms(checker.model, f"link{n}") if floor >= 0 else []
     min_dist = math.inf

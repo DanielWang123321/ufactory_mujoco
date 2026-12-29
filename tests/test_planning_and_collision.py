@@ -17,8 +17,8 @@ from ufactory_mujoco.planning import (
     plan_collision_free,
     shortcut_path,
 )
+from ufactory_mujoco.preflight import plan_detour_trajectory
 from ufactory_mujoco.sim_robot import SimRobot
-from ufactory_mujoco.trajectory import plan_joint_waypoints
 
 # ==========================================================================
 # Collision checking
@@ -254,13 +254,20 @@ class ShortcutTests(unittest.TestCase):
 class TimeParameterizationHandoffTests(unittest.TestCase):
     def test_rrt_path_feeds_time_parameterization(self):
         checker = CollisionChecker(PLANAR_XML)
-        path = plan_collision_free(FREE_A, FREE_B, checker=checker, seed=0, step=0.2)
-        path = shortcut_path(checker, path, seed=0)
-        traj = plan_joint_waypoints(path, max_vel=2.0, max_acc=4.0)
+        path = plan_collision_free(FREE_A, FREE_B, checker=checker, seed=0, step=0.2, check_res=0.02)
+        path = shortcut_path(checker, path, seed=0, check_res=0.02)
+        traj, method, reason = plan_detour_trajectory(path, checker, max_vel=2.0, max_acc=4.0)
+        self.assertIsNone(reason)
+        self.assertIn(method, ("spline", "stop"))
+        self.assertIsNotNone(traj)
+        assert traj is not None
         np.testing.assert_allclose(traj.q[0], path[0], atol=1e-9)
         np.testing.assert_allclose(traj.q[-1], path[-1], atol=1e-9)
         self.assertGreater(traj.duration, 0.0)
         self.assertLessEqual(np.abs(traj.qd).max(), 2.0 + 1e-6)
+        self.assertTrue(np.all(traj.q >= checker.q_lo - 1e-9))
+        self.assertTrue(np.all(traj.q <= checker.q_hi + 1e-9))
+        self.assertFalse(any(checker.in_collision(q) for q in traj.q))
 
 # ==========================================================================
 # Obstacle avoidance

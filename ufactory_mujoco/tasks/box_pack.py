@@ -20,6 +20,8 @@ import numpy as np
 
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco.preflight import (
+    DETOUR_MAX_ACC,
+    DETOUR_MAX_VEL,
     GRIP_DOWN_QUAT,
     _cube_rest_z,
     box_task_heights,
@@ -82,7 +84,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
     task = config.box_pack
     s = task.speed_scale
     mover = _common.Mover(robot, config.executor, task.cart_v_m_s * s, task.cart_a_m_s2 * s * s,
-                          np.deg2rad(90.0) * s, 3.5 * s)
+                          DETOUR_MAX_VEL * s, DETOUR_MAX_ACC * s)
     h, q_seed = box_task_heights(robot, task)
     n_arm = robot.n_arm
 

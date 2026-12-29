@@ -903,3 +903,100 @@ def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, cap
     )
     assert rep_conflict["success"] is False
     assert any("mutually exclusive" in f for f in rep_conflict["failures"])
+
+
+def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fails_closed():
+    """compile_hardware_program falls back from spline to stop when spline violates margin or collides,
+    and still fails closed when stop cannot satisfy the safety gates."""
+    from ufactory_mujoco.trajectory import plan_joint_waypoints
+
+    fake = FakeXArmAPI()
+    fake.tcp_offset = [0.0, 0.0, 173.8, 0.0, 0.0, 0.0]
+    fake.tcp_load = [1.035, [0.0, 0.0, 52.3]]
+    fake.physical_q[:6] = HARDWARE_START_Q6
+    config = load_pick_place("xarm6", "robotiq_2f_85", None, None)
+    robot = XArmRobot(
+        robot="xarm6",
+        gripper="robotiq_2f_85",
+        scene=config.scene,
+        model_path=config.scene_spec(),
+        calibration=CALIB_PATH,
+        read_only=True,
+        arm_api=fake,
+    )
+    report = preflight_pick_place(robot, config)
+    assert report.ok
+    checker = make_checker(config.scene_spec())
+    n = robot.n_arm
+    lo = checker.q_lo[:n] + hardware.JOINT_LIMIT_MARGIN_RAD
+    hi = checker.q_hi[:n] - hardware.JOINT_LIMIT_MARGIN_RAD
+
+    # 1) Joint-limit margin overshoot under spline -> falls back to stop and compiles cleanly.
+    margin_report = copy.deepcopy(report)
+    tr_seg = margin_report.segments["运送"]
+    q0 = tr_seg.waypoints[0].copy()
+    q1 = tr_seg.waypoints[-1].copy()
+    # Joint 6 is wrist roll (collision-free across its range); swing near hi[5] so spline overshoots margin.
+    w_a = q0.copy()
+    w_a[5] = float(hi[5]) - 0.002
+    w_b = q1.copy()
+    w_b[5] = float(hi[5]) - 0.001
+    margin_way = np.vstack([q0, w_a, w_b, q1])
+    raw_spline = plan_joint_waypoints(
+        margin_way,
+        max_vel=0.8 * robot.max_joint_speed_rad_s,
+        max_acc=hardware.DETOUR_MAX_ACC_RAD_S2,
+        dt=hardware.HARDWARE_DT_S,
+        method="spline",
+    ).q
+    assert float(raw_spline[:, 5].max()) > float(hi[5])
+    tr_seg.waypoints = margin_way
+    tr_seg.detour = True
+
+    program = hardware.compile_hardware_program(
+        robot, margin_report, config.pick_place, make_checker(config.scene_spec())
+    )
+    compiled_tr = next(s for s in program.segments if s.name == "运送")
+    assert compiled_tr.kind == "joint"
+    seg_stream = program.stream[compiled_tr.start:compiled_tr.stop + 1]
+    assert np.all((seg_stream >= lo) & (seg_stream <= hi))
+    expected_stop = plan_joint_waypoints(
+        np.vstack([seg_stream[0], w_a, w_b, q1]),
+        max_vel=0.8 * robot.max_joint_speed_rad_s,
+        max_acc=hardware.DETOUR_MAX_ACC_RAD_S2,
+        dt=hardware.HARDWARE_DT_S,
+        method="stop",
+    ).q
+    np.testing.assert_allclose(seg_stream, expected_stop, atol=1e-12)
+
+    # 2) Fail closed when even stop violates the joint-limit margin.
+    bad_report = copy.deepcopy(margin_report)
+    bad_way = margin_way.copy()
+    bad_way[1, 5] = float(hi[5]) + 0.005
+    bad_report.segments["运送"].waypoints = bad_way
+    with pytest.raises(SafetyGateError, match="comes within"):
+        hardware.compile_hardware_program(
+            robot, bad_report, config.pick_place, make_checker(config.scene_spec())
+        )
+
+    # 3) Collision under spline -> falls back to stop and compiles cleanly.
+    spec_obs = config.scene_spec()
+    blocker = spec_obs.worldbody.add_body(name="blocker", pos=[0.32, 0.15, 0.18])
+    blocker.add_geom(name="blocker_geom", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.02, 0.18, 0.0])
+    obs_model = spec_obs.compile()
+    obs_robot = XArmRobot(
+        robot="xarm6",
+        gripper="robotiq_2f_85",
+        scene=config.scene,
+        model_path=obs_model,
+        calibration=CALIB_PATH,
+        read_only=True,
+        arm_api=fake,
+    )
+    obs_checker = make_checker(obs_model)
+    obs_report = preflight_pick_place(obs_robot, config, checker=obs_checker)
+    assert obs_report.ok
+    assert any(s.detour and len(s.waypoints) >= 3 for s in obs_report.segments.values())
+    obs_prog = hardware.compile_hardware_program(obs_robot, obs_report, config.pick_place, make_checker(obs_model))
+    assert any(s.kind == "joint" for s in obs_prog.segments)
+    assert obs_prog.min_distance_m >= 0.0

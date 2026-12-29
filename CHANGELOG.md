@@ -21,6 +21,10 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
 - Locked and validated runtime compatibility against MuJoCo 4.2.0.
 - Removed `scipy` dependency in favor of pure-NumPy and MuJoCo implementations.
 
+### Fixed
+
+- Aligned `pick-place` and `box-pack` joint-space detour preflight with execution: RRT detour search now uses `_CHECK_RES = 0.02 rad` consistently, `preflight` time-parameterizes and verifies every sample of detour trajectories against joint limits and collisions (`spline` with automatic `stop` fallback, fail-closed otherwise), `Mover.segment` executes the verified preflight trajectory directly (defaulting manual `SegmentPlan`s to `stop`), and `compile_hardware_program` falls back from `spline` to `stop` before failing closed on detour safety gates.
+
 ### Removed
 
 - `--nominal-urdf` CLI alias (use `--no-calibration` or `--nominal-model`).

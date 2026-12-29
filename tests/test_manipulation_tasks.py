@@ -13,13 +13,18 @@ import pytest
 from ufactory_mujoco import model_dir
 from ufactory_mujoco.config import ConfigError, load_task_config, resolve_arm_scene
 from ufactory_mujoco.kinematics import fk_pose
-from ufactory_mujoco.planning import CollisionChecker
+from ufactory_mujoco.planning import CollisionChecker, _edge_free
 from ufactory_mujoco.preflight import (
     _CHECK_RES,
+    DETOUR_MAX_ACC,
+    DETOUR_MAX_VEL,
     GRIP_DOWN_QUAT,
     PHASES,
+    SegmentPlan,
     box_task_heights,
+    make_box_pack_checker,
     make_checker,
+    plan_detour_trajectory,
     plan_line_segment,
     plan_segment,
     preflight_box_pack,
@@ -747,8 +752,16 @@ class PreflightTests(unittest.TestCase):
         path, reason = plan_segment(start, goal, checker, seed=0)
         self.assertIsNone(reason)
         self.assertGreater(path.shape[0], 2)
-        for q in path:
-            self.assertFalse(checker.in_collision(q))
+        for qa, qb in zip(path[:-1], path[1:], strict=True):
+            self.assertTrue(_edge_free(checker, qa, qb, _CHECK_RES, None))
+        traj, method, traj_reason = plan_detour_trajectory(path, checker)
+        self.assertIsNone(traj_reason)
+        self.assertIn(method, ("spline", "stop"))
+        self.assertIsNotNone(traj)
+        assert traj is not None
+        self.assertTrue(np.all(traj.q >= checker.q_lo - 1e-9))
+        self.assertTrue(np.all(traj.q <= checker.q_hi + 1e-9))
+        self.assertFalse(any(checker.in_collision(q) for q in traj.q))
 
     def test_free_segment_is_the_endpoints(self):
         config = load_task_config(preset=("pick_place", "xarm6"))
@@ -788,11 +801,205 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertTrue(detour)
         self.assertGreater(path.shape[0], 2)
-        for q in path:
-            self.assertFalse(checker.in_collision(q))
+        for qa, qb in zip(path[:-1], path[1:], strict=True):
+            self.assertTrue(_edge_free(checker, qa, qb, _CHECK_RES, None))
+        traj, method, traj_reason = plan_detour_trajectory(path, checker)
+        self.assertIsNone(traj_reason)
+        self.assertIn(method, ("spline", "stop"))
+        self.assertIsNotNone(traj)
+        assert traj is not None
+        self.assertFalse(any(checker.in_collision(q) for q in traj.q))
         _, reason, detour = plan_line_segment(start, checker.q_hi + 0.2, checker, None)
         self.assertEqual(reason, "joint_limit")
         self.assertFalse(detour)
+
+    def test_detour_uses_002_check_res_and_falls_back_to_stop_on_spline_collision_or_limit(self):
+        from ufactory_mujoco.trajectory import plan_joint_waypoints
+
+        checker = CollisionChecker(OBSTACLES, safety_margin=0.0, query_margin=0.02)
+        model = checker.model
+        start = _key(model, "start")
+        goal = _key(model, "goal")
+
+        # 1) Seeds that previously slipped through 0.05 rad RRT checks now satisfy 0.02 rad and trajectory checks.
+        for seed in (11, 15):
+            path, reason = plan_segment(start, goal, checker, seed=seed)
+            self.assertIsNone(reason)
+            for qa, qb in zip(path[:-1], path[1:], strict=True):
+                self.assertTrue(_edge_free(checker, qa, qb, _CHECK_RES, None))
+            traj, method, traj_reason = plan_detour_trajectory(path, checker)
+            self.assertIsNone(traj_reason)
+            self.assertIn(method, ("spline", "stop"))
+            self.assertIsNotNone(traj)
+            assert traj is not None
+            self.assertFalse(any(checker.in_collision(q) for q in traj.q))
+
+        # 2) Seed whose spline cuts a corner into collision must fall back to collision-free 'stop'.
+        path_s3, reason_s3 = plan_segment(start, goal, checker, seed=3)
+        self.assertIsNone(reason_s3)
+        raw_spline = plan_joint_waypoints(
+            path_s3, max_vel=DETOUR_MAX_VEL, max_acc=DETOUR_MAX_ACC, dt=0.002, method="spline"
+        )
+        self.assertTrue(any(checker.in_collision(q) for q in raw_spline.q))
+        traj_s3, method_s3, tre_s3 = plan_detour_trajectory(path_s3, checker)
+        self.assertIsNone(tre_s3)
+        self.assertEqual(method_s3, "stop")
+        self.assertIsNotNone(traj_s3)
+        assert traj_s3 is not None
+        self.assertFalse(any(checker.in_collision(q) for q in traj_s3.q))
+
+        # 3) Waypoints within joint limits whose spline overshoots q_hi must fall back to 'stop' and run cleanly.
+        with SimRobot("xarm6", viewer=False) as robot:
+            arm_checker = CollisionChecker(robot.model, safety_margin=0.0, query_margin=0.02,
+                                           ignore_pairs=[("link_base", "world")])
+            q0 = np.zeros(robot.n_arm)
+            hi = arm_checker.q_hi
+            # Joint 6 (wrist roll) is collision-free across its full range; swing near hi[5] so spline overshoots.
+            near_limit = np.vstack([
+                q0,
+                np.array([0.0, 0.0, 0.0, 0.0, 0.0, hi[5] - 0.002]),
+                np.array([0.0, 0.0, 0.0, 0.0, 0.0, hi[5] - 0.001]),
+                q0,
+            ])
+            overshoot = plan_joint_waypoints(
+                near_limit, max_vel=DETOUR_MAX_VEL, max_acc=DETOUR_MAX_ACC,
+                dt=robot.model.opt.timestep, method="spline",
+            )
+            self.assertGreater(float(overshoot.q[:, 5].max()), float(hi[5]) + 1e-4)
+            with self.assertRaisesRegex(ValueError, "outside arm joint limits"):
+                robot.execute_trajectory(overshoot, wait=False)
+            traj_lim, method_lim, tre_lim = plan_detour_trajectory(
+                near_limit, arm_checker, dt=robot.model.opt.timestep
+            )
+            self.assertIsNone(tre_lim)
+            self.assertEqual(method_lim, "stop")
+            self.assertIsNotNone(traj_lim)
+            assert traj_lim is not None
+            self.assertTrue(np.all(traj_lim.q >= arm_checker.q_lo - 1e-9))
+            self.assertTrue(np.all(traj_lim.q <= arm_checker.q_hi + 1e-9))
+            robot.execute_trajectory(traj_lim, wait=False)
+
+        # 4) Fail closed when both spline and stop collide.
+        blocked_traj, blocked_method, blocked_reason = plan_detour_trajectory(
+            np.vstack((start, goal)), checker
+        )
+        self.assertIsNone(blocked_traj)
+        self.assertIsNone(blocked_method)
+        self.assertEqual(blocked_reason, "collision")
+
+    def test_pick_place_and_box_pack_detour_preflight_matches_executed_trajectory(self):
+        from ufactory_mujoco.tasks import _common
+        from ufactory_mujoco.trajectory import plan_joint_waypoints
+
+        def _exec_detour_and_measure_penetration(model_obs, config, segment_name, report, mover):
+            seg = report.segments[segment_name]
+            self.assertTrue(seg.detour)
+            self.assertGreaterEqual(len(seg.waypoints), 3)
+            self.assertIsNotNone(seg.trajectory)
+            assert seg.trajectory is not None
+            blocker_id = mujoco.mj_name2id(model_obs, mujoco.mjtObj.mjOBJ_BODY, "blocker")
+            captured = []
+            mon = {"max_pen": 0.0, "steps": 0}
+            with SimRobot(model_obs, viewer=False, start=seg.waypoints[0]) as exec_robot:
+                exec_mover = _common.Mover(
+                    exec_robot, config.executor, mover.max_lin_vel, mover.max_lin_acc,
+                    mover.detour_max_vel, mover.detour_max_acc,
+                )
+                orig_exec = exec_robot.execute_trajectory
+
+                def _capture(traj, wait=True):
+                    captured.append(traj)
+                    return orig_exec(traj, wait=wait)
+
+                def _contact_hook():
+                    step_pen = 0.0
+                    for i in range(exec_robot.data.ncon):
+                        c = exec_robot.data.contact[i]
+                        b1 = int(exec_robot.model.geom_bodyid[c.geom1])
+                        b2 = int(exec_robot.model.geom_bodyid[c.geom2])
+                        if blocker_id in (b1, b2):
+                            step_pen = max(step_pen, -float(c.dist))
+                    if step_pen > 1e-6:
+                        mon["steps"] += 1
+                        mon["max_pen"] = max(mon["max_pen"], step_pen)
+
+                exec_robot.execute_trajectory = _capture  # type: ignore[method-assign]
+                try:
+                    with exec_robot.step_hook(_contact_hook):
+                        exec_mover.segment(segment_name, np.zeros(3), 1.0, exec_robot.data.qpos.copy(), report)
+                finally:
+                    exec_robot.execute_trajectory = orig_exec  # type: ignore[method-assign]
+            self.assertEqual(len(captured), 1)
+            self.assertIs(captured[0], seg.trajectory)
+            self.assertEqual(mon["steps"], 0, f"{segment_name} penetrated blocker by {mon['max_pen'] * 1000:.3f} mm")
+
+        # 1) pick-place with cylinder blocking transport/return: return_home spline collides -> falls back to 'stop'.
+        pp_cfg = load_task_config(preset=("pick_place", "xarm6"))
+        pp_spec = pp_cfg.scene_spec()
+        blocker = pp_spec.worldbody.add_body(name="blocker", pos=[0.32, 0.15, 0.18])
+        blocker.add_geom(name="blocker_geom", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.02, 0.18, 0.0])
+        pp_model = pp_spec.compile()
+        with SimRobot(pp_model, viewer=False, start=TASK_START) as robot:
+            pp_checker = make_checker(pp_model)
+            pp_report = preflight_pick_place(robot, pp_cfg, checker=pp_checker)
+            self.assertTrue(pp_report.ok, pp_report.phases)
+            ret_seg = pp_report.segments["return_home"]
+            self.assertTrue(ret_seg.detour)
+            self.assertEqual(ret_seg.trajectory_method, "stop")
+            self.assertIsNotNone(ret_seg.trajectory)
+            assert ret_seg.trajectory is not None
+            self.assertFalse(any(pp_checker.in_collision(q) for q in ret_seg.trajectory.q))
+            self.assertTrue(np.all(ret_seg.trajectory.q >= pp_checker.q_lo - 1e-9))
+            self.assertTrue(np.all(ret_seg.trajectory.q <= pp_checker.q_hi + 1e-9))
+            pp_mover = _common.Mover(
+                robot, pp_cfg.executor, pp_cfg.pick_place.cart_v_m_s, pp_cfg.pick_place.cart_a_m_s2,
+                DETOUR_MAX_VEL, DETOUR_MAX_ACC,
+            )
+            _exec_detour_and_measure_penetration(pp_model, pp_cfg, "return_home", pp_report, pp_mover)
+
+            # Manual SegmentPlan without a cached trajectory must default safely to 'stop' (not spline).
+            manual_report = type(pp_report)(
+                ok=True,
+                phases=[],
+                segments={"return_home": SegmentPlan("回位", ret_seg.waypoints, True, None)},
+            )
+            manual_captured = []
+            orig_exec = robot.execute_trajectory
+            robot.execute_trajectory = lambda traj, wait=True: manual_captured.append(traj)  # type: ignore[method-assign]
+            try:
+                pp_mover.segment("return_home", np.zeros(3), 1.0, robot.data.qpos.copy(), manual_report, wait=False)
+            finally:
+                robot.execute_trajectory = orig_exec  # type: ignore[method-assign]
+            expected_stop = plan_joint_waypoints(
+                ret_seg.waypoints, max_vel=DETOUR_MAX_VEL, max_acc=DETOUR_MAX_ACC,
+                dt=robot.model.opt.timestep, method="stop",
+            )
+            np.testing.assert_allclose(manual_captured[0].q, expected_stop.q, atol=1e-12)
+
+        # 2) box-pack with wall blocking transport and non-1.0 speed_scale: preflight & execution share trajectory.
+        bp_cfg = load_task_config(preset=("box_pack", "xarm6"), overrides={"box_pack": {"speed_scale": 1.5}})
+        bp_spec = bp_cfg.scene_spec()
+        wall = bp_spec.worldbody.add_body(name="blocker", pos=[0.30, 0.06, 0.14])
+        wall.add_geom(name="blocker_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.08, 0.015, 0.14])
+        bp_model = bp_spec.compile()
+        with SimRobot(bp_model, viewer=False, start=TASK_START) as robot:
+            bp_checker = make_box_pack_checker(bp_model)
+            bp_report = preflight_box_pack(robot, bp_cfg, cycles=1, checker=bp_checker)
+            self.assertTrue(bp_report.ok, bp_report.phases)
+            tr_seg = bp_report.segments["运送#1"]
+            self.assertTrue(tr_seg.detour)
+            self.assertEqual(tr_seg.trajectory_method, "stop")
+            self.assertIsNotNone(tr_seg.trajectory)
+            assert tr_seg.trajectory is not None
+            self.assertFalse(any(bp_checker.in_collision(q) for q in tr_seg.trajectory.q))
+            self.assertTrue(np.all(tr_seg.trajectory.q >= bp_checker.q_lo - 1e-9))
+            self.assertTrue(np.all(tr_seg.trajectory.q <= bp_checker.q_hi + 1e-9))
+            s = bp_cfg.box_pack.speed_scale
+            bp_mover = _common.Mover(
+                robot, bp_cfg.executor, bp_cfg.box_pack.cart_v_m_s * s, bp_cfg.box_pack.cart_a_m_s2 * s * s,
+                DETOUR_MAX_VEL * s, DETOUR_MAX_ACC * s,
+            )
+            _exec_detour_and_measure_penetration(bp_model, bp_cfg, "运送#1", bp_report, bp_mover)
 
     def test_tcp_line_path_follows_move_tcp_line(self):
         """Preflight checks the joints SimRobot.move_tcp drives: on the TCP line, eval_data unchanged."""

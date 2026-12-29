@@ -355,9 +355,15 @@ class Mover:
         )
         with phase_ctx:
             if segment is not None and segment.detour:
-                traj = plan_joint_waypoints(
-                    segment.waypoints, max_vel=self.detour_max_vel, max_acc=self.detour_max_acc,
-                    dt=self.robot.model.opt.timestep)
+                traj = segment.trajectory
+                if traj is None:
+                    traj = plan_joint_waypoints(
+                        segment.waypoints,
+                        max_vel=self.detour_max_vel,
+                        max_acc=self.detour_max_acc,
+                        dt=self.robot.model.opt.timestep,
+                        method="stop",
+                    )
                 self.robot.execute_trajectory(traj, wait=wait)
                 return self.robot.data.qpos.copy()
             return self.move(pos, duration, q_seed, wait=wait)

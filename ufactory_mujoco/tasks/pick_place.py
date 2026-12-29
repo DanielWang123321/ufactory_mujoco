@@ -23,6 +23,8 @@ import numpy as np
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco._rotations import quat_angle
 from ufactory_mujoco.preflight import (
+    DETOUR_MAX_ACC,
+    DETOUR_MAX_VEL,
     GRIP_DOWN_QUAT,
     preflight_pick_place,
     scene_table_z,
@@ -64,7 +66,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
     if cube_id < 0:
         raise ValueError("Scene has no 'cube' body; load a pick-place scene")
     mover = _common.Mover(robot, config.executor, task.cart_v_m_s, task.cart_a_m_s2,
-                          np.deg2rad(90.0), 3.5)
+                          DETOUR_MAX_VEL, DETOUR_MAX_ACC)
 
     _common.set_cube(robot, "cube", task.cube_xy, "pick-place")
     h, q_seed = tcp_task_heights(robot, task)
