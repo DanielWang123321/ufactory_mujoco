@@ -1,12 +1,13 @@
 """AI1500 six-axis F/T sensor control on a real xArm / UF850 controller, with fail-closed gates.
 
 Covers enabling, zeroing, load identification, admittance and force control, and F/T collision
-detection through the xArm Python SDK (bounds of SDK 1.18.4). Every call that can move the arm
+detection through the xArm Python SDK (bounds of SDK 1.18.20). Every call that can move the arm
 needs ``confirm_real=True`` and a healthy controller; sessions always return the sensor to mode 0.
 Nothing here clears controller errors or warnings.
 
 Read-only queries never call ``get_ft_sensor_error``: on firmware v2.8.0 it drops the controller
-state from 2 to 5. Active paths call it once before they prepare the arm.
+state from 2 to 5. Active paths check it before preparing the arm (``_session`` checks it on entry
+and again inside ``set_mode`` before arming the mode).
 
 Ported from ufactory_genesis 0.3.11 (``ufactory/hardware/ft_sensor.py``, ``scripts/ft_sensor_check.py``, MIT).
 CLI: ``ufactory-mujoco ft-sensor {status,enable,disable,zero,identify-load,admittance-test,force-test}``.
@@ -53,7 +54,7 @@ FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE = 0, 1, 2
 FT_MODES = (FT_MODE_OFF, FT_MODE_ADMITTANCE, FT_MODE_FORCE)
 FT_COORD_BASE, FT_COORD_TOOL = 0, 1
 FT_SENSOR_ARMS = ("xarm5", "xarm6", "xarm7", "uf850")
-# xArm Python SDK 1.18.4 UxbusState codes that prove the controller explicitly rejected
+# xArm Python SDK 1.18.20 UxbusState codes that prove the controller explicitly rejected
 # a command without starting motion: 9=STATE_NOT_READY, 10=INVALID, 12=ERR_PARAM.
 # All other non-zero codes (e.g. 1=ERR_CODE, 2=WAR_CODE, 3=ERR_TOUT, 4=ERR_LENG,
 # 5=ERR_NUM, 6=ERR_PROT, 7=ERR_FUN, 8=ERR_NOTTCP, 11=ERR_OTHER, negative, or None)
@@ -61,7 +62,7 @@ FT_SENSOR_ARMS = ("xarm5", "xarm6", "xarm7", "uf850")
 _IDENTIFY_LOAD_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
 _SET_MODE_EXPLICIT_REJECT_CODES = frozenset({9, 10, 12})
 
-# xArm Python SDK 1.18.4 parameter bounds.
+# xArm Python SDK 1.18.20 parameter bounds.
 ADMITTANCE_M_LINEAR_BOUNDS = (0.02, 1.0)
 ADMITTANCE_M_ANGULAR_BOUNDS = (0.0001, 0.01)
 ADMITTANCE_K_LINEAR_BOUNDS = (0.0, 2000.0)
@@ -375,7 +376,8 @@ class XArmFTSensor:
 
     def set_load_offset(self, offset: FTLoadOffset, *, update_tcp_load: bool = False) -> None:
         """Write an identified load/zero offset. Keep ``update_tcp_load=False`` for the AI1500:
-        SDK 1.18.4 then writes legacy-sensor defaults (0.270 kg, mixed units) into the TCP load."""
+        SDK >= 1.18.20 then writes legacy-sensor defaults (0.270 kg, [-17, 9, 11.8] mm,
+        +32 mm Z offset) into the TCP load."""
         self._ensure_sdk_write_gate()
         _sdk_code("set_ft_sensor_load_offset", self.arm.set_ft_sensor_load_offset(
             offset.to_sdk_list(), association_setting_tcp_load=bool(update_tcp_load)))

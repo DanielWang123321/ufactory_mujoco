@@ -1,6 +1,6 @@
-"""Bio Gripper G2 SDK units, calibrated rigid-body parameters, and force/speed mappings.
+"""Bio Gripper G2 SDK units, calibrated parameters, force/speed mappings, and MuJoCo adapter.
 
-Pure Python/NumPy port of ``ufactory_genesis`` ``bio_g2_model`` (profile ``bio_g2_calibrated_v1``).
+Port of ``ufactory_genesis`` ``bio_g2_model`` (profile ``bio_g2_calibrated_v1``).
 """
 
 from __future__ import annotations

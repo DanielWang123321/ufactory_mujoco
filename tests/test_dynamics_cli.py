@@ -1565,3 +1565,39 @@ def test_c2_load_update_during_rpc_gravity_ready_or_ft_check_refuses_zeroing(mon
         assert arm.writes == []
         assert sess._config_snapshot is not None
         assert sess._config_snapshot.tcp_load == (0.0, [0.0, 0.0, 0.0])
+
+
+def test_restore_type_error_does_not_retry_without_preserve_stop(monkeypatch, tmp_path, capsys):
+    """A TypeError from restore_controller_config must fail closed instead of dropping preserve_stop."""
+    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+
+    fake_session = make_mock_real_session()
+    fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    fake_session.arm.tcp_offset = [0.0] * 6
+    fake_session._stopped = False
+    fake_session.sample_at_hold.side_effect = PreMotionCheckError("drift wp1", step_index=1)
+    fake_session.restore_controller_config.side_effect = TypeError("boom inside restore")
+    fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr(dyn_cli, "_fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+    monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", tmp_path / "reports")
+    monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **kw: [])
+    monkeypatch.setattr(dyn_cli, "_validate_hardware_preconditions", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        dyn_cli,
+        "authorize_dynamics_hardware_check",
+        lambda *a, **kw: authorize_dynamics_hardware_check(fake_session.arm, robot="xarm6", confirm_real=True),
+    )
+
+    rc = dyn_cli.cli_hardware_check(
+        [
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--no-calibration",
+            "--poses", "0", "--sample-duration", "0.05", "--sample-poll", "0.05",
+            "--no-return-home",
+        ]
+    )
+    assert rc == 1
+    fake_session.restore_controller_config.assert_called_once_with(preserve_stop=True)
+    out = capsys.readouterr().out
+    assert "CONFIG_RESTORE: FAIL" in out
+    assert "boom inside restore" in out

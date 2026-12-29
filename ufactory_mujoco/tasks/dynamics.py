@@ -4,7 +4,8 @@
     ufactory-mujoco dynamics
     ufactory-mujoco dynamics --robot all --headless --report build/dynamics/report.json
 
-All modes execute home -> ready -> target -> ready. No robot SDK is required.
+All modes execute home -> ready -> target -> ready. Only `sim` mode requires no robot SDK;
+`real-read-only`, `sdk-sim`, and `real` modes require `xarm-python-sdk>=1.18.20`.
 The xArm6 additionally retains the historical 3 kg payload checks.
 """
 

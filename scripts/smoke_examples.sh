@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Headless example smoke checks shared by CI (.github/workflows/ci.yml) and dev/accept.sh.
+# Headless example smoke checks invoked by CI (.github/workflows/ci.yml) and local release checks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

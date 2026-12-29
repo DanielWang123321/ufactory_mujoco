@@ -165,6 +165,25 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             self.assertEqual(state["serial_number"], SN)
             self.assertEqual(fake.motion_calls, [])
 
+            # Unreadable telemetry fields must report None instead of silently coercing to 0.
+            fake_get_ew = fake.get_err_warn_code
+            fake_get_st = fake.get_state
+            fake_st, fake_mode = fake.state, fake.mode
+            try:
+                fake.get_err_warn_code = lambda: (1, [0, 0])
+                fake.get_state = lambda: (1, 2)
+                fake.state = None
+                fake.mode = None
+                unreadable = robot.read_state()
+                self.assertIsNone(unreadable["error_code"])
+                self.assertIsNone(unreadable["warn_code"])
+                self.assertIsNone(unreadable["state"])
+                self.assertIsNone(unreadable["mode"])
+            finally:
+                fake.get_err_warn_code = fake_get_ew
+                fake.get_state = fake_get_st
+                fake.state, fake.mode = fake_st, fake_mode
+
             # Every write/motion method must raise SafetyGateError and emit zero motion SDK calls
             for call in (
                 lambda: robot.set_joint_positions(np.zeros(6)),

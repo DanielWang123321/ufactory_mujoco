@@ -1,4 +1,4 @@
-"""Shared physics step, arm gravity-feedforward, and F/T sensor reset helpers."""
+"""Shared physics step, arm bias-force (gravity + Coriolis) feedforward, and F/T sensor reset helpers."""
 
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ def update_ft_sensor_with_gravity_compensation(
     zero: bool = False,
     auto_reset: bool = False,
 ) -> Any:
-    """Update, reset, or tare an AI1500 F/T reader under arm gravity-compensation feedforward.
+    """Update, reset, or tare an AI1500 F/T reader under arm bias-force (qfrc_bias) feedforward.
 
     Preserves ``data.qfrc_applied[arm_dofs]`` and ``data.actuator_force`` across the reader's
     internal ``mj_forward`` evaluation so the arm is evaluated in its compensated pose without

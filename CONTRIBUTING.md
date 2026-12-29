@@ -29,7 +29,7 @@ python -m pytest tests                                      # full suite (CI run
 - Individual static gates can also be invoked directly: `ruff check .`, `python scripts/check_architecture.py`, `python scripts/check_links.py`, and `python scripts/check_cli_docs.py`.
 - Tests that need an optional package are skipped when it is missing.
 - Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
-- `tests/conftest.py` scales MuJoCo's asset cache budget automatically when `pytest-xdist` runs multiple workers (`PYTEST_XDIST_WORKER_COUNT`), and `scripts/quality_check.py` defaults `MALLOC_ARENA_MAX=2`. Always pair `-n` with `--dist=loadfile` so module-level `gc.collect()` / `malloc_trim(0)` boundaries stay intact and heavy asset modules (e.g. `test_linear_motor.py`, ~8.1 GiB single-worker peak) are not duplicated across workers. Measured on Python 3.14.6 + MuJoCo 4.2.0 (`-m "not slow"`, 917 passed): serial ~243 s, `-n 2` ~144 s (`1.69x`), `-n 4` ~95 s (`2.56x`). Run one `pytest` invocation at a time.
+- `tests/conftest.py` scales MuJoCo's asset cache budget automatically when `pytest-xdist` runs multiple workers (`PYTEST_XDIST_WORKER_COUNT`), and `scripts/quality_check.py` defaults `MALLOC_ARENA_MAX=2`. Always pair `-n` with `--dist=loadfile` so module-level `gc.collect()` / `malloc_trim(0)` boundaries stay intact and heavy asset modules (such as `test_linear_motor.py`) are not duplicated across workers. Run one `pytest` invocation at a time.
 - While iterating, run the files that cover your change, for example `python -m pytest tests/test_robot_control.py`.
 - Examples must keep running with `--headless`. CI and local release acceptance invoke [scripts/smoke_examples.sh](scripts/smoke_examples.sh).
 
@@ -37,7 +37,7 @@ CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 
 | Job | Checks |
 | :--- | :--- |
-| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 33-module core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
+| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I`, core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
 | `test` | serial full `pytest` on Python 3.14 and on `v*` tags / manual full-matrix runs (avoids 16 GiB runner OOM on heavy asset suites), and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes, plus headless example smoke checks via `scripts/smoke_examples.sh` |
 | `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility gate covering C31 collision monitoring, servo lag, and version guards |
 | `sdk-contract` | Python 3.13 + `xarm-python-sdk==1.18.20` offline packet, signature, and gate tests |

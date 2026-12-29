@@ -875,8 +875,6 @@ def _finalize_hardware_session(
             if callable(restore_fn):
                 try:
                     restore_msgs = restore_fn(preserve_stop=preserve_stop)
-                except TypeError:
-                    restore_msgs = restore_fn()
                 except Exception as exc:
                     restore_msgs = [f"controller config restore failed: {exc}"]
                 for err in restore_msgs:

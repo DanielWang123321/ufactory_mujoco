@@ -87,7 +87,7 @@ from .safety import (
 )
 from .trajectory import JointTrajectory
 
-# xArm Python SDK 1.18.4 parses is_collision_rebound only when rich report packets have >= 574 bytes.
+# xArm Python SDK 1.18.20 parses is_collision_rebound only when rich report packets have >= 574 bytes.
 RICH_REPORT_COLLISION_REBOUND_MIN_BYTES = 574
 
 # Robotiq gFLT 0x09 ("no communication for at least 1 s") is reported by the first status poll
@@ -609,26 +609,39 @@ class XArmRobot(RobotInterface):
         return pos, quat
 
     def read_state(self) -> dict[str, Any]:
-        """Read a structured, side-effect-free telemetry snapshot."""
+        """Read a structured, side-effect-free telemetry snapshot.
+
+        Controller ``state``, ``mode``, ``error_code``, and ``warn_code`` are
+        reported as ``None`` when unavailable or unreadable instead of being
+        silently coerced to ``0``.
+        """
         q = self.get_joint_positions()
-        err, warn = 0, 0
+        err: int | None = None
+        warn: int | None = None
         getter = getattr(self._arm, "get_err_warn_code", None)
         if callable(getter):
             res = getter()
-            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
+            if (
+                isinstance(res, tuple)
+                and len(res) == 2
+                and _strict_int(res[0]) == 0
+                and isinstance(res[1], (tuple, list))
+                and len(res[1]) >= 2
+            ):
                 ew_e = _strict_int(res[1][0])
                 ew_w = _strict_int(res[1][1])
                 if ew_e is not None and ew_w is not None:
                     err, warn = ew_e, ew_w
-        raw_state = getattr(self._arm, "state", 0)
-        state_val = 0 if raw_state is None else (_strict_int(raw_state) or 0)
+        state_val: int | None = None
         state_getter = getattr(self._arm, "get_state", None)
         if callable(state_getter):
             res = state_getter()
             if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
-                parsed_st = _strict_int(res[1])
-                if parsed_st is not None:
-                    state_val = parsed_st
+                state_val = _strict_int(res[1])
+        if state_val is None:
+            raw_state = getattr(self._arm, "state", None)
+            state_val = _strict_int(raw_state)
+        mode_val = _strict_int(getattr(self._arm, "mode", None))
         load = getattr(self._arm, "tcp_load", None)
         return {
             "robot": self.robot_key,
@@ -642,7 +655,7 @@ class XArmRobot(RobotInterface):
             "tcp_load": load,
             "ft_sensor_enabled": is_hardware_ft_sensor_enabled(self._arm),
             "state": state_val,
-            "mode": int(getattr(self._arm, "mode", 0) or 0),
+            "mode": mode_val,
             "error_code": err,
             "warn_code": warn,
         }
@@ -1113,7 +1126,7 @@ class XArmRobot(RobotInterface):
             bio_getter = getattr(self._arm, "get_bio_gripper_g2_position", None)
             if callable(bio_getter):
                 if self.read_only:
-                    # SDK 1.18.4 __check_bio_gripper_version() ignores check_baud unless baud checkset is disabled.
+                    # SDK 1.18.20 __check_bio_gripper_version() still checks baud unless baud checkset is disabled.
                     disable_baud = getattr(self._arm, "set_baud_checkset_enable", None)
                     inner = getattr(self._arm, "_arm", None)
                     if inner is not None and hasattr(inner, "_baud_checkset"):

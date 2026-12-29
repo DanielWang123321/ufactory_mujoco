@@ -16,10 +16,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 CONTROLLED_CLI_DOCS = (
+    "README.md",
+    "README_zh.md",
     "ufactory_mujoco/README.md",
     "ufactory_mujoco/README_zh.md",
     "ufactory_mujoco/dynamics/README.md",
     "ufactory_mujoco/dynamics/README_zh.md",
+    "examples/simulation/README.md",
+    "examples/simulation/README_zh.md",
 )
 
 # Retired flags that must never appear in active fenced-code CLI examples.

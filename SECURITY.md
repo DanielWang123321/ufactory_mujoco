@@ -18,6 +18,6 @@ Include the affected version or commit, a minimal reproduction and the impact. L
 
 **Models.** `UFACTORY_MUJOCO_MODELS` replaces the bundled model tree. MJCF and mesh files are parsed by MuJoCo; use model trees only from sources you trust.
 
-**Real robot.** `XArmRobot` is read-only by default. Motion requires a per-unit calibration file whose serial number matches the connected robot, the controller checks in `ufactory_mujoco/safety.py`, and `--confirm-real`. `sdk-sim` runs in the controller's built-in simulator and does not move the arm. A way to move a real arm without these checks is a vulnerability.
+**Real robot.** `XArmRobot` is read-only by default. Real-robot motion must satisfy the safety gates for its entry point (see the [real-robot safety gates table](ufactory_mujoco/README.md#real-robot-modes-and-safety-gates)): task runs (`pick-place`, `box-pack`, `dynamics --mode real`) require a matching per-unit calibration file, `ufactory_mujoco/safety.py` checks, and `--confirm-real`, while `ft-sensor` motion subcommands and `dynamics-hardware-check --no-calibration` use their own documented confirmation gates. `sdk-sim` runs in the controller's built-in simulator and does not move the arm. A way to move a real arm past the gates for its entry point is a vulnerability.
 
 Operators remain responsible for physical guarding, emergency-stop access, payload and tool validation, and speed limits.

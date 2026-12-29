@@ -1,7 +1,8 @@
 """Jaw and vacuum gripper specs recognized from MJCF body names.
 
-Includes calibrated 4-bar linkage geometry conversions and contact-force helpers
-for Gripper G2, Bio Gripper G2, and Robotiq 2F-85 / 2F-140.
+Provides the static gripper capability registry (``GRIPPER_SPECS``) and
+contact-force / identification helpers. Four-bar geometry conversions live in
+``_gripper_math.py``; runtime MuJoCo backends live in ``gripper_protocol.py``.
 """
 
 from __future__ import annotations
