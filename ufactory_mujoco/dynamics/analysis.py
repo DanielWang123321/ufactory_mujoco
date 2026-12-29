@@ -14,9 +14,7 @@ from ..joint_dynamics import band_excess
 from .backends import armature_aligned_mass
 from .profiles import get_robot_runtime_profile
 from .report import (
-    L2_ERR_LIMIT,
     POS_ERR_TOL,
-    REL_ERR_LIMIT,
     SATURATION_MARGIN,
     VEL_TOL,
     DynamicsSample,
@@ -481,20 +479,12 @@ def static_layer_l2(analysis: StaticPoseAnalysis, layer_id: str) -> float | None
 
 
 def _resolve_torque_limits(
-    runtime_profile: RobotRuntimeProfile | None,
+    runtime: RobotRuntimeProfile,
     l2_limit: float | None,
     rel_limit: float | None,
 ) -> tuple[float, float]:
-    eff_l2 = (
-        float(runtime_profile.dynamics.l2_err_limit if runtime_profile is not None else L2_ERR_LIMIT)
-        if l2_limit is None
-        else float(l2_limit)
-    )
-    eff_rel = (
-        float(runtime_profile.dynamics.rel_err_limit if runtime_profile is not None else REL_ERR_LIMIT)
-        if rel_limit is None
-        else float(rel_limit)
-    )
+    eff_l2 = float(runtime.dynamics.l2_err_limit if l2_limit is None else l2_limit)
+    eff_rel = float(runtime.dynamics.rel_err_limit if rel_limit is None else rel_limit)
     return eff_l2, eff_rel
 
 
@@ -512,7 +502,7 @@ def compare_torques(
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     limits = effort_limits if effort_limits is not None else _effort_limits(runtime)
     abs_lims = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
-    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime_profile, l2_limit, rel_limit)
+    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime, l2_limit, rel_limit)
 
     tau_s = np.asarray(tau_sim, dtype=np.float64).reshape(-1)
     tau_r = np.asarray(tau_real, dtype=np.float64).reshape(-1)
@@ -548,7 +538,7 @@ def classify_torque_result(
 
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     limits = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
-    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime_profile, l2_limit, rel_limit)
+    eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime, l2_limit, rel_limit)
     if bool((abs_err <= limits).all() and (rel_err <= eff_rel_limit).all() and l2_err <= eff_l2_limit):
         return ValidationStatus.PASS
     failed = np.where(abs_err > limits)[0]

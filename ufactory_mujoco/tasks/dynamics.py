@@ -30,6 +30,7 @@ from ufactory_mujoco.calibration import (
 from ufactory_mujoco.collision_monitor import CollisionMonitorError
 from ufactory_mujoco.config import arm_scene_spec, resolve_arm_scene
 from ufactory_mujoco.dynamics import MAX_DYNAMICS_MOVE_SPEED_RAD_S, ArmDynamics
+from ufactory_mujoco.dynamics.report import _jsonable
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
 from ufactory_mujoco.joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
@@ -636,19 +637,15 @@ def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True,
     return report
 
 
-def json_safe(value):
-    """Represent unavailable/non-finite measurements as null, never NaN/Infinity."""
-    if isinstance(value, np.ndarray):
-        return json_safe(value.tolist())
-    if isinstance(value, np.generic):
-        return json_safe(value.item())
-    if isinstance(value, float) and not np.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [json_safe(item) for item in value]
-    return value
+def _write_report_and_exit(report: dict, report_path: Path | None) -> None:
+    if report_path is not None:
+        try:
+            write_report(report_path, _jsonable(report))
+            print(f"Report: {report_path}")
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"Report failed: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+    raise SystemExit(0 if report["success"] and report["completed"] else 1)
 
 
 def integer_argument(value, *, positive=False):
@@ -921,8 +918,9 @@ def main(argv=None) -> None:
     parser.add_argument("--mode", choices=("sim", "real-read-only", "sdk-sim", "real"), default="sim",
                         help="execution mode: sim (default), real-read-only, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
-    parser.add_argument("--calibration", type=Path, help="robot-bound kinematic calibration YAML")
-    parser.add_argument(
+    calib_group = parser.add_mutually_exclusive_group()
+    calib_group.add_argument("--calibration", type=Path, help="robot-bound kinematic calibration YAML")
+    calib_group.add_argument(
         "--no-calibration",
         "--nominal-model",
         dest="no_calibration",
@@ -963,8 +961,6 @@ def main(argv=None) -> None:
         parser.error(
             "--no-calibration is only supported in --mode real-read-only (sdk-sim and real require --calibration)"
         )
-    if args.calibration is not None and args.no_calibration:
-        parser.error("--calibration and --no-calibration/--nominal-model are mutually exclusive")
     if args.mode == "sim" and args.gripper is not None:
         parser.error("--gripper is only supported in hardware modes (--mode real-read-only, sdk-sim, real)")
     if args.mode != "sim" and args.robot == "all":
@@ -982,14 +978,7 @@ def main(argv=None) -> None:
         print(f"dynamics ({args.mode} {args.robot}): {'PASS' if report['success'] else 'FAIL'}")
         for reason in report["failures"]:
             print(f"  {reason}", file=sys.stderr)
-        if args.report is not None:
-            try:
-                write_report(args.report, json_safe(report))
-                print(f"Report: {args.report}")
-            except (OSError, TypeError, ValueError) as exc:
-                print(f"Report failed: {exc}", file=sys.stderr)
-                raise SystemExit(1) from exc
-        raise SystemExit(0 if report["success"] and report["completed"] else 1)
+        _write_report_and_exit(report, args.report)
 
     try:
         offline_sn: str | None = None
@@ -1054,14 +1043,7 @@ def main(argv=None) -> None:
                   f"utilization {feedforward['utilization']:.1%}")
         for reason in result["failures"]:
             print(f"  {reason}")
-    if args.report is not None:
-        try:
-            write_report(args.report, json_safe(report))
-            print(f"Report: {args.report}")
-        except (OSError, TypeError, ValueError) as exc:
-            print(f"Report failed: {exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
-    raise SystemExit(0 if report["success"] and report["completed"] else 1)
+    _write_report_and_exit(report, args.report)
 
 
 if __name__ == "__main__":

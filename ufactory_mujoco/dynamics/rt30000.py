@@ -51,21 +51,28 @@ class RT30000Frame:
     estimated_tau: np.ndarray
 
 
+def _unpack_packet(
+    raw: bytes | bytearray | memoryview,
+    offset: int = 0,
+) -> tuple[int, int, int, tuple[float, ...]]:
+    """Unpack header fields and raw 56-float joint block from a framed port-30000 packet."""
+    _sz, timestamp_us, state_mode, cmd_num = _HEADER_STRUCT.unpack_from(raw, offset)
+    block = _JOINT_BLOCK_STRUCT.unpack_from(raw, offset + _JOINT_BLOCK_OFFSET)
+    return int(timestamp_us), int(state_mode), int(cmd_num), block
+
+
 def decode_rt30000_frame(raw: bytes | bytearray | memoryview, *, host_mono_s: float = 0.0) -> RT30000Frame:
     """Decode a single raw port-30000 binary packet into an :class:`RT30000Frame`."""
     if len(raw) < RT30000_MIN_PACKET_SIZE:
         raise ValueError(f"RT30000 frame too short: {len(raw)} < {RT30000_MIN_PACKET_SIZE}")
-    _sz, timestamp_us, state_mode, cmd_num = _HEADER_STRUCT.unpack_from(raw, 0)
-    vecs = np.asarray(
-        _JOINT_BLOCK_STRUCT.unpack_from(raw, _JOINT_BLOCK_OFFSET),
-        dtype=np.float64,
-    ).reshape(8, RT30000_JOINT_SLOTS)
+    timestamp_us, state_mode, cmd_num, block = _unpack_packet(raw, 0)
+    vecs = np.asarray(block, dtype=np.float64).reshape(8, RT30000_JOINT_SLOTS)
     return RT30000Frame(
-        timestamp_us=int(timestamp_us),
+        timestamp_us=timestamp_us,
         host_mono_s=float(host_mono_s),
-        state=int(state_mode & 0x0F),
-        mode=int(state_mode >> 4),
-        cmd_num=int(cmd_num),
+        state=state_mode & 0x0F,
+        mode=state_mode >> 4,
+        cmd_num=cmd_num,
         target_q=vecs[0].copy(),
         target_qd=vecs[1].copy(),
         target_qdd=vecs[2].copy(),
@@ -275,9 +282,8 @@ class RT30000Client:
                         raise RuntimeError(f"RT30000 framing lost sync: packet size {psz}")
                     if blen - off < psz:
                         break
-                    _sz, ts_us, state_mode, cmd_num = _HEADER_STRUCT.unpack_from(buf, off)
-                    block = _JOINT_BLOCK_STRUCT.unpack_from(buf, off + _JOINT_BLOCK_OFFSET)
-                    parsed.append((int(ts_us), now, int(state_mode), int(cmd_num), block))
+                    ts_us, state_mode, cmd_num, block = _unpack_packet(buf, off)
+                    parsed.append((ts_us, now, state_mode, cmd_num, block))
                     off += psz
                 if off:
                     del buf[:off]

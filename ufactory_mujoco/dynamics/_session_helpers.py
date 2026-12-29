@@ -48,16 +48,6 @@ def _float_tuple(value: Any) -> tuple[float, ...] | None:
     return tuple(float(v) for v in arr)
 
 
-@dataclass(frozen=True)
-class _RawControllerReadings:
-    raw_tcp_load: Any
-    raw_tcp_offset: Any
-    raw_gravity_direction: Any
-    report_tau_or_i: int | None
-    self_collision_detection: bool | None
-    simulation_robot: bool | None
-
-
 def _read_report_tau_or_i(arm: Any) -> int | None:
     getter = getattr(arm, "get_report_tau_or_i", None)
     if not callable(getter):
@@ -73,18 +63,17 @@ def _read_report_tau_or_i(arm: Any) -> int | None:
     return _strict_int(report[1])
 
 
-def _read_raw_controller_readings(
+def _read_controller_attrs(
     arm: Any, *, include_simulation_robot: bool = True
-) -> _RawControllerReadings:
+) -> tuple[Any, Any, Any, int | None, bool | None, bool | None]:
     """Read raw controller tool/dynamics/status attributes in one place without mutating state."""
-    report_tau_or_i = _read_report_tau_or_i(arm)
-    return _RawControllerReadings(
-        raw_tcp_load=getattr(arm, "tcp_load", None),
-        raw_tcp_offset=getattr(arm, "tcp_offset", None),
-        raw_gravity_direction=getattr(arm, "gravity_direction", None),
-        report_tau_or_i=report_tau_or_i,
-        self_collision_detection=read_self_collision_detection_flag(arm),
-        simulation_robot=read_simulation_robot_flag(arm) if include_simulation_robot else None,
+    return (
+        getattr(arm, "tcp_load", None),
+        getattr(arm, "tcp_offset", None),
+        getattr(arm, "gravity_direction", None),
+        _read_report_tau_or_i(arm),
+        read_self_collision_detection_flag(arm),
+        read_simulation_robot_flag(arm) if include_simulation_robot else None,
     )
 
 
@@ -121,14 +110,16 @@ class ControllerSettings:
 
 def read_controller_settings(arm: Any) -> ControllerSettings:
     """Read controller settings from the SDK report stream and one query without writing anything."""
-    raw = _read_raw_controller_readings(arm, include_simulation_robot=True)
+    raw_load, raw_offset, raw_grav, report_tau_or_i, sc, sim = _read_controller_attrs(
+        arm, include_simulation_robot=True
+    )
     return ControllerSettings(
-        tcp_offset=_float_tuple(raw.raw_tcp_offset),
-        gravity_direction=_float_tuple(raw.raw_gravity_direction),
-        tcp_load=_parse_tcp_load_flat(raw.raw_tcp_load),
-        report_tau_or_i=raw.report_tau_or_i,
-        self_collision_detection=raw.self_collision_detection,
-        simulation_robot=raw.simulation_robot,
+        tcp_offset=_float_tuple(raw_offset),
+        gravity_direction=_float_tuple(raw_grav),
+        tcp_load=_parse_tcp_load_flat(raw_load),
+        report_tau_or_i=report_tau_or_i,
+        self_collision_detection=sc,
+        simulation_robot=sim,
     )
 
 
@@ -286,13 +277,15 @@ class ControllerConfigSnapshot:
 
 
 def _capture_controller_snapshot(arm: Any) -> ControllerConfigSnapshot:
-    raw = _read_raw_controller_readings(arm, include_simulation_robot=False)
+    raw_load, raw_offset, raw_grav, report_tau_or_i, sc, _sim = _read_controller_attrs(
+        arm, include_simulation_robot=False
+    )
     return ControllerConfigSnapshot(
-        tcp_load=parse_tcp_load(raw.raw_tcp_load),
-        tcp_offset=_parse_fixed_float_list(raw.raw_tcp_offset, 6),
-        gravity_direction=_parse_fixed_float_list(raw.raw_gravity_direction, 3),
-        report_tau_or_i=raw.report_tau_or_i,
-        self_collision_detection=raw.self_collision_detection,
+        tcp_load=parse_tcp_load(raw_load),
+        tcp_offset=_parse_fixed_float_list(raw_offset, 6),
+        gravity_direction=_parse_fixed_float_list(raw_grav, 3),
+        report_tau_or_i=report_tau_or_i,
+        self_collision_detection=sc,
     )
 
 

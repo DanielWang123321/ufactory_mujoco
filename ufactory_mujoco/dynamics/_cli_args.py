@@ -16,12 +16,10 @@ from ..joint_dynamics import (
     TORQUE_SOURCE_ESTIMATED,
     TORQUE_SOURCES,
     JointDynamicsSelection,
-    kt_output,
     selection_from_args,
 )
 from ..safety import resolve_xarm_ip
 from .analysis import parse_strict_static_layers
-from .backends import read_joint_armature, read_joint_damping, read_joint_frictionloss
 from .profiles import (
     get_robot_runtime_profile,
     robot_runtime_cli_choices,
@@ -45,7 +43,8 @@ def _select_poses(
     return selected, missing
 
 
-def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
+def _shared_model_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--robot", default="xarm6", choices=robot_runtime_cli_choices())
     parser.add_argument("--ip", type=str, default=None, help="xArm IP")
     parser.add_argument("--kinematics-suffix", type=str, default=None)
@@ -101,6 +100,7 @@ def _add_shared_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--strict-static-layers", type=str, default=None, help="l2a,l2b,l3a,l3b or l2,l3,all")
     parser.add_argument("--report", type=str, default=None, help="CSV report output path")
     parser.add_argument("--jsonl-report", type=str, default=None, help="JSONL report output path")
+    return parser
 
 
 def _joint_dynamics_selection(
@@ -113,22 +113,6 @@ def _joint_dynamics_selection(
         serial_number=serial_number,
         calibration_dir=getattr(args, "dynamics_calibration_dir", None),
     )
-
-
-def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | None = None) -> None:
-    """Fill the run_config joint dynamics fields from the probe model and its selection."""
-    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
-    run_config.joint_armature = read_joint_armature(ctx).tolist()
-    run_config.joint_damping = read_joint_damping(ctx).tolist()
-    selection = getattr(ctx, "joint_dynamics", None)
-    run_config.dynamics_profile = selection.profile if selection is not None else None
-    calibration = selection.calibration if selection is not None else None
-    run_config.dynamics_calibration_path = calibration.source_path if calibration is not None else None
-    run_config.dynamics_calibration_sha256 = calibration.sha256 if calibration is not None else None
-    if torque_source is not None:
-        run_config.torque_source = torque_source
-        if torque_source == TORQUE_SOURCE_CURRENT:
-            run_config.kt_output_nm_per_a = kt_output(ctx.runtime_profile.model.robot_name).tolist()
 
 
 def _resolve_strict_static_layers(
@@ -151,9 +135,9 @@ def _parse_hardware_check_args(
     move_strategy_direct: str,
 ) -> tuple[argparse.Namespace, Any, frozenset[str]]:
     parser = argparse.ArgumentParser(
-        description=f"UFACTORY MuJoCo vs real static torque validation. {_PD_HOLD_TORQUE_DEF}"
+        description=f"UFACTORY MuJoCo vs real static torque validation. {_PD_HOLD_TORQUE_DEF}",
+        parents=[_shared_model_parser()],
     )
-    _add_shared_model_args(parser)
     parser.add_argument("--dry-run", action="store_true", help="MuJoCo torques + safe poses only")
     parser.add_argument(
         "--confirm-real",

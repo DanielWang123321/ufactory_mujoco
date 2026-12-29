@@ -47,12 +47,12 @@ from ..safety import (
 )
 from ._cli_args import (
     _PD_HOLD_TORQUE_DEF,
-    _add_shared_model_args,
     _joint_dynamics_selection,
     _parse_hardware_check_args,
     _parse_ipv4,
     _resolve_strict_static_layers,
     _select_poses,
+    _shared_model_parser,
 )
 from ._cli_format import (
     _emit_hardware_check_reports,
@@ -425,7 +425,6 @@ def _validate_hardware_preconditions(
     safe_poses: Sequence[Any],
     home_qpos: np.ndarray,
 ) -> bool:
-    from ._session_helpers import _capture_controller_snapshot
     from .session import RealRobotSession
 
     try:
@@ -491,9 +490,7 @@ def _validate_hardware_preconditions(
         if not ok_after:
             return False
     if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
-        session._config_snapshot = _capture_controller_snapshot(session.arm)
-        session._preflight_checked = True
-        session._preflight_allow_nonzero_load = bool(args.clear_tcp_load)
+        session.mark_preflight(allow_nonzero_load=bool(args.clear_tcp_load))
     return True
 
 
@@ -870,6 +867,78 @@ def _finalize_hardware_session(
     return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, restore_errors
 
 
+def _build_probe(
+    args: argparse.Namespace,
+    runtime: RobotRuntimeProfile,
+    calibration: KinematicsCalibration | None,
+    serial_number: str | None,
+    *,
+    print_all_issues: bool = False,
+) -> tuple[Any, list[Any]] | None:
+    effective_sn = serial_number or (calibration.serial_number if calibration is not None else None)
+    selection = _joint_dynamics_selection(args, runtime, effective_sn)
+    if print_all_issues:
+        if selection.calibration is not None:
+            print(f"DynCl: {selection.calibration.source_path} (SN={selection.calibration.serial_number})")
+        print(
+            f"z_min: {args.z_min_mm:.1f} mm  speed: {args.speed:.4f} rad/s  move_strategy: {args.move_strategy}  "
+            f"dynamics_profile: {selection.profile}  zero_joint_frictionloss: {args.zero_joint_frictionloss}  "
+            f"torque_source: {args.torque_source}"
+        )
+        if selection.profile == PROFILE_RAW:
+            print(
+                "[WARN] --dynamics-profile raw adds Coulomb friction to the MuJoCo PD hold; the estimated torque "
+                "has the firmware friction removed, and --torque-source current already allows a +-frictionloss band"
+            )
+    ctx = build_mujoco_scene(
+        runtime.model.robot_name,
+        runtime_profile=runtime,
+        calibration=calibration,
+        zero_joint_frictionloss=args.zero_joint_frictionloss,
+        joint_dynamics=selection,
+    )
+    model_issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
+    errors = [i for i in model_issues if i.severity == "ERROR"]
+    if print_all_issues:
+        if model_issues:
+            print("\n--- MJCF dynamics static checks ---")
+            for issue in model_issues:
+                print(f"  [{issue.severity}] {issue.item}: {issue.message}")
+        if errors:
+            print("[FAIL] MJCF dynamics static checks contain errors")
+            return None
+    elif errors:
+        for issue in errors:
+            print(f"[ERROR] {issue.item}: {issue.message}")
+        return None
+    return ctx, model_issues
+
+
+def _make_run_config(
+    *,
+    runtime: RobotRuntimeProfile,
+    ctx: Any,
+    kinematics_yaml_path: str | None,
+    reference: Any,
+    mode: str,
+    robot_sn: str | None = None,
+    session: Any | None = None,
+) -> Any:
+    settle_steps = max(1, int(round(5.0 / float(ctx.model.opt.timestep))))
+    run_config = make_run_config(
+        robot_key=runtime.model.key,
+        model_path=str(runtime.model.model_path),
+        kinematics_yaml_path=kinematics_yaml_path,
+        sim_dt=float(ctx.model.opt.timestep),
+        settle_steps=settle_steps,
+        reference_backend=getattr(reference, "backend_name", None),
+        mode=mode,
+        session=session,
+    )
+    run_config.robot_sn = robot_sn or run_config.robot_sn
+    return run_config
+
+
 def _prepare_hardware_check_scene(
     args: argparse.Namespace,
     runtime: Any,
@@ -885,37 +954,10 @@ def _prepare_hardware_check_scene(
     print(f"Scene: {runtime.model.scene_path}")
     if kinematics_yaml_path:
         print(f"Calib: {kinematics_yaml_path}")
-    effective_sn = serial_number or (calibration.serial_number if calibration is not None else None)
-    selection = _joint_dynamics_selection(args, runtime, effective_sn)
-    if selection.calibration is not None:
-        print(f"DynCl: {selection.calibration.source_path} (SN={selection.calibration.serial_number})")
-    print(
-        f"z_min: {args.z_min_mm:.1f} mm  speed: {args.speed:.4f} rad/s  move_strategy: {args.move_strategy}  "
-        f"dynamics_profile: {selection.profile}  zero_joint_frictionloss: {args.zero_joint_frictionloss}  "
-        f"torque_source: {args.torque_source}"
-    )
-    if selection.profile == PROFILE_RAW:
-        print(
-            "[WARN] --dynamics-profile raw adds Coulomb friction to the MuJoCo PD hold; the estimated torque "
-            "has the firmware friction removed, and --torque-source current already allows a +-frictionloss band"
-        )
-
-    ctx = build_mujoco_scene(
-        runtime.model.robot_name,
-        runtime_profile=runtime,
-        calibration=calibration,
-        zero_joint_frictionloss=args.zero_joint_frictionloss,
-        joint_dynamics=selection,
-    )
-    model_issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
-    errors = [i for i in model_issues if i.severity == "ERROR"]
-    if model_issues:
-        print("\n--- MJCF dynamics static checks ---")
-        for issue in model_issues:
-            print(f"  [{issue.severity}] {issue.item}: {issue.message}")
-    if errors:
-        print("[FAIL] MJCF dynamics static checks contain errors")
+    probe = _build_probe(args, runtime, calibration, serial_number, print_all_issues=True)
+    if probe is None:
         return None
+    ctx, model_issues = probe
 
     configs = dynamics_default_configs(runtime.model.robot_name)
     configs, missing = _select_poses(configs, args.poses)
@@ -998,17 +1040,14 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     joint_lower: np.ndarray | None = None
     joint_upper: np.ndarray | None = None
     results: list[DynamicsSample] = []
-    settle_steps = max(1, int(round(5.0 / float(ctx.model.opt.timestep))))
-    run_config = make_run_config(
-        robot_key=runtime.model.key,
-        model_path=str(runtime.model.model_path),
+    run_config = _make_run_config(
+        runtime=runtime,
+        ctx=ctx,
         kinematics_yaml_path=kinematics_yaml_path,
-        sim_dt=float(ctx.model.opt.timestep),
-        settle_steps=settle_steps,
-        reference_backend=getattr(reference, "backend_name", None),
+        reference=reference,
         mode="dry-run" if args.dry_run else ("hold-current-only" if args.hold_current_only else "hardware"),
+        robot_sn=resolved_sn,
     )
-    run_config.robot_sn = resolved_sn or run_config.robot_sn
 
     try:
         if args.hold_current_only:
@@ -1077,17 +1116,15 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             session.unlock_motion(approval)
             session.configure_for_dynamics(clear_tcp_offset=args.clear_tcp_offset)
             session.print_config()
-            run_config = make_run_config(
-                robot_key=runtime.model.key,
-                model_path=str(runtime.model.model_path),
+            run_config = _make_run_config(
+                runtime=runtime,
+                ctx=ctx,
                 kinematics_yaml_path=kinematics_yaml_path,
-                sim_dt=float(ctx.model.opt.timestep),
-                settle_steps=settle_steps,
-                reference_backend=getattr(reference, "backend_name", None),
+                reference=reference,
                 mode="hardware",
+                robot_sn=sn,
                 session=session,
             )
-            run_config.robot_sn = sn or run_config.robot_sn
 
             if args.torque_source == TORQUE_SOURCE_CURRENT:
                 try:
@@ -1192,9 +1229,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
 
 def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description=f"UFACTORY MuJoCo dynamics simulation regression. {_PD_HOLD_TORQUE_DEF}"
+        description=f"UFACTORY MuJoCo dynamics simulation regression. {_PD_HOLD_TORQUE_DEF}",
+        parents=[_shared_model_parser()],
     )
-    _add_shared_model_args(parser)
     parser.add_argument("--random-count", type=int, default=100)
     args = parser.parse_args(argv)
     if args.nominal_model and (args.kinematics_yaml or args.kinematics_suffix):
@@ -1217,20 +1254,10 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         force_kinematics=args.force_kinematics,
     )
 
-    effective_sn = resolved_sn or (calibration.serial_number if calibration is not None else None)
-    ctx = build_mujoco_scene(
-        runtime.model.robot_name,
-        runtime_profile=runtime,
-        calibration=calibration,
-        zero_joint_frictionloss=args.zero_joint_frictionloss,
-        joint_dynamics=_joint_dynamics_selection(args, runtime, effective_sn),
-    )
-    issues = validate_mjcf_dynamics(ctx.model, dof=runtime.model.dof)
-    errors = [i for i in issues if i.severity == "ERROR"]
-    if errors:
-        for issue in errors:
-            print(f"[ERROR] {issue.item}: {issue.message}")
+    probe = _build_probe(args, runtime, calibration, resolved_sn)
+    if probe is None:
         return 1
+    ctx, issues = probe
 
     lower, upper = parse_joint_limits(ctx.model, runtime.arm.joint_names)
     lower = np.where(np.isfinite(lower), lower, -1.0)
@@ -1280,17 +1307,14 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     print_compare_table(results[:25], runtime_profile=runtime)
     _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
 
-    settle_steps = max(1, int(round(5.0 / float(ctx.model.opt.timestep))))
-    run_config = make_run_config(
-        robot_key=runtime.model.key,
-        model_path=str(runtime.model.model_path),
+    run_config = _make_run_config(
+        runtime=runtime,
+        ctx=ctx,
         kinematics_yaml_path=kinematics_yaml_path,
-        sim_dt=float(ctx.model.opt.timestep),
-        settle_steps=settle_steps,
-        reference_backend=getattr(reference, "backend_name", None),
+        reference=reference,
         mode="sim",
+        robot_sn=resolved_sn,
     )
-    run_config.robot_sn = resolved_sn or run_config.robot_sn
     n_bad = sum(1 for r in results if r.status in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED})
     write_and_print_dynamics_reports(
         results=results,
@@ -1338,7 +1362,28 @@ def _evaluate_sim_collision_move(
 
     def _latch_c22() -> None:
         if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
-            session._sim_collision_c22_stopped = True
+            session.mark_sim_collision_c22()
+
+    def _fail(
+        message: str,
+        *,
+        error_code: int | None = None,
+        waypoint_index: int | None = None,
+        c22: bool = False,
+        abort: bool = True,
+        print_msg: str | None = None,
+    ) -> tuple[SimCollisionResult, bool, bool]:
+        if c22:
+            _latch_c22()
+        res = SimCollisionResult(
+            pose_name=pose_name,
+            passed=False,
+            error_code=22 if c22 else error_code,
+            waypoint_index=waypoint_index,
+            message=message,
+        )
+        print(f"  FAIL: {message if print_msg is None else print_msg}")
+        return res, c22, (True if c22 else abort)
 
     try:
         session.move_to(target_q, speed_rad_s=speed_rad_s, wait=True, move_strategy=move_strategy)
@@ -1349,16 +1394,7 @@ def _evaluate_sim_collision_move(
         exc_code = int(exc.code) if isinstance(exc, RobotMotionError) else None
         c22_already = (exc_code == 22) or (getattr(session, "_sim_collision_c22_stopped", False) is True)
         if c22_already:
-            _latch_c22()
-            res = SimCollisionResult(
-                pose_name=pose_name,
-                passed=False,
-                error_code=22,
-                waypoint_index=wp_idx,
-                message=str(exc),
-            )
-            print(f"  FAIL: {exc}")
-            return res, True, True
+            return _fail(str(exc), waypoint_index=wp_idx, c22=True)
         live_err: int | None = None
         live_warn: int | None = None
         query_failed = False
@@ -1369,16 +1405,7 @@ def _evaluate_sim_collision_move(
         except Exception:
             query_failed = True
         if live_err == 22:
-            _latch_c22()
-            res = SimCollisionResult(
-                pose_name=pose_name,
-                passed=False,
-                error_code=22,
-                waypoint_index=wp_idx,
-                message=str(exc),
-            )
-            print(f"  FAIL: {exc}")
-            return res, True, True
+            return _fail(str(exc), waypoint_index=wp_idx, c22=True)
         if reraise_non_c22_motion_error:
             raise
         error_code = live_err if (live_err is not None and live_err != 0) else exc_code
@@ -1388,64 +1415,48 @@ def _evaluate_sim_collision_move(
             or (live_err not in (None, 0))
             or (live_warn not in (None, 0))
         )
-        res = SimCollisionResult(
-            pose_name=pose_name,
-            passed=False,
-            error_code=error_code,
-            waypoint_index=wp_idx,
-            message=str(exc),
-        )
-        print(f"  FAIL: {exc}")
-        return res, False, abort_chain
+        return _fail(str(exc), error_code=error_code, waypoint_index=wp_idx, abort=abort_chain)
 
     if getattr(session, "_sim_collision_c22_stopped", False) is True:
-        res = SimCollisionResult(
-            pose_name=pose_name,
-            passed=False,
-            error_code=22,
-            message=f"self-collision (error_code=22) {context_label}",
+        return _fail(
+            f"self-collision (error_code=22) {context_label}",
+            c22=True,
+            print_msg="self-collision error_code=22",
         )
-        print("  FAIL: self-collision error_code=22")
-        return res, True, True
 
     try:
         err_code, warn_code = read_err_warn_code(
             session.arm, label="post-move get_err_warn_code()"
         )
     except Exception as exc:
-        msg = f"error/warning readback failed {context_label}: {exc}"
-        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
-        print(f"  FAIL: {msg}")
-        return res, False, True
+        return _fail(f"error/warning readback failed {context_label}: {exc}")
 
     if err_code == 22:
-        _latch_c22()
-        res = SimCollisionResult(
-            pose_name=pose_name,
-            passed=False,
-            error_code=22,
-            message=f"self-collision (error_code=22) {context_label}",
+        return _fail(
+            f"self-collision (error_code=22) {context_label}",
+            c22=True,
+            print_msg="self-collision error_code=22",
         )
-        print("  FAIL: self-collision error_code=22")
-        return res, True, True
     if err_code != 0:
-        msg = f"controller error_code={err_code} {context_label}"
-        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=err_code, message=msg)
-        print(f"  FAIL: {msg}")
-        return res, False, True
+        return _fail(f"controller error_code={err_code} {context_label}", error_code=err_code)
     if warn_code != 0:
-        msg = f"controller warn_code={warn_code} {context_label}"
-        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
-        print(f"  FAIL: {msg}")
-        return res, False, True
+        return _fail(f"controller warn_code={warn_code} {context_label}")
     if getattr(session, "_stopped", False) is True:
-        msg = f"controller entered STOP state {context_label}"
-        res = SimCollisionResult(pose_name=pose_name, passed=False, error_code=None, message=msg)
-        print(f"  FAIL: {msg}")
-        return res, False, True
+        return _fail(f"controller entered STOP state {context_label}")
 
     print("  PASS")
     return SimCollisionResult(pose_name=pose_name, passed=True), False, False
+
+
+def _skip_remaining_poses(
+    results: list[SimCollisionResult],
+    poses: Sequence[tuple[str, np.ndarray]],
+    reason: str,
+) -> None:
+    for rem_name, _ in poses:
+        results.append(SimCollisionResult(pose_name=rem_name, passed=False, error_code=22, message=reason))
+        print(f"\n--- [{rem_name}] ---")
+        print(f"  SKIP: {reason}")
 
 
 def run_sim_collision_chain(
@@ -1470,17 +1481,11 @@ def run_sim_collision_chain(
         results.append(step_res)
 
         if c22_triggered:
-            for rem_name, _ in poses[idx + 1 :]:
-                results.append(
-                    SimCollisionResult(
-                        pose_name=rem_name,
-                        passed=False,
-                        error_code=22,
-                        message=f"skipped after self-collision (error_code=22) at pose {name}",
-                    )
-                )
-                print(f"\n--- [{rem_name}] ---")
-                print(f"  SKIP: skipped after self-collision (error_code=22) at pose {name}")
+            _skip_remaining_poses(
+                results,
+                poses[idx + 1 :],
+                f"skipped after self-collision (error_code=22) at pose {name}",
+            )
             break
         if abort_chain:
             break
@@ -1614,17 +1619,11 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
             results.append(home_res)
 
         if pre_homing_c22:
-            for rem_name, _ in configs:
-                results.append(
-                    SimCollisionResult(
-                        pose_name=rem_name,
-                        passed=False,
-                        error_code=22,
-                        message="skipped after self-collision (error_code=22) during pre-homing",
-                    )
-                )
-                print(f"\n--- [{rem_name}] ---")
-                print("  SKIP: skipped after self-collision (error_code=22) during pre-homing")
+            _skip_remaining_poses(
+                results,
+                configs,
+                "skipped after self-collision (error_code=22) during pre-homing",
+            )
         elif not pre_homing_abort and home_res.passed:
             results = run_sim_collision_chain(
                 session,
@@ -1811,16 +1810,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export-calibration": cli_export_calibration,
     }
     args = list(sys.argv[1:] if argv is None else argv)
-    if not args or args[0] in ("-h", "--help"):
-        print("Usage: python -m ufactory_mujoco.dynamics <subcommand> [options]")
-        print(f"Subcommands: {', '.join(commands)}")
+    parser = argparse.ArgumentParser(
+        prog="python -m ufactory_mujoco.dynamics",
+        description="Dynamics validation and calibration utilities.",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand")
+    for name in commands:
+        subparsers.add_parser(name, add_help=False)
+    if not args:
+        parser.print_help()
         return 0
-    subcommand = args[0]
-    handler = commands.get(subcommand)
-    if handler is None:
-        print(f"Unknown subcommand: {subcommand!r}. Choose from: {', '.join(commands)}", file=sys.stderr)
-        return 2
-    return handler(args[1:])
+    try:
+        parsed = parser.parse_args(args[:1])
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 0
+    return commands[parsed.subcommand](args[1:])
 
 
 if __name__ == "__main__":

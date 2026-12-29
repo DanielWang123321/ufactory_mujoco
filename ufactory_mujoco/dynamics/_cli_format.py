@@ -9,8 +9,9 @@ from typing import Any
 
 import numpy as np
 
-from ._cli_args import _record_joint_dynamics
+from ..joint_dynamics import TORQUE_SOURCE_CURRENT, kt_output
 from .analysis import STATIC_LAYERS, StaticPoseAnalysis, summarize_static_layers
+from .backends import read_joint_armature, read_joint_damping, read_joint_frictionloss
 from .motion import MotionCurrentAnalysis
 from .plotting import write_torque_plot
 from .profiles import RobotRuntimeProfile
@@ -27,6 +28,22 @@ from .report import (
     write_csv_report,
     write_jsonl_report,
 )
+
+
+def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | None = None) -> None:
+    """Fill the run_config joint dynamics fields from the probe model and its selection."""
+    run_config.joint_frictionloss = read_joint_frictionloss(ctx).tolist()
+    run_config.joint_armature = read_joint_armature(ctx).tolist()
+    run_config.joint_damping = read_joint_damping(ctx).tolist()
+    selection = getattr(ctx, "joint_dynamics", None)
+    run_config.dynamics_profile = selection.profile if selection is not None else None
+    calibration = selection.calibration if selection is not None else None
+    run_config.dynamics_calibration_path = calibration.source_path if calibration is not None else None
+    run_config.dynamics_calibration_sha256 = calibration.sha256 if calibration is not None else None
+    if torque_source is not None:
+        run_config.torque_source = torque_source
+        if torque_source == TORQUE_SOURCE_CURRENT:
+            run_config.kt_output_nm_per_a = kt_output(ctx.runtime_profile.model.robot_name).tolist()
 
 
 def print_safe_pose_table(safe_poses: Sequence[SafePose], rejected: Sequence[tuple[str, float]]) -> None:

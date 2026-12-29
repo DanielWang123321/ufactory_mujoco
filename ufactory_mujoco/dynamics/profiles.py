@@ -95,9 +95,7 @@ def load_dynamics_poses(robot_key: str, *, yaml_path: Path | None = None) -> lis
         return []
     dof = ARMS[name].dof
     anchors = _parse_anchor_rows(entry.get("points"), robot_key=name, dof=dof)
-    home_a, end_a, home_b, end_b, home_c = anchors
-    if home_a != home_b or home_a != home_c:
-        raise ValueError(f"{name}.points: all home anchors must match")
+    home_a, end_a, _home_b, end_b, _home_c = anchors
     default: list[np.ndarray] = []
     default.extend(expand_round_trip(home_a, end_a))
     default.extend(expand_round_trip(home_a, end_b))
@@ -367,11 +365,7 @@ def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
         default_configs=default_configs_named_tuple(robot_name),
         abs_err_limits=abs_limits,
         l2_err_limit=l2_limit,
-        rel_err_limit=0.15,
-        default_z_min_mm=50.0,
-        default_move_speed_rad_s=DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S,
         sim_internal_abs_limits=tuple(0.5 for _ in arm.effort_limits),
-        sim_internal_l2_limit=0.8,
         pd_vs_ref_abs_limits=abs_limits,
         pd_vs_ref_l2_limit=l2_limit,
     )

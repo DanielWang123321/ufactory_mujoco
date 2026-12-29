@@ -59,8 +59,7 @@ class MujocoRneaReference:
         self.dyn = ArmDynamics(model)
 
     def mass_matrix(self, q: Sequence[float]) -> np.ndarray:
-        mat = np.asarray(self.dyn.mass_matrix(q), dtype=np.float64)
-        return np.asarray((mat + mat.T) * 0.5, dtype=np.float64)
+        return np.asarray(self.dyn.mass_matrix(q), dtype=np.float64)
 
     def gravity(self, q: Sequence[float]) -> np.ndarray:
         return np.asarray(self.dyn.gravity(q), dtype=np.float64)

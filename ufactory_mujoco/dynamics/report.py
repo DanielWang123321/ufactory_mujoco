@@ -284,7 +284,7 @@ def _runtime_abs_limits(runtime_profile: RobotRuntimeProfile | None, n: int) -> 
 def _runtime_effort_limits(runtime_profile: RobotRuntimeProfile | None, n: int) -> np.ndarray:
     if runtime_profile is not None:
         return _fit_float_tuple(runtime_profile.arm.effort_limits, n, fill=np.nan)
-    fallback = np.asarray((179.4445, 179.4445, 92.0, 81.558, 30.6, 30.6), dtype=np.float64)
+    fallback = ABS_ERR_LIMITS / 0.10
     return _fit_float_tuple(fallback, n, fill=float(fallback[-1]))
 
 
@@ -328,6 +328,7 @@ def status_reason(
     sample: DynamicsSample,
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
+    _rows: list[dict[str, Any]] | None = None,
 ) -> str:
     """Return human-readable reason for non-PASS samples."""
     try:
@@ -346,7 +347,7 @@ def status_reason(
         return "; ".join(str(n) for n in notes[:2]) or skip or "hardware path rejected by safety checks"
     if status == ValidationStatus.INSUFFICIENT_DATA:
         return "insufficient SDK torque data"
-    rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
+    rows = _rows if _rows is not None else joint_torque_rows(sample, runtime_profile=runtime_profile)
     if status == ValidationStatus.FAIL_BIAS:
         finite_rows = [row for row in rows if row["abs_err_nm"] is not None]
         fail_rows = [row for row in finite_rows if row.get("joint_status") == "FAIL"]
@@ -442,9 +443,10 @@ def torque_summary(
     sample: DynamicsSample,
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
+    _rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Summarize L1 status and worst joint residual for one pose sample."""
-    rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
+    rows = _rows if _rows is not None else joint_torque_rows(sample, runtime_profile=runtime_profile)
     finite_rows = [row for row in rows if row["abs_err_nm"] is not None]
     worst = max(finite_rows, key=lambda row: row["abs_err_nm"], default=None)
     status = sample.status.value
@@ -460,7 +462,9 @@ def torque_summary(
         "warning_count": len(sample.static_warnings),
         "has_sdk_torque": has_sdk_torque(sample),
     }
-    summary["status_reason"] = status_reason(sample, runtime_profile=runtime_profile) if status != "PASS" else ""
+    summary["status_reason"] = (
+        status_reason(sample, runtime_profile=runtime_profile, _rows=rows) if status != "PASS" else ""
+    )
     if has_friction_band(sample):
         used = [row for row in rows if row.get("band_use") is not None]
         top = max(used, key=lambda row: row["band_use"], default=None)
@@ -476,8 +480,8 @@ def sample_json_record(
 ) -> dict[str, Any]:
     """Serialize one sample to Schema v4 JSON record dict."""
     data = _jsonable(sample)
-    summary = torque_summary(sample, runtime_profile=runtime_profile)
     rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
+    summary = torque_summary(sample, runtime_profile=runtime_profile, _rows=rows)
     data["schema_version"] = REPORT_SCHEMA_VERSION
     data.update(summary)
     data["torque_compare"] = {
@@ -533,26 +537,20 @@ def make_run_config(
         pass
 
     firmware = robot_sn = None
-    tcp_offset = tcp_load = gravity_direction = None
+    arm_attrs: dict[str, list[Any] | None] = {
+        "tcp_offset": None,
+        "tcp_load": None,
+        "gravity_direction": None,
+    }
     if session is not None:
         arm = session.arm
         firmware = str(getattr(arm, "version", "")) or None
         robot_sn = str(getattr(arm, "sn", "")) or None
-        for attr, target in (
-            ("tcp_offset", "tcp_offset"),
-            ("tcp_load", "tcp_load"),
-            ("gravity_direction", "gravity_direction"),
-        ):
+        for attr in arm_attrs:
             try:
-                val = list(getattr(arm, attr))
+                arm_attrs[attr] = list(getattr(arm, attr))
             except Exception:
-                val = None
-            if target == "tcp_offset":
-                tcp_offset = val
-            elif target == "tcp_load":
-                tcp_load = val
-            else:
-                gravity_direction = val
+                arm_attrs[attr] = None
 
     return DynamicsRunConfig(
         robot_key=robot_key,
@@ -567,9 +565,9 @@ def make_run_config(
         sdk_version=package_version("xarm-python-sdk"),
         firmware=firmware,
         robot_sn=robot_sn,
-        tcp_offset=tcp_offset,
-        tcp_load=tcp_load,
-        gravity_direction=gravity_direction,
+        tcp_offset=arm_attrs["tcp_offset"],
+        tcp_load=arm_attrs["tcp_load"],
+        gravity_direction=arm_attrs["gravity_direction"],
         git_sha=current_git_sha(Path(__file__).resolve().parents[2]),
         mode=mode,
     )

@@ -920,24 +920,13 @@ def init_manual_real_session(
         from ufactory_mujoco.dynamics.session import RealRobotSession
 
         _REAL_ROBOT_SESSION_CLS = RealRobotSession
-    s = object.__new__(_REAL_ROBOT_SESSION_CLS)
-    s.arm = arm
-    s.dof = dof
-    s.home_qpos = np.zeros(dof) if home_qpos is None else np.asarray(home_qpos, dtype=float)
-    s._motion_mode = 0
-    s._robot_key = f"xarm{dof}" if dof in (5, 6, 7) else "xarm6"
-    s.read_only = True
-    s._motion_approval = None
-    s._sim_approval = None
-    s._config_snapshot = None
-    s._stopped = False
-    s._stop_requested_by_session = False
-    s._ready_established = False
-    s._modified_dynamics = False
-    s._modified_tcp_offset = False
-    s._sim_collision_active = False
-    s._sim_collision_sim_requested = False
-    s._sim_collision_sc_requested = False
+    s = _REAL_ROBOT_SESSION_CLS(
+        "",
+        arm=arm,
+        dof=dof,
+        home_qpos=home_qpos,
+        robot_key=f"xarm{dof}" if dof in (5, 6, 7) else "xarm6",
+    )
     if unlock_dynamics:
         from ufactory_mujoco.safety import authorize_dynamics_hardware_check
 
