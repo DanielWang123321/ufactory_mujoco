@@ -131,6 +131,25 @@ class Adapter(Protocol):
 _DEFAULT_SERVO_PARAMETERS = ServoParameters()
 
 
+def _actuator_pd_gains(
+    model: mujoco.MjModel,
+    actuator_id: int,
+    fallback_kp: float,
+    fallback_kv: float,
+) -> tuple[float, float]:
+    """Read ``(kp, kv)`` from a fixed-gain affine-bias position actuator, or fall back to defaults."""
+    aid = int(actuator_id)
+    if (
+        int(model.actuator_gaintype[aid]) == int(mujoco.mjtGain.mjGAIN_FIXED)
+        and int(model.actuator_biastype[aid]) == int(mujoco.mjtBias.mjBIAS_AFFINE)
+    ):
+        kp = float(model.actuator_gainprm[aid, 0])
+        kv = float(-model.actuator_biasprm[aid, 2])
+        if math.isfinite(kp) and kp > 0.0 and math.isfinite(kv) and kv >= 0.0:
+            return kp, kv
+    return float(fallback_kp), float(fallback_kv)
+
+
 class MuJoCoBioG2Adapter:
     """MuJoCo adapter driving ``bio_gripper_g2_right_finger_joint`` with velocity feedforward bias."""
 
@@ -139,7 +158,7 @@ class MuJoCoBioG2Adapter:
         model: mujoco.MjModel,
         data: mujoco.MjData,
         actuator_id: int,
-        parameters: ServoParameters = _DEFAULT_SERVO_PARAMETERS,
+        parameters: ServoParameters | None = None,
     ) -> None:
         if isinstance(actuator_id, (bool, np.bool_)) or not isinstance(actuator_id, (int, np.integer)):
             raise TypeError(f"actuator_id must be an integer, got {actuator_id!r}")
@@ -163,6 +182,9 @@ class MuJoCoBioG2Adapter:
         self.model = model
         self.data = data
         self.actuator_id = aid
+        if parameters is None:
+            kp, kv = _actuator_pd_gains(model, aid, BIO_G2_KP, BIO_G2_KV)
+            parameters = ServoParameters(kp_n_m=kp, kv_n_s_m=kv, ki_n_m_s=BIO_G2_KI)
         self.parameters = parameters
 
         self.right_qpos_adr = int(model.jnt_qposadr[right_jnt])
@@ -202,7 +224,10 @@ class MuJoCoBioG2Adapter:
 class BioGripperG2Controller:
     """Calibrated Bio Gripper G2 servo controller."""
 
-    def __init__(self, adapter: Adapter, parameters: ServoParameters = _DEFAULT_SERVO_PARAMETERS) -> None:
+    def __init__(self, adapter: Adapter, parameters: ServoParameters | None = None) -> None:
+        if parameters is None:
+            adapter_params = getattr(adapter, "parameters", None)
+            parameters = adapter_params if isinstance(adapter_params, ServoParameters) else _DEFAULT_SERVO_PARAMETERS
         self.adapter, self.parameters = adapter, parameters
         self.position_mm = 150.0
         self.speed_mm_s = DEFAULT_SPEED_MM_S

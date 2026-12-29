@@ -28,9 +28,12 @@ from .bio_g2 import (
     BioG2ControlOutput,
     BioGripperG2Controller,
     MuJoCoBioG2Adapter,
+    _actuator_pd_gains,
     q_to_gap as bio_g2_q_to_gap,
 )
 from .g2 import (
+    G2_KP,
+    G2_KV,
     ControlOutput,
     G2Controller,
     G2Model,
@@ -52,6 +55,8 @@ from .grippers import (
 )
 from .robotiq import (
     ROBOTIQ_ADAPTERS,
+    ROBOTIQ_KP,
+    ROBOTIQ_KV,
     RobotiqController,
     RobotiqModel,
     get_robotiq_spec,
@@ -353,8 +358,9 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
             init_gap_mm = drive_to_gap_fn(float(data.qpos[qpos_adr])) * 1000.0
             g2_model = G2Model.load()
             servo_model: G2Model | RobotiqModel = g2_model
+            kp, kv = _actuator_pd_gains(model, aid, G2_KP, G2_KV)
             controller: G2Controller | RobotiqController = G2Controller(
-                g2_model, initial_position_mm=init_gap_mm
+                g2_model, initial_position_mm=init_gap_mm, kp=kp, kv=kv
             )
         elif spec.name in ROBOTIQ_ADAPTERS:
             variant = spec.name
@@ -367,7 +373,8 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
 
             init_gap_mm = drive_to_gap_fn(float(data.qpos[qpos_adr])) * 1000.0
             servo_model = RobotiqModel.load(variant)
-            controller = RobotiqController(servo_model, initial_position_mm=init_gap_mm)
+            kp, kv = _actuator_pd_gains(model, aid, ROBOTIQ_KP, ROBOTIQ_KV)
+            controller = RobotiqController(servo_model, initial_position_mm=init_gap_mm, kp=kp, kv=kv)
         else:
             return None
 
