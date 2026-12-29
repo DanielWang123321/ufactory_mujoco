@@ -21,7 +21,6 @@ import numpy as np
 from ufactory_mujoco import CollisionMonitorError, SimRobot
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
-    _close_until_contact,
     _cube_rest_z,
     box_task_heights,
     cube_box_margin,
@@ -30,7 +29,13 @@ from ufactory_mujoco.preflight import (
 )
 
 from . import _common
-from ._common import manipulation_main, task_report, write_collision_task_report, write_report
+from ._common import (
+    close_until_contact,
+    manipulation_main,
+    task_report,
+    write_collision_task_report,
+    write_report,
+)
 
 IN_BOX_TOL_M = 1e-3
 _REST_LIN_VEL = 2e-3
@@ -146,7 +151,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
             print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
             active_phase = f"grasp{tag}"
             with robot.collision_phase(active_phase):
-                gap = _close_until_contact(robot, cube, task.grasp_gap_m)
+                gap = close_until_contact(robot, cube, task.grasp_gap_m)
             if _common.viewer_closed(robot):
                 break
             print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")

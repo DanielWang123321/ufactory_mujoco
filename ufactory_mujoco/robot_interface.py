@@ -142,6 +142,10 @@ class RobotInterface(ABC):
         """Whether the vacuum cup touches ``object_body``."""
         raise NotImplementedError("This robot has no vacuum cup")
 
+    def gripper_wait_duration(self) -> float:
+        """Default settle duration after ``open_gripper`` / ``close_gripper``."""
+        return 0.5
+
     def open_gripper(
         self,
         wait: bool = True,
@@ -150,12 +154,9 @@ class RobotInterface(ABC):
         force_percent: float | None = None,
     ) -> None:
         """Fully open the gripper."""
-        if speed_percent is None and force_percent is None:
-            self.set_gripper(0.0)
-        else:
-            self.set_gripper(0.0, speed_percent=speed_percent, force_percent=force_percent)
+        self.set_gripper(0.0, speed_percent=speed_percent, force_percent=force_percent)
         if wait:
-            self.settle(0.5)
+            self.settle(self.gripper_wait_duration())
 
     def close_gripper(
         self,
@@ -165,12 +166,9 @@ class RobotInterface(ABC):
         force_percent: float | None = None,
     ) -> None:
         """Fully close the gripper."""
-        if speed_percent is None and force_percent is None:
-            self.set_gripper(1.0)
-        else:
-            self.set_gripper(1.0, speed_percent=speed_percent, force_percent=force_percent)
+        self.set_gripper(1.0, speed_percent=speed_percent, force_percent=force_percent)
         if wait:
-            self.settle(0.5)
+            self.settle(self.gripper_wait_duration())
 
     def settle(self, duration: float = 1.0) -> None:
         """Step physics for a while (default no-op; overridden by sim)."""

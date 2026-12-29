@@ -16,9 +16,7 @@ import math
 import os
 import shutil
 import tempfile
-import threading
 import warnings
-from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -37,7 +35,6 @@ from .robots import (
     ARMS,
     BASE_PLATE_MOUNT,
     MODEL_CATEGORIES,
-    MODELS_ROOT,
     PART_CATEGORY,
     RECIPES,
     TOOLS,
@@ -49,7 +46,6 @@ from .robots import (
 )
 
 COMPOSED_MODELS: tuple[str, ...] = tuple(RECIPES)
-_INITIAL_MODELS_ROOT = MODELS_ROOT
 _EMPTY_PREFIX = "Attaching a spec with an empty prefix"
 _DEFAULT_SITE_RGBA = (0.5, 0.5, 0.5, 1.0)
 _STUB = b"<mujoco><worldbody/></mujoco>"
@@ -101,9 +97,7 @@ def _load(path: Path, include: dict[str, bytes] | None = None) -> mujoco.MjSpec:
 
 
 def _resolve_root(models_root: Path | None) -> Path:
-    if models_root is not None:
-        return Path(models_root)
-    return MODELS_ROOT if MODELS_ROOT != _INITIAL_MODELS_ROOT else robots.MODELS_ROOT
+    return Path(models_root) if models_root is not None else robots.MODELS_ROOT
 
 
 def _missing_part_error(part_name: str, xml_path: Path) -> ModelResourceError:
@@ -245,11 +239,7 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         return spec, scene, []
 
     arm = recipe.arm
-    if recipe.linear_motor and recipe.base_plate:
-        raise ValueError("linear_motor and base_plate cannot be combined")
     if recipe.linear_motor:
-        if arm not in robots.RAIL_ARMS:
-            raise ValueError(f"{arm!r} does not support linear_motor; expected one of {robots.RAIL_ARMS}")
         spec = _part("al0700", root)
         arm_part = _part(arm, root)
         arm_keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in arm_part.keys]
@@ -522,27 +512,6 @@ def compose_model(
     return model
 
 
-_TASK_XML_CACHE: OrderedDict[tuple[Any, ...], str] = OrderedDict()
-_TASK_XML_LOCK = threading.RLock()
-
-
-def _freeze_value(value: Any) -> Any:
-    if isinstance(value, (str, int, float, bool, bytes, type(None))):
-        return value
-    if dataclasses.is_dataclass(value):
-        return (type(value).__qualname__, tuple((f.name, _freeze_value(getattr(value, f.name)))
-                for f in dataclasses.fields(value)))
-    if isinstance(value, dict):
-        return tuple(sorted((str(k), _freeze_value(v)) for k, v in value.items()))
-    if isinstance(value, np.ndarray):
-        return (value.shape, value.dtype.str, tuple(value.reshape(-1).tolist()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return tuple(sorted(_freeze_value(item) for item in value))
-    return value
-
-
 def task_scene_spec(robot: str, task: str, params: Any, models_root: Path | None = None,
                     gripper: str | None = None, base_plate: bool = False) -> mujoco.MjSpec:
     """Pick-place or box-pack scene of ``robot`` with props placed from task ``params``.
@@ -598,27 +567,16 @@ def _build_task_xml(robot: str, task: str, params: Any, root: Path, gripper: str
     return _to_xml(spec)
 
 
+@functools.lru_cache(maxsize=32)
+def _task_xml_cached(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool) -> str:
+    return _build_task_xml(robot, task, params, root, gripper, base_plate)
+
+
 def _task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
     try:
-        frozen = _freeze_value(params)
-        hash(frozen)
+        return _task_xml_cached(robot, task, params, root, gripper, base_plate)
     except TypeError:
-        frozen = None
-    if frozen is None:
         return _build_task_xml(robot, task, params, root, gripper, base_plate)
-    cache_key = (robot, task, frozen, root, gripper, base_plate)
-    with _TASK_XML_LOCK:
-        cached = _TASK_XML_CACHE.get(cache_key)
-        if cached is not None:
-            _TASK_XML_CACHE.move_to_end(cache_key)
-            return cached
-    xml = _build_task_xml(robot, task, params, root, gripper, base_plate)
-    with _TASK_XML_LOCK:
-        _TASK_XML_CACHE[cache_key] = xml
-        _TASK_XML_CACHE.move_to_end(cache_key)
-        if len(_TASK_XML_CACHE) > 32:
-            _TASK_XML_CACHE.popitem(last=False)
-    return xml
 
 
 _CUBE_RGBA = ((0.9, 0.1, 0.1, 1), (0.1, 0.8, 0.2, 1), (0.2, 0.4, 0.9, 1))
@@ -770,7 +728,7 @@ def load_spec(model: str | Path | mujoco.MjSpec, *, scene: bool = True) -> mujoc
         return compose_spec(model, scene=scene)
     if isinstance(model, (str, Path)):
         return mujoco.MjSpec.from_file(str(resolve_model_path(model, scene=scene)))
-    raise TypeError("scene must be a model name, MJCF path or text, MjSpec or MjModel")
+    raise TypeError("model must be a model name, MJCF path, or MjSpec")
 
 
 def load_model(

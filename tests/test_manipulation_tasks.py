@@ -310,7 +310,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
         within 1 s of the jaw starting to close, and places the cube."""
         from unittest import mock
 
-        from ufactory_mujoco.preflight import _close_until_contact
+        from ufactory_mujoco.tasks._common import close_until_contact
 
         for robot_name in self.ARMS:
             executors = ("servo_cartesian", "servo_j") if robot_name in ("xarm6", "lite6") else ("servo_cartesian",)
@@ -321,7 +321,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
 
                     def timed_close(robot, obj, gap, _marks=marks):
                         _marks["close"] = robot.data.time
-                        gap = _close_until_contact(robot, obj, gap)
+                        gap = close_until_contact(robot, obj, gap)
                         _marks["lift"] = robot.data.time
                         return gap
 
@@ -333,7 +333,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
                             _tcp.append(_robot.get_tcp_pose()[0])
 
                         with robot.step_hook(record), \
-                                mock.patch.object(pick_place, "_close_until_contact", timed_close):
+                                mock.patch.object(pick_place, "close_until_contact", timed_close):
                             results = pick_place.run_pick_place(robot, config, cycles=1)
                     self.assertEqual(len(results), 1)
                     report = results[0]
@@ -377,8 +377,8 @@ class GraspHoldTests(unittest.TestCase):
         far the cube moved relative to the TCP during the hold (m).
         """
         from ufactory_mujoco.grippers import identify_gripper
-        from ufactory_mujoco.preflight import _close_until_contact
         from ufactory_mujoco.tasks import _common
+        from ufactory_mujoco.tasks._common import close_until_contact
 
         config = load_task_config(preset=("pick_place", robot_name))
         task = config.pick_place
@@ -392,7 +392,7 @@ class GraspHoldTests(unittest.TestCase):
             for start, end in (("lift_z", "pre_grasp_z"), ("pre_grasp_z", "grasp_z")):
                 mover.move(np.array([x, y, h[end]]), mover.duration(h[start] - h[end]),
                            robot.data.qpos.copy())
-            _close_until_contact(robot, "cube", task.grasp_gap_m)
+            close_until_contact(robot, "cube", task.grasp_gap_m)
 
             m, d = robot.model, robot.data
             spec = identify_gripper(m)

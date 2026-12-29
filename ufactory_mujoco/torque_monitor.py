@@ -159,107 +159,84 @@ class ArmTorqueMonitor:
         self,
         data: mujoco.MjData,
         *,
-        tau_ff: np.ndarray | None = None,
-        tau_ff_order: Literal["actuator", "dof"] | None = None,
+        tau_ff: np.ndarray,
         emit: bool = True,
     ) -> TorqueOverloadEvent | None:
         """Inspect one completed physics step and enforce ``self.mode``.
 
-        Must be called after ``mj_step`` while feedforward remains in ``data.qfrc_applied``
-        (or passed explicitly via ``tau_ff`` with optional ``tau_ff_order`` in
-        ``{"actuator", "dof"}``). Reads live ``actuator_forcerange`` and ``actuator_gear``
-        from ``model`` and rejects non-finite torques before updating state.
+        ``tau_ff`` must be a 1-D finite array in monitored arm-actuator order
+        (length ``len(actuator_ids)``). Reads live ``actuator_forcerange`` and
+        ``actuator_gear`` from ``model`` and rejects non-finite torques before
+        updating state.
         """
-        if len(self._act_ids) == 0:
+        n_act = len(self._act_ids)
+        if n_act == 0:
             self._steps += 1
             return None
 
-        if tau_ff_order not in (None, "actuator", "dof"):
-            raise ValueError(f"tau_ff_order must be 'actuator', 'dof', or None; got {tau_ff_order!r}")
+        ff = np.asarray(tau_ff, dtype=np.float64)
+        if ff.ndim != 1 or ff.shape != (n_act,):
+            raise ValueError(
+                f"tau_ff must be 1-D of length {n_act} (arm actuators), got shape {ff.shape}"
+            )
 
-        if tau_ff is None:
-            ff = np.asarray(data.qfrc_applied[self._dof_ids], dtype=np.float64)
-        else:
-            ff_arr = np.asarray(tau_ff, dtype=np.float64)
-            if ff_arr.ndim != 1:
-                raise ValueError(f"tau_ff must be 1-D, got shape {ff_arr.shape}")
-            if tau_ff_order == "dof":
-                if ff_arr.shape != (int(self._model.nv),):
-                    raise ValueError(
-                        f"tau_ff length mismatch for tau_ff_order='dof': "
-                        f"expected {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
-                    )
-                ff = ff_arr[self._dof_ids]
-            elif tau_ff_order == "actuator":
-                if ff_arr.shape != (len(self._act_ids),):
-                    raise ValueError(
-                        f"tau_ff length mismatch for tau_ff_order='actuator': "
-                        f"expected {len(self._act_ids)} (arm actuators), got {ff_arr.shape[0]}"
-                    )
-                ff = ff_arr
-            else:
-                if (
-                    ff_arr.shape == (len(self._act_ids),)
-                    and len(self._act_ids) == int(self._model.nv)
-                    and not np.array_equal(self._dof_ids, np.arange(len(self._act_ids), dtype=np.intp))
-                ):
-                    raise ValueError(
-                        "ambiguous tau_ff order when actuators are reordered relative to DOFs; "
-                        "pass tau_ff_order='dof' or tau_ff_order='actuator'"
-                    )
-                if ff_arr.shape == (len(self._act_ids),):
-                    ff = ff_arr
-                elif ff_arr.shape == (int(self._model.nv),):
-                    ff = ff_arr[self._dof_ids]
-                else:
-                    raise ValueError(
-                        f"tau_ff length mismatch: expected {len(self._act_ids)} (arm actuators) "
-                        f"or {int(self._model.nv)} (model.nv), got {ff_arr.shape[0]}"
-                    )
-
-        forcelimited = self._model.actuator_forcelimited
-        forcerange = self._model.actuator_forcerange
-        gear_arr = self._model.actuator_gear
-        act_force = data.actuator_force
         act_ids = self._act_ids
+        forcerange = self._model.actuator_forcerange[act_ids]
+        lo_act = forcerange[:, 0]
+        hi_act = forcerange[:, 1]
+        gear = self._model.actuator_gear[act_ids, 0]
+        if not (np.all(np.isfinite(lo_act)) and np.all(np.isfinite(hi_act)) and np.all(np.isfinite(gear))):
+            for idx, jname in enumerate(self._joint_names):
+                if not (math.isfinite(lo_act[idx]) and math.isfinite(hi_act[idx]) and math.isfinite(gear[idx])):
+                    raise ValueError(
+                        f"Non-finite actuator limit/gear for joint {jname}: "
+                        f"forcerange=({float(lo_act[idx])!r}, {float(hi_act[idx])!r}), gear={float(gear[idx])!r}"
+                    )
+        if not np.all(np.isfinite(ff)):
+            bad = int(np.flatnonzero(~np.isfinite(ff))[0])
+            raise ValueError(f"Non-finite feedforward torque {float(ff[bad])!r} for joint {self._joint_names[bad]}")
 
-        # Pass 1: validate finiteness for every monitored joint before mutating any state.
-        validated: list[tuple[int, str, float, float, float, float, float]] = []
-        for idx, jname in enumerate(self._joint_names):
-            aid = int(act_ids[idx])
-            lo_act = float(forcerange[aid, 0])
-            hi_act = float(forcerange[aid, 1])
-            gear = float(gear_arr[aid, 0])
-            if not (math.isfinite(lo_act) and math.isfinite(hi_act) and math.isfinite(gear)):
-                raise ValueError(
-                    f"Non-finite actuator limit/gear for joint {jname}: "
-                    f"forcerange=({lo_act!r}, {hi_act!r}), gear={gear!r}"
-                )
-            val_ff = float(ff[idx])
-            if not math.isfinite(val_ff):
-                raise ValueError(f"Non-finite feedforward torque {val_ff!r} for joint {jname}")
-            raw_fb = float(act_force[aid])
-            val_fb = gear * raw_fb
-            if not (math.isfinite(raw_fb) and math.isfinite(val_fb)):
-                raise ValueError(
-                    f"Non-finite feedback torque (force={raw_fb!r}, gear={gear!r}) for joint {jname}"
-                )
-            val_total = val_ff + val_fb
-            if not math.isfinite(val_total):
-                raise ValueError(
-                    f"Non-finite total torque {val_total!r} (ff={val_ff!r}, fb={val_fb!r}) for joint {jname}"
-                )
-            if int(forcelimited[aid]) == 0 or gear == 0.0:
-                continue
-            if lo_act > hi_act:
-                raise ValueError(
-                    f"Invalid actuator forcerange ({lo_act!r}, {hi_act!r}) for joint {jname}"
-                )
-            lim_a, lim_b = lo_act * gear, hi_act * gear
-            lo, hi = (lim_a, lim_b) if lim_a <= lim_b else (lim_b, lim_a)
-            if not (math.isfinite(lo) and math.isfinite(hi)):
-                raise ValueError(f"Non-finite scaled torque limits ({lo!r}, {hi!r}) for joint {jname}")
-            validated.append((idx, jname, lo, hi, val_ff, val_fb, val_total))
+        raw_fb = data.actuator_force[act_ids]
+        with np.errstate(over="ignore", invalid="ignore"):
+            fb = gear * raw_fb
+            total = ff + fb
+            lim_a = lo_act * gear
+            lim_b = hi_act * gear
+        if not (np.all(np.isfinite(raw_fb)) and np.all(np.isfinite(fb))):
+            bad = int(np.flatnonzero(~(np.isfinite(raw_fb) & np.isfinite(fb)))[0])
+            raise ValueError(
+                f"Non-finite feedback torque (force={float(raw_fb[bad])!r}, gear={float(gear[bad])!r}) "
+                f"for joint {self._joint_names[bad]}"
+            )
+        if not np.all(np.isfinite(total)):
+            bad = int(np.flatnonzero(~np.isfinite(total))[0])
+            raise ValueError(
+                f"Non-finite total torque {float(total[bad])!r} (ff={float(ff[bad])!r}, fb={float(fb[bad])!r}) "
+                f"for joint {self._joint_names[bad]}"
+            )
+
+        forcelimited = self._model.actuator_forcelimited[act_ids] != 0
+        active_indices = np.flatnonzero(forcelimited & (gear != 0.0))
+        if active_indices.size > 0 and np.any(lo_act[active_indices] > hi_act[active_indices]):
+            for idx_np in active_indices:
+                idx = int(idx_np)
+                if lo_act[idx] > hi_act[idx]:
+                    raise ValueError(
+                        f"Invalid actuator forcerange ({float(lo_act[idx])!r}, {float(hi_act[idx])!r}) "
+                        f"for joint {self._joint_names[idx]}"
+                    )
+        lo_arr = np.minimum(lim_a, lim_b)
+        hi_arr = np.maximum(lim_a, lim_b)
+        if active_indices.size > 0 and not (
+            np.all(np.isfinite(lo_arr[active_indices])) and np.all(np.isfinite(hi_arr[active_indices]))
+        ):
+            for idx_np in active_indices:
+                idx = int(idx_np)
+                if not (math.isfinite(lo_arr[idx]) and math.isfinite(hi_arr[idx])):
+                    raise ValueError(
+                        f"Non-finite scaled torque limits ({float(lo_arr[idx])!r}, {float(hi_arr[idx])!r}) "
+                        f"for joint {self._joint_names[idx]}"
+                    )
 
         # Pass 2: all inputs finite; record step, utilization, and overload state.
         step_idx = self._steps
@@ -268,7 +245,11 @@ class ArmTorqueMonitor:
         any_overloaded = False
         sim_time = float(data.time)
 
-        for idx, jname, lo, hi, val_ff, val_fb, val_total in validated:
+        for idx_np in active_indices:
+            idx = int(idx_np)
+            jname = self._joint_names[idx]
+            lo, hi = float(lo_arr[idx]), float(hi_arr[idx])
+            val_ff, val_fb, val_total = float(ff[idx]), float(fb[idx]), float(total[idx])
             if lo == hi:
                 u_total = 0.0 if abs(val_total - lo) <= self.tol else _signed_utilization(val_total, lo, hi)
                 u_ff = 0.0 if abs(val_ff - lo) <= self.tol else _signed_utilization(val_ff, lo, hi)

@@ -305,22 +305,18 @@ def _line_samples(model: mujoco.MjModel, data: mujoco.MjData, site: str, base_qp
     q_full = traj.q
 
     # SLERP targets of the planner, to measure the orientation error per sample
-    vel = np.zeros(3)
-    delta = np.empty(4)
-    mujoco.mju_mulQuat(delta, quat0 * np.array([1.0, -1.0, -1.0, -1.0]), quat1)
-    mujoco.mju_quat2Vel(vel, delta, 1.0)
+    from ..kinematics import quat_path, quintic_s
+
     u = traj.times / traj.times[-1] if traj.times[-1] > 0 else np.ones_like(traj.times)
-    s = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+    s = quintic_s(u)
+    targets = quat_path(quat0, quat1, s)
 
     points = np.empty((len(q_full), 3))
     rot_err = 0.0
-    target = np.empty(4)
     for i, q in enumerate(q_full):
         pos, quat = fk_pose(model, data, site, q)
         points[i] = pos
-        target[:] = quat0
-        mujoco.mju_quatIntegrate(target, vel, float(s[i]))
-        rot_err = max(rot_err, _quat_angle(quat, target))
+        rot_err = max(rot_err, _quat_angle(quat, targets[i]))
     dev = float(np.max(_line_distance(points, p0, p1)))
     if dev > LINE_POS_TOL_M:
         raise SafetyGateError(
@@ -444,9 +440,7 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     clearance = math.inf
 
     def _clearance_at(q_pos: np.ndarray) -> tuple[bool, float]:
-        if hasattr(checker, "_collision_and_distance"):
-            return checker._collision_and_distance(q_pos)
-        return bool(checker.in_collision(q_pos)), float(checker.min_distance(q_pos))
+        return checker.collision_and_distance(q_pos)
 
     if len(preposition) > 0:
         q_init_pre = preposition[0]

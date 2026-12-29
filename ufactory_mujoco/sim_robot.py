@@ -50,7 +50,7 @@ from .grippers import (
     require_bilateral_contact,
 )
 from .joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, arm_for_model_name, model_name
-from .kinematics import manipulability, solve_ik_trajectory, solve_joint_velocity, tcp_line_targets
+from .kinematics import manipulability, quintic_s, solve_ik_trajectory, solve_joint_velocity, tcp_line_targets
 from .linear_motor import AL0700_SLIDE_JOINT, has_linear_motor
 from .robot_interface import RobotInterface
 from .robotiq import RobotiqController
@@ -68,13 +68,16 @@ from .trajectory import JointTrajectory
 from .viewer import PassiveViewer, configure_low_power_rendering
 
 _MODEL_PATH = model_dir("xarm6") / "scene.xml"
+_AL0700_UNSUPPORTED_MSG = (
+    "Models with the AL0700 linear motor are not supported by SimRobot; "
+    "use ufactory_mujoco.RailSimulation / RailController instead."
+)
 
 
 def _quintic(t: np.ndarray, q0: np.ndarray, q1: np.ndarray, T: float) -> np.ndarray:
     """Zero vel/acc quintic interpolation, t in [0, T]."""
     s = np.clip(t / T, 0.0, 1.0)
-    s5 = 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5
-    return q0 + (q1 - q0) * s5[:, None]
+    return q0 + (q1 - q0) * quintic_s(s)[:, None]
 
 
 class SimRobot(_ArmMonitorsMixin, RobotInterface):
@@ -129,10 +132,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
                 raise ValueError("servo_lag mode='mujoco_delay' requires a model name, path, or MjSpec (not MjModel)")
             spec = load_spec(model_path)
             if any(j.name == AL0700_SLIDE_JOINT for j in spec.joints):
-                raise ValueError(
-                    "Models with the AL0700 linear motor are not supported by SimRobot; "
-                    "use ufactory_mujoco.RailSimulation / RailController instead."
-                )
+                raise ValueError(_AL0700_UNSUPPORTED_MSG)
             if timestep is not None:
                 spec.option.timestep = float(timestep)
             arm_guess = arm_for_model_name(spec.modelname)
@@ -154,10 +154,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             else None
         )
         if has_linear_motor(self.model):
-            raise ValueError(
-                "Models with the AL0700 linear motor are not supported by SimRobot; "
-                "use ufactory_mujoco.RailSimulation / RailController instead."
-            )
+            raise ValueError(_AL0700_UNSUPPORTED_MSG)
         if low_power_rendering:
             configure_low_power_rendering(self.model)
         if timestep is not None:
@@ -204,12 +201,6 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             mujoco.mj_resetDataKeyframe(self.model, self.data, key)
         else:
             mujoco.mj_resetData(self.model, self.data)
-        # Keyframes define only the robot joints; restore floating scene props
-        # (e.g. the pick-place cube) to their authored qpos0 pose.
-        for j in range(self.model.njnt):
-            if int(self.model.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE):
-                adr = self.model.jnt_qposadr[j]
-                self.data.qpos[adr:adr + 7] = self.model.qpos0[adr:adr + 7]
         if start is not None:
             start_q = self._start_joints(start)
             if self._n_arm_qpos > 0:
@@ -389,6 +380,12 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         if self._servo_lag_filter.config.mode == "mujoco_delay":
             seed_mujoco_actuator_history(self.model, data, self._arm_act_ids.tolist(), q_hold)
 
+    def _sleep_realtime(self) -> None:
+        if self._viewer is not None:
+            sim_ahead = self.data.time - (time.monotonic() - self._wall_start)
+            if sim_ahead > 0:
+                time.sleep(sim_ahead)
+
     def _step_rebound(self) -> None:
         """One physics step during C31 rebound without re-entering collision checks."""
         if (
@@ -409,11 +406,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         )
         if self._ft_sensor is not None:
             self._update_ft_sensor(auto_reset=True)
-        if self._viewer is not None:
-            wall_elapsed = time.monotonic() - self._wall_start
-            sim_ahead = self.data.time - wall_elapsed
-            if sim_ahead > 0:
-                time.sleep(sim_ahead)
+        self._sleep_realtime()
         self._sync()
 
     def _write_arm_target(self, q: np.ndarray) -> None:
@@ -459,12 +452,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             self._update_ft_sensor(auto_reset=True)
         for hook in tuple(self._step_hooks):
             hook()
-        # real-time sync: sleep until wall-clock catches up with sim time
-        if self._viewer is not None:
-            wall_elapsed = time.monotonic() - self._wall_start
-            sim_ahead = self.data.time - wall_elapsed
-            if sim_ahead > 0:
-                time.sleep(sim_ahead)
+        self._sleep_realtime()
         self._sync()
 
     def step(self) -> None:
@@ -867,30 +855,6 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         return bodies_in_contact(
             self.model, self.data, self._gripper_spec.cup_body, object_body,
         )
-
-    def open_gripper(
-        self,
-        wait: bool = True,
-        *,
-        speed_percent: float | None = None,
-        force_percent: float | None = None,
-    ) -> None:
-        """Fully open the gripper."""
-        self.set_gripper(0.0, speed_percent=speed_percent, force_percent=force_percent)
-        if wait:
-            self.settle(self.gripper_wait_duration())
-
-    def close_gripper(
-        self,
-        wait: bool = True,
-        *,
-        speed_percent: float | None = None,
-        force_percent: float | None = None,
-    ) -> None:
-        """Fully close the gripper."""
-        self.set_gripper(1.0, speed_percent=speed_percent, force_percent=force_percent)
-        if wait:
-            self.settle(self.gripper_wait_duration())
 
     # -- misc --------------------------------------------------------------
 

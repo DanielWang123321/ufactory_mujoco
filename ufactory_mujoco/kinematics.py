@@ -305,6 +305,22 @@ def _position_priority_ik(model: mujoco.MjModel, data: mujoco.MjData, site_id: i
     return q, converged
 
 
+def quintic_s(u: np.ndarray) -> np.ndarray:
+    """Zero-velocity, zero-acceleration quintic time-scaling ``s(u)`` on ``u in [0, 1]``."""
+    return 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+
+
+def quat_path(quat0: np.ndarray, quat1: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Shortest-path SLERP samples from ``quat0`` to ``quat1`` at progress values ``s``."""
+    rotvec_local = np.empty(3, dtype=np.float64)
+    mujoco.mju_subQuat(rotvec_local, quat1, quat0)
+    out = np.empty((len(s), 4), dtype=np.float64)
+    for i, si in enumerate(s):
+        out[i] = quat0
+        mujoco.mju_quatIntegrate(out[i], rotvec_local, float(si))
+    return out
+
+
 def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat: np.ndarray | None,
                      steps: int) -> tuple[np.ndarray, np.ndarray | None]:
     """``SimRobot.move_tcp`` targets: ``steps`` points on the straight line from ``pos0`` to ``pos``
@@ -315,27 +331,10 @@ def tcp_line_targets(pos0: np.ndarray, quat0: np.ndarray, pos: np.ndarray, quat:
     if quat is None:
         return waypoints, None
     q0_arr = np.asarray(quat0, dtype=float)
-    if q0_arr.shape != (4,) or not np.all(np.isfinite(q0_arr)):
-        raise ValueError(f"quat0 must be a finite 4-element quaternion, got shape {q0_arr.shape}")
-    q0_norm = float(np.linalg.norm(q0_arr))
-    if q0_norm <= 1e-12:
-        raise ValueError("quat0 must be a non-zero quaternion")
-    q0_unit = q0_arr / q0_norm
+    q0_unit = q0_arr / float(np.linalg.norm(q0_arr))
     quat_goal = np.asarray(quat, dtype=float)
-    if quat_goal.shape != (4,) or not np.all(np.isfinite(quat_goal)):
-        raise ValueError(f"quat must be a finite 4-element quaternion, got shape {quat_goal.shape}")
-    qg_norm = float(np.linalg.norm(quat_goal))
-    if qg_norm <= 1e-12:
-        raise ValueError("quat must be a non-zero quaternion")
-    quat_goal = quat_goal / qg_norm
-    # The integrator right-multiplies a tool-frame rotation increment: log(conj(start) * goal).
-    rotvec_local = np.empty(3)
-    mujoco.mju_subQuat(rotvec_local, quat_goal, q0_unit)
-    quat_traj = np.empty((steps, 4))
-    for i in range(steps):
-        quat_traj[i] = q0_unit
-        mujoco.mju_quatIntegrate(quat_traj[i], rotvec_local, s[i])
-    return waypoints, quat_traj
+    quat_goal = quat_goal / float(np.linalg.norm(quat_goal))
+    return waypoints, quat_path(q0_unit, quat_goal, s)
 
 
 def solve_ik_trajectory(model: mujoco.MjModel, data: mujoco.MjData, site_name: str,

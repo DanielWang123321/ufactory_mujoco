@@ -20,7 +20,7 @@ import numpy as np
 
 from ._arm_mapping import detect_arm_joint_indices
 from .joint_dynamics import arm_for_model_name, model_name
-from .kinematics import solve_ik_trajectory
+from .kinematics import quat_path, quintic_s, solve_ik_trajectory
 
 _EPS = 1e-12
 
@@ -110,8 +110,6 @@ class JointTrajectory:
         if t_clamped >= times[-1]:
             return self.q[-1].copy(), self.qd[-1].copy(), self.qdd[-1].copy()
         hi = int(np.searchsorted(times, t_clamped, side="right"))
-        if hi >= times.size:
-            return self.q[-1].copy(), self.qd[-1].copy(), self.qdd[-1].copy()
         lo = hi - 1
         dt_seg = float(times[hi] - times[lo])
         alpha = 0.0 if dt_seg <= 0.0 else (t_clamped - float(times[lo])) / dt_seg
@@ -204,6 +202,49 @@ def _compute_quintic_duration(
     return float(max(t_v, t_a))
 
 
+def _prepare_ptp_inputs(
+    q0: np.ndarray,
+    q1: np.ndarray,
+    max_vel: float | np.ndarray,
+    max_acc: float | np.ndarray,
+    dt: float,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    dt_val = _validate_positive_scalar(dt, "dt")
+    q0_arr = np.asarray(q0, dtype=np.float64)
+    q1_arr = np.asarray(q1, dtype=np.float64)
+    if q0_arr.shape != q1_arr.shape:
+        raise ValueError(f"q0 shape {q0_arr.shape} != q1 shape {q1_arr.shape}")
+    if not (np.all(np.isfinite(q0_arr)) and np.all(np.isfinite(q1_arr))):
+        raise ValueError("q0 and q1 must be finite")
+    n_joints = q0_arr.size
+    return (
+        dt_val,
+        q0_arr,
+        q1_arr,
+        _validate_positive_limits(max_vel, n_joints, "max_vel"),
+        _validate_positive_limits(max_acc, n_joints, "max_acc"),
+        q1_arr - q0_arr,
+    )
+
+
+def _resolve_ptp_time_grid(
+    t_min: float, duration: float | None, dt: float, label: str
+) -> tuple[int, float, np.ndarray]:
+    if duration is None:
+        dur = max(t_min, dt)
+    else:
+        dur_req = _validate_positive_scalar(duration, "duration")
+        if t_min > _EPS and dur_req < t_min - 1e-9:
+            raise ValueError(
+                f"duration ({dur_req:.4f} s) is shorter than minimum feasible {label} time "
+                f"({t_min:.4f} s) for given max_vel/max_acc"
+            )
+        dur = max(dur_req, dt)
+    n_steps = max(1, int(math.ceil(dur / dt)))
+    actual_duration = n_steps * dt
+    return n_steps, actual_duration, np.linspace(0.0, actual_duration, n_steps + 1)
+
+
 def plan_ptp_quintic(
     q0: np.ndarray,
     q1: np.ndarray,
@@ -216,38 +257,13 @@ def plan_ptp_quintic(
 
     Continuous position, velocity, and acceleration; zero vel and acc at endpoints.
     """
-    dt = _validate_dt(dt)
-    q0 = np.asarray(q0, dtype=np.float64)
-    q1 = np.asarray(q1, dtype=np.float64)
-    if q0.shape != q1.shape:
-        raise ValueError(f"q0 shape {q0.shape} != q1 shape {q1.shape}")
-    if not (np.all(np.isfinite(q0)) and np.all(np.isfinite(q1))):
-        raise ValueError("q0 and q1 must be finite")
-
-    n_joints = q0.size
-    v_lim = _validate_positive_limits(max_vel, n_joints, "max_vel")
-    a_lim = _validate_positive_limits(max_acc, n_joints, "max_acc")
-
-    dq = q1 - q0
+    dt, q0, q1, v_lim, a_lim, dq = _prepare_ptp_inputs(q0, q1, max_vel, max_acc, dt)
     t_min = _compute_quintic_duration(dq, v_lim, a_lim)
-    if duration is None:
-        dur = max(t_min, dt)
-    else:
-        dur_req = _validate_positive_scalar(duration, "duration")
-        if t_min > _EPS and dur_req < t_min - 1e-9:
-            raise ValueError(
-                f"duration ({dur_req:.4f} s) is shorter than minimum feasible quintic time "
-                f"({t_min:.4f} s) for given max_vel/max_acc"
-            )
-        dur = max(dur_req, dt)
-
-    n_steps = max(1, int(math.ceil(dur / dt)))
-    actual_duration = n_steps * dt
-    t = np.linspace(0.0, actual_duration, n_steps + 1)
+    _, actual_duration, t = _resolve_ptp_time_grid(t_min, duration, dt, "quintic")
     u = t / actual_duration
 
     # Analytical quintic polynomial and derivatives
-    s = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+    s = quintic_s(u)
     sd = (30.0 * u**2 - 60.0 * u**3 + 30.0 * u**4) / actual_duration
     sdd = (60.0 * u - 180.0 * u**2 + 120.0 * u**3) / (actual_duration**2)
 
@@ -285,35 +301,11 @@ def plan_ptp_lspb(
 
     All joints are synchronized to reach the destination simultaneously.
     """
-    dt = _validate_dt(dt)
-    q0 = np.asarray(q0, dtype=np.float64)
-    q1 = np.asarray(q1, dtype=np.float64)
-    if q0.shape != q1.shape:
-        raise ValueError(f"q0 shape {q0.shape} != q1 shape {q1.shape}")
-    if not (np.all(np.isfinite(q0)) and np.all(np.isfinite(q1))):
-        raise ValueError("q0 and q1 must be finite")
-
+    dt, q0, q1, v_lim, a_lim, dq = _prepare_ptp_inputs(q0, q1, max_vel, max_acc, dt)
     n_joints = q0.size
-    v_lim = _validate_positive_limits(max_vel, n_joints, "max_vel")
-    a_lim = _validate_positive_limits(max_acc, n_joints, "max_acc")
-    dq = q1 - q0
-
     durations = [_lspb_duration_scalar(dq[i], v_lim[i], a_lim[i]) for i in range(n_joints)]
     t_opt = max(durations) if durations else 0.0
-    if duration is None:
-        dur = max(t_opt, dt)
-    else:
-        dur_req = _validate_positive_scalar(duration, "duration")
-        if t_opt > _EPS and dur_req < t_opt - 1e-9:
-            raise ValueError(
-                f"duration ({dur_req:.4f} s) is shorter than minimum feasible LSPB time "
-                f"({t_opt:.4f} s) for given max_vel/max_acc"
-            )
-        dur = max(dur_req, dt)
-
-    n_steps = max(1, int(math.ceil(dur / dt)))
-    actual_duration = n_steps * dt
-    t = np.linspace(0.0, actual_duration, n_steps + 1)
+    n_steps, actual_duration, t = _resolve_ptp_time_grid(t_opt, duration, dt, "LSPB")
 
     q = np.empty((n_steps + 1, n_joints), dtype=np.float64)
     qd = np.empty((n_steps + 1, n_joints), dtype=np.float64)
@@ -597,15 +589,10 @@ def plan_cartesian_line(
     u = t / actual_dur
 
     # Quintic scalar progress
-    s = 10.0 * u**3 - 15.0 * u**4 + 6.0 * u**5
+    s = quintic_s(u)
 
     waypoints_pos = p0[None, :] + s[:, None] * (p1 - p0)[None, :]
-    waypoints_quat = None
-    if quat1 is not None:
-        waypoints_quat = np.empty((n_steps + 1, 4), dtype=np.float64)
-        for i in range(n_steps + 1):
-            waypoints_quat[i] = quat0_n.copy()
-            mujoco.mju_quatIntegrate(waypoints_quat[i], vel_local, float(s[i]))
+    waypoints_quat = quat_path(quat0_n, quat1_n, s) if quat1 is not None else None
 
     data = eval_data if eval_data is not None else mujoco.MjData(model)
     if q_init is None:

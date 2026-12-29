@@ -457,7 +457,7 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
             patch.object(mujoco, "mj_collision", wraps=mujoco.mj_collision) as col_mock,
             patch.object(mujoco, "mj_forward", wraps=mujoco.mj_forward) as fwd_mock,
         ):
-            col_comb, dist_comb = checker._collision_and_distance(NEAR_MISS)
+            col_comb, dist_comb = checker.collision_and_distance(NEAR_MISS)
             n_combined = col_mock.call_count
             col_mock.reset_mock()
             col_sep = checker.in_collision(NEAR_MISS)
@@ -472,15 +472,15 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
         self.assertLess(dist_comb, checker.query_margin)
 
         # Strict < margin boundary: dist == safety_margin is NOT colliding.
-        self.assertEqual(checker._collision_and_distance(NEAR_MISS, safety_margin=dist_comb), (False, dist_comb))
+        self.assertEqual(checker.collision_and_distance(NEAR_MISS, safety_margin=dist_comb), (False, dist_comb))
         if dist_comb + 1e-6 <= checker.query_margin:
             self.assertEqual(
-                checker._collision_and_distance(NEAR_MISS, safety_margin=dist_comb + 1e-6),
+                checker.collision_and_distance(NEAR_MISS, safety_margin=dist_comb + 1e-6),
                 (True, dist_comb),
             )
 
         # Empty contact set returns (False, inf).
-        col_far, dist_far = checker._collision_and_distance([-1.5, -1.0])
+        col_far, dist_far = checker.collision_and_distance([-1.5, -1.0])
         self.assertFalse(col_far)
         self.assertEqual(dist_far, float("inf"))
 
@@ -488,7 +488,7 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
         g2_checker = CollisionChecker("xarm6_with_gripper", ignore_pairs=[("link_base", "world")])
         ready = g2_checker.data.qpos[:g2_checker.n_arm_qpos].copy()
         self.assertEqual(
-            g2_checker._collision_and_distance(ready, safety_margin=0.01),
+            g2_checker.collision_and_distance(ready, safety_margin=0.01),
             (g2_checker.in_collision(ready, safety_margin=0.01), g2_checker.min_distance(ready)),
         )
         strict_g2 = CollisionChecker(
@@ -496,11 +496,11 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
             ignore_pairs=[("link_base", "world")],
             ignore_intra_gripper=False,
         )
-        res_open = strict_g2._collision_and_distance(ready, safety_margin=0.01)
+        res_open = strict_g2.collision_and_distance(ready, safety_margin=0.01)
         tail = strict_g2.data.qpos[strict_g2.n_arm_qpos:].copy()
         closed_tail = np.full_like(tail, 0.85)
         strict_g2.set_non_arm_qpos(closed_tail)
-        res_closed = strict_g2._collision_and_distance(ready, safety_margin=0.01)
+        res_closed = strict_g2.collision_and_distance(ready, safety_margin=0.01)
         self.assertEqual(
             res_closed,
             (strict_g2.in_collision(ready, safety_margin=0.01), strict_g2.min_distance(ready)),

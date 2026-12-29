@@ -537,6 +537,7 @@ def test_b05_reordered_actuators_use_explicit_dof_order() -> None:
     assert summary.overload_steps == 0
     assert summary.max_feedforward_utilization == pytest.approx(9.81 / 20.0, abs=1e-6)
 
-    with pytest.raises(ValueError, match="ambiguous tau_ff order"):
-        mon.check_step(d, tau_ff=np.array([9.81, 0.0]))
-    assert mon.check_step(d, tau_ff=np.array([0.0, 9.81]), tau_ff_order="actuator") is None
+    # Reordered actuators: tau_ff is always expected in monitored arm-actuator order.
+    assert mon.check_step(d, tau_ff=np.array([0.0, 9.81])) is None
+    with pytest.raises(ValueError, match="tau_ff must be 1-D of length 2"):
+        mon.check_step(d, tau_ff=np.array([0.0]))

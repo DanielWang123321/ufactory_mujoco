@@ -4,8 +4,7 @@ Monitors simulated arm steps using exact pre-step inverse dynamics on an isolate
 contact/limit/equality-free ``MjModel`` clone via ``mujoco.mj_inverse`` (using
 ``(q_pre, qd_pre)`` paired with post-step ``data.qacc``). The combined motor drive
 torque ``tau_drive = tau_ff + tau_fb`` (bias feedforward + actuator feedback) is
-converted to equivalent current ``I = tau_drive / kt_output`` when output torque
-constants are known, and passed to :class:`CurrentCollisionDetector`.
+passed directly to :class:`CurrentCollisionDetector` as ``tau_measured_nm``.
 
 Friction handling:
 - When ``include_friction`` is ``False`` (``compensated`` profile),
@@ -49,7 +48,7 @@ from .collision_detection import (
     resolve_joint_coefficients,
 )
 from .compose import load_model
-from .joint_dynamics import arm_for_model_name, kt_output, model_name, profile_values
+from .joint_dynamics import arm_for_model_name, model_name, profile_values
 
 logger = logging.getLogger(__name__)
 
@@ -139,14 +138,6 @@ def collision_result_to_event_dict(
     return payload
 
 
-def _validate_sensitivity(value: object) -> int:
-    return _validate_int_in_range(value, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY)
-
-
-def _validate_real(value: object, name: str, *, allow_zero: bool) -> float:
-    return _validate_finite_float(value, name, allow_zero=allow_zero)
-
-
 @dataclass(frozen=True)
 class ArmCollisionMonitorConfig:
     """Configuration for closed-loop MuJoCo C31 current-dynamics collision monitoring."""
@@ -162,18 +153,24 @@ class ArmCollisionMonitorConfig:
     qdd_lpf_tau_s: float = 0.0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sensitivity", _validate_sensitivity(self.sensitivity))
+        object.__setattr__(
+            self,
+            "sensitivity",
+            _validate_int_in_range(
+                self.sensitivity, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY
+            ),
+        )
         if not isinstance(self.rebound_enabled, bool):
             raise TypeError("rebound_enabled must be a bool")
         object.__setattr__(
             self,
             "rebound_angle_rad",
-            _validate_real(self.rebound_angle_rad, "rebound_angle_rad", allow_zero=False),
+            _validate_finite_float(self.rebound_angle_rad, "rebound_angle_rad", allow_zero=False),
         )
         object.__setattr__(
             self,
             "rebound_duration_s",
-            _validate_real(self.rebound_duration_s, "rebound_duration_s", allow_zero=False),
+            _validate_finite_float(self.rebound_duration_s, "rebound_duration_s", allow_zero=False),
         )
         if self.mode not in _VALID_MODES:
             raise ValueError(f"mode must be one of {_VALID_MODES}, got {self.mode!r}")
@@ -182,14 +179,14 @@ class ArmCollisionMonitorConfig:
         object.__setattr__(
             self,
             "min_speed_rad_s",
-            _validate_real(self.min_speed_rad_s, "min_speed_rad_s", allow_zero=True),
+            _validate_finite_float(self.min_speed_rad_s, "min_speed_rad_s", allow_zero=True),
         )
         if self.qdd_source not in _VALID_QDD_SOURCES:
             raise ValueError(f"qdd_source must be one of {_VALID_QDD_SOURCES}, got {self.qdd_source!r}")
         object.__setattr__(
             self,
             "qdd_lpf_tau_s",
-            _validate_real(self.qdd_lpf_tau_s, "qdd_lpf_tau_s", allow_zero=True),
+            _validate_finite_float(self.qdd_lpf_tau_s, "qdd_lpf_tau_s", allow_zero=True),
         )
 
 
@@ -200,7 +197,7 @@ def resolve_collision_monitor_config(
     config: ArmCollisionMonitorConfig | None = None,
 ) -> ArmCollisionMonitorConfig:
     """Resolve explicit shortcut flags and optional ``ArmCollisionMonitorConfig`` without ambiguity."""
-    sens = _validate_sensitivity(sensitivity)
+    sens = _validate_int_in_range(sensitivity, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY)
     if not isinstance(rebound, bool):
         raise TypeError("collision_rebound must be a bool")
     if config is None:
@@ -307,13 +304,9 @@ class ArmCollisionMonitor:
 
         inferred_robot = robot_key if robot_key is not None else arm_for_model_name(model_name(model))
         self._robot_key = str(inferred_robot) if inferred_robot is not None else (model_name(model) or "arm")
-        self._canonical_arm: str | None = None
-        if inferred_robot is not None:
-            try:
-                _ = kt_output(str(inferred_robot))
-                self._canonical_arm = str(inferred_robot)
-            except Exception:
-                self._canonical_arm = None
+        self._canonical_arm: str | None = (
+            str(inferred_robot) if inferred_robot is not None else None
+        )
 
         resolved = resolve_joint_actuators(model, actuator_ids)
         self._act_ids = resolved.act_ids
@@ -330,13 +323,10 @@ class ArmCollisionMonitor:
             robot_key=self._canonical_arm,
         )
 
-        kt: np.ndarray | None = None
         joint_coeffs: CollisionJointCoefficients | None = None
-        if self._canonical_arm is not None and self._dof > 0:
-            raw_kt = kt_output(self._canonical_arm)
-            if raw_kt.shape == (self._dof,):
-                kt = raw_kt[list(phys_order)].copy() if phys_order is not None else raw_kt
-            base_coeffs = resolve_joint_coefficients(self._canonical_arm, self._dof)
+        if (self._canonical_arm is not None or phys_order is not None) and self._dof > 0:
+            coeff_key = self._canonical_arm if self._canonical_arm is not None else self._robot_key
+            base_coeffs = resolve_joint_coefficients(coeff_key, self._dof)
             if phys_order is not None:
                 order_idx = list(phys_order)
                 joint_coeffs = CollisionJointCoefficients(
@@ -346,20 +336,11 @@ class ArmCollisionMonitor:
                 )
             else:
                 joint_coeffs = base_coeffs
-        elif phys_order is not None and self._dof > 0:
-            base_coeffs = resolve_joint_coefficients(self._robot_key, self._dof)
-            order_idx = list(phys_order)
-            joint_coeffs = CollisionJointCoefficients(
-                torque_scale=base_coeffs.torque_scale[order_idx].copy(),
-                time_scale=base_coeffs.time_scale[order_idx].copy(),
-                is_small_joint=base_coeffs.is_small_joint[order_idx].copy(),
-            )
 
         self._detector = CurrentCollisionDetector(
             self._robot_key,
             max(1, self._dof),
             sensitivity=self._config.sensitivity if self._dof > 0 else 0,
-            kt_output_nm_per_a=kt if (kt is not None and kt.shape == (max(1, self._dof),)) else None,
             min_speed_rad_s=self._config.min_speed_rad_s,
             joint_coefficients=joint_coeffs if (joint_coeffs is not None and self._dof > 0) else None,
         )
@@ -480,7 +461,7 @@ class ArmCollisionMonitor:
     # -- configuration ------------------------------------------------------
     @staticmethod
     def _validate_tcp_load(mass_kg: float, com_m: Sequence[float]) -> tuple[float, np.ndarray]:
-        mass = _validate_real(mass_kg, "mass_kg", allow_zero=True)
+        mass = _validate_finite_float(mass_kg, "mass_kg", allow_zero=True)
         com = np.asarray(com_m, dtype=np.float64)
         if com.shape != (3,) or not np.all(np.isfinite(com)):
             raise ValueError(f"com_m must contain 3 finite coordinates (m), got {com.shape}")
@@ -488,7 +469,7 @@ class ArmCollisionMonitor:
 
     def set_sensitivity(self, value: int) -> None:
         """Set C31 sensitivity (0=off, 1..5=on), clearing accumulated credits."""
-        sens = _validate_sensitivity(value)
+        sens = _validate_int_in_range(value, "sensitivity", MIN_COLLISION_SENSITIVITY, MAX_COLLISION_SENSITIVITY)
         if self._dof == 0:
             self._detector.set_sensitivity(0)
             return
@@ -695,21 +676,12 @@ class ArmCollisionMonitor:
 
         tau_theory = self._compute_tau_theory(snapshot)
         tau_drive = snapshot.tau_ff + snapshot.tau_fb
-        kt = self._detector.kt_output_nm_per_a
-        if kt is not None:
-            result = self._detector.update(
-                tau_theory,
-                qd_rad_s=snapshot.qd_post,
-                dt_s=snapshot.dt_s,
-                currents_a=tau_drive / kt,
-            )
-        else:
-            result = self._detector.update(
-                tau_theory,
-                qd_rad_s=snapshot.qd_post,
-                dt_s=snapshot.dt_s,
-                tau_measured_nm=tau_drive,
-            )
+        result = self._detector.update(
+            tau_theory,
+            qd_rad_s=snapshot.qd_post,
+            dt_s=snapshot.dt_s,
+            tau_measured_nm=tau_drive,
+        )
 
         self._step_count += 1
         self._last_result = result
@@ -751,7 +723,7 @@ class ArmCollisionMonitor:
         result: CollisionCheckResult | None = None,
     ) -> np.ndarray:
         """Retreat ``rebound_joint`` along ``rebound_direction`` once per latched collision event."""
-        dt = _validate_real(dt_s, "dt_s", allow_zero=False)
+        dt = _validate_finite_float(dt_s, "dt_s", allow_zero=False)
         q_now = np.array(data.qpos[self._qpos_ids], dtype=np.float64, copy=True)
         if not self._rebound_enabled or not self.is_latched:
             return self.hold_stopped(data, q_now)

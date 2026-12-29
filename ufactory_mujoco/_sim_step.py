@@ -133,13 +133,19 @@ def step_with_arm_feedforward(
                 rk4_stage0=rk4,
             )
         if torque_monitor is not None:
-            tau_ff_full = np.zeros(int(model.nv), dtype=np.float64)
+            mon_dofs = torque_monitor._dof_ids
             if has_dofs and tau_ff is not None:
-                tau_ff_full[arm_dofs] = tau_ff
+                if not isinstance(arm_dofs, slice) and np.array_equal(arm_dofs, mon_dofs):
+                    ff_arm = tau_ff
+                else:
+                    tau_ff_full = np.zeros(int(model.nv), dtype=np.float64)
+                    tau_ff_full[arm_dofs] = tau_ff
+                    ff_arm = tau_ff_full[mon_dofs]
+            else:
+                ff_arm = np.zeros(len(mon_dofs), dtype=np.float64)
             torque_monitor.check_step(
                 data,
-                tau_ff=tau_ff_full,
-                tau_ff_order="dof",
+                tau_ff=ff_arm,
                 emit=not defer_torque_emit,
             )
     finally:

@@ -78,14 +78,7 @@ class CollisionChecker:
         self.data = mujoco.MjData(self.model)
         key_id = initial_keyframe(self.model)
         if key_id >= 0:
-            free_qpos: list[tuple[int, np.ndarray]] = []
-            for j in range(self.model.njnt):
-                if int(self.model.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE):
-                    adr = int(self.model.jnt_qposadr[j])
-                    free_qpos.append((adr, self.model.qpos0[adr:adr + 7].copy()))
             mujoco.mj_resetDataKeyframe(self.model, self.data, key_id)
-            for adr, q0 in free_qpos:
-                self.data.qpos[adr:adr + 7] = q0
             mujoco.mj_forward(self.model, self.data)
         self.safety_margin = float(safety_margin)
         self.query_margin = float(query_margin)
@@ -175,10 +168,10 @@ class CollisionChecker:
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_collision(self.model, self.data)
 
-    def _collision_and_distance(
+    def collision_and_distance(
         self, q: np.ndarray, *, safety_margin: float | None = None
     ) -> tuple[bool, float]:
-        """Evaluate collision status and closest filtered contact distance in one ``mj_forward``."""
+        """Evaluate collision status and closest filtered contact distance in one ``mj_collision``."""
         margin = self._resolve_safety_margin(safety_margin)
         contacts = self._contacts(q)
         min_dist = min((dist for _, _, dist in contacts), default=float("inf"))
@@ -187,13 +180,13 @@ class CollisionChecker:
 
     def in_collision(self, q: np.ndarray, *, safety_margin: float | None = None) -> bool:
         """True when any non-ignored contact is closer than the safety margin."""
-        margin = self._resolve_safety_margin(safety_margin)
-        return any(dist < margin for _, _, dist in self._contacts(q))
+        colliding, _ = self.collision_and_distance(q, safety_margin=safety_margin)
+        return colliding
 
     def min_distance(self, q: np.ndarray) -> float:
         """Closest contact distance (m); inf when nothing within query_margin."""
-        contacts = self._contacts(q)
-        return min((dist for _, _, dist in contacts), default=float("inf"))
+        _, min_dist = self.collision_and_distance(q)
+        return min_dist
 
 
 class PlanningError(RuntimeError):

@@ -1343,11 +1343,7 @@ def evaluate_sdk_sim_replay(
             pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
             ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
             rot_errors.append(quat_angle(quat_sh, quat_fw))
-            if hasattr(checker, "_collision_and_distance"):
-                colliding, dist = checker._collision_and_distance(q_fw)
-            else:
-                dist = float(checker.min_distance(q_fw))
-                colliding = bool(checker.in_collision(q_fw))
+            colliding, dist = checker.collision_and_distance(q_fw)
             distances.append(dist)
             if colliding:
                 failures.append(f"sample {idx}: firmware pose in collision (min_distance={dist:.6g} m)")

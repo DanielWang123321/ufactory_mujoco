@@ -1,20 +1,19 @@
 """Pick-and-place and box-packing task geometry, preflight checks, and detours.
 
-Waypoint IK and height probes use ``robot.eval_data`` and never step physics;
-``_close_until_contact`` steps the simulation while closing the gripper.
+Waypoint IK and height probes use ``robot.eval_data`` and never step physics.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
 
 from .calibration import apply_calibration_to_model
 from .kinematics import fk_pose, solve_ik_trajectory, tcp_line_targets
-from .planning import CollisionChecker, PlanningError, plan_collision_free
+from .planning import CollisionChecker, PlanningError, _edge_free, plan_collision_free
 
 if TYPE_CHECKING:
     from .sim_robot import SimRobot
@@ -32,30 +31,6 @@ _FINGER_PAIR = ("uflite_finger1", "uflite_finger2")
 _CHECK_RES = 0.02
 # Waypoints of one SimRobot.move_tcp straight line (its default ``steps``).
 _LINE_STEPS = 50
-
-
-def _close_until_contact(robot, object_body: str, gap_m: float, *, hold_s: float = 0.2) -> float:
-    """Command ``gap_m`` and shrink it until both pads touch, then hold ``hold_s`` to build the pinch.
-
-    Returns as soon as the grasp holds instead of after a fixed wait. Raises ``GraspError``
-    when the pads never touch, so the caller does not lift.
-    """
-    spec = getattr(robot, "_gripper_spec", None)
-    min_gap = float(spec.closed_gap_m) if spec is not None else 0.0
-    gap = gap_m
-
-    def touching() -> bool:
-        return robot.bilateral_finger_contact(object_body)
-
-    robot.set_gripper_gap(gap)
-    robot.settle_until(touching, 2.5)
-    while not touching() and gap > min_gap:
-        gap = max(min_gap, gap - 0.002)
-        robot.set_gripper_gap(gap)
-        robot.settle_until(touching, 0.3)
-    robot.settle(hold_s)
-    robot.require_bilateral_contact(object_body)
-    return gap
 
 
 def _flange_tcp_offset(robot: SimRobot, x: float, y: float, lift_z: float) -> tuple[float, np.ndarray]:
@@ -194,25 +169,29 @@ def _within_limits(q: np.ndarray, checker: CollisionChecker) -> bool:
     return bool(np.all(q >= checker.q_lo - 1e-9) and np.all(q <= checker.q_hi + 1e-9))
 
 
+def _check_segment_endpoints(
+    q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None]:
+    q0_arr = np.asarray(q0, dtype=float).reshape(-1)
+    q1_arr = np.asarray(q1, dtype=float).reshape(-1)
+    ends = np.vstack((q0_arr, q1_arr))
+    if not _within_limits(q0_arr, checker) or not _within_limits(q1_arr, checker):
+        return q0_arr, q1_arr, ends, "joint_limit"
+    if checker.in_collision(q0_arr) or checker.in_collision(q1_arr):
+        return q0_arr, q1_arr, ends, "collision"
+    return q0_arr, q1_arr, ends, None
+
+
 def _segment_blocked(checker: CollisionChecker, q0: np.ndarray, q1: np.ndarray) -> bool:
-    dist = float(np.linalg.norm(q1 - q0))
-    n = max(int(np.ceil(dist / _CHECK_RES)), 1)
-    for t in np.linspace(0.0, 1.0, n + 1):
-        if checker.in_collision(q0 + t * (q1 - q0)):
-            return True
-    return False
+    return not _edge_free(checker, q0, q1, _CHECK_RES, None)
 
 
 def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
                  seed: int = 0) -> tuple[np.ndarray, str | None]:
     """Return arm waypoints and a failure reason."""
-    q0 = np.asarray(q0, dtype=float).reshape(-1)
-    q1 = np.asarray(q1, dtype=float).reshape(-1)
-    ends = np.vstack((q0, q1))
-    if not _within_limits(q0, checker) or not _within_limits(q1, checker):
-        return ends, "joint_limit"
-    if checker.in_collision(q0) or checker.in_collision(q1):
-        return ends, "collision"
+    q0, q1, ends, reason = _check_segment_endpoints(q0, q1, checker)
+    if reason is not None:
+        return ends, reason
     if not _segment_blocked(checker, q0, q1):
         return ends, None
     try:
@@ -230,13 +209,9 @@ def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker,
     A clear line keeps the two end points. A blocked or unreachable line becomes a joint-space move
     (``detour``): the joint straight line when it is free, else a planned path.
     """
-    q0 = np.asarray(q0, dtype=float).reshape(-1)
-    q1 = np.asarray(q1, dtype=float).reshape(-1)
-    ends = np.vstack((q0, q1))
-    if not _within_limits(q0, checker) or not _within_limits(q1, checker):
-        return ends, "joint_limit", False
-    if checker.in_collision(q0) or checker.in_collision(q1):
-        return ends, "collision", False
+    q0, q1, ends, reason = _check_segment_endpoints(q0, q1, checker)
+    if reason is not None:
+        return ends, reason, False
     if line is not None and all(_within_limits(q, checker) for q in line) and not any(
             _segment_blocked(checker, qa, qb) for qa, qb in zip(line[:-1], line[1:], strict=True)):
         return ends, None, False
@@ -287,22 +262,22 @@ def _base_world_pairs(names: set[str]) -> list[tuple[str, str]]:
     return [(base_name, "world") for base_name in _BASE_BODIES if base_name in names]
 
 
-def make_checker(scene) -> CollisionChecker:
-    """Penetration-only checker that checks floor contacts while ignoring base-floor, cube, and finger pair."""
+def _make_task_checker(scene, ignore_bodies: Any) -> CollisionChecker:
     checker = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
     names = {checker.model.body(i).name for i in range(checker.model.nbody)}
     checker.add_ignore_pairs([*_finger_pairs(names), *_base_world_pairs(names)])
-    checker.add_ignore_bodies(_IGNORED_BODIES)
+    checker.add_ignore_bodies(ignore_bodies(names))
     return checker
+
+
+def make_checker(scene) -> CollisionChecker:
+    """Penetration-only checker that checks floor contacts while ignoring base-floor, cube, and finger pair."""
+    return _make_task_checker(scene, lambda _names: _IGNORED_BODIES)
 
 
 def make_box_pack_checker(scene) -> CollisionChecker:
     """Penetration-only checker: feed props and base-floor ignored, floor and pack box are checked."""
-    checker = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
-    names = {checker.model.body(i).name for i in range(checker.model.nbody)}
-    checker.add_ignore_pairs([*_finger_pairs(names), *_base_world_pairs(names)])
-    checker.add_ignore_bodies([n for n in names if n.startswith(_BOX_PACK_PREFIXES)])
-    return checker
+    return _make_task_checker(scene, lambda names: [n for n in names if n.startswith(_BOX_PACK_PREFIXES)])
 
 
 def _ik_full(robot, pos: np.ndarray, q_init: np.ndarray) -> np.ndarray | None:

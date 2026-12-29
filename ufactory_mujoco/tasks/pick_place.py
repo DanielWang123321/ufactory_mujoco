@@ -24,14 +24,19 @@ from ufactory_mujoco import CollisionMonitorError, SimRobot
 from ufactory_mujoco._rotations import quat_angle
 from ufactory_mujoco.preflight import (
     GRIP_DOWN_QUAT,
-    _close_until_contact,
     preflight_pick_place,
     scene_table_z,
     tcp_task_heights,
 )
 
 from . import _common
-from ._common import manipulation_main, task_report, write_collision_task_report, write_report
+from ._common import (
+    close_until_contact,
+    manipulation_main,
+    task_report,
+    write_collision_task_report,
+    write_report,
+)
 
 
 def _points_down_above(pos: np.ndarray, quat: np.ndarray, xy, min_z: float) -> bool:
@@ -157,7 +162,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
             print(f"  Close gripper to gap {task.grasp_gap_m * 1000:.0f} mm ...")
             active_phase = "grasp"
             with robot.collision_phase(active_phase):
-                gap = _close_until_contact(robot, "cube", task.grasp_gap_m)
+                gap = close_until_contact(robot, "cube", task.grasp_gap_m)
             if _common.viewer_closed(robot):
                 break
             print(f"  Bilateral pad contact at {gap * 1000:.0f} mm; lifting ...")

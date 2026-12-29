@@ -16,7 +16,6 @@ from ufactory_mujoco import (
     load_model,
     resolve_model_path,
 )
-from ufactory_mujoco import compose as compose_mod
 from ufactory_mujoco import robots as robots_mod
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,7 +72,6 @@ def test_excluded_cameras_graceful_degradation(tmp_path: Path, monkeypatch: pyte
     """When gemini_305 and zed_x_nano are absent (as in PyPI wheel), discovery skips them and loads raise."""
     filtered_root = _mirror_models_without_excluded(tmp_path / "models")
     monkeypatch.setattr(robots_mod, "MODELS_ROOT", filtered_root)
-    monkeypatch.setattr(compose_mod, "MODELS_ROOT", filtered_root)
 
     models = available_models()
     assert "xarm6" in models
@@ -105,7 +103,6 @@ def test_export_model_failure_creates_no_empty_dir_and_release_metadata(
 
     filtered_root = _mirror_models_without_excluded(tmp_path / "models")
     monkeypatch.setattr(robots_mod, "MODELS_ROOT", filtered_root)
-    monkeypatch.setattr(compose_mod, "MODELS_ROOT", filtered_root)
 
     out_dir = tmp_path / "should_not_exist"
     with pytest.raises(ModelResourceError, match="UFACTORY_MUJOCO_MODELS"):
@@ -136,7 +133,6 @@ def test_p2_batch5_cli_examples_and_link_checker(
 
     filtered_root = _mirror_models_without_excluded(tmp_path / "models")
     monkeypatch.setattr(robots_mod, "MODELS_ROOT", filtered_root)
-    monkeypatch.setattr(compose_mod, "MODELS_ROOT", filtered_root)
 
     rc_cli = cli_main(["export-model", "gemini_305", "--out-dir", str(tmp_path / "out_gemini")])
     assert rc_cli == 1
