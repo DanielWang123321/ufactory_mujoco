@@ -136,30 +136,6 @@ def extract_sdk_code(result: Any) -> tuple[int | None, Any]:
     return strict_int(result), None
 
 
-def parse_err_warn_reply(
-    res: Any,
-    *,
-    label: str = "get_err_warn_code()",
-    error_cls: type[Exception] = RuntimeError,
-    require_warn: bool = True,
-) -> tuple[int, int]:
-    """Strictly parse a ``get_err_warn_code()`` reply into ``(error_code, warn_code)``."""
-    if not isinstance(res, (tuple, list)) or len(res) != 2:
-        raise error_cls(f"{label} returned invalid response {res!r}")
-    code = strict_int(res[0])
-    if code is None or code != 0:
-        raise error_cls(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
-    pair = res[1]
-    min_len = 2 if require_warn else 1
-    if not isinstance(pair, (tuple, list)) or len(pair) < min_len:
-        raise error_cls(f"{label} returned invalid payload {res!r}")
-    err_code = strict_int(pair[0])
-    warn_code = strict_int(pair[1]) if len(pair) >= 2 else (0 if not require_warn else None)
-    if err_code is None or warn_code is None:
-        raise error_cls(f"{label} returned non-integer codes {res!r}")
-    return err_code, warn_code
-
-
 def read_err_warn_code(
     arm: Any,
     *,
@@ -172,7 +148,17 @@ def read_err_warn_code(
         res = getter()
         if not isinstance(res, tuple) or len(res) != 2:
             raise error_cls(f"{label} returned invalid response {res!r}")
-        return parse_err_warn_reply(res, label=label, error_cls=error_cls, require_warn=True)
+        code = strict_int(res[0])
+        if code is None or code != 0:
+            raise error_cls(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
+        pair = res[1]
+        if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+            raise error_cls(f"{label} returned invalid payload {res!r}")
+        err_code = strict_int(pair[0])
+        warn_code = strict_int(pair[1])
+        if err_code is None or warn_code is None:
+            raise error_cls(f"{label} returned non-integer codes {res!r}")
+        return err_code, warn_code
     raw_err = getattr(arm, "error_code", 0)
     raw_warn = getattr(arm, "warn_code", 0)
     err_code = 0 if raw_err is None else strict_int(raw_err)
@@ -184,10 +170,27 @@ def read_err_warn_code(
     return err_code, warn_code
 
 
+def require_sdk_reply(
+    reply: Any,
+    *,
+    label: str = "SDK call",
+    error_cls: type[Exception] = RuntimeError,
+) -> tuple[int, Any]:
+    """Strictly parse ``code`` or ``(code, payload)`` from an SDK call; raises on malformed replies."""
+    if isinstance(reply, (tuple, list)) and len(reply) > 2:
+        raise error_cls(f"{label} returned malformed reply {reply!r}")
+    code, payload = extract_sdk_code(reply)
+    if code is None:
+        raise error_cls(f"{label} returned non-integer code {reply!r}")
+    return code, payload
+
+
 def read_controller_state(
     arm: Any,
     *,
     label: str = "get_state()",
+    allow_attr_fallback: bool = True,
+    catch_exc: bool = True,
 ) -> tuple[int | None, str | None]:
     """Single strict controller-state read; returns ``(state, None)`` or ``(None, reason)``."""
     getter = getattr(arm, "get_state", None)
@@ -195,21 +198,45 @@ def read_controller_state(
         try:
             res = getter()
         except Exception as exc:
+            if not catch_exc:
+                raise
             return None, f"{label} raised {type(exc).__name__}: {exc}"
         if not isinstance(res, tuple) or len(res) != 2:
             return None, f"{label} returned invalid response {res!r}"
         code = strict_int(res[0])
         state = strict_int(res[1])
         if code is None or state is None:
-            return None, f"{label} returned non-integer response {res!r}"
+            return None, f"{label} returned invalid response {res!r}"
         if code != 0:
             return None, f"{label} failed with SDK code {code}"
         return state, None
-    raw_state = getattr(arm, "state", None)
+    if not allow_attr_fallback:
+        return None, f"{label} is unavailable"
+    try:
+        raw_state = getattr(arm, "state", None)
+    except Exception as exc:
+        if not catch_exc:
+            raise
+        return None, f"reading state raised {type(exc).__name__}: {exc}"
     state = strict_int(raw_state)
     if state is None:
         return None, f"controller state is unreadable (state={raw_state!r})"
     return state, None
+
+
+def require_controller_state(
+    arm: Any,
+    *,
+    label: str = "get_state()",
+    error_cls: type[Exception] = RuntimeError,
+    allow_attr_fallback: bool = True,
+    suffix: str = "",
+) -> int:
+    """Read controller state strictly, raising ``error_cls`` on any failure."""
+    state, reason = read_controller_state(arm, label=label, allow_attr_fallback=allow_attr_fallback)
+    if state is None:
+        raise error_cls(f"{reason or f'{label} returned unreadable state'}{suffix}")
+    return state
 
 
 def parse_tcp_load(

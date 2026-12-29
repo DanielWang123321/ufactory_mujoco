@@ -17,7 +17,10 @@ import numpy as np
 
 from ._rotations import quat_angle, rotation_angle
 from ._sdk import (
+    REPORT_STATE_STOPPING,
     parse_tcp_load,
+    read_controller_state,
+    require_controller_state,
     strict_bool_flag,
 )
 from ._sdk import (
@@ -47,7 +50,6 @@ _ISSUER = object()
 REPORT_STATE_IN_MOTION = 1
 REPORT_STATE_SLEEPING = 2  # stationary ready state after set_state(0)
 REPORT_STATE_PAUSED = 3
-REPORT_STATE_STOPPING = 4  # high-deceleration emergency/fast stop
 REPORT_STATE_DECEL_STOP = 5  # smooth deceleration / mode-or-parameter-reset stop
 REPORT_READY_STATES = (REPORT_STATE_IN_MOTION, REPORT_STATE_SLEEPING)
 # Post-set_state(0) settle time: covers firmware transition and port-30002 report refresh.
@@ -59,6 +61,10 @@ STILLNESS_TOL_RAD = 1e-4
 
 class SafetyGateError(RuntimeError):
     """Raised when a hardware safety gate condition fails (fail-closed)."""
+
+
+class ControllerStoppedError(SafetyGateError):
+    """Raised when the controller is confirmed in STOP state (4)."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -228,18 +234,11 @@ def assert_controller_healthy(arm: Any, *, reject_stop: bool = False) -> None:
             f"controller has active warn_code={warn_code}; inspect and recover manually in xArm Studio"
         )
     if reject_stop:
-        state_getter = getattr(arm, "get_state", None)
-        state: int | None
-        if callable(state_getter):
-            code, state = parse_get_state_response(state_getter(), label="get_state()")
-            if code != 0:
-                raise SafetyGateError(f"get_state() failed with SDK code {code}; refusing to continue")
-        else:
-            state = _strict_int(getattr(arm, "state", None))
-            if state is None:
-                raise SafetyGateError("controller state is unreadable; refusing to continue")
+        state = require_controller_state(
+            arm, label="get_state()", error_cls=SafetyGateError, suffix="; refusing to continue"
+        )
         if state == REPORT_STATE_STOPPING:
-            raise SafetyGateError(
+            raise ControllerStoppedError(
                 "controller is in STOP state (4); refusing to resume motion automatically"
             )
 
@@ -287,6 +286,18 @@ def verify_controller_robot(arm: Any, robot: str, *, strict: bool = True) -> str
     return reported
 
 
+def verify_controller_identity(arm: Any, robot: str) -> str:
+    """Verify controller health, device type, and return its serial number."""
+    robot_key = canonical_robot_key(robot)
+    assert_controller_healthy(arm)
+    try:
+        sn = get_robot_sn(arm)
+    except CalibrationError as exc:
+        raise SafetyGateError(str(exc)) from exc
+    verify_controller_robot(arm, robot_key)
+    return sn
+
+
 def verify_hardware_identity_and_calibration(
     arm: Any,
     *,
@@ -299,13 +310,7 @@ def verify_hardware_identity_and_calibration(
         raise SafetyGateError(
             "missing --calibration YAML; hardware connection requires a robot-bound calibration file"
         )
-    assert_controller_healthy(arm)
-    try:
-        sn = get_robot_sn(arm)
-    except CalibrationError as exc:
-        raise SafetyGateError(str(exc)) from exc
-
-    verify_controller_robot(arm, robot_key)
+    sn = verify_controller_identity(arm, robot_key)
 
     try:
         if isinstance(calibration_path, KinematicsCalibration):
@@ -519,36 +524,12 @@ def confirm_controller_stopped(
 
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     poll = max(0.001, float(poll_s))
-    state_getter = getattr(arm, "get_state", None)
     last_desc = "unreadable"
     while True:
-        st_val: int | None
-        if callable(state_getter):
-            try:
-                st_code, st_val = parse_get_state_response(
-                    state_getter(), label=f"{label} readback get_state()"
-                )
-            except SafetyGateError as exc:
-                last_desc = str(exc)
-            except Exception as exc:
-                last_desc = f"get_state() raised {type(exc).__name__}: {exc}"
-            else:
-                if st_code == 0 and st_val == REPORT_STATE_STOPPING:
-                    return True, []
-                last_desc = (
-                    f"get_state() returned SDK code {st_code}"
-                    if st_code != 0
-                    else f"state={st_val}"
-                )
-        else:
-            try:
-                st_val = _strict_int(getattr(arm, "state", None))
-            except Exception as exc:
-                last_desc = f"reading state raised {type(exc).__name__}: {exc}"
-            else:
-                if st_val == REPORT_STATE_STOPPING:
-                    return True, []
-                last_desc = f"state={st_val!r}"
+        st_val, reason = read_controller_state(arm, label=f"{label} readback get_state()")
+        if st_val == REPORT_STATE_STOPPING:
+            return True, []
+        last_desc = reason if reason is not None else f"state={st_val}"
         if time.monotonic() >= deadline:
             break
         time.sleep(poll)
@@ -579,7 +560,6 @@ def exit_controller_simulation(
     ),
     on_stop_confirmed: Callable[[], None] | None = None,
     wait_false_fn: Callable[[float], None] | None = None,
-    use_keyword_arg: bool = False,
 ) -> SimExitResult:
     """Confirm STOP state (4), disable controller simulation mode, and verify False readback.
 
@@ -600,11 +580,7 @@ def exit_controller_simulation(
     errors: list[str] = []
     read_exc: Exception | None = None
     try:
-        raw_code = (
-            arm.set_simulation_robot(on_off=False)
-            if use_keyword_arg
-            else arm.set_simulation_robot(False)
-        )
+        raw_code = arm.set_simulation_robot(False)
         disable_code = _strict_int(raw_code)
         if disable_code is None or disable_code != 0:
             errors.append(f"set_simulation_robot(False) returned {raw_code!r}")
@@ -685,15 +661,13 @@ def verify_ready_state(
         if wait_s > 0.0:
             time.sleep(wait_s)
         assert_controller_healthy(arm)
-        state_getter = getattr(arm, "get_state", None)
-        if not callable(state_getter):
-            raise SafetyGateError(f"get_state() after {label} is unavailable; controller stopped")
-        code, state = parse_get_state_response(
-            state_getter(),
+        state = require_controller_state(
+            arm,
             label=f"get_state() after {label}",
+            error_cls=SafetyGateError,
+            allow_attr_fallback=False,
+            suffix="; controller stopped",
         )
-        if code != 0:
-            raise SafetyGateError(f"get_state() after {label} failed with SDK code {code}; controller stopped")
         if state not in allowed:
             expected_desc = str(allowed[0]) if len(allowed) == 1 else repr(allowed)
             raise SafetyGateError(
@@ -736,14 +710,13 @@ def prepare_arm_for_motion(
     def _read_prepare_state(step_label: str) -> int | None:
         state_getter = getattr(arm, "get_state", None)
         if callable(state_getter):
-            code, cur_state = parse_get_state_response(
-                state_getter(), label=f"get_state() during {step_label}"
+            return require_controller_state(
+                arm,
+                label=f"get_state() during {step_label}",
+                error_cls=SafetyGateError,
+                allow_attr_fallback=False,
+                suffix="; refusing to continue",
             )
-            if code != 0:
-                raise SafetyGateError(
-                    f"get_state() during {step_label} failed with SDK code {code}; refusing to continue"
-                )
-            return cur_state
         return _strict_int(getattr(arm, "state", None))
 
     operations: list[tuple[str, Any]] = []
@@ -760,7 +733,7 @@ def prepare_arm_for_motion(
         if initial_state is None:
             raise SafetyGateError("controller state is unreadable; refusing to continue")
         if initial_state == REPORT_STATE_STOPPING:
-            raise SafetyGateError(
+            raise ControllerStoppedError(
                 "controller is in STOP state (4); refusing to resume motion automatically"
             )
         left_initial_stop = True
@@ -787,7 +760,7 @@ def prepare_arm_for_motion(
                         )
                     if post_op_state == REPORT_STATE_STOPPING:
                         stopped = True
-                        raise SafetyGateError(
+                        raise ControllerStoppedError(
                             f"controller entered STOP state (4) during {op_label}; "
                             "keeping STOP state and refusing to resume motion automatically"
                         )
@@ -827,9 +800,12 @@ def assert_arm_still(
     context: str = "sdk-sim",
 ) -> np.ndarray:
     """Refuse to enter simulation/replay while the controller is in motion; return joint angles."""
-    code_state, state_now = parse_get_state_response(arm.get_state(), label=f"{context} get_state()")
-    if code_state != 0:
-        raise SafetyGateError(f"{context} get_state() failed with SDK code {code_state}")
+    state_now = require_controller_state(
+        arm,
+        label=f"{context} get_state()",
+        error_cls=SafetyGateError,
+        allow_attr_fallback=False,
+    )
     if state_now == REPORT_STATE_IN_MOTION:
         raise SafetyGateError(
             f"controller reports state 1 (in motion); {context} refused until the arm is still"
@@ -940,12 +916,7 @@ def authorize_dynamics_hardware_check(
         calib_sha = calib.sha256
     else:
         robot_key = canonical_robot_key(robot)
-        assert_controller_healthy(arm)
-        verify_controller_robot(arm, robot_key)
-        try:
-            sn = get_robot_sn(arm)
-        except CalibrationError as exc:
-            raise SafetyGateError(str(exc)) from exc
+        sn = verify_controller_identity(arm, robot_key)
         calib_sha = "nominal"
     if not preflight_ok:
         raise SafetyGateError("preflight failed; real motion is forbidden")
@@ -1069,14 +1040,10 @@ def _wait_for_servo_ready(arm: Any, timeout_s: float = 2.0, *, require_simulatio
         assert_controller_healthy(arm, reject_stop=True)
         if require_simulation:
             assert_controller_in_simulation_mode(arm, action="wait for servo ready")
-        code, state = parse_get_state_response(arm.get_state(), label="servo-ready get_state()")
+        state, _ = read_controller_state(arm, label="servo-ready get_state()", allow_attr_fallback=False)
         mode_raw = getattr(arm, "mode", 1)
         mode_val = 1 if mode_raw is None else _strict_int(mode_raw)
-        if (
-            code == 0
-            and state in REPORT_READY_STATES
-            and mode_val == 1
-        ):
+        if state in REPORT_READY_STATES and mode_val == 1:
             return
         time.sleep(0.03)
     raise SafetyGateError(f"controller did not enter servo-ready state within {timeout_s}s")
@@ -1252,46 +1219,23 @@ def run_sdk_simulation(
                             "controller lost simulation mode before cleanup "
                             f"(is_simulation_robot={raw_sim!r})"
                         )
-                state_getter = getattr(arm, "get_state", None)
-                st_val: int | None
-                if callable(state_getter):
-                    try:
-                        st_code, st_val = parse_get_state_response(
-                            state_getter(), label="sdk-sim cleanup get_state()"
-                        )
-                    except SafetyGateError as exc:
-                        cleanup_errors.append(f"controller state invalid before cleanup ({exc})")
-                    except Exception as exc:
-                        cleanup_entry_exc = cleanup_entry_exc or exc
-                        cleanup_errors.append(
-                            f"get_state() before cleanup raised {type(exc).__name__}: {exc}"
-                        )
-                    else:
-                        if st_code != 0:
-                            cleanup_errors.append(
-                                f"get_state() before cleanup failed with SDK code {st_code}"
-                            )
-                        elif st_val == REPORT_STATE_STOPPING:
-                            cleanup_errors.append(
-                                "controller entered STOP state (4) before cleanup; "
-                                "keeping STOP and skipping ready restore"
-                            )
+                try:
+                    st_val, st_reason = read_controller_state(
+                        arm, label="sdk-sim cleanup get_state()", catch_exc=False
+                    )
+                except Exception as exc:
+                    cleanup_entry_exc = cleanup_entry_exc or exc
+                    cleanup_errors.append(
+                        f"get_state() before cleanup raised {type(exc).__name__}: {exc}"
+                    )
                 else:
-                    try:
-                        st_val = _strict_int(getattr(arm, "state", None))
-                    except Exception as exc:
-                        cleanup_entry_exc = cleanup_entry_exc or exc
+                    if st_reason is not None:
+                        cleanup_errors.append(f"{st_reason} before cleanup")
+                    elif st_val == REPORT_STATE_STOPPING:
                         cleanup_errors.append(
-                            f"reading controller state before cleanup raised {type(exc).__name__}: {exc}"
+                            "controller entered STOP state (4) before cleanup; "
+                            "keeping STOP and skipping ready restore"
                         )
-                    else:
-                        if st_val is None:
-                            cleanup_errors.append("controller state unreadable before cleanup")
-                        elif st_val == REPORT_STATE_STOPPING:
-                            cleanup_errors.append(
-                                "controller entered STOP state (4) before cleanup; "
-                                "keeping STOP and skipping ready restore"
-                            )
             # Flush any queued virtual motion commands and confirm STOP before leaving simulation mode.
             exit_res = exit_controller_simulation(
                 arm,

@@ -34,6 +34,7 @@ from ..safety import (
     REPORT_STATE_SLEEPING,
     REPORT_STATE_STOPPING,
     ControllerSimApproval,
+    ControllerStoppedError,
     MotionApproval,
     SafetyGateError,
     _strict_int,
@@ -498,7 +499,7 @@ class RealRobotSession:
         try:
             assert_controller_healthy(arm, reject_stop=not allow_stop)
         except SafetyGateError as exc:
-            if not allow_stop and "STOP state (4)" in str(exc):
+            if not allow_stop and isinstance(exc, ControllerStoppedError):
                 self._stopped = True
             raise SafetyGateError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
         selected_mode = mode if mode is not None else self._motion_mode
@@ -513,8 +514,8 @@ class RealRobotSession:
             )
         except BaseException as exc:
             if (
-                getattr(exc, "_prepare_motion_stopped", False)
-                or "STOP state (4)" in str(exc)
+                isinstance(exc, ControllerStoppedError)
+                or getattr(exc, "_prepare_motion_stopped", False)
                 or "controller stopped" in str(exc)
             ):
                 self._stopped = True
@@ -864,7 +865,6 @@ class RealRobotSession:
                         wait_false_fn=lambda timeout_s: self.wait_for_simulation_robot(
                             False, timeout_s=timeout_s
                         ),
-                        use_keyword_arg=True,
                     )
                     problems.extend(exit_res.errors)
                     if not exit_res.stop_confirmed:

@@ -20,7 +20,16 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ._sdk import MIN_XARM_SDK_VERSION_STR, connect_xarm_sdk, ensure_xarm_sdk_version, is_xarm_sdk_instance
+from ._sdk import (
+    MIN_XARM_SDK_VERSION_STR,
+    connect_xarm_sdk,
+    ensure_xarm_sdk_version,
+    extract_sdk_code,
+    is_xarm_sdk_instance,
+    read_controller_state,
+    require_controller_state,
+    require_sdk_reply,
+)
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
 )
@@ -34,11 +43,9 @@ from .bio_g2 import (
     speed_rpm_from_mm_s as bio_g2_speed_rpm_from_mm_s,
 )
 from .calibration import (
-    CalibrationError,
     KinematicsCalibration,
     apply_calibration_to_model,
     canonical_robot_key,
-    get_robot_sn,
     read_tcp_offset,
 )
 from .collision_detection import MAX_COLLISION_SENSITIVITY, MIN_COLLISION_SENSITIVITY
@@ -72,17 +79,17 @@ from .safety import (
     REPORT_STATE_IN_MOTION,
     REPORT_STATE_PAUSED,
     REPORT_STATE_STOPPING,
+    ControllerStoppedError,
     MotionApproval,
     SafetyGateError,
     _strict_int,
     _wait_for_servo_ready,
     assert_controller_healthy,
-    parse_get_state_response,
     prepare_arm_for_motion,
     read_arm_joint_positions,
     read_measured_arm_joint_positions,
     tool_load_in_flange,
-    verify_controller_robot,
+    verify_controller_identity,
     verify_hardware_identity_and_calibration,
 )
 from .trajectory import JointTrajectory
@@ -111,11 +118,6 @@ STREAM_SETTLE_TOL_RAD = 2e-3        # measured joints against the last sample af
 STREAM_SETTLE_TIMEOUT_S = 1.0
 STREAM_MINOR_LATE_FRACTION = 0.25   # a sample later than this fraction of dt is a minor miss
 STREAM_MINOR_LATE_LIMIT = 3         # minor misses within one second that stop the stream
-
-
-def _read_measured_joints(arm: Any, dof: int) -> np.ndarray:
-    """Encoder joint angles (rad); never falls back to target angles."""
-    return read_measured_arm_joint_positions(arm, dof)
 
 
 class _SystemClock:
@@ -157,13 +159,6 @@ class StreamStats:
         }
 
 
-def _parse_tgpio_code(raw: Any) -> int | None:
-    """Parse ``tgpio_set_digital`` return value (``list[int]`` or scalar int) without raising."""
-    if isinstance(raw, (list, tuple)):
-        return _strict_int(raw[0]) if raw else None
-    return _strict_int(raw)
-
-
 def _suction_outputs_released(getter: Any, suction_pin: int, release_pin: int) -> bool:
     """Return True when TGPIO output telemetry confirms suction=0 and release=1."""
     if not callable(getter):
@@ -185,9 +180,9 @@ def _suction_outputs_released(getter: Any, suction_pin: int, release_pin: int) -
 
 def _sdk_code(result: Any) -> int:
     """Strict SDK return code of ``code`` or ``(code, value)`` (rejects bools, floats, None)."""
-    raw = result[0] if isinstance(result, (tuple, list)) else result
-    code = _strict_int(raw)
+    code, _ = extract_sdk_code(result)
     if code is None:
+        raw = result[0] if isinstance(result, (tuple, list)) and result else result
         raise SafetyGateError(f"SDK returned non-integer code {raw!r}")
     return code
 
@@ -263,26 +258,11 @@ class XArmRobot(RobotInterface):
                 self.serial_number = sn
                 self._calibration = calib
             else:
-                assert_controller_healthy(self._arm)
-                verify_controller_robot(self._arm, self.robot_key)
-                try:
-                    self.serial_number = get_robot_sn(self._arm)
-                except CalibrationError as exc:
-                    raise SafetyGateError(str(exc)) from exc
+                self.serial_number = verify_controller_identity(self._arm, self.robot_key)
 
             # Treat an already-ready controller at connect time as active session state so
             # a subsequent STOP (4) is rejected as a mid-session interrupt rather than initial state.
-            init_state: int | None = None
-            state_getter = getattr(self._arm, "get_state", None)
-            if callable(state_getter):
-                try:
-                    st_code, st_val = parse_get_state_response(state_getter(), label="init get_state()")
-                    if st_code == 0:
-                        init_state = st_val
-                except Exception:
-                    init_state = None
-            else:
-                init_state = _strict_int(getattr(self._arm, "state", None))
+            init_state, _ = read_controller_state(self._arm, label="init get_state()")
             if init_state in REPORT_READY_STATES:
                 self._has_prepared_motion = True
 
@@ -418,7 +398,7 @@ class XArmRobot(RobotInterface):
         try:
             assert_controller_healthy(self._arm, reject_stop=reject_stop)
         except SafetyGateError as exc:
-            if reject_stop and "STOP state (4)" in str(exc):
+            if reject_stop and isinstance(exc, ControllerStoppedError):
                 self._stopped_mid_session = True
                 self._motion_prepared_mode = None
             raise
@@ -428,7 +408,7 @@ class XArmRobot(RobotInterface):
         self._approval = approval
         self.read_only = False
 
-    def _require_motion_unlocked(self, action: str) -> None:
+    def _require_motion_unlocked(self, action: str) -> int | None:
         if self.read_only or self._approval is None:
             raise SafetyGateError(
                 f"{action} refused: session is read-only or lacks MotionApproval (--confirm-real)"
@@ -438,28 +418,23 @@ class XArmRobot(RobotInterface):
             raise SafetyGateError(
                 f"{action} refused: session entered STOP (state=4); refusing to auto-resume motion"
             )
+        state_val: int | None = None
         if self._has_prepared_motion or self._motion_prepared_mode is not None:
-            state_getter = getattr(self._arm, "get_state", None)
-            state_val: int | None
-            if callable(state_getter):
-                code, state_val = parse_get_state_response(state_getter(), label=f"{action} get_state()")
-                if code != 0:
-                    raise SafetyGateError(f"{action} get_state() failed with SDK code {code}")
-            else:
-                state_val = _strict_int(getattr(self._arm, "state", None))
-                if state_val is None:
-                    raise SafetyGateError(f"{action} refused: controller state is unreadable")
+            state_val = require_controller_state(
+                self._arm, label=f"{action} get_state()", error_cls=SafetyGateError
+            )
             if state_val == REPORT_STATE_STOPPING:
                 self._stopped_mid_session = True
                 self._motion_prepared_mode = None
-                raise SafetyGateError(
+                raise ControllerStoppedError(
                     f"{action} refused: controller entered STOP state (4) mid-session; "
                     "refusing to auto-resume motion"
                 )
         self._assert_ft_sensor_model_match()
+        return state_val
 
     def _prepare_mode(self, mode: int) -> None:
-        self._require_motion_unlocked(f"set_mode({mode})")
+        actual_state = self._require_motion_unlocked(f"set_mode({mode})")
         already_prepared = self._has_prepared_motion or (self._motion_prepared_mode is not None)
         actual_mode_raw = getattr(self._arm, "mode", _MISSING)
         actual_mode = (
@@ -467,20 +442,14 @@ class XArmRobot(RobotInterface):
             if (actual_mode_raw is _MISSING or actual_mode_raw is None)
             else _strict_int(actual_mode_raw)
         )
-        state_getter = getattr(self._arm, "get_state", None)
-        actual_state: int | None
-        if callable(state_getter):
-            code, actual_state = parse_get_state_response(state_getter(), label="set_mode get_state()")
-            if code != 0:
-                raise SafetyGateError(f"get_state() before set_mode({mode}) failed with SDK code {code}")
-        else:
-            actual_state = _strict_int(getattr(self._arm, "state", None))
-            if actual_state is None:
-                raise SafetyGateError("controller state is unreadable before set_mode")
+        if actual_state is None:
+            actual_state = require_controller_state(
+                self._arm, label=f"get_state() before set_mode({mode})", error_cls=SafetyGateError
+            )
         if already_prepared and actual_state == REPORT_STATE_STOPPING:
             self._stopped_mid_session = True
             self._motion_prepared_mode = None
-            raise SafetyGateError(
+            raise ControllerStoppedError(
                 "controller entered STOP state (4) mid-session; refusing to auto-resume motion"
             )
         if (
@@ -500,8 +469,8 @@ class XArmRobot(RobotInterface):
             )
         except BaseException as exc:
             if (
-                getattr(exc, "_prepare_motion_stopped", False)
-                or "STOP state (4)" in str(exc)
+                isinstance(exc, ControllerStoppedError)
+                or getattr(exc, "_prepare_motion_stopped", False)
                 or "controller stopped" in str(exc)
             ):
                 self._stopped_mid_session = True
@@ -632,15 +601,7 @@ class XArmRobot(RobotInterface):
                 ew_w = _strict_int(res[1][1])
                 if ew_e is not None and ew_w is not None:
                     err, warn = ew_e, ew_w
-        state_val: int | None = None
-        state_getter = getattr(self._arm, "get_state", None)
-        if callable(state_getter):
-            res = state_getter()
-            if isinstance(res, tuple) and len(res) == 2 and _strict_int(res[0]) == 0:
-                state_val = _strict_int(res[1])
-        if state_val is None:
-            raw_state = getattr(self._arm, "state", None)
-            state_val = _strict_int(raw_state)
+        state_val, _ = read_controller_state(self._arm, label="read_state() get_state()")
         mode_val = _strict_int(getattr(self._arm, "mode", None))
         load = getattr(self._arm, "tcp_load", None)
         return {
@@ -688,24 +649,6 @@ class XArmRobot(RobotInterface):
             return False
         return True
 
-    @staticmethod
-    def _unpack_sdk_get_reply(reply: Any) -> tuple[int, Any]:
-        if isinstance(reply, (tuple, list)):
-            if len(reply) == 2:
-                code = _strict_int(reply[0])
-                if code is None:
-                    raise SafetyGateError(f"SDK returned non-integer code {reply[0]!r}")
-                return code, reply[1]
-            if len(reply) == 1:
-                code = _strict_int(reply[0])
-                if code is None:
-                    raise SafetyGateError(f"SDK returned non-integer code {reply[0]!r}")
-                return code, None
-        code = _strict_int(reply)
-        if code is None:
-            raise SafetyGateError(f"SDK returned malformed reply {reply!r}")
-        return code, None
-
     def get_collision_sensitivity(self) -> int | None:
         """Read controller C31 collision sensitivity (0..5) without modifying hardware state.
 
@@ -714,7 +657,7 @@ class XArmRobot(RobotInterface):
         """
         getter = getattr(self._arm, "get_collision_sensitivity", None)
         if callable(getter):
-            code, val = self._unpack_sdk_get_reply(getter())
+            code, val = require_sdk_reply(getter(), label="get_collision_sensitivity", error_cls=SafetyGateError)
             if code != 0:
                 raise SafetyGateError(f"get_collision_sensitivity failed with SDK code {code}")
             iv = _strict_int(val)
@@ -757,7 +700,7 @@ class XArmRobot(RobotInterface):
         """
         getter = getattr(self._arm, "get_collision_rebound", None)
         if callable(getter):
-            code, val = self._unpack_sdk_get_reply(getter())
+            code, val = require_sdk_reply(getter(), label="get_collision_rebound", error_cls=SafetyGateError)
             if code != 0:
                 raise SafetyGateError(f"get_collision_rebound failed with SDK code {code}")
             if val is None:
@@ -822,7 +765,7 @@ class XArmRobot(RobotInterface):
             )
         self._prepare_mode(1)
         try:
-            q_ready = _read_measured_joints(self._arm, self.n_arm)
+            q_ready = read_measured_arm_joint_positions(self._arm, self.n_arm)
             ready_delta = float(np.max(np.abs(q_target - q_ready)))
             if not math.isfinite(ready_delta) or ready_delta > max_step:
                 raise SafetyGateError(
@@ -913,14 +856,6 @@ class XArmRobot(RobotInterface):
         if np.any(traj.q < self._q_lo[None, :] - 1e-6) or np.any(traj.q > self._q_hi[None, :] + 1e-6):
             raise ValueError("trajectory contains joint positions outside arm joint limits")
 
-        q_now = _read_measured_joints(self._arm, self.n_arm)
-        start_err = float(np.max(np.abs(traj.q[0] - q_now)))
-        if start_err > 0.05:
-            raise SafetyGateError(
-                f"trajectory start error {start_err:.4f} rad from current joints exceeds "
-                "0.0500 rad; move_joints to the start pose first"
-            )
-
         if traj.n_steps == 1:
             waypoints = np.vstack([traj.q[0], traj.q[0]])
             dt = 0.02
@@ -992,7 +927,7 @@ class XArmRobot(RobotInterface):
         start_tol = float(start_tol_rad)
         if not math.isfinite(start_tol) or start_tol < 0.0:
             raise ValueError(f"start_tol_rad must be finite and >= 0, got {start_tol_rad!r}")
-        q_now = _read_measured_joints(self._arm, self.n_arm)
+        q_now = read_measured_arm_joint_positions(self._arm, self.n_arm)
         start_err = float(np.max(np.abs(q[0] - q_now)))
         if not math.isfinite(start_err) or start_err > start_tol:
             raise SafetyGateError(
@@ -1009,7 +944,7 @@ class XArmRobot(RobotInterface):
         try:
             self._prepare_mode(1)
             _wait_for_servo_ready(self._arm)
-            q_ready = _read_measured_joints(self._arm, self.n_arm)
+            q_ready = read_measured_arm_joint_positions(self._arm, self.n_arm)
             ready_start_err = float(np.max(np.abs(q[0] - q_ready)))
             if not math.isfinite(ready_start_err) or ready_start_err > start_tol:
                 raise SafetyGateError(
@@ -1028,7 +963,7 @@ class XArmRobot(RobotInterface):
                     raise SafetyGateError(
                         f"set_servo_angle_j failed with SDK code {raw_code!r} at sample {i + 1}"
                     )
-                fb = _read_measured_joints(self._arm, self.n_arm)
+                fb = read_measured_arm_joint_positions(self._arm, self.n_arm)
                 feedback[i] = fb
                 max_lag = max(max_lag, float(np.max(np.abs(fb - q_cmd))))
                 # The arm trails its commands; it is off track only when it is far from all recent ones.
@@ -1065,7 +1000,7 @@ class XArmRobot(RobotInterface):
             duration = clk.now() - t_start
             settle_deadline = clk.now() + STREAM_SETTLE_TIMEOUT_S
             while True:
-                fb = _read_measured_joints(self._arm, self.n_arm)
+                fb = read_measured_arm_joint_positions(self._arm, self.n_arm)
                 settle_err = float(np.max(np.abs(fb - q[-1])))
                 if settle_err <= STREAM_SETTLE_TOL_RAD:
                     break
@@ -1142,10 +1077,7 @@ class XArmRobot(RobotInterface):
                         except Exception:
                             pass
                     try:
-                        try:
-                            code, gap_mm = bio_getter(check_baud=False)
-                        except TypeError:
-                            code, gap_mm = bio_getter()
+                        code, gap_mm = bio_getter(check_baud=False)
                     finally:
                         if disabled_baud and callable(disable_baud):
                             try:
@@ -1167,10 +1099,7 @@ class XArmRobot(RobotInterface):
         getter = getattr(self._arm, "get_gripper_position", None)
         if callable(getter):
             if self.read_only:
-                try:
-                    code, pos = getter(check_baud=False)
-                except TypeError:
-                    code, pos = getter()
+                code, pos = getter(check_baud=False)
             else:
                 code, pos = getter()
             if _strict_int(code) == 0 and pos is not None:
@@ -1371,10 +1300,7 @@ class XArmRobot(RobotInterface):
     def _robotiq_status(self) -> tuple[int, dict[str, Any], int]:
         getter = self._arm.robotiq_get_status
         if self.read_only:
-            try:
-                res = getter(number_of_registers=3, check_baud=False)
-            except TypeError:
-                res = getter(number_of_registers=3)
+            res = getter(number_of_registers=3, check_baud=False)
         else:
             res = getter(number_of_registers=3)
         code = _sdk_code(res)
@@ -1465,17 +1391,7 @@ class XArmRobot(RobotInterface):
         if _suction_outputs_released(getter, suction_pin, release_pin):
             self._suction_on = False
             return 0
-        state: int | None = None
-        state_getter = getattr(self._arm, "get_state", None)
-        if callable(state_getter):
-            try:
-                st_code, st_val = parse_get_state_response(
-                    state_getter(), label="shutdown_suction get_state()"
-                )
-                if st_code == 0:
-                    state = st_val
-            except Exception:
-                state = None
+        state, _ = read_controller_state(self._arm, label="shutdown_suction get_state()")
         if state is None:
             state = _strict_int(getattr(self._arm, "state", None))
         if state in (REPORT_STATE_PAUSED, REPORT_STATE_STOPPING, REPORT_STATE_DECEL_STOP):
@@ -1484,8 +1400,8 @@ class XArmRobot(RobotInterface):
             tgpio_set = getattr(getattr(getattr(self._arm, "_arm", None), "arm_cmd", None), "tgpio_set_digital", None)
             if not callable(tgpio_set):
                 return -1
-            c1 = _parse_tgpio_code(tgpio_set(suction_pin + 1, 0, sync=True))
-            c2 = _parse_tgpio_code(tgpio_set(release_pin + 1, 1, sync=True))
+            c1, _ = extract_sdk_code(tgpio_set(suction_pin + 1, 0, sync=True))
+            c2, _ = extract_sdk_code(tgpio_set(release_pin + 1, 1, sync=True))
             code = -1 if (c1 is None or c2 is None) else (c2 or c1)
             if (
                 code in (1, 2)
@@ -1554,22 +1470,8 @@ class XArmRobot(RobotInterface):
             and self._arm is not None
             and bool(getattr(self._arm, "connected", False))
         ):
-            need_stop = False
-            state_getter = getattr(self._arm, "get_state", None)
-            state_val_close: int | None
-            if callable(state_getter):
-                try:
-                    code, state_val_close = parse_get_state_response(
-                        state_getter(), label="close() get_state()"
-                    )
-                except Exception:
-                    need_stop = True
-                else:
-                    need_stop = (code != 0) or (state_val_close == REPORT_STATE_IN_MOTION)
-            else:
-                state_val_close = _strict_int(getattr(self._arm, "state", None))
-                need_stop = (state_val_close is None) or (state_val_close == REPORT_STATE_IN_MOTION)
-            if need_stop:
+            state_val_close, _ = read_controller_state(self._arm, label="close() get_state()")
+            if state_val_close is None or state_val_close == REPORT_STATE_IN_MOTION:
                 self.stop()
         if self._suction_used and self._arm is not None and bool(getattr(self._arm, "connected", False)):
             try:

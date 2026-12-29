@@ -1637,7 +1637,7 @@ def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt(
     ki_arm = FakeXArmAPI()
     ki_arm.disconnect = lambda: ki_arm.calls.append(("disconnect", ()))  # type: ignore[method-assign]
     with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", return_value=ki_arm), patch(
-        "ufactory_mujoco.xarm_robot.verify_controller_robot",
+        "ufactory_mujoco.xarm_robot.verify_controller_identity",
         side_effect=KeyboardInterrupt,
     ):
         with pytest.raises(KeyboardInterrupt):

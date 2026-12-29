@@ -15,12 +15,10 @@ import numpy as np
 from ._rotations import rotation_angle
 from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
-    CalibrationError,
     KinematicsCalibration,
     apply_calibration_to_model,
     canonical_robot_key,
     flange_m_quat_to_tcp_mm_rpy,
-    get_robot_sn,
     has_per_unit_kinematics_calibration,
     read_tcp_offset_settled,
     rpy_to_matrix,
@@ -30,10 +28,9 @@ from .kinematics import fk_pose, solve_ik
 from .robots import ARMS, model_dir
 from .safety import (
     SafetyGateError,
-    assert_controller_healthy,
     read_measured_arm_joint_positions,
     resolve_xarm_ip,
-    verify_controller_robot,
+    verify_controller_identity,
     verify_hardware_identity_and_calibration,
 )
 
@@ -106,12 +103,7 @@ def validate_fk_ik_with_controller(
             arm, robot=robot_key, calibration_path=calibration
         )
     else:
-        assert_controller_healthy(arm)
-        try:
-            sn = get_robot_sn(arm)
-        except CalibrationError as exc:
-            raise SafetyGateError(str(exc)) from exc
-        verify_controller_robot(arm, robot_key)
+        sn = verify_controller_identity(arm, robot_key)
         calib = None
         if has_per_unit_kinematics_calibration(sn, robot_key):
             print(
