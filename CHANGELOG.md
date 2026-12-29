@@ -2,9 +2,29 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo lag layer, converged gripper registry and `SimGripperProtocol` with Bio Gripper G2 grasp closed-loop simulation, explicit dynamics calibration references, upgraded quality gates and PyPI OIDC publishing, required `xarm-python-sdk>=1.18.20`, aligned MuJoCo 4.2.0 compatibility, and removed the `scipy` dependency.
+
+### Added
+
+- Firmware-aligned C31 current-dynamics collision detection (`collision_detection`, `collision_monitor`).
+- Opt-in servo lag layer (`servo_lag`) integrated with `SimRobot`.
+- Converged gripper capability registry and `SimGripperProtocol` adapters (`grippers`, `gripper_protocol`), completing Bio Gripper G2 grasp simulation.
+- Upgraded quality gates (Ruff `E/F/W/B/I`, core mypy, AST layering check, pytest-xdist, `scripts/quality_check.py`) and PyPI OIDC publishing workflow.
+
 ### Changed
 
-- **Removed `scipy` dependency** (`pyproject.toml`, `requirements-lock.txt`): replaced `scipy.interpolate.CubicSpline` in `ufactory_mujoco.trajectory` with a pure-NumPy clamped C2 cubic spline (`_ClampedCubicSpline`), replaced `scipy.signal.butter` + `filtfilt` in `ufactory_mujoco.dynamics.motion` with a pure-NumPy zero-phase Butterworth SOS cascade (`_butter_lowpass_sos` / `_sosfiltfilt_2d`), replaced test-suite `scipy` and `trimesh` usages with native NumPy / MuJoCo Qhull / `_rotations.rpy_to_matrix`, and added anti-regression guards forbidding `scipy` in `scripts/check_architecture.py` and `scripts/accept_installed.py`. Core dependencies are now `mujoco`, `numpy`, and `pyyaml`.
+- Dynamics calibration references use explicit opt-in path, filename, or `auto` lookup with strict robot and serial-number validation.
+- Optional `real` dependency now requires `xarm-python-sdk>=1.18.20` (legacy `tcp_offset` compatibility patch removed).
+- Locked and validated runtime compatibility against MuJoCo 4.2.0.
+- Removed `scipy` dependency in favor of pure-NumPy and MuJoCo implementations.
+
+### Removed
+
+- `--nominal-urdf` CLI alias (use `--no-calibration` or `--nominal-model`).
+- Online `--source register8` calibration export (use `--source fk`).
+- Legacy compatibility aliases superseded in 0.3.0.
 
 ## [0.2.3] - 2026-12-18
 

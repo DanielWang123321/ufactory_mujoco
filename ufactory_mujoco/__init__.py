@@ -285,7 +285,7 @@ if TYPE_CHECKING:
     )
     from .xarm_robot import XArmRobot as XArmRobot
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
 
 _EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
     ".sim_robot": ("SimRobot",),
