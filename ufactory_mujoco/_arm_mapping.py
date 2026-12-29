@@ -19,6 +19,36 @@ from .grippers import GRIPPER_ACTUATOR_NAMES
 from .robots import ARMS
 
 _STANDARD_JOINT_RE = re.compile(r"^joint([1-9][0-9]*)$")
+_RAIL_ACTUATOR_NAMES: frozenset[str] = frozenset({"al0700_position"})
+_RAIL_JOINT_NAMES: frozenset[str] = frozenset({"al0700_slide"})
+_KNOWN_GRIPPER_JOINT_NAMES: frozenset[str] = frozenset(
+    {
+        "finger_joint1",
+        "finger_joint2",
+        "left_driver_joint",
+        "left_finger_joint",
+        "left_inner_knuckle_joint",
+        "right_driver_joint",
+        "right_finger_joint",
+        "right_inner_knuckle_joint",
+        "bio_gripper_g2_left_finger_joint",
+        "bio_gripper_g2_right_finger_joint",
+        "robotiq_2f_85_drive_joint",
+        "robotiq_2f_85_left_finger_joint",
+        "robotiq_2f_85_left_inner_knuckle_joint",
+        "robotiq_2f_85_right_outer_knuckle_joint",
+        "robotiq_2f_85_right_finger_joint",
+        "robotiq_2f_85_right_inner_knuckle_joint",
+        "robotiq_2f_140_drive_joint",
+        "robotiq_2f_140_left_finger_joint",
+        "robotiq_2f_140_left_inner_knuckle_joint",
+        "robotiq_2f_140_right_outer_knuckle_joint",
+        "robotiq_2f_140_right_finger_joint",
+        "robotiq_2f_140_right_inner_knuckle_joint",
+    }
+)
+_NON_ARM_ACTUATOR_NAMES: frozenset[str] = frozenset(GRIPPER_ACTUATOR_NAMES) | _RAIL_ACTUATOR_NAMES
+_NON_ARM_JOINT_NAMES: frozenset[str] = _RAIL_JOINT_NAMES | _KNOWN_GRIPPER_JOINT_NAMES
 
 
 @dataclass(frozen=True)
@@ -346,20 +376,23 @@ def detect_arm_joint_indices(
                 np.asarray([int(model.jnt_dofadr[j]) for j in named_jids], dtype=np.intp),
             )
 
-    gripper_jids: set[int] = set()
+    excluded_jids: set[int] = set()
     for aid in range(int(model.nu)):
-        if model.actuator(aid).name in GRIPPER_ACTUATOR_NAMES:
+        if model.actuator(aid).name in _NON_ARM_ACTUATOR_NAMES:
             if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
-                gripper_jids.add(int(model.actuator_trnid[aid, 0]))
+                excluded_jids.add(int(model.actuator_trnid[aid, 0]))
+    for jid in range(int(model.njnt)):
+        if (model.joint(jid).name or "") in _NON_ARM_JOINT_NAMES:
+            excluded_jids.add(jid)
 
     act_jids: list[int] = []
     seen_jids: set[int] = set()
     for aid in range(int(model.nu)):
-        if model.actuator(aid).name in GRIPPER_ACTUATOR_NAMES:
+        if model.actuator(aid).name in _NON_ARM_ACTUATOR_NAMES:
             continue
         if int(model.actuator_trntype[aid]) == int(mujoco.mjtTrn.mjTRN_JOINT):
             jid = int(model.actuator_trnid[aid, 0])
-            if jid not in seen_jids and jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof:
+            if jid not in seen_jids and jid not in excluded_jids and int(model.jnt_type[jid]) in single_dof:
                 seen_jids.add(jid)
                 act_jids.append(jid)
 
@@ -367,7 +400,7 @@ def detect_arm_joint_indices(
     idx = 1
     while True:
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{idx}")
-        if jid < 0 or jid in gripper_jids or int(model.jnt_type[jid]) not in single_dof:
+        if jid < 0 or jid in excluded_jids or int(model.jnt_type[jid]) not in single_dof:
             break
         named_jids.append(jid)
         idx += 1
@@ -387,7 +420,7 @@ def detect_arm_joint_indices(
     non_gripper_jids = [
         jid
         for jid in range(int(model.njnt))
-        if jid not in gripper_jids and int(model.jnt_type[jid]) in single_dof
+        if jid not in excluded_jids and int(model.jnt_type[jid]) in single_dof
     ]
     if named_jids and set(named_jids) == set(non_gripper_jids):
         return (

@@ -440,6 +440,7 @@ class XArmRobot(RobotInterface):
             )
         if self._has_prepared_motion or self._motion_prepared_mode is not None:
             state_getter = getattr(self._arm, "get_state", None)
+            state_val: int | None
             if callable(state_getter):
                 code, state_val = parse_get_state_response(state_getter(), label=f"{action} get_state()")
                 if code != 0:
@@ -467,6 +468,7 @@ class XArmRobot(RobotInterface):
             else _strict_int(actual_mode_raw)
         )
         state_getter = getattr(self._arm, "get_state", None)
+        actual_state: int | None
         if callable(state_getter):
             code, actual_state = parse_get_state_response(state_getter(), label="set_mode get_state()")
             if code != 0:
@@ -1132,7 +1134,7 @@ class XArmRobot(RobotInterface):
                         except TypeError:
                             code, gap_mm = bio_getter()
                     finally:
-                        if disabled_baud:
+                        if disabled_baud and callable(disable_baud):
                             try:
                                 disable_baud(True)
                             except Exception:
@@ -1541,18 +1543,19 @@ class XArmRobot(RobotInterface):
         ):
             need_stop = False
             state_getter = getattr(self._arm, "get_state", None)
+            state_val_close: int | None
             if callable(state_getter):
                 try:
-                    code, state_val = parse_get_state_response(
+                    code, state_val_close = parse_get_state_response(
                         state_getter(), label="close() get_state()"
                     )
                 except Exception:
                     need_stop = True
                 else:
-                    need_stop = (code != 0) or (state_val == REPORT_STATE_IN_MOTION)
+                    need_stop = (code != 0) or (state_val_close == REPORT_STATE_IN_MOTION)
             else:
-                state_val = _strict_int(getattr(self._arm, "state", None))
-                need_stop = (state_val is None) or (state_val == REPORT_STATE_IN_MOTION)
+                state_val_close = _strict_int(getattr(self._arm, "state", None))
+                need_stop = (state_val_close is None) or (state_val_close == REPORT_STATE_IN_MOTION)
             if need_stop:
                 self.stop()
         if self._suction_used and self._arm is not None and bool(getattr(self._arm, "connected", False)):

@@ -208,6 +208,10 @@ class RailController:
             raise ValueError("Model has no valid AL0700 slide/position actuator mapping")
         self.qpos_address = int(model.jnt_qposadr[self.joint_id])
         self.dof_address = int(model.jnt_dofadr[self.joint_id])
+        self.target_mm: float = 0.0
+        self._start_m: float = 0.0
+        self._start_time: float = 0.0
+        self.duration_s: float = 0.0
         self.reset()
 
     def hold_current(self) -> float:
@@ -448,12 +452,15 @@ class RailSimulation(_ArmMonitorsMixin):
             rebound=collision_rebound,
             config=collision_monitor_config,
         )
+        def _hold_rail(_data: mujoco.MjData) -> None:
+            self.rail.hold_current()
+
         self._collision_monitor = ArmCollisionMonitor(
             self.model,
             ordered_arm_actuators,
             config=col_cfg,
             dynamics_model=collision_dynamics_model,
-            on_hold=lambda _data: self.rail.hold_current(),
+            on_hold=_hold_rail,
         )
         self.rail._guard = lambda action: self._collision_monitor.assert_not_latched(self.data, phase=action)
 

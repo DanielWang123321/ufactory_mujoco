@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -305,6 +305,7 @@ def _describe_unrestored_config(
     *,
     mod_dyn: bool,
     mod_off: bool,
+    mod_dyn_fields: Collection[str] | None = None,
 ) -> list[str]:
     """Enumerate every controller setting modified by the session with its pre-session value."""
     items: list[str] = []
@@ -315,7 +316,11 @@ def _describe_unrestored_config(
         grav = "unreadable" if snap.gravity_direction is None else repr(list(snap.gravity_direction))
         load = "unreadable" if snap.tcp_load is None else repr(snap.tcp_load)
         tau_i = "unreadable" if snap.report_tau_or_i is None else repr(snap.report_tau_or_i)
-        items.append(f"unrestored gravity_direction (original={grav})")
-        items.append(f"unrestored tcp_load (original={load})")
-        items.append(f"unrestored report_tau_or_i (original={tau_i})")
+        for key, desc in (
+            ("gravity_direction", grav),
+            ("tcp_load", load),
+            ("report_tau_or_i", tau_i),
+        ):
+            if mod_dyn_fields is None or key in mod_dyn_fields:
+                items.append(f"unrestored {key} (original={desc})")
     return items

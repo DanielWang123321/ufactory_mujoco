@@ -2942,3 +2942,216 @@ def test_c5_repeated_configure_and_retry_preserve_initial_baseline_snapshot(monk
     assert arm.tcp_load == [0.8, [0.0, 0.0, 10.0]]
     assert arm.gravity_direction == [0.0, 1.0, 0.0]
     assert arm.report_tau == 1
+
+
+def test_p1_1_merge_baseline_refreshes_untouched_fields_on_retry(monkeypatch):
+    """P1-1: Retrying configure_for_dynamics keeps touched baselines while refreshing untouched fields."""
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+
+    def _make_arm():
+        arm = make_mock_arm_api()
+        arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+        arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+        arm.gravity_direction = [0.0, 1.0, 0.0]
+        arm.report_tau = 1
+        arm.motion_enable.return_value = 0
+        arm.set_mode.return_value = 0
+        arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+        arm.get_state.side_effect = lambda: (0, arm.state)
+        arm.get_report_tau_or_i.side_effect = lambda: (0, arm.report_tau)
+        arm.set_tcp_offset.side_effect = lambda v: setattr(arm, "tcp_offset", list(v)) or 0
+        arm.set_gravity_direction.side_effect = lambda g: setattr(arm, "gravity_direction", list(g)) or 0
+        arm.set_tcp_load.side_effect = lambda m, cog: setattr(arm, "tcp_load", [m, list(cog)]) or 0
+        arm.set_report_tau_or_i.side_effect = lambda mode: setattr(arm, "report_tau", mode) or 0
+        return arm
+
+    # Subcase A: Call 1 writes gravity_direction, then late 0.8 kg load refuses before set_tcp_load.
+    arm_a = _make_arm()
+    s_a = _init_manual_session(arm_a, unlock_dynamics=True)
+    s_a._preflight_checked = True
+    s_a._preflight_allow_nonzero_load = False
+    orig_grav = arm_a.set_gravity_direction.side_effect
+
+    def _grav_then_late_load(g):
+        orig_grav(g)
+        arm_a.tcp_load = [0.8, [0.0, 0.0, 15.0]]
+        return 0
+
+    arm_a.set_gravity_direction.side_effect = _grav_then_late_load
+    with pytest.raises(SafetyGateError, match="non-zero tcp_load"):
+        s_a.configure_for_dynamics(clear_tcp_offset=False)
+    s_a._preflight_allow_nonzero_load = True
+    arm_a.set_gravity_direction.side_effect = orig_grav
+    s_a.configure_for_dynamics(clear_tcp_offset=False)
+    assert s_a.restore_controller_config(preserve_stop=False) == []
+    assert arm_a.tcp_load == [0.8, [0.0, 0.0, 15.0]]
+    assert arm_a.gravity_direction == [0.0, 1.0, 0.0]
+
+    # Subcase B: Call 1 runs with clear_tcp_offset=False (25 mm untouched) and fails mid-way;
+    # controller offset changes to 50 mm; Call 2 runs with clear_tcp_offset=True.
+    arm_b = _make_arm()
+    s_b = _init_manual_session(arm_b, unlock_dynamics=True)
+    orig_load = arm_b.set_tcp_load.side_effect
+    arm_b.set_tcp_load.side_effect = lambda _m, _cog: (_ for _ in ()).throw(RuntimeError("load boom"))
+    with pytest.raises(RuntimeError, match="load boom"):
+        s_b.configure_for_dynamics(clear_tcp_offset=False)
+    arm_b.tcp_offset = [0.0, 0.0, 50.0, 0.0, 0.0, 0.0]
+    arm_b.set_tcp_load.side_effect = orig_load
+    s_b.configure_for_dynamics(clear_tcp_offset=True)
+    assert s_b.restore_controller_config(preserve_stop=False) == []
+    assert arm_b.tcp_offset == [0.0, 0.0, 50.0, 0.0, 0.0, 0.0]
+
+
+def test_p1_2_verify_uncertain_restore_uses_latest_completed_frame(monkeypatch):
+    """P1-2: Uncertain restore validates only the newest completed post-write frame."""
+    import time
+
+    from ufactory_mujoco.dynamics._session_helpers import ControllerConfigSnapshot
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    def _run_sequence(frames: list[tuple[float, list[float]]]):
+        arm = make_mock_arm_api()
+        arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+        arm.tcp_offset = [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]
+        arm._last_report_time = time.monotonic()
+        arm.motion_enable.return_value = 0
+        arm.set_mode.return_value = 0
+        arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+        arm.get_state.side_effect = lambda: (0, arm.state)
+        cbs: list = []
+        arm.register_report_callback = lambda cb: (cbs.append(cb), True)[1]
+        arm.release_report_callback = lambda cb: (cbs.remove(cb) if cb in cbs else None, True)[1]
+
+        def _set_offset(_v):
+            base = time.monotonic()
+            for dt_s, val in frames:
+                arm._last_report_time = base + dt_s
+                arm.tcp_offset = list(val)
+                for cb in list(cbs):
+                    cb({})
+            return 0
+
+        arm.set_tcp_offset.side_effect = _set_offset
+        s = _init_manual_session(arm, unlock_dynamics=True)
+        s._config_snapshot = ControllerConfigSnapshot(
+            (0.0, [0.0, 0.0, 0.0]),
+            (0.0, 0.0, 25.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+            0,
+            True,
+        )
+        s._modified_tcp_offset = True
+        s._uncertain_config_fields = {"tcp_offset"}
+        return s, s.restore_controller_config(preserve_stop=False)
+
+    # First matches 25 mm, newer reverts to 0 mm -> must stay unconfirmed.
+    s_bad, errs_bad = _run_sequence(
+        [(0.01, [0.0, 0.0, 25.0, 0.0, 0.0, 0.0]), (0.05, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]
+    )
+    assert any("unconfirmed tcp_offset restore" in e for e in errs_bad)
+    assert "tcp_offset" in s_bad._uncertain_config_fields
+
+    # First is 0 mm, newer updates to 25 mm -> confirms and clears pending field.
+    s_ok, errs_ok = _run_sequence(
+        [(0.01, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), (0.05, [0.0, 0.0, 25.0, 0.0, 0.0, 0.0])]
+    )
+    assert errs_ok == []
+    assert "tcp_offset" not in s_ok._uncertain_config_fields
+
+
+def test_p1_3_partial_restore_trims_restored_dyn_fields_and_filters_unrestored(monkeypatch):
+    """P1-3: Partial restore drops succeeded dyn fields and filters abort reports to modified fields."""
+    from ufactory_mujoco.dynamics._session_helpers import ControllerConfigSnapshot
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+
+    # Subcase A: gravity and load restore OK, report_tau_or_i fails -> retry writes only report_tau_or_i.
+    arm_a = make_mock_arm_api()
+    arm_a.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_a.tcp_offset = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    arm_a.tcp_load = [0.8, [0.0, 0.0, 10.0]]
+    arm_a.gravity_direction = [0.0, 1.0, 0.0]
+    arm_a.report_tau = 1
+    arm_a.motion_enable.return_value = 0
+    arm_a.set_mode.return_value = 0
+    arm_a.set_state.side_effect = lambda st=0: setattr(arm_a, "state", 2 if st == 0 else st) or 0
+    arm_a.get_state.side_effect = lambda: (0, arm_a.state)
+    arm_a.get_report_tau_or_i.side_effect = lambda: (0, arm_a.report_tau)
+    arm_a.set_gravity_direction.side_effect = lambda g: setattr(arm_a, "gravity_direction", list(g)) or 0
+    arm_a.set_tcp_load.side_effect = lambda m, cog: setattr(arm_a, "tcp_load", [m, list(cog)]) or 0
+    arm_a.set_report_tau_or_i.side_effect = lambda mode: setattr(arm_a, "report_tau", mode) or 0
+
+    s_a = _init_manual_session(arm_a, unlock_dynamics=True)
+    s_a.configure_for_dynamics(clear_tcp_offset=False)
+    arm_a.set_gravity_direction.reset_mock()
+    arm_a.set_tcp_load.reset_mock()
+    arm_a.set_report_tau_or_i.reset_mock()
+    arm_a.set_report_tau_or_i.side_effect = lambda _mode: -1
+    errs_a = s_a.restore_controller_config(preserve_stop=False)
+    assert any("restore set_report_tau_or_i" in e for e in errs_a)
+    assert s_a._modified_dyn_fields == {"report_tau_or_i"}
+    assert arm_a.set_gravity_direction.call_count == 1
+    assert arm_a.set_tcp_load.call_count == 1
+
+    arm_a.set_gravity_direction.reset_mock()
+    arm_a.set_tcp_load.reset_mock()
+    arm_a.set_report_tau_or_i.side_effect = lambda mode: setattr(arm_a, "report_tau", mode) or 0
+    assert s_a.restore_controller_config(preserve_stop=False) == []
+    assert arm_a.set_gravity_direction.call_count == 0
+    assert arm_a.set_tcp_load.call_count == 0
+    assert arm_a.report_tau == 1
+
+    # Subcase B: Only gravity_direction modified and ensure_ready fails -> no false unrestored reports.
+    arm_b = make_mock_arm_api()
+    arm_b.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
+    arm_b.get_state.side_effect = lambda: (0, arm_b.state)
+    arm_b.set_gravity_direction.return_value = 0
+    s_b = _init_manual_session(arm_b, unlock_dynamics=True)
+    s_b._config_snapshot = ControllerConfigSnapshot(
+        (0.8, [0.0, 0.0, 10.0]),
+        (0.0, 0.0, 25.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        1,
+        True,
+    )
+    s_b._modified_dyn_fields = {"gravity_direction"}
+    s_b._modified_dynamics = True
+    s_b.ensure_ready = lambda *_a, **_kw: (_ for _ in ()).throw(SafetyGateError("ready fail"))
+    errs_b = s_b.restore_controller_config(preserve_stop=False)
+    assert any("ensure_ready after set_gravity_direction failed" in e for e in errs_b)
+    assert not any("unrestored tcp_load" in e for e in errs_b)
+    assert not any("unrestored report_tau_or_i" in e for e in errs_b)
+
+
+def test_p1_4_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
+    """P1-4: Post-sim ready restore failure stops the arm even when settings read back unchanged."""
+    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+
+    monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
+    monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+
+    arm = _make_sim_session_mock_arm()
+    arm.is_simulation_robot = False
+    arm.self_collision_params = [True, 0, [0] * 6]
+    arm.set_simulation_robot.side_effect = lambda on_off=False: setattr(arm, "is_simulation_robot", bool(on_off)) or 0
+    arm.set_self_collision_detection.side_effect = lambda _val: 0
+    arm.set_state.side_effect = lambda st=0: setattr(arm, "state", 2 if st == 0 else st) or 0
+    arm.get_state.side_effect = lambda: (0, arm.state)
+
+    s = _init_manual_session(arm, unlock_sim=True)
+    before = read_controller_settings(arm)
+    s.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
+
+    def _fail_ready(*_a, **_kw):
+        arm.state = 5
+        raise SafetyGateError("simulated ready fail")
+
+    s._ensure_ready = _fail_ready
+    errs = s.finish_simulation_collision_check(before, simulation_timeout_s=0.0, settle_timeout_s=0.0)
+    assert any("post-sim ready restore failed" in e for e in errs)
+    assert s._stopped is True
+    assert arm.state == 4

@@ -23,7 +23,7 @@ Dependencies are declared only in `pyproject.toml`.
 python scripts/quality_check.py --mode static               # Ruff E/F/W/B/I, core mypy, AST layering, links, CLI docs
 python scripts/quality_check.py --mode fast --workers 2     # static gates + pytest -m "not slow" -n 2 --dist=loadfile
 python -m pytest tests -m "not slow" -n 2 --dist=loadfile   # day to day (parallel via pytest-xdist)
-python -m pytest tests -n 2 --dist=loadfile                 # full suite (CI runs this on py3.14 and on v* tags)
+python -m pytest tests                                      # full suite (CI runs this serially on py3.14 and on v* tags)
 ```
 
 - Individual static gates can also be invoked directly: `ruff check .`, `python scripts/check_architecture.py`, `python scripts/check_links.py`, and `python scripts/check_cli_docs.py`.
@@ -37,14 +37,15 @@ CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 
 | Job | Checks |
 | :--- | :--- |
-| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 27-module core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
-| `test` | full `pytest -n 2 --dist=loadfile` on Python 3.14 and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes (all three run the full suite on `v*` tags and manual full-matrix runs), plus headless example smoke checks via `scripts/smoke_examples.sh` |
+| `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I` with ruff 0.17.1, 33-module core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
+| `test` | serial full `pytest` on Python 3.14 and on `v*` tags / manual full-matrix runs (avoids 16 GiB runner OOM on heavy asset suites), and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes, plus headless example smoke checks via `scripts/smoke_examples.sh` |
 | `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility gate covering C31 collision monitoring, servo lag, and version guards |
+| `sdk-contract` | Python 3.13 + `xarm-python-sdk==1.18.20` offline packet, signature, and gate tests |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
 | `release` | `v*` tag pushes only: after all checks pass, verifies tag parity with `pyproject.toml`, writes `SHA256SUMS.txt`, and creates/updates a Draft GitHub Release with wheel, sdist, checksums, and extracted changelog notes |
 
-PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.yml` via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish@release/v1`, `id-token: write`, no long-lived API tokens): publishing a GitHub Release automatically builds, verifies, smoke-tests, and publishes to the `pypi` environment; manual `workflow_dispatch` supports targeting `testpypi` (default) or `pypi`.
+PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.yml` via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish@release/v1`, `id-token: write`, no long-lived API tokens): publishing a **non-prerelease** GitHub Release verifies tag/HEAD parity and successful tag-push `ci.yml` completion, downloads the CI-verified Release wheel/sdist and `SHA256SUMS.txt`, validates metadata/resources/checksums and clean-venv wheel smoke checks (including `__version__` parity), and publishes to the `pypi` environment. GitHub prereleases are blocked from production PyPI. Manual `workflow_dispatch` supports targeting `testpypi` (default, builds from ref) or `pypi` (requires an already-published non-prerelease GitHub Release for the tag).
 
 ### Release Acceptance
 

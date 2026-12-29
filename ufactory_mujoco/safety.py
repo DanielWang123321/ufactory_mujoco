@@ -229,6 +229,7 @@ def assert_controller_healthy(arm: Any, *, reject_stop: bool = False) -> None:
         )
     if reject_stop:
         state_getter = getattr(arm, "get_state", None)
+        state: int | None
         if callable(state_getter):
             code, state = parse_get_state_response(state_getter(), label="get_state()")
             if code != 0:
@@ -521,6 +522,7 @@ def confirm_controller_stopped(
     state_getter = getattr(arm, "get_state", None)
     last_desc = "unreadable"
     while True:
+        st_val: int | None
         if callable(state_getter):
             try:
                 st_code, st_val = parse_get_state_response(
@@ -810,7 +812,7 @@ def prepare_arm_for_motion(
             except Exception:
                 pass
         try:
-            exc._prepare_motion_stopped = True
+            exc._prepare_motion_stopped = True  # type: ignore[attr-defined]
         except Exception:
             pass
         raise
@@ -1251,6 +1253,7 @@ def run_sdk_simulation(
                             f"(is_simulation_robot={raw_sim!r})"
                         )
                 state_getter = getattr(arm, "get_state", None)
+                st_val: int | None
                 if callable(state_getter):
                     try:
                         st_code, st_val = parse_get_state_response(

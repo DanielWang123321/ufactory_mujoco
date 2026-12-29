@@ -147,9 +147,12 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
             self.model = copy.deepcopy(loaded_model) if isinstance(model_path, mujoco.MjModel) else loaded_model
             arm = arm_for_model_name(model_name(self.model))
-        injected = joint_dynamics is not None and not isinstance(model_path, mujoco.MjModel)
         #: JSON-ready record of the injected joint dynamics, None when the MJCF values are used
-        self.joint_dynamics_record = joint_dynamics.record(arm) if injected and arm is not None else None
+        self.joint_dynamics_record = (
+            joint_dynamics.record(arm)
+            if (joint_dynamics is not None and not isinstance(model_path, mujoco.MjModel) and arm is not None)
+            else None
+        )
         if has_linear_motor(self.model):
             raise ValueError(
                 "Models with the AL0700 linear motor are not supported by SimRobot; "

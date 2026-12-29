@@ -237,6 +237,8 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
     """Model spec of ``recipe``, the scene adjustments it needs, and deferred keyframes."""
     scene: dict[str, Any] = {"env": recipe.arm or "camera_stand"}
     if recipe.arm is None:
+        if recipe.camera is None:
+            raise ValueError(f"recipe {name!r} has neither arm nor camera")
         spec = _part("camera_stand", root)
         _mount_camera(spec, recipe.camera, root)
         spec.modelname = name
@@ -307,17 +309,18 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
             tails.append(_mount_tool(spec, recipe.tool, root, site="_adapter_tool_mount", flange=tool_cfg.adapter,
                                      prev=flange, site_style=site_style, pos=(0, 0, 0), quat=None))
         else:
-            pos, quat = (0, 0, 0), None
+            tool_pos: tuple[float, ...] = (0, 0, 0)
+            tool_quat: tuple[float, ...] | None = None
             if recipe.tool == "bio_gripper_g2":
-                pos, quat = robots.BIO_GRIPPER_MOUNT[arm]
+                tool_pos, tool_quat = robots.BIO_GRIPPER_MOUNT[arm]
                 scene.setdefault("headlight_specular", list(_env("bio_gripper_g2", root).visual.headlight.specular))
             else:
                 if recipe.tool == "gripper_g2":
                     scene.setdefault("headlight_specular", list(_env("gripper_g2", root).visual.headlight.specular))
                 if recipe.camera is not None:
-                    pos = (0, 0, robots.STAND_FLANGE_LIFT)
+                    tool_pos = (0, 0, robots.STAND_FLANGE_LIFT)
             tails.append(_mount_tool(spec, recipe.tool, root, site=tool_site, flange=flange, prev=prev,
-                                     site_style=site_style, pos=pos, quat=quat))
+                                     site_style=site_style, pos=tool_pos, quat=tool_quat))
         if recipe.ft_sensor:
             spec.add_exclude(bodyname1="ft_sensor_base", bodyname2=tool_cfg.root)
     if recipe.camera is not None:

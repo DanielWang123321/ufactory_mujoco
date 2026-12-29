@@ -84,6 +84,8 @@ def test_conftest_default_cache_scales_with_xdist_workers(monkeypatch: pytest.Mo
 def test_quality_check_core_mypy_targets_exist():
     qc = _load_script("quality_check")
     assert len(qc.CORE_MYPY_TARGETS) >= 20
+    assert "ufactory_mujoco/safety.py" in qc.CORE_MYPY_TARGETS
+    assert "ufactory_mujoco/sim_robot.py" in qc.CORE_MYPY_TARGETS
     for rel in qc.CORE_MYPY_TARGETS:
         assert (ROOT / rel).is_file(), f"Missing core mypy target: {rel}"
 
@@ -158,11 +160,16 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     import yaml
 
     pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
-    build_steps = pub["jobs"]["build-and-verify"]["steps"]
+    build_job = pub["jobs"]["build-and-verify"]
+    assert "prerelease" in str(build_job.get("if", ""))
+    assert "prerelease" in str(pub["jobs"]["publish-pypi"].get("if", ""))
+    build_steps = build_job["steps"]
     verify_step = next(s for s in build_steps if s.get("name") == "Verify version parity and CHANGELOG entry")
     verify_run = verify_step["run"]
     assert "refs/tags/" in verify_run and "HEAD^{commit}" in verify_run
     assert "GITHUB_REF_TYPE" in verify_step["env"]
+    assert "RELEASE_PRERELEASE" in verify_step["env"]
+    assert 're.search(r"[a-zA-Z]", pkg_version)' in verify_run
 
     obtain_step = next(s for s in build_steps if "Obtain distributions" in str(s.get("name", "")))
     obtain_run = obtain_step["run"]
@@ -178,12 +185,20 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     assert "/tmp/publish-smoke-cwd" in smoke_run
     assert "python -I -c" in smoke_run
     assert "is_relative_to" in smoke_run
+    assert "PKG_VERSION" in smoke_step.get("env", {})
+    assert "um.__version__ == expected" in smoke_run
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "sdk-contract" in ci["jobs"]
     release_needs = ci["jobs"]["release"]["needs"]
     assert "compat-mujoco-401" in release_needs
     assert "sdk-contract" in release_needs
+    test_steps = ci["jobs"]["test"]["steps"]
+    pytest_step = next(s for s in test_steps if s.get("name") == "Unit tests (headless)")
+    pytest_run = pytest_step["run"]
+    assert "python -m pytest tests -v 2>&1 | tee build/ci/pytest.log" in pytest_run
+    full_branch = pytest_run.split("else", 1)[0]
+    assert " -n " not in full_branch
 
 
 def test_accept_installed_checksums_and_release_notes(tmp_path: Path):

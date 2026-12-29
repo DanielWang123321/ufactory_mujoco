@@ -581,25 +581,13 @@ class RealRobotSession:
         touched_off = mod_off or ("tcp_offset" in uncertain)
         touched_dyn = mod_dyn_fields | (uncertain & {"gravity_direction", "tcp_load", "report_tau_or_i"})
         self._config_snapshot = ControllerConfigSnapshot(
-            tcp_load=(
-                existing.tcp_load
-                if (existing.tcp_load is not None or "tcp_load" in touched_dyn)
-                else live_snap.tcp_load
-            ),
-            tcp_offset=(
-                existing.tcp_offset
-                if (existing.tcp_offset is not None or touched_off)
-                else live_snap.tcp_offset
-            ),
+            tcp_load=existing.tcp_load if "tcp_load" in touched_dyn else live_snap.tcp_load,
+            tcp_offset=existing.tcp_offset if touched_off else live_snap.tcp_offset,
             gravity_direction=(
-                existing.gravity_direction
-                if (existing.gravity_direction is not None or "gravity_direction" in touched_dyn)
-                else live_snap.gravity_direction
+                existing.gravity_direction if "gravity_direction" in touched_dyn else live_snap.gravity_direction
             ),
             report_tau_or_i=(
-                existing.report_tau_or_i
-                if (existing.report_tau_or_i is not None or "report_tau_or_i" in touched_dyn)
-                else live_snap.report_tau_or_i
+                existing.report_tau_or_i if "report_tau_or_i" in touched_dyn else live_snap.report_tau_or_i
             ),
             self_collision_detection=(
                 existing.self_collision_detection
@@ -1025,9 +1013,11 @@ class RealRobotSession:
                         "cleanup problems during finish_simulation_collision_check: " + "; ".join(problems)
                     )
             if will_restore_ready:
+                ready_restore_failed = False
                 try:
                     self._ensure_ready(MODE_POSITION, allow_stop=True, allow_sim_transition=True)
                 except Exception as exc:
+                    ready_restore_failed = True
                     problems.append(f"post-sim ready restore failed: {exc}")
                 post_settings: ControllerSettings | None = None
                 post_read_failed = False
@@ -1037,7 +1027,7 @@ class RealRobotSession:
                 except Exception as exc:
                     post_read_failed = True
                     problems.append(f"reading controller settings after ready restore failed: {exc}")
-                if changes or post_read_failed:
+                if ready_restore_failed or changes or post_read_failed:
                     self._stopped = True
                     stop_ok, stop_errs = confirm_controller_stopped(
                         arm,
@@ -1061,7 +1051,14 @@ class RealRobotSession:
                         self._sim_collision_sim_requested = not sim_still_ok
                     if need_sc_restore:
                         self._sim_collision_sc_requested = not sc_still_ok
-                    self._sim_collision_active = True
+                    self._sim_collision_active = bool(
+                        changes
+                        or post_read_failed
+                        or (do_leave_sim and not sim_still_ok)
+                        or (need_sc_restore and not sc_still_ok)
+                    )
+                    if not self._sim_collision_active:
+                        self._sim_collision_c22_stopped = False
                 else:
                     if do_leave_sim:
                         self._sim_collision_sim_requested = False
@@ -1129,7 +1126,9 @@ class RealRobotSession:
             return []
         errors: list[str] = []
         arm = self.arm
-        unrestored = _describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=mod_off)
+        unrestored = _describe_unrestored_config(
+            snap, mod_dyn=mod_dyn, mod_off=mod_off, mod_dyn_fields=mod_dyn_fields
+        )
         if preserve_stop or bool(getattr(self, "_stopped", False)) or (
             getattr(self, "_motion_outcome_uncertain", False) is True
         ):
@@ -1266,12 +1265,20 @@ class RealRobotSession:
             while True:
                 with frame_lock:
                     snapshot = list(completed_frames)
-                for frame_ts, frame_val in snapshot:
-                    if frame_ts > write_ts and (prev_report_ts is None or frame_ts > prev_report_ts):
-                        saw_fresh_frame = True
-                        last_val = frame_val
-                        if _field_value_matches(field_name, expected, frame_val):
-                            return True
+                fresh_frames = [
+                    (frame_ts, frame_val)
+                    for frame_ts, frame_val in snapshot
+                    if frame_ts > write_ts and (prev_report_ts is None or frame_ts > prev_report_ts)
+                ]
+                if fresh_frames:
+                    saw_fresh_frame = True
+                    _, (_, latest_val) = max(
+                        enumerate(fresh_frames),
+                        key=lambda pair: (pair[1][0], pair[0]),
+                    )
+                    last_val = latest_val
+                    if _field_value_matches(field_name, expected, latest_val):
+                        return True
                 polls += 1
                 if time.monotonic() >= deadline or polls >= max_polls:
                     break
@@ -1315,6 +1322,10 @@ class RealRobotSession:
             ("tcp_load", load_desc),
             ("report_tau_or_i", tau_desc),
         )
+        tracked_mod_dyn_fields = getattr(self, "_modified_dyn_fields", None)
+        if mod_dyn and not tracked_mod_dyn_fields:
+            tracked_mod_dyn_fields = set(mod_dyn_fields)
+            self._modified_dyn_fields = tracked_mod_dyn_fields
         restore_plan: list[tuple[str, bool, Any, str, str, bool, bool, list[str], list[str], Any, Any]] = []
         if mod_off:
             restore_plan.append(
@@ -1329,12 +1340,18 @@ class RealRobotSession:
                     (
                         [
                             f"unrestored tcp_offset (original={list(snap.tcp_offset)!r})",
-                            *(_describe_unrestored_config(snap, mod_dyn=mod_dyn, mod_off=False)),
+                            *(
+                                _describe_unrestored_config(
+                                    snap, mod_dyn=mod_dyn, mod_off=False, mod_dyn_fields=mod_dyn_fields
+                                )
+                            ),
                         ]
                         if snap.tcp_offset is not None
                         else []
                     ),
-                    [f"unrestored {k} (original={d})" for k, d in dyn_descs] if mod_dyn else [],
+                    [f"unrestored {k} (original={d})" for k, d in dyn_descs if k in mod_dyn_fields]
+                    if mod_dyn
+                    else [],
                     (lambda v=snap.tcp_offset: arm.set_tcp_offset(list(v))) if snap.tcp_offset is not None else None,
                     tuple(snap.tcp_offset) if snap.tcp_offset is not None else None,
                 )
@@ -1393,8 +1410,8 @@ class RealRobotSession:
                         step_lbl,
                         needs_ready,
                         uses_ts,
-                        [f"unrestored {k} (original={d})" for k, d in dyn_descs[dyn_idx:]],
-                        [f"unrestored {k} (original={d})" for k, d in dyn_descs[dyn_idx + 1 :]],
+                        [f"unrestored {k} (original={d})" for k, d in dyn_descs[dyn_idx:] if k in mod_dyn_fields],
+                        [f"unrestored {k} (original={d})" for k, d in dyn_descs[dyn_idx + 1 :] if k in mod_dyn_fields],
                         call_fn,
                         expected,
                     )
@@ -1480,15 +1497,16 @@ class RealRobotSession:
             if field_ok:
                 if not is_dyn:
                     self._modified_tcp_offset = False
+                elif tracked_mod_dyn_fields is not None:
+                    tracked_mod_dyn_fields.discard(field_name)
                 tracked_uncertain.discard(field_name)
             elif is_dyn:
                 dyn_ok = False
 
         if mod_dyn and dyn_ok:
             self._modified_dynamics = False
-            mod_fields_attr = getattr(self, "_modified_dyn_fields", None)
-            if mod_fields_attr is not None:
-                mod_fields_attr.clear()
+            if tracked_mod_dyn_fields is not None:
+                tracked_mod_dyn_fields.clear()
         return errors
 
     def wait_for_self_collision_detection(

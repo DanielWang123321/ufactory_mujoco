@@ -67,7 +67,7 @@ jobs:
         run: |
           mkdir -p build/ci
           if [ "$FULL_PYTEST" = "true" ]; then
-            python -m pytest tests -n 2 --dist=loadfile -v 2>&1 | tee build/ci/pytest.log
+            python -m pytest tests -v 2>&1 | tee build/ci/pytest.log
           else
             python -m pytest tests -m "not slow" -n 2 --dist=loadfile -v 2>&1 | tee build/ci/pytest.log
           fi

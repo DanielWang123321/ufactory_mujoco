@@ -442,7 +442,7 @@ def rpy_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
     return quat / np.linalg.norm(quat)
 
 
-def quat_wxyz_to_rpy(quat: Sequence[float]) -> np.ndarray:
+def quat_wxyz_to_rpy(quat: Sequence[float] | np.ndarray) -> np.ndarray:
     """Convert quaternion ``[w, x, y, z]`` to extrinsic XYZ roll-pitch-yaw (rad)."""
     q = np.asarray(quat, dtype=np.float64).reshape(4)
     norm = float(np.linalg.norm(q))
@@ -455,8 +455,8 @@ def quat_wxyz_to_rpy(quat: Sequence[float]) -> np.ndarray:
 
 
 def pose_flange_to_tcp(
-    flange_pose_mm_rad: Sequence[float],
-    tcp_offset_mm_rad: Sequence[float] | None = None,
+    flange_pose_mm_rad: Sequence[float] | np.ndarray,
+    tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Transform flange pose ``[x_mm, y_mm, z_mm, r, p, y]`` to controller TCP frame."""
     if tcp_offset_mm_rad is None:
@@ -465,8 +465,8 @@ def pose_flange_to_tcp(
 
 
 def pose_tcp_to_flange(
-    tcp_pose_mm_rad: Sequence[float],
-    tcp_offset_mm_rad: Sequence[float] | None = None,
+    tcp_pose_mm_rad: Sequence[float] | np.ndarray,
+    tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Transform controller TCP pose ``[x_mm, y_mm, z_mm, r, p, y]`` back to flange frame."""
     if tcp_offset_mm_rad is None:
@@ -481,9 +481,9 @@ def pose_tcp_to_flange(
 
 
 def flange_m_quat_to_tcp_mm_rpy(
-    pos_m: Sequence[float],
-    quat_wxyz: Sequence[float],
-    tcp_offset_mm_rad: Sequence[float] | None = None,
+    pos_m: Sequence[float] | np.ndarray,
+    quat_wxyz: Sequence[float] | np.ndarray,
+    tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Convert MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)`` to controller TCP ``[mm, rad]``."""
     pos_mm = np.asarray(pos_m, dtype=np.float64).reshape(3) * 1000.0
@@ -493,8 +493,8 @@ def flange_m_quat_to_tcp_mm_rpy(
 
 
 def tcp_mm_rpy_to_flange_m_quat(
-    tcp_pose_mm_rad: Sequence[float],
-    tcp_offset_mm_rad: Sequence[float] | None = None,
+    tcp_pose_mm_rad: Sequence[float] | np.ndarray,
+    tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert controller TCP ``[mm, rad]`` to MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)``."""
     flange = pose_tcp_to_flange(tcp_pose_mm_rad, tcp_offset_mm_rad)

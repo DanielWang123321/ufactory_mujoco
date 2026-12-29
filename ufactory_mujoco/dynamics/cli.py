@@ -415,6 +415,9 @@ def _run_hold_current_only(
                 "get_joints_torque() unavailable)"
             )
     if torque_source == TORQUE_SOURCE_CURRENT:
+        if not robot:
+            print("[FAIL] --torque-source current requires a known robot model")
+            return 1
         current = session.read_joint_currents()
         if current is None:
             print("[FAIL] Controller reports no finite joint current telemetry")
@@ -1620,7 +1623,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
         home_res, pre_homing_c22, pre_homing_abort = _evaluate_sim_collision_move(
             session,
             "__home__",
-            target_q=runtime.arm.home_qpos,
+            target_q=np.asarray(runtime.arm.home_qpos, dtype=np.float64),
             speed_rad_s=args.speed,
             move_strategy=args.move_strategy,
             context_label="during pre-homing",

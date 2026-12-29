@@ -404,3 +404,42 @@ def test_s1_create_sim_gripper_rejects_spec_conflicts_without_mutation() -> None
             np.testing.assert_array_equal(m.actuator_ctrllimited, before_limited)
             np.testing.assert_allclose(m.actuator_forcerange, before_forcerange)
             np.testing.assert_allclose(d.ctrl, before_ctrl)
+
+
+def test_p2_1_detect_arm_joint_indices_excludes_rail_and_passive_gripper_joints() -> None:
+    """P2-1: detect_arm_joint_indices(robot_key=None) excludes AL0700 rail and passive finger joints."""
+    import mujoco
+
+    from ufactory_mujoco._arm_mapping import detect_arm_joint_indices
+    from ufactory_mujoco.compose import load_model
+
+    m_rail = load_model("xarm6_with_al0700")
+    qpos_ids, dof_ids = detect_arm_joint_indices(m_rail, robot_key=None)
+    assert qpos_ids.tolist() == [1, 2, 3, 4, 5, 6]
+    assert dof_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+    passive_xml = """
+    <mujoco model="custom_passive">
+      <worldbody>
+        <body name="b1"><joint name="joint1" type="hinge" axis="0 0 1"/><geom type="sphere" size="0.1"/>
+          <body name="b2"><joint name="joint2" type="hinge" axis="0 1 0"/><geom type="sphere" size="0.1"/>
+            <body name="f1">
+              <joint name="finger_joint1" type="slide" axis="1 0 0"/>
+              <geom type="box" size="0.01 0.01 0.01" mass="0.1"/>
+            </body>
+            <body name="f2">
+              <joint name="finger_joint2" type="slide" axis="1 0 0"/>
+              <geom type="box" size="0.01 0.01 0.01" mass="0.1"/>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <position name="finger_actuator" joint="finger_joint1"/>
+      </actuator>
+    </mujoco>
+    """
+    m_passive = mujoco.MjModel.from_xml_string(passive_xml)
+    p_qpos, p_dof = detect_arm_joint_indices(m_passive, robot_key=None)
+    assert p_qpos.tolist() == [0, 1]
+    assert p_dof.tolist() == [0, 1]

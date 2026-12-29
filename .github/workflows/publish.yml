@@ -33,6 +33,7 @@ concurrency:
 
 jobs:
   build-and-verify:
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
     steps:
       - name: Checkout target ref
@@ -56,6 +57,7 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           TARGET_INDEX: ${{ github.event_name == 'release' && 'pypi' || inputs.target }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease || 'false' }}
         run: |
           python - <<'PY'
           import os
@@ -94,6 +96,15 @@ jobs:
 
           resolved_tag_commit = ""
           if target_index == "pypi":
+              if event_name == "release" and os.environ.get("RELEASE_PRERELEASE", "").strip().lower() == "true":
+                  raise SystemExit(
+                      "Refusing PyPI publish for a GitHub prerelease; use workflow_dispatch with target=testpypi."
+                  )
+              if re.search(r"[a-zA-Z]", pkg_version) is not None:
+                  raise SystemExit(
+                      f"Refusing PyPI publish for prerelease/dev version {pkg_version!r}; "
+                      "use workflow_dispatch with target=testpypi."
+                  )
               if not expected_tag.startswith("v"):
                   raise SystemExit(
                       "Publishing to PyPI requires an explicit 'v<version>' release tag ref "
@@ -173,12 +184,15 @@ jobs:
               )
           print(f"Verified successful push ci.yml run for tag {tag} ({sha}).")
           ' <<<"$CI_RUNS"
-            gh release download "$EXPECTED_TAG" \
+            if ! gh release download "$EXPECTED_TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --dir dist \
               --pattern "ufactory_mujoco-${PKG_VERSION}-py3-none-any.whl" \
               --pattern "ufactory_mujoco-${PKG_VERSION}.tar.gz" \
-              --pattern "SHA256SUMS.txt"
+              --pattern "SHA256SUMS.txt"; then
+              echo "::error::Failed to download Release assets for ${EXPECTED_TAG}. Production PyPI publish requires an already-published non-prerelease GitHub Release containing CI-verified .whl, .tar.gz, and SHA256SUMS.txt (Draft Releases are inaccessible with contents: read)." >&2
+              exit 1
+            fi
             (cd dist && sha256sum -c SHA256SUMS.txt)
           else
             python -m build
@@ -200,6 +214,8 @@ jobs:
           fi
 
       - name: Clean-venv wheel install smoke check
+        env:
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
         run: |
           rm -rf /tmp/publish-smoke-venv /tmp/publish-smoke-cwd
           python -m venv /tmp/publish-smoke-venv
@@ -209,7 +225,7 @@ jobs:
           (
             cd /tmp/publish-smoke-cwd
             env -u PYTHONPATH /tmp/publish-smoke-venv/bin/ufactory-mujoco --help >/dev/null
-            env -u PYTHONPATH /tmp/publish-smoke-venv/bin/python -I -c "from pathlib import Path; import ufactory_mujoco as um; mod = Path(um.__file__).resolve(); venv = Path('/tmp/publish-smoke-venv').resolve(); assert mod.is_relative_to(venv), f'expected wheel import under {venv}, got {mod}'; m = um.load_model('xarm6'); assert m.nq == 6; print('Installed smoke OK:', um.__version__, mod)"
+            env -u PYTHONPATH /tmp/publish-smoke-venv/bin/python -I -c "import os; from pathlib import Path; import ufactory_mujoco as um; expected = os.environ['PKG_VERSION']; assert um.__version__ == expected, f'expected version {expected!r}, got {um.__version__!r}'; mod = Path(um.__file__).resolve(); venv = Path('/tmp/publish-smoke-venv').resolve(); assert mod.is_relative_to(venv), f'expected wheel import under {venv}, got {mod}'; m = um.load_model('xarm6'); assert m.nq == 6; print('Installed smoke OK:', um.__version__, mod)"
           )
 
       - name: Upload verified distributions
@@ -244,7 +260,7 @@ jobs:
 
   publish-pypi:
     needs: [build-and-verify]
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
     runs-on: ubuntu-latest
     environment:
       name: pypi

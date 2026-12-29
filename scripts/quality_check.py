@@ -25,8 +25,10 @@ CORE_MYPY_TARGETS: tuple[str, ...] = (
     "ufactory_mujoco/_sdk.py",
     "ufactory_mujoco/_sim_step.py",
     "ufactory_mujoco/bio_g2.py",
+    "ufactory_mujoco/calibration.py",
     "ufactory_mujoco/collision_detection.py",
     "ufactory_mujoco/collision_monitor.py",
+    "ufactory_mujoco/compose.py",
     "ufactory_mujoco/config.py",
     "ufactory_mujoco/dynamics/motion.py",
     "ufactory_mujoco/dynamics/plotting.py",
@@ -39,13 +41,17 @@ CORE_MYPY_TARGETS: tuple[str, ...] = (
     "ufactory_mujoco/grippers.py",
     "ufactory_mujoco/joint_dynamics.py",
     "ufactory_mujoco/kinematics.py",
+    "ufactory_mujoco/linear_motor.py",
     "ufactory_mujoco/planning.py",
     "ufactory_mujoco/robot_interface.py",
     "ufactory_mujoco/robotiq.py",
     "ufactory_mujoco/robots.py",
+    "ufactory_mujoco/safety.py",
     "ufactory_mujoco/servo_lag.py",
+    "ufactory_mujoco/sim_robot.py",
     "ufactory_mujoco/torque_monitor.py",
     "ufactory_mujoco/trajectory.py",
+    "ufactory_mujoco/xarm_robot.py",
 )
 
 
