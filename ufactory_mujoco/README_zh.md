@@ -59,7 +59,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 显式传 `--calibration`（`real-read-only` 也可传 `--no-calibration` / `--nominal-model`；不做环境变量/SN 自动匹配） | 传入 `--gripper` 时不符仅告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
 | `kinematics-check` | 校验 | 显式传 `--calibration` 或 `--no-calibration`（`--nominal-model`） | 不校验 | 无（只读） |
 | `ft-sensor` | 校验 | 无需 | 不校验 | 运动子命令须 `--confirm-real` |
-| `dynamics-*-check` | 校验 | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN 后 6 位自动匹配（或 `--no-calibration`） | `dynamics-hardware-check` 校验裸臂 Z 偏移（除非传 `--clear-tcp-offset`） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |
+| `dynamics-*-check` | 校验 | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN 后 6 位自动匹配（或 `--no-calibration`） | `dynamics-hardware-check` 只读校验正装裸臂配置（`tcp_offset=0`、`world_offset=0`、`tcp_load=0`、`gravity_direction=[0, 0, -1]`、F/T 关闭、非仿真模式；不改写控制器设置） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |
 
 - 真机模式（`--mode sdk-sim` / `real`，`dynamics` 另有 `real-read-only`）需传入 `--ip`（或设置 `XARM_IP`）。`sdk-sim` 与 `real` 每次只运行一个周期。
 - 在 `sdk-sim` 与 `real` 模式下，`pick-place` 与 `box-pack` 的 TCP 走直线（`dynamics` 运行预设关节轨迹）：`sdk-sim` 重放 50 Hz `set_servo_angle_j` 关节流（任务前有一段点到点起始部署）后即返回，记录 `executor: servo_j`、`hardware_program` 与 `sdk_sim`；`real` 在重放通过后下发同一已验证序列到真机，并追加记录 `hardware_execution`、`gripper_status` 与 `object_detected` / `object_held_until_release`（`dynamics --mode real` 记录 `sdk_sim` 与 `real_motion.stream`）。

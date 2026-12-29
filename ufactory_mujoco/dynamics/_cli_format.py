@@ -293,7 +293,7 @@ def _emit_hardware_check_reports(
     interrupted: bool,
     motion_analysis: MotionCurrentAnalysis | None = None,
     home_return_unsafe: bool = False,
-    config_restore_errors: Sequence[str] = (),
+    config_check_errors: Sequence[str] = (),
     report_root: Path | None = None,
     write_plot_fn: Callable[..., bool] | None = None,
 ) -> int:
@@ -353,8 +353,8 @@ def _emit_hardware_check_reports(
     n_unsafe = sum(1 for r in results if r.status == ValidationStatus.UNSAFE)
     n_blocked = sum(1 for r in results if r.status in {ValidationStatus.NOT_SETTLED, ValidationStatus.SATURATED})
     all_passed = n_total > 0 and n_pass == n_total and n_unsafe == 0 and n_blocked == 0
-    config_restore_failed = bool(config_restore_errors)
-    overall_ok = all_passed and not strict_static_fail and not home_return_unsafe and not config_restore_failed
+    config_check_failed = bool(config_check_errors)
+    overall_ok = all_passed and not strict_static_fail and not home_return_unsafe and not config_check_failed
     print("\n" + "=" * 78)
     print(f"SUMMARY: {n_pass}/{n_total} evaluated poses passed")
     if n_unsafe:
@@ -366,7 +366,10 @@ def _emit_hardware_check_reports(
         print("STATIC: FAIL (--strict-static L2/L3 thresholds exceeded)")
     if home_return_unsafe:
         print("RETURN_HOME: FAIL (unsafe return path or return_home failed; left stationary)")
-    if config_restore_failed:
-        print("CONFIG_RESTORE: FAIL (controller configuration restore incomplete or failed; inspect before motion)")
+    if config_check_failed:
+        print(
+            "CONTROLLER_CONFIG: FAIL "
+            "(controller settings changed or became unreadable during check; inspect results)"
+        )
     print("=" * 78)
     return 0 if overall_ok else 1

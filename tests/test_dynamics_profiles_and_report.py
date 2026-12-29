@@ -834,8 +834,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     bad_load_session.arm.tcp_offset = [0.0] * 6
     args_pre = SimpleNamespace(
         robot="xarm6",
-        clear_tcp_load=True,
-        clear_tcp_offset=True,
+        torque_source="estimated",
     )
     assert dyn_cli._validate_hardware_preconditions(bad_load_session, args_pre, [], np.zeros(6)) is False
 

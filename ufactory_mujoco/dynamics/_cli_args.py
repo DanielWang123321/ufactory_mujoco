@@ -142,19 +142,15 @@ def _parse_hardware_check_args(
     parser.add_argument(
         "--confirm-real",
         action="store_true",
-        help="Required before hardware controller motion or configuration changes",
+        help="Required before hardware controller motion",
     )
     parser.add_argument(
         "--hold-current-only",
         action="store_true",
         help="Read-only check of real torque at current pose without enabling motors or altering config",
     )
-    parser.add_argument("--clear-tcp-offset", action="store_true", help="Zero controller tcp_offset before checks")
-    parser.add_argument(
-        "--clear-tcp-load",
-        action="store_true",
-        help="Allow temporarily zeroing non-zero controller tcp_load during bare-arm check",
-    )
+    parser.add_argument("--clear-tcp-offset", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--clear-tcp-load", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--no-return-home",
         action="store_true",
@@ -191,13 +187,22 @@ def _parse_hardware_check_args(
             "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
         )
 
+    if args.clear_tcp_offset or args.clear_tcp_load:
+        rejected = ", ".join(
+            flag
+            for flag, enabled in (
+                ("--clear-tcp-offset", args.clear_tcp_offset),
+                ("--clear-tcp-load", args.clear_tcp_load),
+            )
+            if enabled
+        )
+        parser.error(
+            f"{rejected} is no longer supported by dynamics-hardware-check: "
+            "bare-arm hardware check never modifies controller settings (tcp_offset, tcp_load, "
+            "gravity_direction, or report_tau_or_i); configure zero load/offset in UFACTORY Studio first"
+        )
     if args.dry_run and args.hold_current_only:
         parser.error("--dry-run cannot be combined with --hold-current-only")
-    if args.hold_current_only and (args.clear_tcp_offset or args.clear_tcp_load):
-        parser.error(
-            "--hold-current-only is strictly read-only and cannot be combined with "
-            "--clear-tcp-offset or --clear-tcp-load"
-        )
     if args.save_rt30000 and (
         args.torque_source != TORQUE_SOURCE_CURRENT or args.dry_run or args.hold_current_only
     ):
@@ -225,7 +230,7 @@ def _parse_hardware_check_args(
     if not args.dry_run and not args.ip:
         parser.error("--ip is required unless --dry-run (or set XARM_IP)")
     if not args.dry_run and not args.hold_current_only and not args.confirm_real:
-        parser.error("--confirm-real is required before hardware controller motion or configuration changes")
+        parser.error("--confirm-real is required before hardware controller motion")
 
     if args.z_min_mm < 50.0:
         print(f"[WARN] z_min={args.z_min_mm:.1f} mm is a low-margin hardware mode")

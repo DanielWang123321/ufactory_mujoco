@@ -86,6 +86,7 @@ def make_mock_arm_api() -> Any:
     arm.mode = 0
     arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     arm.tcp_offset = [0.0] * 6
+    arm.world_offset = [0.0] * 6
     arm.gravity_direction = [0.0, 0.0, -1.0]
     arm.self_collision_params = [False, 0, [0] * 6]
     arm.is_simulation_robot = False
@@ -98,14 +99,23 @@ def make_mock_arm_api() -> Any:
     arm.get_state.return_value = (0, 2)
     arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     arm.get_servo_angle.return_value = (0, [0.0] * 7)
+    arm.get_report_tau_or_i.return_value = (0, 0)
     return arm
+
+
+def _real_robot_session_cls() -> type:
+    global _REAL_ROBOT_SESSION_CLS
+    if _REAL_ROBOT_SESSION_CLS is None:
+        from ufactory_mujoco.dynamics.session import RealRobotSession
+
+        assert isinstance(RealRobotSession, type)
+        _REAL_ROBOT_SESSION_CLS = RealRobotSession
+    return _REAL_ROBOT_SESSION_CLS
 
 
 def make_mock_real_session() -> Any:
     """Create a signature-enforced ``RealRobotSession`` mock with an autospec ``arm``."""
-    from ufactory_mujoco.dynamics.session import RealRobotSession
-
-    session = create_autospec(RealRobotSession, instance=True)
+    session = create_autospec(_real_robot_session_cls(), instance=True)
     session.arm = make_mock_arm_api()
     return session
 
@@ -124,7 +134,6 @@ def fake_hardware_session(currents_for_pose, tau_for_pose=None) -> Any:
     session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
     session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
-    session.restore_controller_config.return_value = []
 
     def sample_at_hold(q, **kwargs):
         del kwargs
@@ -727,12 +736,8 @@ def init_manual_real_session(
     unlock_sim: bool = False,
 ):
     """Construct a bare ``RealRobotSession`` bound to ``arm`` without connecting over TCP."""
-    global _REAL_ROBOT_SESSION_CLS
-    if _REAL_ROBOT_SESSION_CLS is None:
-        from ufactory_mujoco.dynamics.session import RealRobotSession
-
-        _REAL_ROBOT_SESSION_CLS = RealRobotSession
-    s = _REAL_ROBOT_SESSION_CLS(
+    cls = _real_robot_session_cls()
+    s = cls(
         "",
         arm=arm,
         dof=dof,

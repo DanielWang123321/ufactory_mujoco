@@ -9,10 +9,8 @@ Aligns with ``XArmAPI(is_radian=True)`` and ``set_servo_angle(..., is_radian=Tru
 from __future__ import annotations
 
 import math
-import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -23,22 +21,14 @@ from .._sdk import (
     MIN_XARM_SDK_VERSION_STR,
     connect_xarm_sdk,
     disconnect_xarm_sdk,
-    parse_tcp_load,
     read_controller_state,
 )
 from ..calibration import (
     CalibrationError,
     canonical_robot_key,
     get_robot_sn,
-    read_tcp_offset_settled,
-    wait_for_report_ready,
 )
-from ..ft_sensor import is_hardware_ft_sensor_enabled
 from ..safety import (
-    REPORT_STATE_DECEL_STOP,
-    REPORT_STATE_IN_MOTION,
-    REPORT_STATE_PAUSED,
-    REPORT_STATE_SLEEPING,
     REPORT_STATE_STOPPING,
     ControllerSimApproval,
     ControllerStoppedError,
@@ -57,22 +47,16 @@ from ..safety import (
     verify_controller_robot,
 )
 from ._session_helpers import (
-    DEFAULT_GRAVITY_DIRECTION,
     MOVE_STRATEGY_DIRECT,
-    ControllerConfigSnapshot,
     ControllerSettings,
     PreMotionCheckError,
     RealRobotSample,
     RobotMotionError,
-    _capture_controller_snapshot,
     _check_config_code,
-    _describe_unrestored_config,
-    _float_tuple,
-    _parse_tcp_load_flat,
-    _read_report_tau_or_i,
     _validate_joint_vector,
     build_motion_waypoints,
     controller_settings_changes,
+    read_arm_joint_currents,
     read_controller_settings,
     read_self_collision_detection_flag,
 )
@@ -85,21 +69,6 @@ SETTLE_TIMEOUT_S = 5.0
 SETTLE_POLL_S = 0.1
 SIMULATION_SWITCH_TIMEOUT_S = 10.0
 DEFAULT_MAX_START_DRIFT_RAD: float = math.radians(1.0)
-
-
-def _tcp_load_matches(
-    expected: tuple[float, list[float]] | None,
-    actual: tuple[float, list[float]] | None,
-) -> bool:
-    if expected is None or actual is None:
-        return expected is None and actual is None
-    return bool(
-        np.allclose(
-            (expected[0], *expected[1]),
-            (actual[0], *actual[1]),
-            atol=1e-3,
-        )
-    )
 
 
 def _assert_self_collision_enabled(arm: Any, *, action: str) -> None:
@@ -247,72 +216,6 @@ def read_session_q_for_path(
     return q, None
 
 
-def controller_tool_z_issues(
-    arm: Any,
-    targets: Sequence[tuple[str, Sequence[float] | npt.NDArray[Any]]],
-    *,
-    timeout_s: float = 2.0,
-    poll_s: float = 0.05,
-) -> list[str]:
-    """Return targets whose controller-FK TCP is at or below ``z <= 0`` when ``tcp_offset`` is non-zero."""
-    try:
-        tcp_offset = read_tcp_offset_settled(arm, timeout_s=timeout_s, poll_s=poll_s)
-    except (CalibrationError, RuntimeError) as exc:
-        return [str(exc)]
-    if not any(abs(float(v)) > 1e-6 for v in tcp_offset):
-        return []
-    reasons: list[str] = []
-    seen: set[str] = set()
-    for name, q in targets:
-        if q is None or isinstance(q, (str, bytes)):
-            reasons.append(f"{name}: invalid target q ({type(q).__name__})")
-            continue
-        try:
-            q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
-        except (TypeError, ValueError) as exc:
-            reasons.append(f"{name}: invalid target q ({exc})")
-            continue
-        if q_arr.size == 0 or not bool(np.all(np.isfinite(q_arr))):
-            reasons.append(f"{name}: target q contains NaN or infinity")
-            continue
-        key = ",".join(f"{float(v):.6f}" for v in q_arr)
-        if key in seen:
-            continue
-        seen.add(key)
-        z_mm, err_kind, code = _sdk_fk_z_mm(arm, q_arr.tolist())
-        if err_kind == "invalid_response":
-            reasons.append(f"{name}: SDK FK returned invalid response")
-        elif err_kind == "sdk_code":
-            reasons.append(f"{name}: SDK FK failed (code={code})")
-        elif err_kind == "non_finite" or z_mm is None:
-            reasons.append(f"{name}: SDK FK returned non-finite EE z")
-        elif not (z_mm > 0.0):
-            reasons.append(f"{name}: EE z {z_mm:.2f} mm <= 0.00 mm")
-    return reasons
-
-
-_RESTORABLE_DYN_FIELDS: tuple[str, ...] = ("gravity_direction", "tcp_load", "report_tau_or_i")
-_RESTORABLE_DYN_FIELD_SET: frozenset[str] = frozenset(_RESTORABLE_DYN_FIELDS)
-_RESTORABLE_FIELDS: tuple[str, ...] = ("tcp_offset", *_RESTORABLE_DYN_FIELDS)
-
-
-@dataclass(frozen=True)
-class _RestoreStep:
-    """Single controller-config restore operation with rollback/error metadata."""
-
-    field_name: str
-    is_dyn: bool
-    raw_val: Any
-    call_label: str
-    step_label: str
-    needs_ready: bool
-    uses_report_ts: bool
-    rem_before: list[str]
-    rem_after: list[str]
-    call_fn: Callable[[], Any] | None
-    expected_val: Any
-
-
 class RealRobotSession:
     """Controlled xArm SDK session for slow position holds and torque sampling."""
 
@@ -337,19 +240,14 @@ class RealRobotSession:
         self.read_only = True
         self._motion_approval: MotionApproval | None = None
         self._sim_approval: ControllerSimApproval | None = None
-        self._config_snapshot: ControllerConfigSnapshot | None = None
         self._stopped = False
         self._stop_requested_by_session = False
         self._motion_outcome_uncertain = False
         self._ready_established = False
-        self._modified_fields: set[str] = set()
-        self._uncertain_config_fields: set[str] = set()
         self._sim_collision_active = False
         self._sim_collision_sim_requested = False
         self._sim_collision_sc_requested = False
         self._sim_collision_c22_stopped = False
-        self._preflight_checked = False
-        self._preflight_allow_nonzero_load = False
         if arm is not None:
             self.arm = arm
             return
@@ -372,45 +270,6 @@ class RealRobotSession:
             except BaseException:
                 disconnect_xarm_sdk(self.arm)
                 raise
-
-    @property
-    def _modified_tcp_offset(self) -> bool:
-        return "tcp_offset" in self._modified_fields
-
-    @_modified_tcp_offset.setter
-    def _modified_tcp_offset(self, value: bool) -> None:
-        if value:
-            self._modified_fields.add("tcp_offset")
-        else:
-            self._modified_fields.discard("tcp_offset")
-
-    @property
-    def _modified_dynamics(self) -> bool:
-        return bool(self._modified_fields & _RESTORABLE_DYN_FIELD_SET)
-
-    @_modified_dynamics.setter
-    def _modified_dynamics(self, value: bool) -> None:
-        if value:
-            if not (self._modified_fields & _RESTORABLE_DYN_FIELD_SET):
-                self._modified_fields.update(_RESTORABLE_DYN_FIELDS)
-        else:
-            self._modified_fields.difference_update(_RESTORABLE_DYN_FIELD_SET)
-
-    @property
-    def _modified_dyn_fields(self) -> set[str]:
-        return self._modified_fields & _RESTORABLE_DYN_FIELD_SET
-
-    @_modified_dyn_fields.setter
-    def _modified_dyn_fields(self, value: set[str] | None) -> None:
-        self._modified_fields.difference_update(_RESTORABLE_DYN_FIELD_SET)
-        if value:
-            self._modified_fields.update(f for f in value if f in _RESTORABLE_DYN_FIELD_SET)
-
-    def mark_preflight(self, *, allow_nonzero_load: bool) -> None:
-        """Capture baseline controller config snapshot and record passed hardware preflight."""
-        self._config_snapshot = _capture_controller_snapshot(self.arm)
-        self._preflight_checked = True
-        self._preflight_allow_nonzero_load = bool(allow_nonzero_load)
 
     def mark_sim_collision_c22(self) -> None:
         """Latch self-collision (error_code=22) stop state for cleanup reporting."""
@@ -584,122 +443,6 @@ class RealRobotSession:
             require_simulation=require_simulation,
             allow_sim_transition=False,
         )
-
-    def _write_config_field(self, field_name: str, label: str, fn) -> None:
-        """Record intent before writing and flag ``field_name`` uncertain on timeout/exception/non-zero code."""
-        self._modified_fields.add(field_name)
-        try:
-            code = fn()
-            _check_config_code(label, code)
-        except BaseException:
-            self._uncertain_config_fields.add(field_name)
-            raise
-        self._uncertain_config_fields.discard(field_name)
-
-    def _has_unrestored_dynamics_config(self) -> bool:
-        return bool(self._modified_fields or self._uncertain_config_fields)
-
-    def _merge_baseline_snapshot(self, live_snap: ControllerConfigSnapshot) -> None:
-        existing = self._config_snapshot
-        if existing is None or not self._has_unrestored_dynamics_config():
-            self._config_snapshot = live_snap
-            return
-        touched = self._modified_fields | self._uncertain_config_fields
-        self._config_snapshot = ControllerConfigSnapshot(
-            tcp_load=existing.tcp_load if "tcp_load" in touched else live_snap.tcp_load,
-            tcp_offset=existing.tcp_offset if "tcp_offset" in touched else live_snap.tcp_offset,
-            gravity_direction=(
-                existing.gravity_direction if "gravity_direction" in touched else live_snap.gravity_direction
-            ),
-            report_tau_or_i=(
-                existing.report_tau_or_i if "report_tau_or_i" in touched else live_snap.report_tau_or_i
-            ),
-            self_collision_detection=(
-                existing.self_collision_detection
-                if existing.self_collision_detection is not None
-                else live_snap.self_collision_detection
-            ),
-        )
-
-    def _verify_live_ft_and_load_before_write(
-        self,
-        *,
-        expected_load: tuple[float, list[float]] | None = None,
-        check_unchanged: bool = False,
-    ) -> tuple[float, list[float]] | None:
-        preflight_checked = self._preflight_checked
-        if preflight_checked and is_hardware_ft_sensor_enabled(self.arm):
-            raise SafetyGateError(
-                "configure_for_dynamics refused: controller reported an enabled F/T sensor after precheck"
-            )
-        raw_load = getattr(self.arm, "tcp_load", None)
-        live_load = parse_tcp_load(raw_load)
-        if preflight_checked:
-            if live_load is None or not math.isfinite(live_load[0]) or live_load[0] < 0.0:
-                raise SafetyGateError(
-                    f"configure_for_dynamics refused: controller tcp_load ({raw_load!r}) "
-                    "is unreadable, non-finite, or negative"
-                )
-            if live_load[0] > 0.05 and not self._preflight_allow_nonzero_load:
-                raise SafetyGateError(
-                    f"configure_for_dynamics refused: controller reported non-zero tcp_load "
-                    f"({live_load[0]:.3f} kg > 0.050 kg) without --clear-tcp-load"
-                )
-        if check_unchanged and not _tcp_load_matches(expected_load, live_load):
-            raise SafetyGateError(
-                f"configure_for_dynamics refused: controller tcp_load changed during configuration "
-                f"({expected_load!r} -> {live_load!r}); re-verify before clearing payload"
-            )
-        return live_load
-
-    def _apply_dynamics_config(self, *, clear_tcp_offset: bool = False) -> None:
-        try:
-            wait_for_report_ready(self.arm)
-        except CalibrationError as exc:
-            raise SafetyGateError(str(exc)) from exc
-        live_snap = _capture_controller_snapshot(self.arm)
-        entry_load = self._verify_live_ft_and_load_before_write(
-            expected_load=live_snap.tcp_load,
-            check_unchanged=True,
-        )
-        self._merge_baseline_snapshot(live_snap)
-        self._motion_mode = MODE_POSITION
-        self.ensure_ready(MODE_POSITION)
-        arm = self.arm
-        if clear_tcp_offset:
-            self._write_config_field(
-                "tcp_offset",
-                "set_tcp_offset(0)",
-                lambda: arm.set_tcp_offset([0, 0, 0, 0, 0, 0]),
-            )
-            self.ensure_ready(MODE_POSITION)
-        self._write_config_field(
-            "gravity_direction",
-            "set_gravity_direction",
-            lambda: arm.set_gravity_direction(DEFAULT_GRAVITY_DIRECTION),
-        )
-        # Controller leaves ready state after gravity-direction / load updates on xArm firmware.
-        self.ensure_ready(MODE_POSITION)
-        self._verify_live_ft_and_load_before_write(
-            expected_load=entry_load,
-            check_unchanged=True,
-        )
-        self._write_config_field(
-            "tcp_load",
-            "set_tcp_load(0)",
-            lambda: arm.set_tcp_load(0, [0, 0, 0]),
-        )
-        self.ensure_ready(MODE_POSITION)
-        self._write_config_field(
-            "report_tau_or_i",
-            "set_report_tau_or_i(0)",
-            lambda: arm.set_report_tau_or_i(0),
-        )
-
-    def configure_for_dynamics(self, *, clear_tcp_offset: bool = False) -> None:
-        """Position mode, bare flange (tcp_load=0), and torque reporting in Nm."""
-        self._require_config_write("configure_for_dynamics", allow_sim=False)
-        self._apply_dynamics_config(clear_tcp_offset=clear_tcp_offset)
 
     def configure_for_simulation_collision_check(
         self,
@@ -1098,369 +841,6 @@ class RealRobotSession:
             problems.append(f"reading controller settings after cleanup failed: {exc}")
         return problems + changes
 
-    def _check_restore_state_gate(self, arm: Any) -> str | None:
-        """Allow automatic config restore only in stationary ready (2) or expected post-config stop (5)."""
-        state, err = read_controller_state(arm, label="restore get_state()")
-        if err is not None or state is None:
-            return (
-                f"skipped controller config restore because controller state is unreadable/invalid "
-                f"({err or 'unknown'}; {format_arm_status(arm)})"
-            )
-        if state == REPORT_STATE_STOPPING:
-            self._stopped = True
-            return f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
-        if state == REPORT_STATE_IN_MOTION:
-            return (
-                f"skipped controller config restore because controller is still in motion (state=1) "
-                f"({format_arm_status(arm)})"
-            )
-        if state == REPORT_STATE_PAUSED:
-            return (
-                f"skipped controller config restore because controller is paused (state=3) "
-                f"({format_arm_status(arm)})"
-            )
-        if state not in (REPORT_STATE_SLEEPING, REPORT_STATE_DECEL_STOP):
-            return (
-                f"skipped controller config restore because controller state is unsupported/unknown "
-                f"(state={state}; {format_arm_status(arm)})"
-            )
-        return None
-
-    def restore_controller_config(self, *, preserve_stop: bool = False) -> list[str]:
-        """Restore controller load/offset/gravity/collision settings captured before configuration."""
-        snap = self._config_snapshot
-        if snap is None:
-            return []
-        tracked_uncertain = self._uncertain_config_fields
-        touched = self._modified_fields | tracked_uncertain
-        mod_off = "tcp_offset" in touched
-        mod_dyn_fields = touched & _RESTORABLE_DYN_FIELD_SET
-        mod_dyn = bool(mod_dyn_fields)
-        if not (mod_dyn or mod_off):
-            return []
-        errors: list[str] = []
-        arm = self.arm
-        unrestored = _describe_unrestored_config(
-            snap, mod_dyn=mod_dyn, mod_off=mod_off, mod_dyn_fields=mod_dyn_fields
-        )
-        if preserve_stop or self._stopped or self._motion_outcome_uncertain:
-            errors.append(
-                f"skipped controller config restore to preserve STOP state ({format_arm_status(arm)})"
-            )
-            errors.extend(unrestored)
-            return errors
-        try:
-            err_code, warn_code = read_err_warn_code(arm)
-        except Exception as exc:
-            errors.append(
-                f"skipped controller config restore because reading error/warning failed ({exc})"
-            )
-            errors.extend(unrestored)
-            return errors
-        if err_code != 0 or warn_code != 0:
-            errors.append(
-                f"skipped controller config restore because controller has error/warning ({format_arm_status(arm)})"
-            )
-            errors.extend(unrestored)
-            return errors
-        gate_reason = self._check_restore_state_gate(arm)
-        if gate_reason is not None:
-            errors.append(gate_reason)
-            errors.extend(unrestored)
-            return errors
-
-        def _try_restore(label: str, fn) -> bool:
-            try:
-                code = fn()
-                parsed = _strict_int(code)
-                if parsed is None or parsed != 0:
-                    errors.append(f"{label} returned {code}")
-                    return False
-                return True
-            except Exception as exc:
-                errors.append(f"{label} raised {exc}")
-                return False
-
-        def _report_timestamp() -> float | None:
-            inner = getattr(arm, "_arm", None)
-            for obj in (arm, inner):
-                if obj is None:
-                    continue
-                ts = getattr(obj, "_last_report_time", None)
-                if not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(float(ts)):
-                    return float(ts)
-            return None
-
-        def _read_single_restore_field(field_name: str) -> Any:
-            try:
-                if field_name == "report_tau_or_i":
-                    return _read_report_tau_or_i(arm)
-                if field_name == "tcp_offset":
-                    return _float_tuple(getattr(arm, "tcp_offset", None))
-                if field_name == "gravity_direction":
-                    return _float_tuple(getattr(arm, "gravity_direction", None))
-                if field_name == "tcp_load":
-                    return _parse_tcp_load_flat(getattr(arm, "tcp_load", None))
-            except Exception:
-                return None
-            return None
-
-        def _field_value_matches(field_name: str, expected: Any, actual: Any) -> bool:
-            if field_name == "report_tau_or_i":
-                return actual == expected
-            if actual is None or len(actual) != len(expected):
-                return False
-            return bool(np.allclose(actual, expected, atol=1e-3))
-
-        def _inspect_sync_report_callback_support(field_name: str) -> tuple[list[Any], str | None]:
-            inner = getattr(arm, "_arm", None)
-            hosts: list[Any] = []
-            for obj in (arm, inner):
-                if obj is None:
-                    continue
-                if getattr(obj, "enable_report", None) is False or getattr(obj, "_enable_report", None) is False:
-                    return [], "controller report stream is disabled"
-                report_type = getattr(obj, "_report_type", getattr(obj, "report_type", None))
-                if isinstance(report_type, str) and report_type.strip().lower() == "real":
-                    return [], "controller report stream type 'real' does not support completed-frame confirmation"
-                if getattr(obj, "_pool", None) is not None or bool(getattr(obj, "_asyncio_loop_alive", False)):
-                    return [], "async report callback pool cannot confirm completed report frames synchronously"
-                if field_name in ("tcp_load", "gravity_direction") and getattr(obj, "_is_old_protocol", False) is True:
-                    return [], f"old report protocol does not include {field_name}"
-                if callable(getattr(obj, "register_report_callback", None)) and callable(
-                    getattr(obj, "release_report_callback", None)
-                ):
-                    hosts.append(obj)
-            return hosts, None
-
-        def _verify_uncertain_restore(
-            field_name: str,
-            expected: Any,
-            *,
-            write_ts: float,
-            prev_report_ts: float | None,
-            completed_frames: list[tuple[float, Any]] | None = None,
-            frame_lock: threading.Lock | None = None,
-            callback_active: bool = False,
-            unsupported_reason: str | None = None,
-            timeout_s: float = 0.5,
-        ) -> bool:
-            """Confirm an uncertain write was restored using a completed post-write report frame or sync RPC."""
-            if field_name == "report_tau_or_i":
-                readback_val = _read_single_restore_field(field_name)
-                if _field_value_matches(field_name, expected, readback_val):
-                    return True
-                errors.append(
-                    f"unconfirmed {field_name} restore (readback={readback_val!r}, "
-                    f"expected={expected!r}; verify manually)"
-                )
-                return False
-
-            if not callback_active or completed_frames is None or frame_lock is None:
-                if unsupported_reason is not None:
-                    reason = unsupported_reason
-                elif prev_report_ts is None and _report_timestamp() is None:
-                    reason = "no report timestamp available to confirm fresh readback"
-                else:
-                    reason = "only frame-start report timestamp available without completed-frame confirmation"
-                errors.append(
-                    f"unconfirmed {field_name} restore ({reason}, expected={list(expected)!r}; verify manually)"
-                )
-                return False
-
-            deadline = time.monotonic() + max(0.0, timeout_s)
-            max_polls = 40
-            polls = 0
-            poll_s = min(0.02, max(0.001, float(SETTLE_POLL_S)))
-            saw_fresh_frame = False
-            last_val: Any = None
-            while True:
-                with frame_lock:
-                    snapshot = list(completed_frames)
-                fresh_frames = [
-                    (frame_ts, frame_val)
-                    for frame_ts, frame_val in snapshot
-                    if frame_ts > write_ts and (prev_report_ts is None or frame_ts > prev_report_ts)
-                ]
-                if fresh_frames:
-                    saw_fresh_frame = True
-                    _, (_, latest_val) = max(
-                        enumerate(fresh_frames),
-                        key=lambda pair: (pair[1][0], pair[0]),
-                    )
-                    last_val = latest_val
-                    if _field_value_matches(field_name, expected, latest_val):
-                        return True
-                polls += 1
-                if time.monotonic() >= deadline or polls >= max_polls:
-                    break
-                time.sleep(poll_s)
-            if not saw_fresh_frame:
-                reason = "no fresh report after write (no completed post-write frame)"
-            else:
-                reason = f"readback={last_val!r}"
-            errors.append(
-                f"unconfirmed {field_name} restore ({reason}, expected={list(expected)!r}; verify manually)"
-            )
-            return False
-
-        def _abort_after_ready_failure(step_label: str, exc: Exception, remaining_items: list[str]) -> list[str]:
-            self._stopped = True
-            errors.append(f"ensure_ready after {step_label} failed: {exc}")
-            errors.append(
-                f"aborted remaining controller config restore to preserve STOP state ({format_arm_status(arm)})"
-            )
-            errors.extend(remaining_items)
-            return errors
-
-        def _abort_if_stopped_before_write(remaining_items: list[str]) -> list[str] | None:
-            reason = self._check_restore_state_gate(arm)
-            if reason is None:
-                return None
-            errors.append(reason)
-            errors.extend(remaining_items)
-            return errors
-
-        def _unrestored_for(fields: Sequence[str]) -> list[str]:
-            rem_off = "tcp_offset" in fields
-            rem_dyn = set(fields) & _RESTORABLE_DYN_FIELD_SET
-            return _describe_unrestored_config(
-                snap, mod_dyn=bool(rem_dyn), mod_off=rem_off, mod_dyn_fields=rem_dyn
-            )
-
-        ordered_pending = [f for f in _RESTORABLE_FIELDS if (f == "tcp_offset" and mod_off) or f in mod_dyn_fields]
-        step_defs: dict[str, tuple[bool, Any, str, str, bool, bool, Callable[[], Any] | None, Any]] = {
-            "tcp_offset": (
-                False,
-                snap.tcp_offset,
-                "restore set_tcp_offset",
-                "set_tcp_offset",
-                True,
-                True,
-                (lambda v=snap.tcp_offset: arm.set_tcp_offset(list(v))) if snap.tcp_offset is not None else None,
-                tuple(snap.tcp_offset) if snap.tcp_offset is not None else None,
-            ),
-            "gravity_direction": (
-                True,
-                snap.gravity_direction,
-                "restore set_gravity_direction",
-                "set_gravity_direction",
-                True,
-                True,
-                (lambda v=snap.gravity_direction: arm.set_gravity_direction(list(v)))
-                if snap.gravity_direction is not None
-                else None,
-                tuple(snap.gravity_direction) if snap.gravity_direction is not None else None,
-            ),
-            "tcp_load": (
-                True,
-                snap.tcp_load,
-                "restore set_tcp_load",
-                "set_tcp_load",
-                True,
-                True,
-                (lambda v=snap.tcp_load: arm.set_tcp_load(v[0], list(v[1]))) if snap.tcp_load is not None else None,
-                (snap.tcp_load[0], *snap.tcp_load[1]) if snap.tcp_load is not None else None,
-            ),
-            "report_tau_or_i": (
-                True,
-                snap.report_tau_or_i,
-                f"restore set_report_tau_or_i({snap.report_tau_or_i})",
-                "set_report_tau_or_i",
-                False,
-                False,
-                (lambda v=snap.report_tau_or_i: arm.set_report_tau_or_i(v))
-                if snap.report_tau_or_i is not None
-                else None,
-                snap.report_tau_or_i,
-            ),
-        }
-        restore_plan = [
-            _RestoreStep(
-                field_name=fname,
-                is_dyn=is_dyn,
-                raw_val=raw_val,
-                call_label=call_lbl,
-                step_label=step_lbl,
-                needs_ready=needs_ready,
-                uses_report_ts=uses_ts,
-                rem_before=_unrestored_for(ordered_pending[idx:]),
-                rem_after=_unrestored_for(ordered_pending[idx + 1 :]),
-                call_fn=call_fn,
-                expected_val=expected,
-            )
-            for idx, fname in enumerate(ordered_pending)
-            for is_dyn, raw_val, call_lbl, step_lbl, needs_ready, uses_ts, call_fn, expected in (step_defs[fname],)
-        ]
-
-        for step in restore_plan:
-            if step.raw_val is None or step.call_fn is None:
-                errors.append(f"unrestored {step.field_name} (original=unreadable; verify manually)")
-                continue
-            aborted = _abort_if_stopped_before_write(step.rem_before)
-            if aborted is not None:
-                return aborted
-            prev_ts = _report_timestamp() if step.uses_report_ts else None
-            need_frame_listener = bool(step.field_name in tracked_uncertain and step.uses_report_ts)
-            frame_lock = threading.Lock()
-            completed_frames: list[tuple[float, Any]] = []
-            registered_host: Any = None
-            unsupported_reason: str | None = None
-
-            def _on_report(
-                _data: Any = None,
-                _fname: str = step.field_name,
-                _lock: threading.Lock = frame_lock,
-                _frames: list[tuple[float, Any]] = completed_frames,
-            ) -> None:
-                ts = _report_timestamp()
-                if ts is None:
-                    return
-                val = _read_single_restore_field(_fname)
-                with _lock:
-                    _frames.append((ts, val))
-
-            if need_frame_listener:
-                hosts, unsupported_reason = _inspect_sync_report_callback_support(step.field_name)
-                if unsupported_reason is None:
-                    for host in hosts:
-                        try:
-                            if host.register_report_callback(_on_report) is True:
-                                registered_host = host
-                                break
-                        except Exception:
-                            continue
-            try:
-                field_ok = _try_restore(step.call_label, step.call_fn)
-                write_ts = time.monotonic()
-                if step.needs_ready:
-                    try:
-                        self.ensure_ready(MODE_POSITION)
-                    except Exception as exc:
-                        return _abort_after_ready_failure(step.step_label, exc, step.rem_after)
-                if field_ok and step.field_name in tracked_uncertain:
-                    field_ok = _verify_uncertain_restore(
-                        step.field_name,
-                        step.expected_val,
-                        write_ts=write_ts,
-                        prev_report_ts=prev_ts,
-                        completed_frames=completed_frames,
-                        frame_lock=frame_lock,
-                        callback_active=(registered_host is not None),
-                        unsupported_reason=unsupported_reason,
-                    )
-            finally:
-                if registered_host is not None:
-                    try:
-                        registered_host.release_report_callback(_on_report)
-                    except Exception:
-                        pass
-            if field_ok:
-                self._modified_fields.discard(step.field_name)
-                tracked_uncertain.discard(step.field_name)
-
-        return errors
-
     def wait_for_self_collision_detection(
         self,
         enabled: bool,
@@ -1516,7 +896,9 @@ class RealRobotSession:
         print(f"robot state    : {getattr(arm, 'state', None)} (report; 4=stop)  get_state()={gs}")
         print(f"robot mode     : {getattr(arm, 'mode', None)} (report; 0=position)")
         print(f"error/warn     : {getattr(arm, 'error_code', None)} / {getattr(arm, 'warn_code', None)}")
+        print(f"sim_robot      : {getattr(arm, 'is_simulation_robot', None)}")
         print(f"tcp_offset     : {_fmt_seq(getattr(arm, 'tcp_offset', None))}")
+        print(f"world_offset   : {_fmt_seq(getattr(arm, 'world_offset', None))}")
         print(f"tcp_load       : {getattr(arm, 'tcp_load', None)}")
         print(f"gravity_dir    : {_fmt_seq(getattr(arm, 'gravity_direction', None))}")
         tau_getter = getattr(arm, "get_report_tau_or_i", None)
@@ -1556,13 +938,7 @@ class RealRobotSession:
 
     def read_joint_currents(self) -> np.ndarray | None:
         """Read per-joint servo current from the SDK report stream, or None if unavailable/non-finite."""
-        try:
-            current = np.asarray(self.arm.currents[: self.dof], dtype=np.float64)
-        except (AttributeError, TypeError, ValueError):
-            return None
-        if current.shape != (self.dof,) or not np.all(np.isfinite(current)):
-            return None
-        return current
+        return read_arm_joint_currents(self.arm, self.dof)
 
     def wait_until_settled(
         self,

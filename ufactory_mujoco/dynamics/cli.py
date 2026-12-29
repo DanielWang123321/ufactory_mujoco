@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from .._sdk import parse_tcp_load, strict_int as _strict_int
 from ..calibration import (
     CalibrationError,
     KinematicsCalibration,
@@ -24,9 +25,14 @@ from ..calibration import (
     load_kinematics_calibration,
     parse_sn_model_code,
     read_tcp_load_settled,
+    read_tcp_offset_settled,
     wait_for_report_ready,
 )
-from ..controller_fk import export_kinematics_calibration
+from ..controller_fk import (
+    _WORLD_OFFSET_UNREPORTED_ERROR_CODES,
+    export_kinematics_calibration,
+    read_world_offset,
+)
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
@@ -43,6 +49,7 @@ from ..safety import (
     authorize_controller_sim,
     authorize_dynamics_hardware_check,
     read_err_warn_code,
+    read_simulation_robot_flag,
     resolve_xarm_ip,
 )
 from ._cli_args import (
@@ -60,6 +67,17 @@ from ._cli_format import (
     print_safe_pose_table,
     print_static_layer_summary,
     write_and_print_dynamics_reports,
+)
+from ._session_helpers import (
+    BARE_ARM_CONFIG_ATOL,
+    DEFAULT_GRAVITY_DIRECTION,
+    ControllerSettings,
+    _float_vector_exact,
+    _is_legacy_report_protocol,
+    _read_report_tau_or_i,
+    controller_settings_changes,
+    read_arm_joint_currents,
+    read_controller_settings,
 )
 from .analysis import (
     build_dynamics_sample,
@@ -107,7 +125,6 @@ from .report import (
     torque_summary,
 )
 from .rt30000 import RT30000Client, RT30000Recording
-from .session import read_controller_settings
 
 DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 # Local per-unit calibrations at the repository root (source checkouts only, gitignored).
@@ -258,17 +275,6 @@ def _run_sim_samples(
     return out
 
 
-def _check_controller_tcp_offset_z(
-    session,
-    safe_poses: Sequence[SafePose],
-    home_qpos: Sequence[float],
-) -> list[str]:
-    from .session import controller_tool_z_issues
-
-    targets = [("home", np.asarray(home_qpos, dtype=np.float64)), *((p.name, p.q) for p in safe_poses)]
-    return controller_tool_z_issues(session.arm, targets)
-
-
 def _hardware_path_reasons_by_waypoint(
     *,
     session,
@@ -341,30 +347,58 @@ def _run_hold_current_only(
     robot: str | None = None,
     selection: JointDynamicsSelection | None = None,
 ) -> int:
+    arm = session.arm
     session.print_config()
-    raw_load = getattr(session.arm, "tcp_load", None)
-    if isinstance(raw_load, (list, tuple)) and len(raw_load) >= 1:
-        try:
-            if abs(float(raw_load[0])) > 0.05:
-                print(
-                    f"[NOTE] Controller reports non-zero tcp_load={raw_load}; "
-                    "bare-arm ref_G reflects flange-only model without end-effector mass."
-                )
-        except (TypeError, ValueError):
-            pass
-    if is_hardware_ft_sensor_enabled(session.arm):
+    settings = read_controller_settings(arm)
+    if settings.simulation_robot is True:
+        print(
+            "[NOTE] Controller reports is_simulation_robot=True; "
+            "readings reflect controller internal simulation, not physical hardware."
+        )
+    raw_load = getattr(arm, "tcp_load", None)
+    parsed_load = parse_tcp_load(raw_load)
+    if parsed_load is not None:
+        mass_kg, com_mm = parsed_load
+        if abs(mass_kg) > BARE_ARM_CONFIG_ATOL or not np.allclose(
+            com_mm, [0.0, 0.0, 0.0], rtol=0.0, atol=BARE_ARM_CONFIG_ATOL
+        ):
+            print(
+                f"[NOTE] Controller reports non-zero tcp_load={raw_load}; "
+                "bare-arm ref_G reflects flange-only model without end-effector mass."
+            )
+    raw_offset = _float_vector_exact(getattr(arm, "tcp_offset", None), 6)
+    if raw_offset is not None and not np.allclose(raw_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        print(
+            f"[NOTE] Controller reports non-zero tcp_offset={list(raw_offset)}; "
+            "bare-arm ref_G assumes bare flange."
+        )
+    if settings.world_offset is not None and not np.allclose(
+        settings.world_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL
+    ):
+        print(
+            f"[NOTE] Controller reports non-zero world_offset={list(settings.world_offset)}; "
+            "controller world frame differs from arm base frame."
+        )
+    raw_grav = _float_vector_exact(getattr(arm, "gravity_direction", None), 3)
+    if raw_grav is not None and not np.allclose(
+        raw_grav, DEFAULT_GRAVITY_DIRECTION, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL
+    ):
+        print(
+            f"[NOTE] Controller reports non-vertical gravity_direction={list(raw_grav)}; "
+            "bare-arm ref_G assumes floor-mounted [0.0, 0.0, -1.0]."
+        )
+    if is_hardware_ft_sensor_enabled(arm):
         print(
             "[NOTE] Controller reports an enabled F/T sensor; "
             "bare-arm ref_G reflects flange-only model without sensor mass."
         )
         try:
-            ft_reading = read_hardware_ft_sensor(session.arm)
+            ft_reading = read_hardware_ft_sensor(arm)
         except Exception as exc:
             print(f"[NOTE] F/T sensor read unavailable: {exc}")
         else:
             print(f"ft_raw (F/T)       : {format_torque_row(ft_reading.raw)}")
             print(f"ft_ext (F/T)       : {format_torque_row(ft_reading.ext)}")
-    settings = read_controller_settings(session.arm)
     report_tau_or_i = settings.report_tau_or_i
     q, qvel, tau = session.get_joint_states()
     tau_direct = session.get_joints_torque()
@@ -419,79 +453,276 @@ def _run_hold_current_only(
     return 0
 
 
+def _resolve_precheck_dof(session: Any, args: argparse.Namespace, home_qpos: Sequence[float] | None) -> int:
+    sess_dof = _strict_int(getattr(session, "dof", None))
+    if sess_dof is not None and sess_dof > 0:
+        return sess_dof
+    if home_qpos is not None:
+        return len(home_qpos)
+    robot_name = getattr(args, "robot", None) or "xarm6"
+    return get_robot_runtime_profile(robot_name).model.dof
+
+
+def _bare_arm_instant_issue(
+    arm: Any,
+    *,
+    torque_source: str,
+    dof: int,
+    robot_hint: str,
+) -> tuple[str, str | None] | None:
+    """Inspect current controller attributes without polling; returns ``(fail_msg, hint_msg)`` or ``None``."""
+    if _is_legacy_report_protocol(arm):
+        return (
+            "Controller uses legacy report protocol without tcp_load, gravity_direction, or world_offset; "
+            "bare-arm hardware check refuses to assume SDK defaults.",
+            None,
+        )
+    sim_flag = read_simulation_robot_flag(arm)
+    if sim_flag is None:
+        return (
+            f"Controller simulation state (is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r}) "
+            "is unreadable; bare-arm hardware check refuses to move.",
+            None,
+        )
+    if sim_flag is True:
+        return (
+            "Controller is in simulation mode (is_simulation_robot=True); "
+            "bare-arm hardware check requires a physical robot.",
+            "Disable simulation mode in UFACTORY Studio, or use `dynamics-sim-collision-check`.",
+        )
+    if is_hardware_ft_sensor_enabled(arm):
+        return (
+            "Controller reports an enabled F/T sensor; "
+            "bare-arm hardware check refuses to move without F/T sensor collision & mass modeling.",
+            f"Use `ufactory-mujoco dynamics --robot {robot_hint} "
+            "--gripper ft_sensor --mode sdk-sim ...` for F/T-equipped validation.",
+        )
+    raw_load = getattr(arm, "tcp_load", None)
+    parsed_load = parse_tcp_load(raw_load, require_non_negative=True)
+    if parsed_load is None:
+        return (
+            f"Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
+            "bare-arm hardware check refuses to move.",
+            None,
+        )
+    mass_kg, com_mm = parsed_load
+    if mass_kg > BARE_ARM_CONFIG_ATOL or not np.allclose(
+        com_mm, [0.0, 0.0, 0.0], rtol=0.0, atol=BARE_ARM_CONFIG_ATOL
+    ):
+        return (
+            f"Controller reports non-zero tcp_load (mass={mass_kg:.4f} kg, "
+            f"com={[round(v, 3) for v in com_mm]} mm; tolerance <= {BARE_ARM_CONFIG_ATOL:g} kg / mm); "
+            "bare-arm hardware check refuses to move.",
+            "Detach any end effector and set controller tcp_load mass and center of gravity to 0 in UFACTORY Studio.",
+        )
+    raw_offset = _float_vector_exact(getattr(arm, "tcp_offset", None), 6)
+    if raw_offset is None:
+        return (
+            f"Controller tcp_offset ({getattr(arm, 'tcp_offset', None)!r}) is unreadable or invalid; "
+            "bare-arm hardware check refuses to move.",
+            None,
+        )
+    if not np.allclose(raw_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        return (
+            f"Controller reports non-zero tcp_offset ({[round(v, 4) for v in raw_offset]} [mm, rad]; "
+            f"tolerance <= {BARE_ARM_CONFIG_ATOL:g}); bare-arm hardware check refuses to move.",
+            "Detach any end effector and set controller tcp_offset to [0, 0, 0, 0, 0, 0] in UFACTORY Studio.",
+        )
+    settings = read_controller_settings(arm)
+    if settings.world_offset is None:
+        return (
+            f"Controller world_offset ({getattr(arm, 'world_offset', None)!r}) is unreadable or unpopulated; "
+            "bare-arm hardware check refuses to move.",
+            None,
+        )
+    if not np.allclose(settings.world_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        return (
+            f"Controller reports non-zero world_offset ({[round(v, 4) for v in settings.world_offset]} [mm, rad]; "
+            f"tolerance <= {BARE_ARM_CONFIG_ATOL:g}); bare-arm hardware check refuses to move.",
+            "Set controller world_offset (base coordinate offset) to [0, 0, 0, 0, 0, 0] in UFACTORY Studio.",
+        )
+    raw_grav = _float_vector_exact(getattr(arm, "gravity_direction", None), 3)
+    if raw_grav is None:
+        return (
+            f"Controller gravity_direction ({getattr(arm, 'gravity_direction', None)!r}) is unreadable or invalid; "
+            "bare-arm hardware check refuses to move.",
+            None,
+        )
+    if not np.allclose(raw_grav, DEFAULT_GRAVITY_DIRECTION, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        return (
+            f"Controller reports non-vertical gravity_direction ({[round(v, 4) for v in raw_grav]}; "
+            f"expected [0.0, 0.0, -1.0] within {BARE_ARM_CONFIG_ATOL:g}); "
+            "bare-arm hardware check refuses to move.",
+            "Bare-arm 20-pose validation models a floor-mounted arm (gravity_direction [0, 0, -1]) only.",
+        )
+    if torque_source == TORQUE_SOURCE_ESTIMATED:
+        report_tau_or_i = _read_report_tau_or_i(arm)
+        if report_tau_or_i is None:
+            return (
+                "Controller get_report_tau_or_i() is unreadable or failed; "
+                "bare-arm hardware check (--torque-source estimated) requires torque reporting (0).",
+                None,
+            )
+        if report_tau_or_i != 0:
+            return (
+                f"Controller report_tau_or_i={report_tau_or_i} (current in Amps); "
+                "bare-arm hardware check (--torque-source estimated) requires torque reporting (report_tau_or_i=0).",
+                "Set controller report_tau_or_i to 0 (torque Nm), or run with `--torque-source current`.",
+            )
+    elif torque_source == TORQUE_SOURCE_CURRENT:
+        if read_arm_joint_currents(arm, dof) is None:
+            return (
+                "Controller joint currents (arm.currents) are unreadable or non-finite; "
+                "bare-arm hardware check (--torque-source current) refuses to move.",
+                None,
+            )
+    return None
+
+
 def _validate_hardware_preconditions(
     session: Any,
     args: argparse.Namespace,
-    safe_poses: Sequence[Any],
-    home_qpos: np.ndarray,
+    safe_poses: Sequence[Any] = (),
+    home_qpos: Sequence[float] | np.ndarray | None = None,
 ) -> bool:
-    from .session import RealRobotSession
+    del safe_poses
+    arm = session.arm
+    robot_hint = getattr(args, "robot", None) or "xarm6"
+    torque_source = getattr(args, "torque_source", TORQUE_SOURCE_ESTIMATED)
+    dof = _resolve_precheck_dof(session, args, home_qpos)
+
+    def _fail(msg: str, hint: str | None = None) -> bool:
+        session.print_config()
+        print(f"\n[FAIL] {msg}")
+        if hint:
+            print(f"[HINT] {hint}")
+        return False
 
     try:
-        wait_for_report_ready(session.arm)
+        wait_for_report_ready(arm)
     except CalibrationError as exc:
-        session.print_config()
-        print(f"\n[FAIL] {exc}; bare-arm hardware check refuses to move.")
-        return False
+        return _fail(f"{exc}; bare-arm hardware check refuses to move.")
 
-    def _check_ft_and_load() -> tuple[bool, float | None]:
-        if is_hardware_ft_sensor_enabled(session.arm):
-            robot_hint = getattr(args, "robot", None) or "xarm6"
-            session.print_config()
-            print(
-                "\n[FAIL] Controller reports an enabled F/T sensor; "
-                "bare-arm hardware check refuses to move without F/T sensor collision & mass modeling."
-            )
-            print(
-                f"[HINT] Use `ufactory-mujoco dynamics --robot {robot_hint} "
-                "--gripper ft_sensor --mode sdk-sim ...` for F/T-equipped validation."
-            )
-            return False, None
-        raw_load = getattr(session.arm, "tcp_load", None)
-        try:
-            load_kg, _ = read_tcp_load_settled(session.arm, timeout_s=0.1, poll_s=0.02)
-        except CalibrationError:
-            session.print_config()
-            print(
-                f"\n[FAIL] Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
-                "bare-arm hardware check refuses to move."
-            )
-            return False, None
-        if load_kg > 0.05 and not args.clear_tcp_load:
-            session.print_config()
-            print(
-                f"\n[FAIL] Controller reports non-zero tcp_load ({load_kg:.3f} kg > 0.050 kg); "
-                "bare-arm hardware check refuses to move or zero payload with an attached end effector."
-            )
-            print(
-                "[HINT] Detach the end effector and set tcp_load=0, or pass --clear-tcp-load "
-                "if bare flange is verified."
-            )
-            return False, load_kg
-        return True, load_kg
+    if _is_legacy_report_protocol(arm):
+        return _fail(
+            "Controller uses legacy report protocol without tcp_load, gravity_direction, or world_offset; "
+            "bare-arm hardware check refuses to assume SDK defaults."
+        )
 
-    ok, _ = _check_ft_and_load()
-    if not ok:
-        return False
-    if not args.clear_tcp_offset:
-        offset_z_issues = _check_controller_tcp_offset_z(session, safe_poses, home_qpos)
-        if offset_z_issues:
-            session.print_config()
-            print(
-                "\n[FAIL] Controller has non-zero tcp_offset and failed EE z > 0 precheck; "
-                "real robot will not move:"
-            )
-            for issue in offset_z_issues[:5]:
-                print(f"  - {issue}")
-            print("[HINT] Clear controller tcp_offset or pass --clear-tcp-offset if bare flange is verified.")
-            return False
-        # Re-verify F/T and tcp_load in case a delayed report arrived while waiting for tcp_offset.
-        ok_after, _ = _check_ft_and_load()
-        if not ok_after:
-            return False
-    if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
-        session.mark_preflight(allow_nonzero_load=bool(args.clear_tcp_load))
+    sim_flag = read_simulation_robot_flag(arm)
+    if sim_flag is None:
+        return _fail(
+            f"Controller simulation state (is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r}) "
+            "is unreadable; bare-arm hardware check refuses to move."
+        )
+    if sim_flag is True:
+        return _fail(
+            "Controller is in simulation mode (is_simulation_robot=True); "
+            "bare-arm hardware check requires a physical robot.",
+            "Disable simulation mode in UFACTORY Studio, or use `dynamics-sim-collision-check`.",
+        )
+
+    if is_hardware_ft_sensor_enabled(arm):
+        return _fail(
+            "Controller reports an enabled F/T sensor; "
+            "bare-arm hardware check refuses to move without F/T sensor collision & mass modeling.",
+            f"Use `ufactory-mujoco dynamics --robot {robot_hint} "
+            "--gripper ft_sensor --mode sdk-sim ...` for F/T-equipped validation.",
+        )
+
+    raw_load = getattr(arm, "tcp_load", None)
+    try:
+        load_kg, com_mm = read_tcp_load_settled(arm, timeout_s=0.1, poll_s=0.02)
+    except CalibrationError:
+        return _fail(
+            f"Controller tcp_load ({raw_load!r}) is unreadable, non-finite, or negative; "
+            "bare-arm hardware check refuses to move."
+        )
+    if load_kg > BARE_ARM_CONFIG_ATOL or not np.allclose(
+        com_mm, [0.0, 0.0, 0.0], rtol=0.0, atol=BARE_ARM_CONFIG_ATOL
+    ):
+        return _fail(
+            f"Controller reports non-zero tcp_load (mass={load_kg:.4f} kg, "
+            f"com={[round(v, 3) for v in com_mm]} mm; tolerance <= {BARE_ARM_CONFIG_ATOL:g} kg / mm); "
+            "bare-arm hardware check refuses to move.",
+            "Detach any end effector and set controller tcp_load mass and center of gravity to 0 in UFACTORY Studio.",
+        )
+
+    try:
+        tcp_offset = read_tcp_offset_settled(arm, timeout_s=0.1, poll_s=0.02)
+    except CalibrationError as exc:
+        return _fail(f"{exc}; bare-arm hardware check refuses to move.")
+    if not np.allclose(tcp_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        return _fail(
+            f"Controller reports non-zero tcp_offset ({np.round(tcp_offset, 4).tolist()} [mm, rad]; "
+            f"tolerance <= {BARE_ARM_CONFIG_ATOL:g}); bare-arm hardware check refuses to move.",
+            "Detach any end effector and set controller tcp_offset to [0, 0, 0, 0, 0, 0] in UFACTORY Studio.",
+        )
+
+    try:
+        world_offset = read_world_offset(arm, timeout_s=0.1, poll_s=0.02)
+    except CalibrationError as exc:
+        return _fail(f"{exc}; bare-arm hardware check refuses to move.")
+    if not np.allclose(world_offset, 0.0, rtol=0.0, atol=BARE_ARM_CONFIG_ATOL):
+        return _fail(
+            f"Controller reports non-zero world_offset ({np.round(world_offset, 4).tolist()} [mm, rad]; "
+            f"tolerance <= {BARE_ARM_CONFIG_ATOL:g}); bare-arm hardware check refuses to move.",
+            "Set controller world_offset (base coordinate offset) to [0, 0, 0, 0, 0, 0] in UFACTORY Studio.",
+        )
+
+    # Re-verify all preconditions synchronously in case a delayed report arrived during offset settle polls.
+    issue = _bare_arm_instant_issue(
+        arm,
+        torque_source=torque_source,
+        dof=dof,
+        robot_hint=robot_hint,
+    )
+    if issue is not None:
+        return _fail(issue[0], issue[1])
     return True
+
+
+def _check_hardware_controller_settings(
+    arm: Any,
+    before: ControllerSettings,
+    *,
+    torque_source: str,
+    dof: int,
+    check_currents: bool = False,
+) -> list[str]:
+    """Verify read-only controller settings stayed unchanged and readable compared to ``before``."""
+    if not bool(getattr(arm, "connected", True)):
+        return ["controller disconnected before settings verification"]
+    try:
+        err_code, _ = read_err_warn_code(arm, label="settings check get_err_warn_code()")
+    except Exception as exc:
+        return [f"controller status readback failed: {exc}"]
+
+    problems: list[str] = []
+    if is_hardware_ft_sensor_enabled(arm):
+        problems.append("ft_sensor_enabled: False -> True")
+
+    required_fields: list[str] = ["tcp_offset", "gravity_direction", "tcp_load", "simulation_robot"]
+    if err_code in _WORLD_OFFSET_UNREPORTED_ERROR_CODES:
+        problems.append(f"world_offset: unreadable under active servo error_code={err_code}")
+    else:
+        required_fields.append("world_offset")
+    if torque_source == TORQUE_SOURCE_ESTIMATED:
+        required_fields.append("report_tau_or_i")
+
+    try:
+        after = read_controller_settings(arm)
+    except Exception as exc:
+        problems.append(f"reading controller settings failed: {exc}")
+        return problems
+
+    changes = controller_settings_changes(before, after, required=required_fields)
+    if err_code in _WORLD_OFFSET_UNREPORTED_ERROR_CODES:
+        changes = [c for c in changes if not c.startswith("world_offset:")]
+    problems.extend(changes)
+    if check_currents and torque_source == TORQUE_SOURCE_CURRENT and read_arm_joint_currents(arm, dof) is None:
+        problems.append("arm.currents became unreadable or non-finite")
+    return problems
 
 
 def _sample_hardware_poses(
@@ -740,6 +971,7 @@ def _finalize_hardware_session(
     rt_stream: Any | None = None,
     interrupted: bool = False,
     motion_uncertain: bool = False,
+    settings_before: ControllerSettings | None = None,
 ) -> tuple[RT30000Recording | None, str | None, bool, bool, list[str]]:
     from .session import PreMotionCheckError, read_session_q_for_path
 
@@ -747,7 +979,7 @@ def _finalize_hardware_session(
     rt_error: str | None = None
     home_return_unsafe = False
     finalize_interrupted = bool(interrupted)
-    restore_errors: list[str] = []
+    config_check_errors: list[str] = []
 
     def _stop_rt() -> None:
         nonlocal rt_recording, rt_error
@@ -765,7 +997,7 @@ def _finalize_hardware_session(
 
     if session is None:
         _stop_rt()
-        return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, restore_errors
+        return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, config_check_errors
     try:
         try:
             if (
@@ -844,27 +1076,25 @@ def _finalize_hardware_session(
     finally:
         try:
             _stop_rt()
-            preserve_stop = bool(
-                finalize_interrupted
-                or motion_uncertain
-                or (motion_started and not completed_without_interrupt)
-                or (getattr(session, "_motion_outcome_uncertain", False) is True)
-            )
-            restore_fn = getattr(session, "restore_controller_config", None)
-            if callable(restore_fn):
+            if settings_before is not None:
                 try:
-                    restore_msgs = restore_fn(preserve_stop=preserve_stop)
+                    drift_msgs = _check_hardware_controller_settings(
+                        session.arm,
+                        settings_before,
+                        torque_source=getattr(args, "torque_source", TORQUE_SOURCE_ESTIMATED),
+                        dof=runtime.model.dof,
+                    )
                 except Exception as exc:
-                    restore_msgs = [f"controller config restore failed: {exc}"]
-                for err in restore_msgs:
-                    restore_errors.append(str(err))
-                    print(f"[WARN] {err}")
+                    drift_msgs = [f"exit controller settings verification failed: {exc}"]
+                for err in drift_msgs:
+                    config_check_errors.append(str(err))
+                    print(f"[WARN] controller setting changed/unreadable at exit: {err}")
         finally:
             try:
                 session.disconnect()
             except Exception as exc:
                 print(f"[WARN] disconnect failed: {exc}")
-    return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, restore_errors
+    return rt_recording, rt_error, home_return_unsafe, finalize_interrupted, config_check_errors
 
 
 def _build_probe(
@@ -1027,6 +1257,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     ctx, model_issues, safe_poses, reference, sim_data = prepared
 
     session: RealRobotSession | None = None
+    settings_before: ControllerSettings | None = None
     rt_stream: RT30000Client | None = None
     rt_connect_error: str | None = None
     rt_recording: RT30000Recording | None = None
@@ -1082,6 +1313,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             )
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
+            settings_before = read_controller_settings(session.arm)
             cfg_hash = hashlib.sha256(
                 json.dumps(
                     {
@@ -1090,8 +1322,6 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                         "speed": float(args.speed),
                         "z_min_mm": float(args.z_min_mm),
                         "move_strategy": args.move_strategy,
-                        "clear_tcp_offset": bool(args.clear_tcp_offset),
-                        "clear_tcp_load": bool(args.clear_tcp_load),
                     },
                     sort_keys=True,
                 ).encode("utf-8")
@@ -1114,7 +1344,19 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
                 ctx.joint_dynamics.calibration.validate_serial(sn)
             session.unlock_motion(approval)
-            session.configure_for_dynamics(clear_tcp_offset=args.clear_tcp_offset)
+            session.ensure_ready()
+            pre_motion_drift = _check_hardware_controller_settings(
+                session.arm,
+                settings_before,
+                torque_source=args.torque_source,
+                dof=runtime.model.dof,
+                check_currents=True,
+            )
+            if pre_motion_drift:
+                session.stop()
+                raise SafetyGateError(
+                    "controller settings changed before motion start: " + "; ".join(pre_motion_drift)
+                )
             session.print_config()
             run_config = _make_run_config(
                 runtime=runtime,
@@ -1159,7 +1401,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         ):
             session.stop()
     finally:
-        rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted, restore_errors = (
+        rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted, config_check_errors = (
             _finalize_hardware_session(
                 session=session,
                 args=args,
@@ -1179,6 +1421,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                         and getattr(session, "_motion_outcome_uncertain", False) is True
                     )
                 ),
+                settings_before=settings_before,
             )
         )
         interrupted = interrupted or finalize_interrupted
@@ -1221,7 +1464,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         interrupted=interrupted,
         motion_analysis=motion_analysis,
         home_return_unsafe=home_return_unsafe,
-        config_restore_errors=restore_errors,
+        config_check_errors=config_check_errors,
         report_root=DEFAULT_REPORT_ROOT,
         write_plot_fn=write_torque_plot,
     )
@@ -1510,11 +1753,7 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
 
 
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
-    from ._session_helpers import (
-        MOVE_STRATEGIES,
-        MOVE_STRATEGY_DIRECT,
-        read_controller_settings,
-    )
+    from ._session_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
     from .session import RealRobotSession
 
     parser = argparse.ArgumentParser(

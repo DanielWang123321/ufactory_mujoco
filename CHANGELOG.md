@@ -15,6 +15,7 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
 
 ### Changed
 
+- `dynamics-hardware-check` no longer modifies or restores controller tool/dynamics settings; it now validates floor-mounted bare-arm preconditions read-only (`is_simulation_robot=False`, F/T sensor disabled, zero `tcp_load` mass and CoM, zero `tcp_offset` and `world_offset`, `gravity_direction=[0, 0, -1]`, and `report_tau_or_i=0` under `--torque-source estimated` or readable `arm.currents` under `--torque-source current`), verifies settings remain unchanged at exit, and rejects `--clear-tcp-offset` / `--clear-tcp-load` with exit code `2`.
 - Dynamics calibration references use explicit opt-in path, filename, or `auto` lookup with strict robot and serial-number validation.
 - Optional `real` dependency now requires `xarm-python-sdk>=1.18.20` (legacy `tcp_offset` compatibility patch removed).
 - Locked and validated runtime compatibility against MuJoCo 4.2.0.
@@ -24,6 +25,7 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
 
 - `--nominal-urdf` CLI alias (use `--no-calibration` or `--nominal-model`).
 - Online `--source register8` calibration export (use `--source fk`).
+- Retired `--clear-tcp-offset` and `--clear-tcp-load` on `dynamics-hardware-check` (rejected with exit code `2`; scheduled for flag removal in `0.5.0`).
 - Legacy compatibility aliases superseded in 0.3.0: `FTSensorReader` (use `AI1500Reader`) and `create_rail_viewer` (use `RailViewer`).
 - Unused test-only public APIs and parameters:
   - `CollisionChecker.set_non_arm_qpos`.
@@ -33,6 +35,7 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
   - `plan_cartesian_line(..., arm_only=...)` and private helper `trajectory._arm_qpos_columns`.
   - `dynamics.profiles.default_configs_named_tuple` and `ArmControlParams.default_qpos`.
   - `RealRobotSession(..., is_radian=..., motion_mode=...)` and `RealRobotSession.move_to(..., wait=...)` (always radians, position mode, blocking `wait=True`).
+  - `RealRobotSession.configure_for_dynamics`, `RealRobotSession.restore_controller_config`, `RealRobotSession.mark_preflight`, and `dynamics.session.controller_tool_z_issues`.
   - `safety.verify_controller_robot(..., strict=False)` (always strict), `safety.evaluate_sdk_sim_replay(..., extra_failures=...)`, and public `safety.is_controller_in_simulation_mode` (privatized).
   - `DynamicsCalibration.temperatures_c_ref` field (still accepted as ignored legacy YAML metadata in schema v1).
   - `controller_fk.matrix_rpy` and `controller_fk.pose_mm_rad_to_matrix` (use `_rotations.matrix_to_rpy` / `pose_to_se3`).
