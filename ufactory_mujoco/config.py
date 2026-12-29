@@ -16,9 +16,13 @@ import mujoco
 import yaml
 
 from .compose import compose_spec, resolve_model_path, select_arm_scene, task_scene_path, task_scene_spec
-from .robots import CONFIGS_ROOT, TASK_GRIPPER_MODES, TASK_SCENES
-from .robots import ConfigError as ConfigError
-from .robots import ModelResourceError as ModelResourceError
+from .robots import (
+    CONFIGS_ROOT,
+    TASK_GRIPPER_MODES,
+    TASK_SCENES,
+    ConfigError as ConfigError,
+    ModelResourceError as ModelResourceError,
+)
 
 DEFAULT_CONFIG_PATH = CONFIGS_ROOT / "default.yaml"
 EXECUTORS = ("servo_cartesian", "servo_j")

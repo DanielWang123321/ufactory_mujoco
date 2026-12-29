@@ -12,47 +12,11 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-
-# Typed core-domain modules checked by mypy in CI and local quality runs.
-CORE_MYPY_TARGETS: tuple[str, ...] = (
-    "ufactory_mujoco/_arm_mapping.py",
-    "ufactory_mujoco/_gripper_math.py",
-    "ufactory_mujoco/_rotations.py",
-    "ufactory_mujoco/_sdk.py",
-    "ufactory_mujoco/_sim_step.py",
-    "ufactory_mujoco/bio_g2.py",
-    "ufactory_mujoco/calibration.py",
-    "ufactory_mujoco/collision_detection.py",
-    "ufactory_mujoco/collision_monitor.py",
-    "ufactory_mujoco/compose.py",
-    "ufactory_mujoco/config.py",
-    "ufactory_mujoco/dynamics/motion.py",
-    "ufactory_mujoco/dynamics/plotting.py",
-    "ufactory_mujoco/dynamics/profiles.py",
-    "ufactory_mujoco/dynamics/report.py",
-    "ufactory_mujoco/dynamics/rt30000.py",
-    "ufactory_mujoco/ft_sensor.py",
-    "ufactory_mujoco/g2.py",
-    "ufactory_mujoco/gripper_protocol.py",
-    "ufactory_mujoco/grippers.py",
-    "ufactory_mujoco/joint_dynamics.py",
-    "ufactory_mujoco/kinematics.py",
-    "ufactory_mujoco/linear_motor.py",
-    "ufactory_mujoco/planning.py",
-    "ufactory_mujoco/robot_interface.py",
-    "ufactory_mujoco/robotiq.py",
-    "ufactory_mujoco/robots.py",
-    "ufactory_mujoco/safety.py",
-    "ufactory_mujoco/servo_lag.py",
-    "ufactory_mujoco/sim_robot.py",
-    "ufactory_mujoco/torque_monitor.py",
-    "ufactory_mujoco/trajectory.py",
-    "ufactory_mujoco/xarm_robot.py",
-)
 
 
 def _run_step(name: str, cmd: list[str]) -> tuple[bool, float]:
@@ -86,30 +50,31 @@ def _interpreter_has_module(python_exe: str, module_name: str) -> bool:
     return proc.returncode == 0
 
 
-def _build_steps(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
+def _build_steps(
+    args: argparse.Namespace, *, reexport_config: str | None = None
+) -> list[tuple[str, list[str]]]:
     py = args.python
     steps: list[tuple[str, list[str]]] = [
         ("ruff", [py, "-m", "ruff", "check", "."]),
     ]
     if not args.skip_mypy:
-        steps.append(("mypy-core", [py, "-m", "mypy", *CORE_MYPY_TARGETS]))
-        steps.append(
-            (
-                "mypy-reexports",
-                [
-                    py,
-                    "-m",
-                    "mypy",
-                    "--strict",
-                    "--follow-imports=silent",
-                    "-c",
-                    "from ufactory_mujoco import SimRobot, ArmDynamics, ArmCollisionMonitor, ServoLagConfig; "
-                    "from ufactory_mujoco.g2 import checked; "
-                    "from ufactory_mujoco.calibration import rpy_to_matrix, matrix_to_rpy; "
-                    "from ufactory_mujoco.config import ConfigError",
-                ],
-            )
-        )
+        steps.append(("mypy-core", [py, "-m", "mypy"]))
+        reexport_cmd = [py, "-m", "mypy"]
+        if reexport_config is not None:
+            reexport_cmd.extend(["--config-file", reexport_config])
+        reexport_cmd.extend([
+            "--strict",
+            "--python-version",
+            "3.12",
+            "--ignore-missing-imports",
+            "--follow-imports=silent",
+            "-c",
+            "from ufactory_mujoco import SimRobot, ArmDynamics, ArmCollisionMonitor, ServoLagConfig; "
+            "from ufactory_mujoco.g2 import checked; "
+            "from ufactory_mujoco.calibration import rpy_to_matrix, matrix_to_rpy; "
+            "from ufactory_mujoco.config import ConfigError",
+        ])
+        steps.append(("mypy-reexports", reexport_cmd))
     steps.append(("architecture-ast", [py, str(ROOT / "scripts/check_architecture.py")]))
     steps.append(("markdown-links", [py, str(ROOT / "scripts/check_links.py")]))
     steps.append(("cli-docs", [py, str(ROOT / "scripts/check_cli_docs.py")]))
@@ -168,11 +133,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--workers must be >= 1")
 
     results: list[tuple[str, bool, float]] = []
-    for name, cmd in _build_steps(args):
-        ok, elapsed = _run_step(name, cmd)
-        results.append((name, ok, elapsed))
-        if not ok and not args.keep_going:
-            break
+    # Minimal config overrides pyproject.toml's [tool.mypy].files, which otherwise rejects `-c`.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        reexport_cfg = Path(tmp_dir) / "mypy.ini"
+        reexport_cfg.write_text("[mypy]\n", encoding="utf-8")
+        for name, cmd in _build_steps(args, reexport_config=str(reexport_cfg)):
+            ok, elapsed = _run_step(name, cmd)
+            results.append((name, ok, elapsed))
+            if not ok and not args.keep_going:
+                break
 
     print("\nSummary:")
     for name, ok, elapsed in results:

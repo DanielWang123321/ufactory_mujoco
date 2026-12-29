@@ -15,12 +15,8 @@ import numpy as np
 
 from ._gripper_math import (
     ControlOutput as ControlOutput,
-)
-from ._gripper_math import (
     FourBarLinkageGeometry,
     _FourBarServoController,
-)
-from ._gripper_math import (
     checked_scalar as checked,
 )
 

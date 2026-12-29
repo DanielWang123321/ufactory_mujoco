@@ -264,19 +264,18 @@ jobs:
             "dist/ufactory_mujoco-${VERSION}.tar.gz"
             "dist/SHA256SUMS.txt"
           )
-          RELEASE_JSON=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft)
-          STATUS=$(TAG="$TAG" python3 -c '
-          import json, os, sys
-          tag = os.environ["TAG"]
-          releases = json.loads(sys.stdin.read())
-          match = next((r for r in releases if r["tagName"] == tag), None)
-          if match is None:
-              print("missing")
-          elif match["isDraft"]:
-              print("draft")
-          else:
-              print("published")
-          ' <<<"$RELEASE_JSON")
+          if RELEASE_OUT=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>&1); then
+            if [ "$RELEASE_OUT" = "true" ]; then
+              STATUS="draft"
+            else
+              STATUS="published"
+            fi
+          elif [[ "$RELEASE_OUT" == *"release not found"* ]]; then
+            STATUS="missing"
+          else
+            echo "Failed to inspect release $TAG: $RELEASE_OUT" >&2
+            exit 1
+          fi
           case "$STATUS" in
             published)
               echo "Release $TAG is already published; refusing to overwrite." >&2

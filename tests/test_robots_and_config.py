@@ -8,8 +8,7 @@ from unittest.mock import patch
 
 import mujoco
 
-from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene
-from ufactory_mujoco import robots as robots_mod
+from ufactory_mujoco import ARMS, MODEL_CATEGORIES, MODELS_ROOT, model_dir, resolve_arm_scene, robots as robots_mod
 from ufactory_mujoco.config import ConfigError, _canonical_json_sha256, load_task_config
 
 # ==========================================================================

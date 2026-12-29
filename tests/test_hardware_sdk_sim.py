@@ -15,12 +15,8 @@ import pytest
 from _helpers import (
     SYNTHETIC_XARM6_SN,
     FakeXArmAPI,
-    synthetic_calibration_path,
-)
-from _helpers import (
     instant_tcp_offset_settled as _instant_tcp_offset_settled,
-)
-from _helpers import (
+    synthetic_calibration_path,
     write_nominal_calibration_yaml as _nominal_calibration_yaml,
 )
 
@@ -33,8 +29,6 @@ from ufactory_mujoco import (
 )
 from ufactory_mujoco.calibration import (
     read_tcp_offset,
-)
-from ufactory_mujoco.calibration import (
     read_tcp_offset_settled as _orig_read_tcp_offset_settled,
 )
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller

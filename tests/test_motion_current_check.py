@@ -14,8 +14,7 @@ import pytest
 from _helpers import fake_hardware_session, synthetic_dynamics_calibration_path
 
 from ufactory_mujoco import joint_dynamics as jd
-from ufactory_mujoco.dynamics import ArmDynamics
-from ufactory_mujoco.dynamics import cli as dyn_cli
+from ufactory_mujoco.dynamics import ArmDynamics, cli as dyn_cli
 from ufactory_mujoco.dynamics.backends import build_mujoco_scene
 from ufactory_mujoco.dynamics.motion import (
     analyze_motion_current,

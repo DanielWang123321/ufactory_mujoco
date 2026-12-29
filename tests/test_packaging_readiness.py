@@ -15,8 +15,8 @@ from ufactory_mujoco import (
     compose_model,
     load_model,
     resolve_model_path,
+    robots as robots_mod,
 )
-from ufactory_mujoco import robots as robots_mod
 
 ROOT = Path(__file__).resolve().parent.parent
 

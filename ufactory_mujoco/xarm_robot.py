@@ -32,14 +32,8 @@ from ._sdk import (
 )
 from .bio_g2 import (
     MAX_SPEED_RPM as BIO_G2_MAX_SPEED_RPM,
-)
-from .bio_g2 import (
     MIN_SPEED_RPM as BIO_G2_MIN_SPEED_RPM,
-)
-from .bio_g2 import (
     bio_g2_speed_mm_s_from_percent,
-)
-from .bio_g2 import (
     speed_rpm_from_mm_s as bio_g2_speed_rpm_from_mm_s,
 )
 from .calibration import (
@@ -53,12 +47,10 @@ from .compose import load_model
 from .config import arm_scene_spec
 from .ft_sensor import (
     SensorReading,
+    has_ft_sensor as model_has_ft_sensor,
     is_hardware_ft_sensor_enabled,
     read_hardware_ft_sensor,
     read_hardware_ft_sensor_config,
-)
-from .ft_sensor import (
-    has_ft_sensor as model_has_ft_sensor,
 )
 from .g2 import checked, sdk_position_counts, sdk_position_mm, sdk_speed_rpm, speed_mm_s
 from .grippers import (

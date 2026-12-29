@@ -22,8 +22,7 @@ from _helpers import (
 
 from ufactory_mujoco import joint_dynamics as jd
 from ufactory_mujoco.compose import compose_model, compose_spec, export_model, load_model
-from ufactory_mujoco.dynamics import ArmDynamics
-from ufactory_mujoco.dynamics import cli as dyn_cli
+from ufactory_mujoco.dynamics import ArmDynamics, cli as dyn_cli
 from ufactory_mujoco.dynamics.backends import (
     build_mujoco_scene,
     read_joint_armature,

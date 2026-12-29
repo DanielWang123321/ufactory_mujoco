@@ -38,8 +38,7 @@ from ufactory_mujoco.joint_dynamics import (
     JointDynamicsSelection,
 )
 from ufactory_mujoco.safety import authorize_real_motion
-from ufactory_mujoco.tasks import _common as tasks_common
-from ufactory_mujoco.tasks import dynamics as dynamics_task
+from ufactory_mujoco.tasks import _common as tasks_common, dynamics as dynamics_task
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import run_pick_place
 

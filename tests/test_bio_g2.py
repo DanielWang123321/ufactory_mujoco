@@ -17,8 +17,10 @@ from ufactory_mujoco._rotations import rpy_to_matrix
 from ufactory_mujoco.bio_g2 import (
     BASE_MASS_KG,
     DEFAULT_SPEED_MM_S,
+    LEFT_JOINT as LEFT,
     MAX_SPEED_MM_S,
     MIN_SPEED_MM_S,
+    RIGHT_JOINT as RIGHT,
     BioGripperG2Controller,
     MuJoCoBioG2Adapter,
     bio_g2_speed_mm_s_from_percent,
@@ -27,12 +29,6 @@ from ufactory_mujoco.bio_g2 import (
     finger_force_n,
     gap_to_q,
     q_to_gap,
-)
-from ufactory_mujoco.bio_g2 import (
-    LEFT_JOINT as LEFT,
-)
-from ufactory_mujoco.bio_g2 import (
-    RIGHT_JOINT as RIGHT,
 )
 from ufactory_mujoco.grippers import GripperSpec, gripper_object_contact_forces_n
 from ufactory_mujoco.sim_robot import SimRobot

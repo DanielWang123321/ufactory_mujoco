@@ -103,8 +103,7 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco": 5,
 }
 
-# Zero permitted local import cycles across the entire package.
-ALLOWED_LOCAL_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset()
+# Zero permitted import cycles across the entire package.
 
 
 def _discover_modules(pkg_dir: Path) -> dict[str, Path]:
@@ -261,7 +260,7 @@ def check_architecture(pkg_dir: Path = PKG_DIR) -> list[str]:
     for scc in _find_sccs(top_edges):
         problems.append(f"top-level import cycle detected: {' <-> '.join(scc)}")
 
-    # 3. Layered DAG check on top-level imports (and disallow lower -> higher even locally unless allowlisted).
+    # 3. Layered DAG check: disallow lower -> higher imports (top-level or local).
     for src, targets in sorted(all_edges.items()):
         src_rank = LAYER_RANKS.get(src)
         if src_rank is None:
@@ -271,21 +270,14 @@ def check_architecture(pkg_dir: Path = PKG_DIR) -> list[str]:
             if dst_rank is None:
                 continue
             if dst_rank > src_rank:
-                is_local = dst not in top_edges[src]
-                if is_local and (src, dst) in ALLOWED_LOCAL_CYCLE_EDGES:
-                    continue
-                kind = "local" if is_local else "top-level"
+                kind = "local" if dst not in top_edges[src] else "top-level"
                 problems.append(
                     f"layer violation ({kind}): {src} (L{src_rank}) -> {dst} (L{dst_rank})"
                 )
 
-    # 4. No new local import cycles beyond ALLOWED_LOCAL_CYCLE_EDGES.
-    reduced_graph = {
-        src: {dst for dst in dsts if (src, dst) not in ALLOWED_LOCAL_CYCLE_EDGES}
-        for src, dsts in all_edges.items()
-    }
-    for scc in _find_sccs(reduced_graph):
-        problems.append(f"unexpected runtime import cycle (outside allowlist): {' <-> '.join(scc)}")
+    # 4. Zero runtime import cycles across the package.
+    for scc in _find_sccs(all_edges):
+        problems.append(f"unexpected runtime import cycle: {' <-> '.join(scc)}")
 
     return problems
 

@@ -82,11 +82,14 @@ def test_conftest_default_cache_scales_with_xdist_workers(monkeypatch: pytest.Mo
 
 
 def test_quality_check_core_mypy_targets_exist():
-    qc = _load_script("quality_check")
-    assert len(qc.CORE_MYPY_TARGETS) >= 20
-    assert "ufactory_mujoco/safety.py" in qc.CORE_MYPY_TARGETS
-    assert "ufactory_mujoco/sim_robot.py" in qc.CORE_MYPY_TARGETS
-    for rel in qc.CORE_MYPY_TARGETS:
+    import tomllib
+
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    files = cfg["tool"]["mypy"]["files"]
+    assert len(files) >= 20
+    assert "ufactory_mujoco/safety.py" in files
+    assert "ufactory_mujoco/sim_robot.py" in files
+    for rel in files:
         assert (ROOT / rel).is_file(), f"Missing core mypy target: {rel}"
 
 
@@ -155,8 +158,104 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch, tmp_
     assert "-n" in steps_yes["pytest-fast"] and "--dist=loadfile" in steps_yes["pytest-fast"]
 
 
+def test_accept_installed_verify_release_meta(tmp_path: Path):
+    """verify_release_meta enforces tag/HEAD/version parity, prerelease refusal, and CHANGELOG heading."""
+    import subprocess
+
+    ai = _load_script("accept_installed")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+    pyproject = repo / "pyproject.toml"
+    changelog = repo / "CHANGELOG.md"
+    pyproject.write_text('[project]\nname = "ufactory_mujoco"\nversion = "1.2.3"\n', encoding="utf-8")
+    changelog.write_text("# Changelog\n\n## [1.2.3] - 2026-12-29\n\n- ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "release"], cwd=repo, check=True)
+    subprocess.run(["git", "tag", "v1.2.3"], cwd=repo, check=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    gh_out = tmp_path / "github_output"
+    meta = ai.verify_release_meta(
+        event_name="release",
+        target_index="pypi",
+        release_tag="refs/tags/v1.2.3",
+        pyproject_path=pyproject,
+        changelog_path=changelog,
+        repo_dir=repo,
+        github_output=gh_out,
+    )
+    assert meta == {
+        "target_index": "pypi",
+        "expected_tag": "v1.2.3",
+        "tag_commit": head_sha,
+        "pkg_version": "1.2.3",
+    }
+    assert f"tag_commit={head_sha}" in gh_out.read_text(encoding="utf-8")
+
+    # Prerelease GitHub release or prerelease package version refused for PyPI
+    with pytest.raises(SystemExit, match="prerelease"):
+        ai.verify_release_meta(
+            event_name="release",
+            target_index="pypi",
+            release_tag="v1.2.3",
+            release_prerelease=True,
+            pyproject_path=pyproject,
+            changelog_path=changelog,
+            repo_dir=repo,
+        )
+
+    # Missing tag refused for PyPI
+    with pytest.raises(SystemExit, match="does not exist"):
+        ai.verify_release_meta(
+            event_name="release",
+            target_index="pypi",
+            release_tag="v9.9.9",
+            pyproject_path=pyproject,
+            changelog_path=changelog,
+            repo_dir=repo,
+        )
+
+    # TestPyPI allows branch dispatch without a v-tag or matching CHANGELOG heading
+    changelog.write_text("# Changelog\n", encoding="utf-8")
+    test_meta = ai.verify_release_meta(
+        event_name="workflow_dispatch",
+        target_index="testpypi",
+        input_ref="refs/heads/master",
+        pyproject_path=pyproject,
+        changelog_path=changelog,
+        repo_dir=repo,
+    )
+    assert test_meta["expected_tag"] == "" and test_meta["target_index"] == "testpypi"
+
+    # PyPI refuses missing CHANGELOG heading and mismatched tag/version
+    changelog.write_text("# Changelog\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="CHANGELOG"):
+        ai.verify_release_meta(
+            event_name="release",
+            target_index="pypi",
+            release_tag="v1.2.3",
+            pyproject_path=pyproject,
+            changelog_path=changelog,
+            repo_dir=repo,
+        )
+
+    pyproject.write_text('[project]\nname = "ufactory_mujoco"\nversion = "1.2.3a1"\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match="prerelease/dev"):
+        ai.verify_release_meta(
+            event_name="release",
+            target_index="pypi",
+            release_tag="v1.2.3",
+            pyproject_path=pyproject,
+            changelog_path=changelog,
+            repo_dir=repo,
+        )
+
+
 def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
-    """N03, N04, A17: verify publish tag/HEAD parity, CI-verified archive reuse, SDK contract job, and release.needs."""
+    """N03, N04, A17: verify publish delegates metadata gate to accept_installed and CI wiring."""
     import yaml
 
     pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
@@ -165,40 +264,29 @@ def test_n03_n04_a17_workflow_publish_and_ci_release_gates():
     assert "prerelease" in str(pub["jobs"]["publish-pypi"].get("if", ""))
     build_steps = build_job["steps"]
     verify_step = next(s for s in build_steps if s.get("name") == "Verify version parity and CHANGELOG entry")
-    verify_run = verify_step["run"]
-    assert "refs/tags/" in verify_run and "HEAD^{commit}" in verify_run
+    assert "scripts/accept_installed.py --verify-release-meta" in verify_step["run"]
     assert "GITHUB_REF_TYPE" in verify_step["env"]
     assert "RELEASE_PRERELEASE" in verify_step["env"]
-    assert 're.search(r"[a-zA-Z]", pkg_version)' in verify_run
 
     obtain_step = next(s for s in build_steps if "Obtain distributions" in str(s.get("name", "")))
     obtain_run = obtain_step["run"]
     assert "actions/workflows/ci.yml/runs" in obtain_run
-    assert 'head_branch") == tag' in obtain_run
-    assert 'event") == "push"' in obtain_run
-    assert "EXPECTED_TAG" in obtain_run
     assert "gh release download" in obtain_run
     assert "sha256sum -c SHA256SUMS.txt" in obtain_run
 
-    smoke_step = next(s for s in build_steps if s.get("name") == "Clean-venv wheel install smoke check")
-    smoke_run = smoke_step["run"]
-    assert "/tmp/publish-smoke-cwd" in smoke_run
-    assert "python -I -c" in smoke_run
-    assert "is_relative_to" in smoke_run
-    assert "PKG_VERSION" in smoke_step.get("env", {})
-    assert "um.__version__ == expected" in smoke_run
+    validate_step = next(s for s in build_steps if "Validate distributions" in str(s.get("name", "")))
+    assert "sha256sum -c SHA256SUMS.txt" not in validate_step["run"]
 
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "sdk-contract" in ci["jobs"]
     release_needs = ci["jobs"]["release"]["needs"]
     assert "compat-mujoco-401" in release_needs
     assert "sdk-contract" in release_needs
-    test_steps = ci["jobs"]["test"]["steps"]
-    pytest_step = next(s for s in test_steps if s.get("name") == "Unit tests (headless)")
-    pytest_run = pytest_step["run"]
-    assert "python -m pytest tests -v 2>&1 | tee build/ci/pytest.log" in pytest_run
-    full_branch = pytest_run.split("else", 1)[0]
-    assert " -n " not in full_branch
+    release_step = next(
+        s for s in ci["jobs"]["release"]["steps"] if s.get("name") == "Create or update draft GitHub release"
+    )
+    assert "gh release view" in release_step["run"]
+    assert "gh release list" not in release_step["run"]
 
 
 def test_accept_installed_checksums_and_release_notes(tmp_path: Path):

@@ -20,10 +20,8 @@ from _helpers import (
     SYNTHETIC_LITE6_SN,
     SYNTHETIC_XARM6_SN,
     FakeXArmAPI,
-    synthetic_calibration_path,
-)
-from _helpers import (
     instant_tcp_offset_settled as _instant_tcp_offset_settled,
+    synthetic_calibration_path,
 )
 
 from ufactory_mujoco import (

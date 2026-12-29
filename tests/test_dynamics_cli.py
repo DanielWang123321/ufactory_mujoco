@@ -8,28 +8,20 @@ import numpy as np
 import pytest
 from _helpers import (
     SYNTHETIC_XARM6_SN,
+    init_manual_real_session as _init_manual_session,
+    load_jsonl_records as _load_jsonl,
     make_mock_arm_api,
     make_mock_real_session,
-    write_synthetic_calibration_yaml,
-)
-from _helpers import (
-    init_manual_real_session as _init_manual_session,
-)
-from _helpers import (
-    load_jsonl_records as _load_jsonl,
-)
-from _helpers import (
     make_sim_session_mock_arm as _make_sim_session_mock_arm,
-)
-from _helpers import (
     wire_fake_sdk_session as _wire_fake_sdk_session,
+    write_synthetic_calibration_yaml,
 )
 
 from ufactory_mujoco.dynamics import (
     DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S,
     ValidationStatus,
+    cli as dyn_cli,
 )
-from ufactory_mujoco.dynamics import cli as dyn_cli
 from ufactory_mujoco.dynamics.session import RobotMotionError
 from ufactory_mujoco.safety import (
     SafetyGateError,
@@ -1180,8 +1172,7 @@ def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp
 
 def test_m02_waypoint1_drift_stops_and_restore_failure_fails_cli(monkeypatch, tmp_path, capsys):
     """M02: waypoint-1 drift stops with preserve_stop=True, partial restore keeps _modified_*, CLI exits 1."""
-    from ufactory_mujoco.dynamics.report import DynamicsSample
-    from ufactory_mujoco.dynamics.report import make_run_config as _unused
+    from ufactory_mujoco.dynamics.report import DynamicsSample, make_run_config as _unused
     from ufactory_mujoco.dynamics.session import (
         ControllerConfigSnapshot,
         PreMotionCheckError,

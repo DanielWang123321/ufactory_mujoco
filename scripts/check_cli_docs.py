@@ -65,8 +65,7 @@ def _collect_live_cli_specs() -> dict[str, set[str]]:
     from ufactory_mujoco.dynamics import cli as dyn_cli
     from ufactory_mujoco.ft_control import main as ft_main
     from ufactory_mujoco.kinematics_validation import main as kin_main
-    from ufactory_mujoco.tasks import box_pack, pick_place
-    from ufactory_mujoco.tasks import dynamics as task_dynamics
+    from ufactory_mujoco.tasks import box_pack, dynamics as task_dynamics, pick_place
 
     specs: dict[str, set[str]] = {}
     specs["ufactory-mujoco"] = set(root_cli._ALL_COMMANDS)

@@ -20,8 +20,6 @@ from _helpers import (
     SYNTHETIC_XARM6_SN,
     FakeXArmAPI,
     synthetic_calibration_path,
-)
-from _helpers import (
     write_nominal_calibration_yaml as _nominal_calibration_yaml,
 )
 
@@ -1221,8 +1219,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_path):
     """H3-1: real-joint callers must use is_real=True encoder angles and never fall back on TypeError."""
     from ufactory_mujoco.safety import assert_arm_still, read_measured_arm_joint_positions
-    from ufactory_mujoco.tasks import _common as tasks_common
-    from ufactory_mujoco.tasks import dynamics as tasks_dyn
+    from ufactory_mujoco.tasks import _common as tasks_common, dynamics as tasks_dyn
 
     # 1) Legacy SDK without is_real kwarg must fail closed (never fall back to target angles)
     class LegacyNoIsRealAPI(FakeXArmAPI):

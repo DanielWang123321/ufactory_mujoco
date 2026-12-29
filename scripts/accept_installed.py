@@ -547,18 +547,129 @@ def prepare_release_notes(
     print(f"Prepared release notes ({notes_path}) and checksums for {tag}")
 
 
+def _normalize_tag_ref(raw: str) -> str:
+    return raw.removeprefix("refs/tags/")
+
+
+def verify_release_meta(
+    *,
+    event_name: str,
+    target_index: str,
+    release_tag: str = "",
+    input_ref: str = "",
+    workflow_ref_name: str = "",
+    workflow_ref_type: str = "",
+    release_prerelease: bool = False,
+    pyproject_path: Path = Path("pyproject.toml"),
+    changelog_path: Path = Path("CHANGELOG.md"),
+    repo_dir: Path | None = None,
+    github_output: Path | None = None,
+) -> dict[str, str]:
+    """Verify release version/tag/HEAD parity and CHANGELOG heading; optionally append GITHUB_OUTPUT."""
+    pkg_version = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["version"]
+    print(f"pyproject.toml version: {pkg_version}")
+
+    input_ref = input_ref.strip()
+    workflow_ref_name = workflow_ref_name.strip()
+    workflow_ref_type = workflow_ref_type.strip()
+
+    expected_tag = ""
+    if event_name == "release":
+        expected_tag = _normalize_tag_ref(release_tag.strip())
+    elif input_ref:
+        if not input_ref.startswith("refs/heads/"):
+            candidate = _normalize_tag_ref(input_ref)
+            if candidate.startswith("v"):
+                expected_tag = candidate
+    elif workflow_ref_type == "tag" and workflow_ref_name.startswith("v"):
+        expected_tag = workflow_ref_name
+
+    resolved_tag_commit = ""
+    if target_index == "pypi":
+        if event_name == "release" and release_prerelease:
+            raise SystemExit(
+                "Refusing PyPI publish for a GitHub prerelease; use workflow_dispatch with target=testpypi."
+            )
+        if re.search(r"[a-zA-Z]", pkg_version) is not None:
+            raise SystemExit(
+                f"Refusing PyPI publish for prerelease/dev version {pkg_version!r}; "
+                "use workflow_dispatch with target=testpypi."
+            )
+        if not expected_tag.startswith("v"):
+            raise SystemExit(
+                "Publishing to PyPI requires an explicit 'v<version>' release tag ref "
+                f"(input_ref={input_ref!r}, workflow_ref={workflow_ref_name!r}, ref_type={workflow_ref_type!r})"
+            )
+        cwd = str(repo_dir) if repo_dir is not None else None
+        tag_commit = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/tags/{expected_tag}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+        )
+        if tag_commit.returncode != 0:
+            raise SystemExit(
+                f"Tag ref 'refs/tags/{expected_tag}' does not exist as a git tag: {tag_commit.stderr.strip()}"
+            )
+        head_commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], text=True, cwd=cwd
+        ).strip()
+        resolved_tag_commit = tag_commit.stdout.strip()
+        if resolved_tag_commit != head_commit:
+            raise SystemExit(
+                f"Tag {expected_tag!r} points to {resolved_tag_commit}, but checked-out HEAD is {head_commit}"
+            )
+        tag_version = expected_tag[1:]
+        if pkg_version != tag_version:
+            raise SystemExit(
+                f"Tag version {tag_version!r} does not match pyproject.toml version {pkg_version!r}"
+            )
+
+    changelog = changelog_path.read_text(encoding="utf-8")
+    heading_re = re.compile(rf"^## \[{re.escape(pkg_version)}\](?:\s*-.*)?$", re.MULTILINE)
+    if heading_re.search(changelog) is None and target_index == "pypi":
+        raise SystemExit(f"Missing CHANGELOG.md section for version {pkg_version!r}")
+
+    meta = {
+        "target_index": target_index,
+        "expected_tag": expected_tag,
+        "tag_commit": resolved_tag_commit,
+        "pkg_version": pkg_version,
+    }
+    if github_output is not None:
+        with github_output.open("a", encoding="utf-8") as fh:
+            for key, value in meta.items():
+                fh.write(f"{key}={value}\n")
+    print("Version, tag commit, and CHANGELOG verification passed.")
+    return meta
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record-reference", type=Path)
     parser.add_argument("--check-dist", type=Path)
     parser.add_argument("--write-checksums", type=Path)
     parser.add_argument("--prepare-release-notes", type=Path)
+    parser.add_argument("--verify-release-meta", action="store_true")
     parser.add_argument("--tag", type=str)
     parser.add_argument("--dist-report", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
     args = parser.parse_args()
+    if args.verify_release_meta:
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        verify_release_meta(
+            event_name=os.environ["EVENT_NAME"],
+            target_index=os.environ["TARGET_INDEX"],
+            release_tag=os.environ.get("RELEASE_TAG", ""),
+            input_ref=os.environ.get("INPUT_REF", ""),
+            workflow_ref_name=os.environ.get("GITHUB_REF_NAME", ""),
+            workflow_ref_type=os.environ.get("GITHUB_REF_TYPE", ""),
+            release_prerelease=os.environ.get("RELEASE_PRERELEASE", "").strip().lower() == "true",
+            github_output=Path(gh_out) if gh_out else None,
+        )
+        return
     if args.record_reference:
         args.record_reference.parent.mkdir(parents=True, exist_ok=True)
         args.record_reference.write_text(json.dumps(resource_reference(licenses=True), allow_nan=False, indent=2)

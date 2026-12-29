@@ -20,13 +20,9 @@ from ._sdk import (
     REPORT_STATE_STOPPING,
     parse_tcp_load,
     read_controller_state,
+    read_err_warn_code as _sdk_read_err_warn_code,
     require_controller_state,
     strict_bool_flag,
-)
-from ._sdk import (
-    read_err_warn_code as _sdk_read_err_warn_code,
-)
-from ._sdk import (
     strict_int as _strict_int,
 )
 from .calibration import (

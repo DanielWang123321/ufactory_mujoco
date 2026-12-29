@@ -23,19 +23,11 @@ import numpy as np
 
 from .bio_g2 import (
     LEFT_JOINT as BIO_G2_LEFT_JOINT,
-)
-from .bio_g2 import (
     MAX_GAP_MM as BIO_G2_MAX_GAP_MM,
-)
-from .bio_g2 import (
     MIN_GAP_MM as BIO_G2_MIN_GAP_MM,
-)
-from .bio_g2 import (
     BioG2ControlOutput,
     BioGripperG2Controller,
     MuJoCoBioG2Adapter,
-)
-from .bio_g2 import (
     q_to_gap as bio_g2_q_to_gap,
 )
 from .g2 import (
