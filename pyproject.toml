@@ -26,7 +26,7 @@ classifiers = [
 
 [project.optional-dependencies]
 real = ["xarm-python-sdk>=1.18.20"]
-test = ["pytest>=8", "pytest-xdist>=3.6"]
+test = ["pytest>=8", "pytest-xdist>=3.6", "xarm-python-sdk>=1.18.20"]
 
 [project.scripts]
 ufactory-mujoco = "ufactory_mujoco.cli:main"

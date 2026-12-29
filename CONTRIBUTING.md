@@ -13,7 +13,7 @@ python -m pip install -e ".[test]"
 python -m pip install ruff==0.17.1 "mypy>=1.14"
 ```
 
-Dependencies are declared only in `pyproject.toml`.
+Dependencies are declared only in `pyproject.toml`. Core runtime dependencies exclude `xarm-python-sdk`; `.[test]` includes `xarm-python-sdk>=1.18.20` for offline `XArmAPI` autospec signature checks.
 
 `requirements-lock.txt` (MuJoCo 4.2.0) pins the versions CI tests with (upstream PyPI MuJoCo 4.x pre-built macOS wheels target Apple Silicon `arm64` only). To reproduce a CI failure, install it first: `pip install -r requirements-lock.txt -e ".[test]"`.
 

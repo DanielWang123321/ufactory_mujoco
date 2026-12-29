@@ -311,8 +311,8 @@ def test_accept_installed_checksums_and_release_notes(tmp_path: Path):
         ai.write_checksums(dist_dir, pyproject_path=pyproject, expected_version="9.8.8")
 
 
-def test_tests_guard_optional_xarm_sdk_imports():
-    """Tests must guard optional xarm-python-sdk imports via try/except ImportError or pytest.importorskip."""
+def test_package_guards_optional_xarm_sdk_imports():
+    """Package modules must guard optional xarm-python-sdk imports via try/except ImportError."""
     import ast
 
     def _has_importorskip(stmt: ast.stmt) -> bool:
@@ -365,7 +365,7 @@ def test_tests_guard_optional_xarm_sdk_imports():
                         _scan_body(sub, inside_import_try=guarded, path=path, violations=violations)
 
     violations: list[str] = []
-    for path in sorted((ROOT / "tests").rglob("*.py")):
+    for path in sorted((ROOT / "ufactory_mujoco").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         _scan_body(tree.body, inside_import_try=False, path=path, violations=violations)
-    assert violations == [], f"Unguarded optional xarm imports in tests: {violations}"
+    assert violations == [], f"Unguarded optional xarm imports in package: {violations}"

@@ -743,7 +743,6 @@ class HardwareStreamTests(unittest.TestCase):
 def test_fake_xarm_api_matches_real_sdk_signatures():
     xarm_wrapper = pytest.importorskip("xarm.wrapper")
     XArmAPI = xarm_wrapper.XArmAPI
-    from _helpers import _XArmAPISpec
 
     required_kinds = (
         inspect.Parameter.POSITIONAL_ONLY,
@@ -751,44 +750,37 @@ def test_fake_xarm_api_matches_real_sdk_signatures():
         inspect.Parameter.KEYWORD_ONLY,
     )
 
-    for cls in (FakeXArmAPI, _XArmAPISpec):
-        for name, fake_fn in inspect.getmembers(cls, predicate=inspect.isfunction):
-            if name.startswith("_"):
+    for name, fake_fn in inspect.getmembers(FakeXArmAPI, predicate=inspect.isfunction):
+        if name.startswith("_"):
+            continue
+        real_fn = getattr(XArmAPI, name, None)
+        assert callable(real_fn), f"FakeXArmAPI.{name} missing from xarm.wrapper.XArmAPI"
+
+        fake_params = {k: p for k, p in inspect.signature(fake_fn).parameters.items() if k != "self"}
+        real_params = {k: p for k, p in inspect.signature(real_fn).parameters.items() if k != "self"}
+
+        for p_name, p in fake_params.items():
+            if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
-            real_fn = getattr(XArmAPI, name, None)
-            assert callable(real_fn), f"{cls.__name__}.{name} missing from xarm.wrapper.XArmAPI"
+            assert p_name in real_params, (
+                f"FakeXArmAPI.{name} has invented parameter {p_name!r} not in XArmAPI.{name}"
+            )
 
-            fake_params = {k: p for k, p in inspect.signature(fake_fn).parameters.items() if k != "self"}
-            real_params = {k: p for k, p in inspect.signature(real_fn).parameters.items() if k != "self"}
+        fake_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fake_params.values())
+        real_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in real_params.values())
+        if fake_has_varkw:
+            assert real_has_varkw, (
+                f"FakeXArmAPI.{name} accepts **kwargs but XArmAPI.{name} does not"
+            )
 
-            for p_name, p in fake_params.items():
-                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                    continue
-                assert p_name in real_params, (
-                    f"{cls.__name__}.{name} has invented parameter {p_name!r} not in XArmAPI.{name}"
+        for p_name, p in real_params.items():
+            if p.kind in required_kinds and p.default is inspect.Parameter.empty:
+                assert p_name in fake_params, (
+                    f"FakeXArmAPI.{name} omits required XArmAPI parameter {p_name!r}"
                 )
-
-            fake_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fake_params.values())
-            real_has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in real_params.values())
-            if fake_has_varkw:
-                assert real_has_varkw, (
-                    f"{cls.__name__}.{name} accepts **kwargs but XArmAPI.{name} does not"
+                assert fake_params[p_name].default is inspect.Parameter.empty, (
+                    f"FakeXArmAPI.{name}.{p_name} must be required like XArmAPI.{name}"
                 )
-
-            for p_name, p in real_params.items():
-                if p.kind in required_kinds and p.default is inspect.Parameter.empty:
-                    assert p_name in fake_params, (
-                        f"{cls.__name__}.{name} omits required XArmAPI parameter {p_name!r}"
-                    )
-                    assert fake_params[p_name].default is inspect.Parameter.empty, (
-                        f"{cls.__name__}.{name}.{p_name} must be required like XArmAPI.{name}"
-                    )
-
-            if cls is _XArmAPISpec:
-                assert list(fake_params) == list(real_params), (
-                    f"_XArmAPISpec.{name} params {list(fake_params)} != XArmAPI params {list(real_params)}"
-                )
-                assert fake_has_varkw == real_has_varkw
 
 
 
