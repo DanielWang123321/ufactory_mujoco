@@ -269,7 +269,7 @@ def check_collision_fixtures(checker, robot, ready, random_q) -> dict:
     }
 
 
-def preflight_motion(checker, home, segments) -> dict:
+def check_motion_trajectory(checker, home, segments) -> dict:
     """Query every command at the physical timestep without advancing time."""
     report = {
         "success": False, "completed": False, "samples_checked": 0,
@@ -505,7 +505,7 @@ def empty_robot_report(robot) -> dict:
         "model_path": str(model_dir(robot) / f"{robot}.xml"),
         "scene_path": str(model_dir(robot) / "scene.xml"),
         "dynamics": None, "feedforward": None, "collision": None,
-        "payload": None, "preflight": None, "motion": empty_motion_report(),
+        "payload": None, "trajectory_check": None, "motion": empty_motion_report(),
         "failures": [],
     }
 
@@ -542,18 +542,18 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
         report["dynamics"] = check_dynamics(dyn, poses, rng)
         report["collision"] = check_collision_fixtures(checker, robot, ready, random_q)
         segments = motion_segments(ready, target)
-        report["preflight"] = preflight_motion(checker, home, segments)
+        report["trajectory_check"] = check_motion_trajectory(checker, home, segments)
         commands = np.vstack([home, *(q for _, q in command_phases(
             home, segments, checker.model.opt.timestep))])
         report["feedforward"] = check_feedforward(dyn, commands, checker.model.opt.timestep)
         if robot == "xarm6":
             report["payload"] = check_payload_regression(joint_dynamics=joint_dynamics)
-        for name in ("dynamics", "collision", "preflight", "feedforward", "payload"):
+        for name in ("dynamics", "collision", "trajectory_check", "feedforward", "payload"):
             section = report[name]
             if section is not None:
                 report["failures"].extend(f"{name}: {reason}" for reason in section["failures"])
         if report["failures"]:
-            report["motion"]["failures"].append("motion not started: static checks or preflight failed")
+            report["motion"]["failures"].append("motion not started: static checks or trajectory check failed")
             return report
         with MonitoredSimRobot(
             scene,
@@ -565,7 +565,7 @@ def run_checks(robot="xarm6", samples=32, seed=0, *, viewer=False,
         ) as simulation:
             report["motion"] = simulation.motion_report
             if not np.array_equal(simulation.get_joint_positions(), home):
-                raise ValidationFailure("initial simulation pose differs from preflight home")
+                raise ValidationFailure("initial simulation pose differs from planned home")
             execute_motion(simulation, segments)
         if "error_code" in report["motion"]:
             report["error_code"] = report["motion"]["error_code"]
@@ -741,14 +741,14 @@ def run_hardware_dynamics_validation(
                 raise SafetyGateError(
                     "controller reports an enabled F/T sensor while the selected MuJoCo model "
                     "has no F/T sensor; pass --gripper ft_sensor (or ft_sensor_and_gripper / "
-                    "ft_sensor_and_vacuum_gripper) so collision preflight and dynamics include the sensor"
+                    "ft_sensor_and_vacuum_gripper) so trajectory collision check and dynamics include the sensor"
                 )
 
             if mode in ("sdk-sim", "real") and gripper is None and (mass_kg > 0.05 or offset_xyz_norm_mm > 1.0):
                 raise SafetyGateError(
                     f"controller reports attached tool (tcp_load={mass_kg:.3f} kg, "
                     f"|tcp_offset_xyz|={offset_xyz_norm_mm:.1f} mm) while --gripper is omitted; "
-                    "pass --gripper (e.g. --gripper gripper_g2) so collision preflight includes the end effector"
+                    "pass --gripper (e.g. --gripper gripper_g2) so trajectory collision check includes the end effector"
                 )
 
             if mode in ("sdk-sim", "real") and gripper is not None:
@@ -780,7 +780,7 @@ def run_hardware_dynamics_validation(
             ready, target = (np.asarray(p, dtype=float) for p in PRESETS[robot])
             segments = motion_segments(ready, target)
             start_q = np.asarray(q_now, dtype=float).copy()
-            preflight = preflight_motion(checker, start_q, segments)
+            traj_check = check_motion_trajectory(checker, start_q, segments)
 
             report.update(
                 serial_number=hw_robot.serial_number,
@@ -795,13 +795,13 @@ def run_hardware_dynamics_validation(
                     "delta_nm": delta_nm.tolist(),
                     "max_abs_delta_nm": float(np.max(np.abs(delta_nm))),
                 },
-                preflight={
+                trajectory_check={
                     "start_q_rad": start_q.tolist(),
-                    "success": preflight["success"],
-                    "samples_checked": preflight["samples_checked"],
-                    "max_penetration_m": preflight["max_penetration_m"],
-                    "max_joint_limit_excess_rad": preflight["max_joint_limit_excess_rad"],
-                    "failures": preflight["failures"],
+                    "success": traj_check["success"],
+                    "samples_checked": traj_check["samples_checked"],
+                    "max_penetration_m": traj_check["max_penetration_m"],
+                    "max_joint_limit_excess_rad": traj_check["max_joint_limit_excess_rad"],
+                    "failures": traj_check["failures"],
                 },
             )
             if hw_robot.has_ft_sensor:
@@ -809,8 +809,8 @@ def run_hardware_dynamics_validation(
                     "config": hw_robot.get_ft_sensor_config(),
                     "reading": hw_robot.get_ft_sensor_reading().as_dict(),
                 }
-            if not preflight["success"]:
-                report["failures"].extend(f"preflight: {f}" for f in preflight["failures"])
+            if not traj_check["success"]:
+                report["failures"].extend(f"trajectory_check: {f}" for f in traj_check["failures"])
                 return report
 
             if mode == "real-read-only":
@@ -850,7 +850,7 @@ def run_hardware_dynamics_validation(
                 calibration=calib,
                 shadow_joint_stream_rad=shadow_q,
                 checker=checker,
-                preflight_ok=preflight["success"],
+                trajectory_ok=traj_check["success"],
                 cycles=1,
                 config_sha256=cfg_hash,
                 program_sha256=prog_hash,
@@ -873,7 +873,7 @@ def run_hardware_dynamics_validation(
                 hw_robot._arm,
                 robot=robot,
                 calibration=calib,
-                preflight_ok=preflight["success"],
+                trajectory_ok=traj_check["success"],
                 confirm_real=confirm_real,
                 cycles=1,
                 config_sha256=cfg_hash,
@@ -912,7 +912,7 @@ def main(argv=None) -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--robot", choices=(*ARMS, "all"), default="xarm6",
                         help="arm key, or all for every arm in sim mode (default: xarm6)")
-    parser.add_argument("--gripper", default=None, help="mounted end effector for hardware collision preflight")
+    parser.add_argument("--gripper", default=None, help="mounted end effector for hardware trajectory collision check")
     parser.add_argument("--headless", action="store_true", help="validate without a viewer")
     parser.add_argument("--samples", type=lambda s: integer_argument(s, positive=True), default=32,
                         help="random poses per arm (default: 32)")

@@ -1,4 +1,4 @@
-"""Pick-and-place, box-packing, and preflight collision/detour tests."""
+"""Pick-and-place, box-packing, and trajectory check/detour tests."""
 
 import importlib
 import tempfile
@@ -14,7 +14,9 @@ from ufactory_mujoco import model_dir
 from ufactory_mujoco.config import ConfigError, load_task_config, resolve_arm_scene
 from ufactory_mujoco.kinematics import fk_pose
 from ufactory_mujoco.planning import CollisionChecker, _edge_free
-from ufactory_mujoco.preflight import (
+from ufactory_mujoco.sim_robot import SimRobot
+from ufactory_mujoco.tasks._common import TASK_START
+from ufactory_mujoco.trajectory_check import (
     _CHECK_RES,
     DETOUR_MAX_ACC,
     DETOUR_MAX_VEL,
@@ -22,18 +24,16 @@ from ufactory_mujoco.preflight import (
     PHASES,
     SegmentPlan,
     box_task_heights,
+    check_box_pack_trajectory,
+    check_pick_place_trajectory,
     make_box_pack_checker,
     make_checker,
     plan_detour_trajectory,
     plan_line_segment,
     plan_segment,
-    preflight_box_pack,
-    preflight_pick_place,
     tcp_line_path,
     tcp_task_heights,
 )
-from ufactory_mujoco.sim_robot import SimRobot
-from ufactory_mujoco.tasks._common import TASK_START
 
 # ==========================================================================
 # Pick and place
@@ -189,7 +189,7 @@ class TaskGripperMatrixTests(unittest.TestCase):
             with self.subTest(gripper=gripper):
                 config = load_task_config(preset=("pick_place", "xarm6"), overrides={"gripper": gripper})
                 with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
-                    report = preflight_pick_place(robot, config)
+                    report = check_pick_place_trajectory(robot, config)
                     self.assertEqual(robot.n_arm, 6)
                 self.assertTrue(report.ok, report.phases)
 
@@ -202,33 +202,33 @@ class TaskGripperMatrixTests(unittest.TestCase):
         self.assertLess(results[0]["place_error_mm"], 15.0)
         self.assertLess(results[0]["home_drift_mm"], 10.0)
 
-    def test_preflight_reports_accurate_gripper_failure_reasons(self):
+    def test_trajectory_check_reports_accurate_gripper_failure_reasons(self):
         from ufactory_mujoco.compose import compose_spec, task_scene_spec
 
         # Bare arm has no gripper -> "unsupported_gripper" (not "ik")
         pp_cfg = load_task_config(preset=("pick_place", "xarm6"))
         with SimRobot(compose_spec(arm="xarm6", scene=True), viewer=False) as bare:
-            report_pp = preflight_pick_place(bare, pp_cfg)
+            report_pp = check_pick_place_trajectory(bare, pp_cfg)
         close_phase = next(p for p in report_pp.phases if p.name == "闭合")
         self.assertEqual((close_phase.status, close_phase.reason), ("fail", "unsupported_gripper"))
 
         bp_cfg = load_task_config(preset=("box_pack", "xarm6"))
         vac_bp_spec = task_scene_spec("xarm6", "box_pack", bp_cfg.box_pack, gripper="vacuum_gripper")
         with SimRobot(vac_bp_spec, viewer=False) as vac:
-            report_bp = preflight_box_pack(vac, bp_cfg, cycles=1)
+            report_bp = check_box_pack_trajectory(vac, bp_cfg, cycles=1)
         grasp_phase = next(p for p in report_bp.phases if p.name == "抓取#1")
         self.assertEqual((grasp_phase.status, grasp_phase.reason), ("fail", "unsupported_gripper"))
 
         # Gap outside [closed_gap_m, open_gap_m] -> "grasp_gap" (not "joint_limit")
         bad_gap_pp = load_task_config(preset=("pick_place", "xarm6"), overrides={"pick_place": {"grasp_gap_m": 0.20}})
         with SimRobot(bad_gap_pp.scene_spec(), viewer=False, start=TASK_START) as robot:
-            bad_pp_report = preflight_pick_place(robot, bad_gap_pp)
+            bad_pp_report = check_pick_place_trajectory(robot, bad_gap_pp)
         bad_close = next(p for p in bad_pp_report.phases if p.name == "闭合")
         self.assertEqual((bad_close.status, bad_close.reason), ("fail", "grasp_gap"))
 
         bad_gap_bp = load_task_config(preset=("box_pack", "xarm6"), overrides={"box_pack": {"grasp_gap_m": 0.20}})
         with SimRobot(bad_gap_bp.scene_spec(), viewer=False, start=TASK_START) as robot:
-            bad_bp_report = preflight_box_pack(robot, bad_gap_bp, cycles=1)
+            bad_bp_report = check_box_pack_trajectory(robot, bad_gap_bp, cycles=1)
         bad_grasp = next(p for p in bad_bp_report.phases if p.name == "抓取#1")
         self.assertEqual((bad_grasp.status, bad_grasp.reason), ("fail", "grasp_gap"))
 
@@ -571,16 +571,16 @@ class BoxPackSceneTest(unittest.TestCase):
         marker = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "target_marker")
         np.testing.assert_allclose(m.geom_pos[marker][:2], (0.32, 0.25), atol=1e-12)
 
-class BoxPackPreflightTest(unittest.TestCase):
+class BoxPackTrajectoryCheckTest(unittest.TestCase):
     def test_dry_run_all_phases_ok_no_detour(self):
         from ufactory_mujoco import SimRobot
-        from ufactory_mujoco.preflight import preflight_box_pack
+        from ufactory_mujoco.trajectory_check import check_box_pack_trajectory
 
         pack_phases = ("接近", "抓取", "抬起", "运送", "释放", "回位")
 
         config = _config("xarm6")
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
-            report = preflight_box_pack(robot, config, cycles=3)
+            report = check_box_pack_trajectory(robot, config, cycles=3)
             self.assertEqual(robot.data.time, 0.0)
         self.assertTrue(report.ok)
         self.assertEqual(len(report.phases), 3 * len(pack_phases))
@@ -591,13 +591,13 @@ class BoxPackPreflightTest(unittest.TestCase):
 
     def test_drop_outside_box_fails_without_stepping(self):
         from ufactory_mujoco import SimRobot
-        from ufactory_mujoco.preflight import preflight_box_pack
+        from ufactory_mujoco.trajectory_check import check_box_pack_trajectory
 
         config = _config("xarm6", overrides={
             "box_pack": {"drop_xy": [[0.30, 0.42], [0.30, 0.30], [0.345, 0.30]]},
         })
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
-            report = preflight_box_pack(robot, config, cycles=1)
+            report = check_box_pack_trajectory(robot, config, cycles=1)
             self.assertEqual(robot.data.time, 0.0)
         self.assertFalse(report.ok)
         phase = next(p for p in report.phases if p.name == "释放#1")
@@ -606,13 +606,13 @@ class BoxPackPreflightTest(unittest.TestCase):
 
     def test_unreachable_feed_fails_without_stepping(self):
         from ufactory_mujoco import SimRobot
-        from ufactory_mujoco.preflight import preflight_box_pack
+        from ufactory_mujoco.trajectory_check import check_box_pack_trajectory
 
         config = _config("xarm6", overrides={
             "box_pack": {"feed_xy": [[1.5, 0.0], [0.30, -0.18], [0.39, -0.18]]},
         })
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
-            report = preflight_box_pack(robot, config, cycles=1)
+            report = check_box_pack_trajectory(robot, config, cycles=1)
             self.assertEqual(robot.data.time, 0.0)
         self.assertFalse(report.ok)
         phase = next(p for p in report.phases if p.name == "接近#1")
@@ -620,11 +620,11 @@ class BoxPackPreflightTest(unittest.TestCase):
 
     def test_unreachable_box_center_fails_without_stepping(self):
         from ufactory_mujoco import SimRobot
-        from ufactory_mujoco.preflight import preflight_box_pack
+        from ufactory_mujoco.trajectory_check import check_box_pack_trajectory
 
         config = _config("xarm6", overrides={"box_pack": {"box_center_xy": [1.5, 0.0]}})
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
-            report = preflight_box_pack(robot, config, cycles=1)
+            report = check_box_pack_trajectory(robot, config, cycles=1)
             self.assertEqual(robot.data.time, 0.0)
         self.assertFalse(report.ok)
         self.assertTrue(all(p.status == "fail" and p.reason == "ik"
@@ -709,7 +709,7 @@ class BoxPackSimTest(unittest.TestCase):
         self.assertLess(times[1], times[0] * 0.8)
 
 # ==========================================================================
-# Preflight
+# Trajectory check
 # ==========================================================================
 
 OBSTACLES = model_dir("xarm6") / "scene_obstacles.xml"
@@ -718,7 +718,7 @@ def _key(model, name):
     key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, name)
     return model.key(key_id).qpos.copy()
 
-class PreflightTests(unittest.TestCase):
+class TrajectoryCheckTests(unittest.TestCase):
     def test_joint_limit_fails_without_stepping(self):
         config = load_task_config(preset=("pick_place", "xarm6"))
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
@@ -887,7 +887,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(blocked_method)
         self.assertEqual(blocked_reason, "collision")
 
-    def test_pick_place_and_box_pack_detour_preflight_matches_executed_trajectory(self):
+    def test_pick_place_and_box_pack_detour_check_matches_executed_trajectory(self):
         from ufactory_mujoco.tasks import _common
         from ufactory_mujoco.trajectory import plan_joint_waypoints
 
@@ -941,7 +941,7 @@ class PreflightTests(unittest.TestCase):
         pp_model = pp_spec.compile()
         with SimRobot(pp_model, viewer=False, start=TASK_START) as robot:
             pp_checker = make_checker(pp_model)
-            pp_report = preflight_pick_place(robot, pp_cfg, checker=pp_checker)
+            pp_report = check_pick_place_trajectory(robot, pp_cfg, checker=pp_checker)
             self.assertTrue(pp_report.ok, pp_report.phases)
             ret_seg = pp_report.segments["return_home"]
             self.assertTrue(ret_seg.detour)
@@ -976,7 +976,7 @@ class PreflightTests(unittest.TestCase):
             )
             np.testing.assert_allclose(manual_captured[0].q, expected_stop.q, atol=1e-12)
 
-        # 2) box-pack with wall blocking transport and non-1.0 speed_scale: preflight & execution share trajectory.
+        # 2) box-pack with wall blocking transport and non-1.0 speed_scale: check & execution share trajectory.
         bp_cfg = load_task_config(preset=("box_pack", "xarm6"), overrides={"box_pack": {"speed_scale": 1.5}})
         bp_spec = bp_cfg.scene_spec()
         wall = bp_spec.worldbody.add_body(name="blocker", pos=[0.30, 0.06, 0.14])
@@ -984,7 +984,7 @@ class PreflightTests(unittest.TestCase):
         bp_model = bp_spec.compile()
         with SimRobot(bp_model, viewer=False, start=TASK_START) as robot:
             bp_checker = make_box_pack_checker(bp_model)
-            bp_report = preflight_box_pack(robot, bp_cfg, cycles=1, checker=bp_checker)
+            bp_report = check_box_pack_trajectory(robot, bp_cfg, cycles=1, checker=bp_checker)
             self.assertTrue(bp_report.ok, bp_report.phases)
             tr_seg = bp_report.segments["运送#1"]
             self.assertTrue(tr_seg.detour)
@@ -1002,7 +1002,7 @@ class PreflightTests(unittest.TestCase):
             _exec_detour_and_measure_penetration(bp_model, bp_cfg, "运送#1", bp_report, bp_mover)
 
     def test_tcp_line_path_follows_move_tcp_line(self):
-        """Preflight checks the joints SimRobot.move_tcp drives: on the TCP line, eval_data unchanged."""
+        """Trajectory check inspects the joints SimRobot.move_tcp drives: on the TCP line, eval_data unchanged."""
         config = load_task_config(preset=("pick_place", "xarm6"))
         with SimRobot(config.scene_path, viewer=False, start=TASK_START) as robot:
             heights, q_home_full = tcp_task_heights(robot, config.pick_place)
@@ -1042,13 +1042,13 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(all(phase.status == "ok" for phase in report.phases))
         self.assertTrue(all(not segment.detour for segment in report.segments.values()))
 
-    def test_xarm7_preflight_idempotent_and_matches_execution_geometry(self):
+    def test_xarm7_trajectory_check_idempotent_and_matches_execution_geometry(self):
         self.assertAlmostEqual(_CHECK_RES, 0.02)
 
         pp_cfg = load_task_config(preset=("pick_place", "xarm7"))
         with SimRobot(pp_cfg.scene_path, viewer=False, start=TASK_START) as robot:
-            plan1 = preflight_pick_place(robot, pp_cfg)
-            plan2 = preflight_pick_place(robot, pp_cfg)
+            plan1 = check_pick_place_trajectory(robot, pp_cfg)
+            plan2 = check_pick_place_trajectory(robot, pp_cfg)
             self.assertTrue(plan1.ok)
             self.assertTrue(plan2.ok)
             q_home_1 = plan1.segments["return_home"].waypoints[-1]
@@ -1061,8 +1061,8 @@ class PreflightTests(unittest.TestCase):
 
         bp_cfg = load_task_config(preset=("box_pack", "xarm7"))
         with SimRobot(bp_cfg.scene_path, viewer=False, start=TASK_START) as robot:
-            bp1 = preflight_box_pack(robot, bp_cfg)
-            bp2 = preflight_box_pack(robot, bp_cfg)
+            bp1 = check_box_pack_trajectory(robot, bp_cfg)
+            bp2 = check_box_pack_trajectory(robot, bp_cfg)
             self.assertTrue(bp1.ok)
             self.assertTrue(bp2.ok)
             np.testing.assert_allclose(
@@ -1083,7 +1083,7 @@ class PreflightTests(unittest.TestCase):
         bar.add_geom(name="low_bar_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.01, 0.03])
         with SimRobot(pp_spec, viewer=False, start=TASK_START) as robot:
             checker = make_checker(pp_spec)
-            rep = preflight_pick_place(robot, pp_cfg, checker=checker)
+            rep = check_pick_place_trajectory(robot, pp_cfg, checker=checker)
             self.assertTrue(rep.ok, rep.phases)
             tr = rep.segments["运送"]
             self.assertTrue(tr.detour)
@@ -1105,7 +1105,7 @@ class PreflightTests(unittest.TestCase):
         end_blk = pp_end_spec.worldbody.add_body(name="cube_blocker", pos=[0.30, 0.30, 0.11])
         end_blk.add_geom(name="cube_blocker_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.04, 0.04, 0.015])
         with SimRobot(pp_end_spec, viewer=False, start=TASK_START) as robot:
-            rep_end = preflight_pick_place(robot, pp_cfg, checker=make_checker(pp_end_spec))
+            rep_end = check_pick_place_trajectory(robot, pp_cfg, checker=make_checker(pp_end_spec))
             self.assertFalse(rep_end.ok)
             self.assertTrue(
                 any(p.name == "运送" and p.status == "fail" and p.reason == "collision" for p in rep_end.phases)
@@ -1117,7 +1117,7 @@ class PreflightTests(unittest.TestCase):
         bp_bar = bp_spec.worldbody.add_body(name="bp_bar", pos=[0.23, 0.05, 0.10])
         bp_bar.add_geom(name="bp_bar_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.15, 0.01, 0.03])
         with SimRobot(bp_spec, viewer=False, start=TASK_START) as robot:
-            rep_bp = preflight_box_pack(robot, bp_cfg, cycles=1, checker=make_box_pack_checker(bp_spec))
+            rep_bp = check_box_pack_trajectory(robot, bp_cfg, cycles=1, checker=make_box_pack_checker(bp_spec))
             self.assertTrue(rep_bp.ok, rep_bp.phases)
             self.assertTrue(rep_bp.segments["运送#1"].detour)
 
@@ -1163,7 +1163,7 @@ class BasePlateTaskTests(unittest.TestCase):
 
     @pytest.mark.slow
     def test_scene_moves_the_table_and_props_down_by_the_plate(self):
-        from ufactory_mujoco.preflight import scene_table_z
+        from ufactory_mujoco.trajectory_check import scene_table_z
 
         for task in ("pick_place", "box_pack"):
             for arm in ARMS:
@@ -1209,7 +1209,7 @@ class BasePlateTaskTests(unittest.TestCase):
                         self.assertAlmostEqual(h1[key], h0[key] - _PLATE_THICKNESS_M[arm], places=9, msg=key)
 
     def test_cube_box_margin_counts_from_the_box_floor(self):
-        from ufactory_mujoco.preflight import cube_box_margin
+        from ufactory_mujoco.trajectory_check import cube_box_margin
 
         task = load_task_config(preset=("box_pack", "xarm6")).box_pack
         rest = np.array([*task.box_center_xy, task.box_floor_m + task.cube_half_m])
@@ -1295,19 +1295,19 @@ class PickPlaceMultiCycleRegressionTest(unittest.TestCase):
             np.testing.assert_allclose(xy, config.pick_place.cube_xy, atol=2e-3)
 
 
-class P2TaskAndPreflightHardeningTests(unittest.TestCase):
-    def test_p2_28_preflight_catch_negative_duration_viewer_close_and_sim_flag(self):
+class P2TaskAndTrajectoryCheckHardeningTests(unittest.TestCase):
+    def test_p2_28_trajectory_check_catch_negative_duration_viewer_close_and_sim_flag(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from ufactory_mujoco.preflight import preflight_pick_place
         from ufactory_mujoco.safety import SafetyGateError
         from ufactory_mujoco.tasks import _common
+        from ufactory_mujoco.trajectory_check import check_pick_place_trajectory
 
         config = load_task_config(preset=("pick_place", "xarm6"))
         with SimRobot(config.scene_spec(), viewer=False, start=TASK_START) as robot:
-            with patch("ufactory_mujoco.preflight.tcp_task_heights", side_effect=RuntimeError("unreachable")):
-                rep = preflight_pick_place(robot, config)
+            with patch("ufactory_mujoco.trajectory_check.tcp_task_heights", side_effect=RuntimeError("unreachable")):
+                rep = check_pick_place_trajectory(robot, config)
             self.assertFalse(rep.ok)
             self.assertTrue(all(p.status == "fail" and p.reason == "ik" for p in rep.phases))
 
@@ -1356,7 +1356,7 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
         with (
             patch("ufactory_mujoco.tasks._common.XArmRobot", return_value=nullcontext(fake_hw_robot)),
             patch("ufactory_mujoco.tasks._common.scene_table_z", return_value=0.0),
-            patch("ufactory_mujoco.tasks._common.preflight_pick_place",
+            patch("ufactory_mujoco.tasks._common.check_pick_place_trajectory",
                   return_value=SimpleNamespace(
                       ok=True, segments={}, phases=[],
                       as_dict=lambda _m: {"mode": _m, "ok": True, "phases": []},
@@ -1369,8 +1369,8 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(SafetyGateError, "refusing real motion"):
                 _common._run_hardware_manipulation("pick-place", fake_args, config)
 
-    def test_z14_preflight_reuses_q_home_full_without_pose_or_phase_drift(self):
-        from ufactory_mujoco.preflight import _ik_full
+    def test_z14_trajectory_check_reuses_q_home_full_without_pose_or_phase_drift(self):
+        from ufactory_mujoco.trajectory_check import _ik_full
 
         cases = (
             ("lite6", False),
@@ -1396,7 +1396,7 @@ class P2TaskAndPreflightHardeningTests(unittest.TestCase):
                     assert recomputed is not None
                     np.testing.assert_allclose(q_home_full, recomputed, atol=1e-9)
 
-                    report = preflight_pick_place(robot, config)
+                    report = check_pick_place_trajectory(robot, config)
                     self.assertTrue(report.ok, f"{robot_name} base_plate={base_plate}: {report.phases}")
                     self.assertEqual([p.name for p in report.phases], list(PHASES))
                     np.testing.assert_allclose(

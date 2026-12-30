@@ -19,14 +19,14 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot
-from ufactory_mujoco.preflight import (
+from ufactory_mujoco.trajectory_check import (
     DETOUR_MAX_ACC,
     DETOUR_MAX_VEL,
     GRIP_DOWN_QUAT,
     _cube_rest_z,
     box_task_heights,
+    check_box_pack_trajectory,
     cube_box_margin,
-    preflight_box_pack,
     scene_table_z,
 )
 
@@ -66,7 +66,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
                  dry_run: bool = False, report_path: str | None = None):
     """Run the box-pack sequence and return one report dict per cycle.
 
-    ``dry_run`` only preflights. A failed preflight does not step the simulation.
+    ``dry_run`` only checks the trajectory. A failed check does not step the simulation.
     """
     report, done = _common.prepare_sim_task(
         robot,
@@ -75,7 +75,7 @@ def run_box_pack(robot: SimRobot, config, cycles: int = 1, *,
         task_name="box-pack",
         cycles=cycles,
         dry_run=dry_run,
-        preflight_fn=lambda: preflight_box_pack(robot, config, cycles),
+        check_fn=lambda: check_box_pack_trajectory(robot, config, cycles),
         report_path=report_path,
     )
     if done:

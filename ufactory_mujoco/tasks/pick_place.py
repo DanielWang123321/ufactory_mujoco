@@ -22,11 +22,11 @@ import numpy as np
 
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco._rotations import quat_angle
-from ufactory_mujoco.preflight import (
+from ufactory_mujoco.trajectory_check import (
     DETOUR_MAX_ACC,
     DETOUR_MAX_VEL,
     GRIP_DOWN_QUAT,
-    preflight_pick_place,
+    check_pick_place_trajectory,
     scene_table_z,
     tcp_task_heights,
 )
@@ -46,7 +46,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
                    dry_run: bool = False, report_path: str | None = None):
     """Run the pick-and-place sequence and return one report dict per cycle.
 
-    ``dry_run`` only preflights. A failed preflight does not step the simulation.
+    ``dry_run`` only checks the trajectory. A failed check does not step the simulation.
     """
     report, done = _common.prepare_sim_task(
         robot,
@@ -55,7 +55,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
         task_name="pick-place",
         cycles=cycles,
         dry_run=dry_run,
-        preflight_fn=lambda: preflight_pick_place(robot, config),
+        check_fn=lambda: check_pick_place_trajectory(robot, config),
         report_path=report_path,
     )
     if done:

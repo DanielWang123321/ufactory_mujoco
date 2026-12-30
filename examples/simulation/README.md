@@ -12,7 +12,7 @@ The examples need only the core install ([installation](../../README.md#installa
 | `02_joint_control.py` | Quintic joint moves; bare `xarm6` runs the 20 dynamics-check poses | with an arm (excluding AL0700 linear-motor models) |
 | `03_cartesian_ik.py` | Straight line and circle tracked with DLS IK | `xarm6` |
 | `04_gripper_control.py` | Close, open, half open; Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 take `--speed-percent` and `--force-percent` | with a jaw gripper |
-| `05_pick_place.py` | Cube pick-and-place with preflight | `--robot`, five arms |
+| `05_pick_place.py` | Cube pick-and-place with trajectory check | `--robot`, five arms |
 | `06_trajectory_planning.py` | Quintic point-to-point, C2 spline, Cartesian line, feedforward torques | `xarm6` |
 | `07_kinematics.py` | FK, Jacobian against finite differences, velocity IK, manipulability | `xarm6` |
 | `08_dynamics.py` | Dynamics checks, then a monitored home → ready → target → ready motion | `--robot`, five bare arms |
@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`, `08` and `10` run the same code as `ufactory-mujoco pick-place`, `dynamics` and `box-pack`. `--robot` selects the arm (`lite6`, `xarm5`, `xarm6`, `xarm7`, `uf850`); `05` and `10` mount the Lite 6 gripper on `lite6` and Gripper G2 on the others; `--gripper` selects another task gripper (see [Task Grippers](../../ufactory_mujoco/README.md#task-grippers)). `--report <file>` writes a JSON report, and `--dry-run` (available in `05` and `10` only; `08` has no `--dry-run`) runs only the preflight without stepping physics.
+- `05`, `08` and `10` run the same code as `ufactory-mujoco pick-place`, `dynamics` and `box-pack`. `--robot` selects the arm (`lite6`, `xarm5`, `xarm6`, `xarm7`, `uf850`); `05` and `10` mount the Lite 6 gripper on `lite6` and Gripper G2 on the others; `--gripper` selects another task gripper (see [Task Grippers](../../ufactory_mujoco/README.md#task-grippers)). `--report <file>` writes a JSON report, and `--dry-run` (available in `05` and `10` only; `08` has no `--dry-run`) runs only the trajectory check without stepping physics.
 - Static torque checks aligned with `ufactory_genesis` have their own commands: `dynamics-sim-check` in simulation, `dynamics-hardware-check` on a real arm, and `dynamics-report-compare` to compare two reports.
 
 ## Models
@@ -84,9 +84,9 @@ python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 
-- `--mode real` runs a single cycle. It starts only with `--confirm-real`, a controller without errors, and a preflight that passes from the measured joint pose. In `05` and `10` it also drives the gripper.
+- `--mode real` runs a single cycle. It starts only with `--confirm-real`, a controller without errors, and a trajectory check that passes from the measured joint pose. In `05` and `10` it also drives the gripper.
 - The hardware dynamics checks limit joint speed to 40 °/s. Arms whose calibration export is skipped (older serial numbers) run them with `--no-calibration` (alias `--nominal-model`).
-- When a tool is mounted, pass `--gripper <name>` to `08` so that its preflight includes the tool.
+- When a tool is mounted, pass `--gripper <name>` to `08` so that its trajectory check includes the tool.
 
 ## Viewer Controls
 

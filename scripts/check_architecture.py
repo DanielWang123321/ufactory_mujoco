@@ -71,7 +71,7 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.controller_fk": 3,
     "ufactory_mujoco.kinematics_validation": 3,
     "ufactory_mujoco.ft_sensor": 3,
-    "ufactory_mujoco.preflight": 3,
+    "ufactory_mujoco.trajectory_check": 3,
     "ufactory_mujoco.ft_control": 3,
     "ufactory_mujoco.linear_motor": 3,
     "ufactory_mujoco.dynamics": 3,

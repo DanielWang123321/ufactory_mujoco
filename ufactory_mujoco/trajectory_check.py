@@ -1,4 +1,4 @@
-"""Pick-and-place and box-packing task geometry, preflight checks, and detours.
+"""Pick-and-place and box-packing task geometry, trajectory checks, and detours.
 
 Waypoint IK and height probes use ``robot.eval_data`` and never step physics.
 """
@@ -40,7 +40,7 @@ _BOX_PACK_PREFIXES = ("cube",)
 _BASE_BODIES = ("link_base",)
 _FINGER_PAIR = ("uflite_finger1", "uflite_finger2")
 _CHECK_RES = 0.02
-# Default joint-space detour limits shared by task preflight and simulation execution.
+# Default joint-space detour limits shared by task trajectory checks and simulation execution.
 DETOUR_MAX_VEL = float(np.deg2rad(90.0))
 DETOUR_MAX_ACC = 3.5
 _DETOUR_DEFAULT_DT = 0.002
@@ -145,7 +145,7 @@ def cube_box_margin(task, pos: np.ndarray, quat: np.ndarray, table_z: float = 0.
 
 @dataclass
 class PhaseResult:
-    """Preflight result for one task phase: name, ``ok``/``fail`` status and failure reason."""
+    """Trajectory check result for one task phase: name, ``ok``/``fail`` status and failure reason."""
     name: str
     status: str
     reason: str | None = None
@@ -164,8 +164,8 @@ class SegmentPlan:
 
 
 @dataclass
-class PreflightReport:
-    """Overall preflight verdict, per-phase results and the planned arm segments."""
+class TrajectoryCheckReport:
+    """Overall trajectory check verdict, per-phase results and the planned arm segments."""
     ok: bool
     phases: list[PhaseResult]
     segments: dict[str, SegmentPlan] = field(default_factory=dict)
@@ -465,7 +465,7 @@ def _connect(
     (``approach_deploy*``) are joint moves and keep the joint straight-line check.
 
     Detour segments are time-parameterized and verified sample-by-sample so execution runs the
-    exact trajectory checked during preflight.
+    exact trajectory checked during trajectory check.
     """
     reasons = []
     for name, q0, q1 in pairs:
@@ -596,7 +596,7 @@ def _plan_cycle_phases(
     return phases
 
 
-def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = None) -> PreflightReport:
+def check_pick_place_trajectory(robot, config, *, checker: CollisionChecker | None = None) -> TrajectoryCheckReport:
     """Plan one pick-and-place cycle and check it without stepping physics."""
     task = config.pick_place
     checker = _prepare_calibrated_checker(robot, config.scene_spec(), checker, make_checker)
@@ -604,7 +604,7 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
         heights, q_home_full = tcp_task_heights(robot, task)
     except RuntimeError:
         ordered = [PhaseResult(name, "fail", "ik") for name in PHASES]
-        return PreflightReport(False, ordered, {})
+        return TrajectoryCheckReport(False, ordered, {})
     n_arm = robot.n_arm
     q_now = np.asarray(robot.get_joint_positions(), dtype=float)
 
@@ -648,7 +648,7 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
     )
     by_name = {phase.name: phase for phase in phases}
     ordered = [by_name[name] for name in PHASES]
-    return PreflightReport(all(phase.status == "ok" for phase in ordered), ordered, segments)
+    return TrajectoryCheckReport(all(phase.status == "ok" for phase in ordered), ordered, segments)
 
 
 def _drop_in_box(task, xy: np.ndarray) -> bool:
@@ -659,7 +659,9 @@ def _drop_in_box(task, xy: np.ndarray) -> bool:
             and abs(float(xy[1]) - cy) + task.cube_half_m <= hy + 1e-9)
 
 
-def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChecker | None = None) -> PreflightReport:
+def check_box_pack_trajectory(
+    robot, config, cycles: int = 1, *, checker: CollisionChecker | None = None
+) -> TrajectoryCheckReport:
     """Plan ``cycles`` box-pack cycles and check them without stepping physics."""
     task = config.box_pack
     n_blocks = len(task.feed_xy)
@@ -730,4 +732,4 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
         if home_arm is not None:
             q_prev = home_arm
 
-    return PreflightReport(all(phase.status == "ok" for phase in phases), phases, segments)
+    return TrajectoryCheckReport(all(phase.status == "ok" for phase in phases), phases, segments)

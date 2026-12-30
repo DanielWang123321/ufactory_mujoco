@@ -26,14 +26,6 @@ from ..config import (
     task_gripper_mode_error,
 )
 from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
-from ..preflight import (
-    GRIP_DOWN_QUAT,
-    make_box_pack_checker,
-    make_checker,
-    preflight_box_pack,
-    preflight_pick_place,
-    scene_table_z,
-)
 from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
     SafetyGateError,
@@ -44,6 +36,14 @@ from ..safety import (
     run_sdk_simulation,
 )
 from ..trajectory import plan_joint_waypoints
+from ..trajectory_check import (
+    GRIP_DOWN_QUAT,
+    check_box_pack_trajectory,
+    check_pick_place_trajectory,
+    make_box_pack_checker,
+    make_checker,
+    scene_table_z,
+)
 from ..xarm_robot import XArmRobot
 from .hardware import (
     HARDWARE_EXECUTOR,
@@ -133,12 +133,12 @@ def cycles_succeeded(
     return all(cycle_succeeded(r, normalized_task) for r in cycles)
 
 
-def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, task: str | None = None,
+def task_report(check_report, config, dry_run, requested_cycles, cycles=None, *, task: str | None = None,
                 joint_dynamics=None, table_z=0.0,
                 collision_event: dict[str, Any] | None = None,
                 error_code: int | None = None,
                 error: str | None = None):
-    """Build the task report from preflight results, config, per-cycle results and joint dynamics.
+    """Build the task report from trajectory check results, config, per-cycle results and joint dynamics.
 
     A run on the base plate also records ``base_plate`` and the table height ``table_z_mm``.
     """
@@ -148,20 +148,20 @@ def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, ta
         else ("box-pack" if getattr(config, "scene", None) == "box_pack" else "pick-place")
     )
     normalized_task = _normalize_task_name(resolved_task)
-    report_data = preflight.as_dict("dry-run" if dry_run else "sim")
+    report_data = check_report.as_dict("dry-run" if dry_run else "sim")
     report_data.update(
         robot=config.robot,
         gripper=config.gripper,
         executor=config.executor,
         config_sha256=config.sha256,
         joint_dynamics=joint_dynamics,
-        preflight_ok=preflight.ok,
+        trajectory_ok=check_report.ok,
         requested_cycles=requested_cycles,
     )
     if config.base_plate:
         report_data.update(base_plate=True, table_z_mm=_mm(table_z))
-    completed = preflight.ok if dry_run else (cycles is not None and len(cycles) == requested_cycles)
-    success = preflight.ok and completed
+    completed = check_report.ok if dry_run else (cycles is not None and len(cycles) == requested_cycles)
+    success = check_report.ok and completed
     if not dry_run:
         report_data["cycles"] = cycles or []
         success = success and cycles_succeeded(report_data["cycles"], requested_cycles, normalized_task)
@@ -197,10 +197,10 @@ def prepare_sim_task(
     task_name: str,
     cycles: int,
     dry_run: bool,
-    preflight_fn,
+    check_fn,
     report_path: str | None,
 ) -> tuple[Any, bool]:
-    """Validate cycle count and gripper mode, run preflight, and handle early exit/dry-run report."""
+    """Validate cycle count and gripper mode, run trajectory check, and handle early exit/dry-run report."""
     if type(cycles) is not int or cycles <= 0:
         raise ValueError("cycles must be a positive integer")
     mode_error = task_gripper_mode_error(
@@ -208,7 +208,7 @@ def prepare_sim_task(
     )
     if mode_error is not None:
         raise ConfigError(mode_error)
-    report = preflight_fn()
+    report = check_fn()
     print_phases(report)
     if dry_run or not report.ok:
         write_report(
@@ -352,7 +352,7 @@ class Mover:
 
     def segment(self, name: str, pos: np.ndarray, duration: float, q_seed: np.ndarray,
                 report, *, wait: bool = True) -> np.ndarray:
-        """Run preflight segment ``name``: a joint-space detour when preflight planned one, else ``move``."""
+        """Run planned segment ``name``: a joint-space detour when trajectory check planned one, else ``move``."""
         segment = report.segments.get(name)
         phase_ctx = (
             self.robot.collision_phase(name)
@@ -376,8 +376,8 @@ class Mover:
 
 
 def print_phases(report) -> None:
-    """Print each preflight phase status and its failure reason."""
-    print("Preflight:")
+    """Print each trajectory check phase status and its failure reason."""
+    print("Trajectory check:")
     for phase in report.phases:
         reason = f" ({phase.reason})" if phase.reason else ""
         print(f"  {phase.name}: {phase.status}{reason}")
@@ -547,9 +547,9 @@ def track_sim_task_report(
 
 
 def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
-    """Run sdk-sim or real mode with fail-closed calibration, preflight, and cycle gates.
+    """Run sdk-sim or real mode with fail-closed calibration, trajectory check, and cycle gates.
 
-    Both modes compile the preflight motions into TCP straight lines streamed as joint positions
+    Both modes compile the planned motions into TCP straight lines streamed as joint positions
     (``tasks.hardware``) and replay that stream in controller simulation. A real run then sends the
     same program to the arm, refusing to move unless the replay passed.
     """
@@ -578,11 +578,11 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         print(table_line(config.base_plate, table_z))
         if command == "pick-place":
             task_checker = make_checker(config.scene_spec())
-            report = preflight_pick_place(robot, config, checker=task_checker)
+            report = check_pick_place_trajectory(robot, config, checker=task_checker)
             task_cfg = config.pick_place
         else:
             task_checker = make_box_pack_checker(config.scene_spec())
-            report = preflight_box_pack(robot, config, cycles=1, checker=task_checker)
+            report = check_box_pack_trajectory(robot, config, cycles=1, checker=task_checker)
             task_cfg = config.box_pack
 
         tcp_check = check_controller_tcp_offset(
@@ -601,7 +601,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             program_sha256=program.sha256,
             base_plate=config.base_plate,
             table_z_mm=_mm(table_z),
-            preflight_ok=report.ok,
+            trajectory_ok=report.ok,
             requested_cycles=args.cycles,
             tcp_offset_check=tcp_check,
             hardware_program=program.as_dict(),
@@ -612,7 +612,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             calibration=robot.calibration,
             shadow_joint_stream_rad=program.stream,
             checker=task_checker,
-            preflight_ok=report.ok,
+            trajectory_ok=report.ok,
             cycles=args.cycles,
             config_sha256=config.sha256,
             program_sha256=program.sha256,
@@ -634,7 +634,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             robot._arm,
             robot=config.robot,
             calibration=robot.calibration,
-            preflight_ok=report.ok,
+            trajectory_ok=report.ok,
             confirm_real=bool(args.confirm_real),
             cycles=args.cycles,
             config_sha256=config.sha256,
@@ -718,7 +718,7 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly authorize single-cycle real robot motion")
     parser.add_argument("--headless", action="store_true", help="run without a viewer")
-    parser.add_argument("--dry-run", action="store_true", help="preflight without physics steps")
+    parser.add_argument("--dry-run", action="store_true", help="check trajectory without physics steps")
     parser.add_argument("--report", help="write JSON relative to the current directory")
     parser.add_argument("--cycles", type=positive_int, default=1,
                         help="number of cycles (default: 1; box-pack: up to one per feed cube; "
@@ -772,7 +772,7 @@ def manipulation_main(command, argv=None):
             if effective_mode == "dry-run":
                 raise ConfigError(
                     "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation "
-                    "(--mode sim); dry-run only runs preflight without physics steps"
+                    "(--mode sim); dry-run only checks trajectory without physics steps"
                 )
             raise ConfigError(
                 "--collision-sensitivity and --collision-rebound apply only to MuJoCo simulation "

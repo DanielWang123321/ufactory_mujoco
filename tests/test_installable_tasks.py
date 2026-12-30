@@ -1,4 +1,4 @@
-"""Installed-task contracts: argument errors, reports, preflight and compatibility."""
+"""Installed-task contracts: argument errors, reports, trajectory check and compatibility."""
 
 import ast
 import importlib
@@ -21,9 +21,9 @@ import pytest
 from ufactory_mujoco import SimRobot
 from ufactory_mujoco.cli import main
 from ufactory_mujoco.config import get_task_preset, load_task_config
-from ufactory_mujoco.preflight import PreflightReport
 from ufactory_mujoco.tasks import box_pack, pick_place
 from ufactory_mujoco.tasks._common import TASK_START, task_report
+from ufactory_mujoco.trajectory_check import TrajectoryCheckReport
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -162,7 +162,7 @@ class CommandTests(unittest.TestCase):
                     )
                     self.assertEqual(bad.returncode, 1, bad.stderr)
 
-    def test_preflight_failure_report_matches_exit(self):
+    def test_trajectory_check_failure_report_matches_exit(self):
         config = load_task_config(preset=("pick_place", "xarm6"))
         config = replace(config, pick_place=replace(config.pick_place, target_xy=(9.0, 9.0)))
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -199,7 +199,7 @@ class TaskPackagingTests(unittest.TestCase):
         from ufactory_mujoco.tasks._common import cycle_succeeded, cycles_succeeded
 
         config = load_task_config()
-        preflight = PreflightReport(True, [])
+        traj_check = TrajectoryCheckReport(True, [])
         good_pp = {
             "cube_lifted": True,
             "bilateral_contact": True,
@@ -216,8 +216,8 @@ class TaskPackagingTests(unittest.TestCase):
         self.assertTrue(cycle_succeeded(good_pp, "pick_place"))
         self.assertTrue(cycle_succeeded(good_bp, "box-pack"))
         self.assertTrue(cycle_succeeded(good_bp, "box_pack"))
-        self.assertTrue(task_report(preflight, config, False, 1, [good_pp], task="pick-place")["ok"])
-        self.assertTrue(task_report(preflight, config, False, 1, [good_bp], task="box-pack")["ok"])
+        self.assertTrue(task_report(traj_check, config, False, 1, [good_pp], task="pick-place")["ok"])
+        self.assertTrue(task_report(traj_check, config, False, 1, [good_bp], task="box-pack")["ok"])
 
         for cycles in (
             None,
@@ -234,12 +234,12 @@ class TaskPackagingTests(unittest.TestCase):
             [good_bp],  # box-pack dict with in_box=True but no place_error_mm fails pick-place
         ):
             self.assertFalse(cycles_succeeded(cycles, 1, "pick-place"))
-            self.assertFalse(task_report(preflight, config, False, 1, cycles, task="pick-place")["ok"])
+            self.assertFalse(task_report(traj_check, config, False, 1, cycles, task="pick-place")["ok"])
 
         for missing_key in tuple(good_pp):
             partial = {k: v for k, v in good_pp.items() if k != missing_key}
             self.assertFalse(cycle_succeeded(partial, "pick-place"))
-            self.assertFalse(task_report(preflight, config, False, 1, [partial], task="pick-place")["ok"])
+            self.assertFalse(task_report(traj_check, config, False, 1, [partial], task="pick-place")["ok"])
 
         for bad_bp in (
             good_bp | {"in_box": False},
@@ -248,12 +248,12 @@ class TaskPackagingTests(unittest.TestCase):
             good_pp,  # pick-place dict with place_error_mm but no in_box fails box-pack
         ):
             self.assertFalse(cycle_succeeded(bad_bp, "box-pack"))
-            self.assertFalse(task_report(preflight, config, False, 1, [bad_bp], task="box-pack")["ok"])
+            self.assertFalse(task_report(traj_check, config, False, 1, [bad_bp], task="box-pack")["ok"])
 
         for missing_key in tuple(good_bp):
             partial = {k: v for k, v in good_bp.items() if k != missing_key}
             self.assertFalse(cycle_succeeded(partial, "box-pack"))
-            self.assertFalse(task_report(preflight, config, False, 1, [partial], task="box-pack")["ok"])
+            self.assertFalse(task_report(traj_check, config, False, 1, [partial], task="box-pack")["ok"])
 
         with self.assertRaises(ValueError):
             cycle_succeeded(good_pp, "unknown-task")

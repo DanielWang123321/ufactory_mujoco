@@ -30,7 +30,7 @@ For `examples/` scripts, source-only cameras (`gemini_305`, `zed_x_nano`), or de
   </tr>
   <tr>
     <td align="center"><code>pick-place</code> across grippers</td>
-    <td align="center"><code>box-pack</code> with preflight</td>
+    <td align="center"><code>box-pack</code> with trajectory check</td>
     <td align="center">AL0700 linear motor</td>
   </tr>
 </table>
@@ -39,7 +39,7 @@ Supports Lite6, xArm5, xArm6, xArm7, and UF850. See [supported models and access
 
 - [Model loading and visualization](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/examples/simulation/README.md#examples): 5 arms, 7 end effectors, depth cameras, AI1500 F/T sensor, base plates, and AL0700 linear motor (`MjSpec.attach` assembly and `export-model`).
 - [Kinematics and motion planning](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/examples/simulation/README.md#examples): FK/IK, collision checks, RRT-Connect, and trajectories; controller [FK/IK check](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#command-line-interface).
-- [Scripted manipulation tasks](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#command-line-interface): `ufactory-mujoco pick-place` and `box-pack` across grippers with preflight and JSON reports.
+- [Scripted manipulation tasks](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#command-line-interface): `ufactory-mujoco pick-place` and `box-pack` across grippers with trajectory check and JSON reports.
 - [Dynamics simulation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/dynamics/README.md#runtime-joint-dynamics): mass matrix, inverse/forward dynamics, payloads, and runtime `joint_dynamics.yaml` profiles.
 
 ## Documentation
@@ -49,7 +49,7 @@ Supports Lite6, xArm5, xArm6, xArm7, and UF850. See [supported models and access
 - [Dynamics and torque validation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/dynamics/README.md)
 - [Contributing and tests](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/CONTRIBUTING.md) · [Security](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) · [Changelog](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/CHANGELOG.md)
 
-Real-robot interfaces are read-only by default; real motion requires per-unit calibration, preflight checks, and explicit `--confirm-real` (task-specific safety gates are detailed in [SECURITY.md](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) and [real-robot safety gates](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#real-robot-modes-and-safety-gates)).
+Real-robot interfaces are read-only by default; real motion requires per-unit calibration, trajectory checks, and explicit `--confirm-real` (task-specific safety gates are detailed in [SECURITY.md](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) and [real-robot safety gates](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#real-robot-modes-and-safety-gates)).
 
 ## License
 

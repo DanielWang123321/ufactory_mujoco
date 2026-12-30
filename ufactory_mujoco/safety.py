@@ -922,7 +922,7 @@ def authorize_real_motion(
     *,
     robot: str,
     calibration: KinematicsCalibration | str | Any,
-    preflight_ok: bool,
+    trajectory_ok: bool,
     confirm_real: bool,
     cycles: int = 1,
     config_sha256: str = "",
@@ -936,8 +936,8 @@ def authorize_real_motion(
     sn, calib = verify_hardware_identity_and_calibration(
         arm, robot=robot, calibration_path=calibration
     )
-    if not preflight_ok:
-        raise SafetyGateError("preflight failed; real motion is forbidden")
+    if not trajectory_ok:
+        raise SafetyGateError("trajectory check failed; real motion is forbidden")
     if require_sdk_evidence and sdk_evidence is None:
         raise SafetyGateError("sdk-sim validation evidence is required before real motion")
     if sdk_evidence is not None:
@@ -1004,7 +1004,7 @@ def authorize_dynamics_hardware_check(
     robot: str,
     confirm_real: bool,
     calibration: KinematicsCalibration | str | Any | None = None,
-    preflight_ok: bool = True,
+    trajectory_ok: bool = True,
     cycles: int = 1,
     config_sha256: str = "",
     program_sha256: str = "",
@@ -1023,8 +1023,8 @@ def authorize_dynamics_hardware_check(
         robot_key = normalize_robot_key(robot)
         sn = verify_controller_identity(arm, robot_key)
         calib_sha = "nominal"
-    if not preflight_ok:
-        raise SafetyGateError("preflight failed; real motion is forbidden")
+    if not trajectory_ok:
+        raise SafetyGateError("trajectory check failed; real motion is forbidden")
     if not confirm_real:
         raise SafetyGateError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
@@ -1163,7 +1163,7 @@ def run_sdk_simulation(
     calibration: KinematicsCalibration | str | Any,
     shadow_joint_stream_rad: np.ndarray,
     checker: CollisionChecker,
-    preflight_ok: bool = True,
+    trajectory_ok: bool = True,
     cycles: int = 1,
     config_sha256: str = "",
     program_sha256: str = "",
@@ -1185,8 +1185,8 @@ def run_sdk_simulation(
     sn, calib = verify_hardware_identity_and_calibration(
         arm, robot=robot, calibration_path=calibration
     )
-    if not preflight_ok:
-        raise SafetyGateError("preflight failed; sdk-sim replay is forbidden")
+    if not trajectory_ok:
+        raise SafetyGateError("trajectory check failed; sdk-sim replay is forbidden")
 
     dof = ARMS[calib.robot_key].dof
     shadow = np.asarray(shadow_joint_stream_rad, dtype=np.float64)
@@ -1510,7 +1510,7 @@ def prepare_verified_real_motion(
     *,
     robot: str,
     calibration: KinematicsCalibration | str | Any,
-    preflight_ok: bool,
+    trajectory_ok: bool,
     confirm_real: bool,
     cycles: int,
     config_sha256: str,
@@ -1542,14 +1542,14 @@ def prepare_verified_real_motion(
     live_drift = float(np.max(np.abs(live_positions - expected_positions)))
     if not math.isfinite(live_drift) or live_drift > max_drift_rad:
         raise SafetyGateError(
-            f"joint positions drifted by {live_drift:.4f} rad since preflight (> {max_drift_rad:.4f} rad); "
+            f"joint positions drifted by {live_drift:.4f} rad since trajectory check (> {max_drift_rad:.4f} rad); "
             "refusing real motion"
         )
     return authorize_real_motion(
         arm,
         robot=robot,
         calibration=calibration,
-        preflight_ok=preflight_ok,
+        trajectory_ok=trajectory_ok,
         confirm_real=confirm_real,
         cycles=cycles,
         config_sha256=config_sha256,

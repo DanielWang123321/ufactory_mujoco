@@ -415,7 +415,7 @@ def test_cli_collision_flags_reports_and_hardware_rejection(tmp_path: Path) -> N
     assert pp_data["ok"] is False
     assert pp_data["success"] is False
     assert pp_data["completed"] is False
-    assert pp_data["preflight_ok"] is True
+    assert pp_data["trajectory_ok"] is True
     assert pp_data["error_code"] == 31
     assert pp_data["collision_event"]["error_code"] == 31
     assert pp_data["collision_event"]["message"] == "synthetic C31 collision"
@@ -526,7 +526,7 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
     # Unlocked session validates inputs and forwards writes.
     rw_arm = _MinimalArm(use_rpc=True)
     approval = authorize_real_motion(
-        rw_arm, robot="xarm6", calibration=calib_path, preflight_ok=True, confirm_real=True, cycles=1
+        rw_arm, robot="xarm6", calibration=calib_path, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(robot="xarm6", calibration=calib_path, read_only=False, approval=approval, arm_api=rw_arm) as rw:
         with pytest.raises(TypeError):
@@ -721,7 +721,7 @@ def test_post_step_callback_and_rebound_failures_preserve_c31_and_reports(tmp_pa
         )
         assert rebound_calls == 1
 
-    # pick-place and box-pack keep error_code=31, preflight_ok=True, non-empty phase on rebound failure.
+    # pick-place and box-pack keep error_code=31, trajectory_ok=True, non-empty phase on rebound failure.
     class _MismatchFailedRebound(SimRobot):
         def __init__(self, *args, **kwargs):
             kwargs.setdefault(
@@ -745,7 +745,7 @@ def test_post_step_callback_and_rebound_failures_preserve_c31_and_reports(tmp_pa
         assert sys_exc.value.code == 1
         data = json.loads(report_path.read_text(encoding="utf-8"))
         assert data["completed"] is False
-        assert data["preflight_ok"] is True
+        assert data["trajectory_ok"] is True
         assert data["error_code"] == ERROR_COLLISION
         assert data["collision_event"]["error_code"] == ERROR_COLLISION
         assert data["collision_event"]["phase"]

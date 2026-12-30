@@ -33,9 +33,9 @@ from ufactory_mujoco.g2 import (
     speed_mm_s,
 )
 from ufactory_mujoco.grippers import gripper_object_contact_forces_n, identify_gripper, measured_g2_pad_gap_mm
-from ufactory_mujoco.preflight import GRIP_DOWN_QUAT, tcp_task_heights
 from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.sim_robot import SimRobot
+from ufactory_mujoco.trajectory_check import GRIP_DOWN_QUAT, tcp_task_heights
 
 # ==========================================================================
 # Gripper G2 assets

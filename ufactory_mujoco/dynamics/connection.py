@@ -203,7 +203,7 @@ def read_connection_q_for_path(
     *,
     label: str = "joint feedback",
 ) -> tuple[np.ndarray | None, str | None]:
-    """Read joint angles for path preflight, failing closed with a reason on malformed or non-finite values."""
+    """Read joint angles for path trajectory check, failing closed with a reason on malformed or non-finite values."""
     expected_dof = int(dof if dof is not None else conn.dof)
     try:
         raw = conn.get_joint_states()

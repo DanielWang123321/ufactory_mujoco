@@ -44,7 +44,6 @@ from ufactory_mujoco.calibration import (
 )
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
-from ufactory_mujoco.preflight import make_checker, preflight_pick_place
 from ufactory_mujoco.robotiq import get_robotiq_spec
 from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.safety import (
@@ -67,6 +66,7 @@ from ufactory_mujoco.safety import (
 from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
+from ufactory_mujoco.trajectory_check import check_pick_place_trajectory, make_checker
 
 ROOT = Path(__file__).resolve().parent.parent
 SN = SYNTHETIC_XARM6_SN
@@ -221,35 +221,35 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
         # Missing calibration rejected
         with self.assertRaisesRegex(SafetyGateError, "calibration"):
             authorize_real_motion(
-                fake, robot="xarm6", calibration=None, preflight_ok=True, confirm_real=True, cycles=1
+                fake, robot="xarm6", calibration=None, trajectory_ok=True, confirm_real=True, cycles=1
             )
         # Missing confirm_real rejected
         with self.assertRaisesRegex(SafetyGateError, "--confirm-real"):
             authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=False, cycles=1
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=False, cycles=1
             )
-        # Failed preflight rejected
-        with self.assertRaisesRegex(SafetyGateError, "preflight"):
+        # Failed trajectory check rejected
+        with self.assertRaisesRegex(SafetyGateError, "trajectory check"):
             authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=False, confirm_real=True, cycles=1
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=False, confirm_real=True, cycles=1
             )
         # Multi-cycle cap rejected
         with self.assertRaisesRegex(SafetyGateError, "single-cycle"):
             authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=2
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=2
             )
 
         # Active controller error rejected without auto-clearing; initial stop states (4/5) are switchable
         fake.error_code = 19
         with self.assertRaisesRegex(SafetyGateError, "error_code=19"):
             authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
         fake.error_code = 0
         for init_state in (4, 5):
             fake.state = init_state
             token = authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
             self.assertEqual(token.serial_number, SN)
         self.assertEqual(fake.motion_calls, [])
@@ -263,7 +263,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                 fake,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                preflight_ok=True,
+                trajectory_ok=True,
                 confirm_real=True,
                 cycles=1,
                 require_sdk_evidence=True,
@@ -299,7 +299,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                     fake,
                     robot="xarm6",
                     calibration=CALIB_PATH,
-                    preflight_ok=True,
+                    trajectory_ok=True,
                     confirm_real=True,
                     cycles=1,
                     config_sha256="cfg_ok",
@@ -333,7 +333,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256="cfg_ok",
@@ -359,7 +359,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
         )
@@ -539,7 +539,7 @@ class HardwareStreamTests(unittest.TestCase):
             self.assertTrue(ok)
             start = q[:dof]
         fake.physical_q[:dof] = start
-        report = preflight_pick_place(robot, config)
+        report = check_pick_place_trajectory(robot, config)
         self.assertTrue(report.ok)
         program = hardware.compile_hardware_program(robot, report, config.pick_place, make_checker(config.scene_spec()))
         return robot, program
@@ -611,13 +611,13 @@ class HardwareStreamTests(unittest.TestCase):
 
     def test_closed_fingers_are_checked_against_the_floor(self):
         # 18.9 mm lower than the preset: the open 2F-85 fingers (12.9 mm above the TCP) still clear the
-        # floor, so preflight passes, but the closed fingertips (0.5 mm below the TCP) go into it.
+        # floor, so trajectory check passes, but the closed fingertips (0.5 mm below the TCP) go into it.
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             cfg_file = Path(tmp) / "low.yaml"
             cfg_file.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
             fake = self._robotiq_fake()
             config, robot = self._read_only(fake, "xarm6", "robotiq_2f_85", str(cfg_file))
-            report = preflight_pick_place(robot, config)
+            report = check_pick_place_trajectory(robot, config)
             self.assertTrue(report.ok)
             with self.assertRaisesRegex(SafetyGateError, "closed fingers|collide where the arm stops"):
                 hardware.compile_hardware_program(robot, report, config.pick_place, make_checker(config.scene_spec()))
@@ -662,7 +662,7 @@ class HardwareStreamTests(unittest.TestCase):
             robot = XArmRobot(robot="xarm6", gripper=config.gripper, scene=config.scene,
                               model_path=config.scene_spec(), calibration=self.CALIBS["xarm6"][1],
                               read_only=True, arm_api=self._robotiq_fake())
-            report = preflight_pick_place(robot, config)
+            report = check_pick_place_trajectory(robot, config)
             self.assertTrue(report.ok)
             programs[plate] = hardware.compile_hardware_program(robot, report, config.pick_place,
                                                                 make_checker(config.scene_spec()))
@@ -753,7 +753,7 @@ class HardwareStreamTests(unittest.TestCase):
             with self.subTest(label), patch("time.sleep"):
                 fake = FakeXArmAPI()
                 fake.servo_j_hook = hook
-                approval = authorize_real_motion(fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True,
+                approval = authorize_real_motion(fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True,
                                                  confirm_real=True, cycles=1)
                 with XArmRobot(robot="xarm6", gripper="gripper_g2", calibration=CALIB_PATH, read_only=False,
                                approval=approval, arm_api=fake) as robot:
@@ -848,7 +848,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
         fake = FakeXArmAPI()
         fake.state = init_state
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
@@ -867,7 +867,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
     fake = FakeXArmAPI()
     fake.state = 5
     approval = authorize_real_motion(
-        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6",
@@ -899,7 +899,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
     # Calling robot.stop() mid-session also prevents subsequent moves
     fake_stop = FakeXArmAPI()
     approval_stop = authorize_real_motion(
-        fake_stop, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_stop, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6",
@@ -922,7 +922,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
     # Mid-session state 5 (firmware mode/param transition) can still re-ready when error_code == 0
     fake5 = FakeXArmAPI()
     approval5 = authorize_real_motion(
-        fake5, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake5, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6",
@@ -985,7 +985,7 @@ def test_p0_assert_controller_healthy_ready_interrupt_and_sdk_sim_external_stop(
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -1015,7 +1015,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     # P2-2: _prepare_mode timeout triggers stop() + SafetyGateError without caching mode
     fake_mode_fail = FakeXArmAPI()
     approval_mode = authorize_real_motion(
-        fake_mode_fail, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_mode_fail, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     fake_mode_fail.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
     with XArmRobot(
@@ -1037,7 +1037,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     for action_name in ("set_joint_positions", "move_joints"):
         fake_stop = FakeXArmAPI()
         appr_stop = authorize_real_motion(
-            fake_stop, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake_stop, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_stop, arm_api=fake_stop
@@ -1058,7 +1058,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     # P2-4: move_tcp syncs qpos, stream checks measured joints, execute_trajectory hits endpoint & mode 0
     fake_exec = FakeXArmAPI()
     appr_exec = authorize_real_motion(
-        fake_exec, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_exec, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_exec, arm_api=fake_exec
@@ -1146,7 +1146,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     # _prepare_mode stays fail-closed when arm.mode drops to None during polling
     fake_mode_none = FakeXArmAPI()
     approval_mode_none = authorize_real_motion(
-        fake_mode_none, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_mode_none, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
 
     def _drop_mode_to_none(mode: int = 0):
@@ -1171,7 +1171,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 
     fake_close = FakeXArmAPI()
     appr_close = authorize_real_motion(
-        fake_close, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_close, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     r_close = XArmRobot(
         robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_close, arm_api=fake_close
@@ -1206,7 +1206,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
             fake_auth,
             robot="xarm6",
             calibration=CALIB_PATH,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             program_sha256="prog_ok",
@@ -1218,7 +1218,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
             fake_auth,
             robot="xarm6",
             calibration=CALIB_PATH,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256="cfg_ok",
@@ -1268,7 +1268,7 @@ def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_p
 
     split = SplitFeedbackAPI()
     appr = authorize_real_motion(
-        split, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        split, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=split) as robot:
         np.testing.assert_allclose(robot.get_joint_positions(), split.physical_q[:6])
@@ -1308,7 +1308,7 @@ def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_p
         calibration=CALIB_PATH,
         shadow_joint_stream_rad=shadow,
         checker=checker,
-        preflight_ok=True,
+        trajectory_ok=True,
         cycles=1,
         step_dt_s=0.0,
     )
@@ -1398,7 +1398,7 @@ def test_h3_execute_trajectory_frequency_cap_and_clock():
     for label, times, exp_dt, exp_sent, exp_dur in cases:
         fake = FakeXArmAPI()
         appr = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake
@@ -1445,7 +1445,7 @@ def test_adjacent_gaps_strict_int_and_initial_mode_none():
     for bad_code in (False, 0.5, None):
         fake = FakeXArmAPI()
         appr = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake) as robot:
             q0 = robot.get_joint_positions()
@@ -1459,7 +1459,7 @@ def test_adjacent_gaps_strict_int_and_initial_mode_none():
     fake_init_none.mode = None  # type: ignore[assignment]
     fake_init_none.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
     appr_none = authorize_real_motion(
-        fake_init_none, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_init_none, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_none, arm_api=fake_init_none
@@ -1493,7 +1493,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
         fake.state = 2
         fake.physical_q[:6] = q_base
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
@@ -1529,7 +1529,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
     fake_single.state = 2
     fake_single.physical_q[:6] = q_base
     approval_single = authorize_real_motion(
-        fake_single, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_single, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6",
@@ -1562,7 +1562,7 @@ def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
     fake = FakeXArmAPI()
     fake.state = 4
     approval = authorize_real_motion(
-        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     fake.set_state = lambda state=0: (  # type: ignore[method-assign]
         fake.calls.append(("set_state", (int(state),))),
@@ -1965,7 +1965,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             fake1,
             robot="xarm6",
             calibration=calib_obj,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_a,
@@ -2067,7 +2067,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             fake_prog,
             robot="xarm6",
             calibration=calib_obj,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_a,
@@ -2122,7 +2122,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             fake_err,
             robot="xarm6",
             calibration=calib_obj,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_a,
@@ -2160,7 +2160,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             fake_step,
             robot="xarm6",
             calibration=calib_obj,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_a,
@@ -2192,7 +2192,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
         fake_ns1,
         robot="xarm6",
         calibration=CALIB_PATH,
-        preflight_ok=True,
+        trajectory_ok=True,
         confirm_real=True,
         cycles=1,
         config_sha256=cfg_a,

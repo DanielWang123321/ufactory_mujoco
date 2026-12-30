@@ -1,6 +1,6 @@
 """Hardware task programs: TCP straight lines compiled to one joint stream for sdk-sim and real runs.
 
-Preflight plans each task motion between grip-down poses. On a controller, every motion after the
+Trajectory checking plans each task motion between grip-down poses. On a controller, every motion after the
 deploy move runs as a TCP straight line: sequential IK on the calibrated model, sampled at 50 Hz
 and streamed with ``set_servo_angle_j``. sdk-sim replays the same stream the real run sends, so
 the path the checks see is the path the arm moves.
@@ -23,10 +23,10 @@ from ..g2 import gripper_g2_gap_m_to_sim_drive
 from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker, _edge_free
-from ..preflight import held_object_context
 from ..robotiq import ROBOTIQ_GRIPPER_KEYS, robotiq_gap_m_to_sim_drive
 from ..safety import SafetyGateError, _strict_int, hardware_program_sha256
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
+from ..trajectory_check import held_object_context
 from ..xarm_robot import XArmRobot
 
 HARDWARE_EXECUTOR = "servo_j"   # TCP lines through IK, streamed as joint positions
@@ -35,7 +35,7 @@ IK_POS_TOL_M = 1e-5             # per-sample IK residual; looser values show up 
 IK_ROT_TOL_RAD = 1e-4
 LINE_POS_TOL_M = 5e-4           # planned TCP distance from the straight line
 LINE_ROT_TOL_RAD = 0.05
-END_POS_TOL_M = 5e-4            # line end against the preflight pose
+END_POS_TOL_M = 5e-4            # line end against the planned pose
 END_ROT_TOL_RAD = 0.01
 END_JOINT_TOL_RAD = 0.01        # arms with <= 6 joints: an IK branch change shows up here
 MAX_JOINT_ACC_RAD_S2 = 4.0
@@ -91,10 +91,10 @@ def _line_distance(points: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> np.nda
 
 @dataclass(frozen=True)
 class ProgramSegment:
-    """One preflight motion in the stream: samples ``start``..``stop`` (inclusive)."""
+    """One planned motion in the stream: samples ``start``..``stop`` (inclusive)."""
 
     name: str
-    kind: str                 # "line" (TCP straight line) or "joint" (preflight detour)
+    kind: str                 # "line" (TCP straight line) or "joint" (planned detour)
     start: int
     stop: int
     fingers: str              # "open" or "closed" while the segment runs
@@ -355,13 +355,13 @@ def _line_samples(model: mujoco.MjModel, data: mujoco.MjData, site: str, base_qp
             f"hardware program: {name!r} TCP orientation error {rot_err:.4f} rad exceeds {LINE_ROT_TOL_RAD:g} rad")
     end_pos, end_quat = fk_pose(model, data, site, q_full[-1])
     if float(np.linalg.norm(end_pos - p1)) > END_POS_TOL_M or _quat_angle(end_quat, quat1) > END_ROT_TOL_RAD:
-        raise SafetyGateError(f"hardware program: {name!r} TCP line does not end at the preflight pose")
+        raise SafetyGateError(f"hardware program: {name!r} TCP line does not end at the planned pose")
     q_arm = q_full[:, :n].copy()
     if n <= 6:
         jump = float(np.max(np.abs(q_arm[-1] - q1)))
         if jump > END_JOINT_TOL_RAD:
             raise SafetyGateError(
-                f"hardware program: {name!r} ends {jump:.4f} rad from the preflight joints "
+                f"hardware program: {name!r} ends {jump:.4f} rad from the planned joints "
                 f"(limit {END_JOINT_TOL_RAD:g} rad; IK changed branch)")
     return q_arm, p0, p1, dev, rot_err
 
@@ -433,17 +433,17 @@ def _detour_samples(
 
 def compile_hardware_program(robot: Any, report: Any, task: Any, checker: CollisionChecker, *,
                              dt: float = HARDWARE_DT_S) -> HardwareProgram:
-    """Compile preflight ``report`` into a checked :class:`HardwareProgram` for ``robot``.
+    """Compile trajectory check ``report`` into a checked :class:`HardwareProgram` for ``robot``.
 
     ``robot`` is a calibrated ``XArmRobot`` (its model plans the lines); ``checker`` is a fresh task
     collision checker, which gets the same calibration. Raises :class:`SafetyGateError` before any
     motion when a check fails.
     """
     if not bool(getattr(report, "ok", False)):
-        raise SafetyGateError("preflight failed; no hardware program is compiled")
+        raise SafetyGateError("trajectory check failed; no hardware program is compiled")
     names = list(report.segments)
     if not names or not _is_deploy(names[0]):
-        raise SafetyGateError("hardware program: the first preflight segment must be the deploy move")
+        raise SafetyGateError("hardware program: the first planned segment must be the deploy move")
     calib = getattr(robot, "calibration", None)
     if calib is None:
         raise SafetyGateError("hardware program needs a calibrated robot model")

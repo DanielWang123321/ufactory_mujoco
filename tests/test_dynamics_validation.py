@@ -111,13 +111,13 @@ class FiveArmValidationTest(unittest.TestCase):
                 self.assertTrue(result["success"])
                 self.assertTrue(all(r["joint_limit_excess_rad"] == 0 for r in actual))
 
-    def test_preflight_and_monitor_cover_deploy_moves_holds_and_return(self):
+    def test_trajectory_check_and_monitor_cover_deploy_moves_holds_and_return(self):
         for name, result in by_robot().items():
             with self.subTest(robot=name):
-                preflight, motion = result["preflight"], result["motion"]
-                self.assertTrue(preflight["success"])
-                self.assertEqual(preflight["samples_checked"], result["feedforward"]["samples"])
-                self.assertEqual([p["name"] for p in preflight["phases"]], ["initial", *PHASES])
+                traj_check, motion = result["trajectory_check"], result["motion"]
+                self.assertTrue(traj_check["success"])
+                self.assertEqual(traj_check["samples_checked"], result["feedforward"]["samples"])
+                self.assertEqual([p["name"] for p in traj_check["phases"]], ["initial", *PHASES])
                 self.assertTrue(motion["success"], motion["failures"])
                 self.assertTrue(motion["completed"])
                 self.assertEqual([p["name"] for p in motion["phases"]], list(PHASES))
@@ -195,25 +195,27 @@ class DynamicsCollisionTest(unittest.TestCase):
         with patch.object(mujoco, "mj_step", side_effect=AssertionError("must not step physics")), \
                 patch.object(mujoco, "mj_step1", side_effect=AssertionError("must not step physics")), \
                 patch.object(mujoco, "mj_step2", side_effect=AssertionError("must not step physics")):
-            report = validation.preflight_motion(checker, start, segments)
+            report = validation.check_motion_trajectory(checker, start, segments)
         self.assertFalse(report["success"])
         self.assertTrue(checker.in_collision(report["failed_q"]))
         self.assertIn("cross_disk sample", report["failures"][0])
         self.assertGreater(report["max_penetration_m"], 1e-6)
         self.assertEqual(checker.data.time, 0)
 
-    def test_joint_limit_preflight_rejection(self):
+    def test_joint_limit_trajectory_check_rejection(self):
         checker = CollisionChecker(PLANAR)
         start = np.array([1.2, -0.6])
         goal = np.array([checker.q_hi[0] + 0.1, -0.6])
-        report = validation.preflight_motion(checker, start, (validation.MotionSegment("over_limit", goal, 1.5),))
+        report = validation.check_motion_trajectory(
+            checker, start, (validation.MotionSegment("over_limit", goal, 1.5),)
+        )
         self.assertFalse(report["success"])
         self.assertTrue(any("joint limit" in reason for reason in report["failures"]))
         self.assertEqual(checker.data.time, 0)
 
-    def test_preflight_failure_does_not_construct_or_step_simulation(self):
+    def test_trajectory_check_failure_does_not_construct_or_step_simulation(self):
         failed = {"success": False, "completed": False, "failures": ["outbound sample 42: penetration"]}
-        with patch.object(validation, "preflight_motion", return_value=failed):
+        with patch.object(validation, "check_motion_trajectory", return_value=failed):
             with patch.object(validation, "MonitoredSimRobot") as simulation:
                 report = validation.run_checks("xarm5", samples=1)
         simulation.assert_not_called()
@@ -737,7 +739,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertFalse(rep["success"])
             self.assertTrue(any("--gripper" in f for f in rep["failures"]), rep["failures"])
 
-        # Verified zero load + zero offset passes preflight.
+        # Verified zero load + zero offset passes trajectory check.
         hw_bare = _DelayedHW([[0.0] * 6], [[0.0, [0.0, 0.0, 0.0]]])
         with patch.object(tasks_dyn, "XArmRobot", return_value=hw_bare), patch.object(
             tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False

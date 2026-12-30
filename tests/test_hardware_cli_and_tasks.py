@@ -30,7 +30,6 @@ from ufactory_mujoco import (
 )
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
-from ufactory_mujoco.preflight import make_checker, preflight_pick_place
 from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.safety import (
     REPORT_STATE_DECEL_STOP,
@@ -38,6 +37,7 @@ from ufactory_mujoco.safety import (
 )
 from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
+from ufactory_mujoco.trajectory_check import check_pick_place_trajectory, make_checker
 
 ROOT = Path(__file__).resolve().parent.parent
 SN = SYNTHETIC_XARM6_SN
@@ -131,7 +131,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
 
         fake = FakeXArmAPI()
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
@@ -187,7 +187,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertTrue(any("--gripper" in f for f in rep_no_grip["failures"]))
             self.assertEqual(fake.motion_calls, [])
 
-            # At q=zeros with Gripper G2 mounted, preflight catches floor collision (-61.5 mm)
+            # At q=zeros with Gripper G2 mounted, trajectory check catches floor collision (-61.5 mm)
             fake.physical_q[:] = 0.0
             rep_zero = run_hardware_dynamics_validation(
                 "xarm6",
@@ -198,7 +198,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
                 gripper="gripper_g2",
             )
             self.assertFalse(rep_zero["success"])
-            self.assertFalse(rep_zero["preflight"]["success"])
+            self.assertFalse(rep_zero["trajectory_check"]["success"])
             self.assertEqual(fake.motion_calls, [])
 
             # At a safe elevated pose with --gripper gripper_g2, real mode replays sdk-sim and streams identical q
@@ -213,7 +213,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
                 gripper="gripper_g2",
             )
             self.assertTrue(rep_ok["success"], rep_ok["failures"])
-            self.assertEqual(rep_ok["preflight"]["start_q_rad"], [0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
+            self.assertEqual(rep_ok["trajectory_check"]["start_q_rad"], [0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
             self.assertTrue(rep_ok["sdk_sim"]["passed"])
             self.assertEqual(rep_ok["real_motion"]["program_sha256"], rep_ok["sdk_sim"]["program_sha256"])
             self.assertGreater(rep_ok["real_motion"]["stream"]["sent_samples"], 0)
@@ -300,7 +300,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
                 "192.168.1.60", robot="xarm6", gripper=None, calibration=CALIB_PATH, read_only=True
             ) as bare_ro:
                 approval = authorize_real_motion(
-                    fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+                    fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
                 )
                 with self.assertRaisesRegex(SafetyGateError, "ft_sensor"):
                     bare_ro.unlock_motion(approval)
@@ -410,7 +410,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
 
         fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
         with XArmRobot(robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True,
                        arm_api=fake) as robot:
             robot.unlock_motion(approval)
@@ -450,7 +450,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
             fake = FakeXArmAPI()
             fake.robotiq_faults = list(faults)
             approval = authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
             with XArmRobot(robot="xarm6", gripper="robotiq_2f_85", calibration=CALIB_PATH, read_only=True,
                            arm_api=fake) as robot:
                 robot.unlock_motion(approval)
@@ -461,7 +461,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
             self.assertEqual([c for c in fake.calls if c[0] in ("robotiq_reset", "robotiq_set_position")], [])
         approval_fake.robotiq_is_activated = False
         approval = authorize_real_motion(
-            approval_fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1)
+            approval_fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
         with XArmRobot(robot="xarm6", gripper="robotiq_2f_140", calibration=CALIB_PATH, read_only=True,
                        arm_api=approval_fake) as robot:
             robot.unlock_motion(approval)
@@ -517,7 +517,7 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
         read_only=True,
         arm_api=fake,
     )
-    report = preflight_pick_place(robot, config)
+    report = check_pick_place_trajectory(robot, config)
     assert report.ok
     checker = make_checker(config.scene_spec())
 
@@ -539,7 +539,7 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
             read_only=True,
             arm_api=fake,
         )
-        low_rep = preflight_pick_place(low_robot, low_cfg)
+        low_rep = check_pick_place_trajectory(low_robot, low_cfg)
         assert low_rep.ok
         low_rep.segments["approach_deploy"].waypoints[0, :6] = low_rep.segments["approach_grasp"].waypoints[-1, :6]
         with pytest.raises(SafetyGateError, match="preposition start collides while opening fingers"):
@@ -571,7 +571,7 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     # 1) Bio G2: validate before dedup; same gap with new speed/force is sent; identical params deduped
     fake_bio = FakeXArmAPI()
     appr_bio = authorize_real_motion(
-        fake_bio, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake_bio, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=False, approval=appr_bio,
@@ -605,7 +605,7 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     for gripper_name in ("gripper_g2", "bio_gripper_g2", "robotiq_2f_85", "robotiq_2f_140"):
         fake_hw = FakeXArmAPI()
         appr_hw = authorize_real_motion(
-            fake_hw, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake_hw, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6", gripper=gripper_name, calibration=CALIB_PATH, read_only=False, approval=appr_hw,
@@ -626,7 +626,7 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     fake_l6.get_robot_sn = lambda: (0, SYNTHETIC_LITE6_SN)  # type: ignore[method-assign]
     l6_calib = synthetic_calibration_path("lite6", serial_number=SYNTHETIC_LITE6_SN)
     appr_l6 = authorize_real_motion(
-        fake_l6, robot="lite6", calibration=l6_calib, preflight_ok=True, confirm_real=True, cycles=1
+        fake_l6, robot="lite6", calibration=l6_calib, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="lite6", gripper="lite6_gripper", calibration=l6_calib, read_only=False, approval=appr_l6,
@@ -708,7 +708,7 @@ def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
     fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
     fake.get_state = lambda: (0, live_state["val"])  # type: ignore[method-assign]
     approval = authorize_real_motion(
-        fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+        fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True, arm_api=fake
@@ -926,7 +926,7 @@ def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fa
         read_only=True,
         arm_api=fake,
     )
-    report = preflight_pick_place(robot, config)
+    report = check_pick_place_trajectory(robot, config)
     assert report.ok
     checker = make_checker(config.scene_spec())
     n = robot.n_arm
@@ -996,7 +996,7 @@ def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fa
         arm_api=fake,
     )
     obs_checker = make_checker(obs_model)
-    obs_report = preflight_pick_place(obs_robot, config, checker=obs_checker)
+    obs_report = check_pick_place_trajectory(obs_robot, config, checker=obs_checker)
     assert obs_report.ok
     assert any(s.detour and len(s.waypoints) >= 3 for s in obs_report.segments.values())
     obs_prog = hardware.compile_hardware_program(obs_robot, obs_report, config.pick_place, make_checker(obs_model))
@@ -1021,7 +1021,7 @@ def test_hardware_program_checks_held_cube_against_transport_obstacles():
         read_only=True,
         arm_api=fake,
     )
-    clean_report = preflight_pick_place(clean_robot, config)
+    clean_report = check_pick_place_trajectory(clean_robot, config)
     assert clean_report.ok and not clean_report.segments["运送"].detour
 
     bar_spec = config.scene_spec()
@@ -1039,7 +1039,7 @@ def test_hardware_program_checks_held_cube_against_transport_obstacles():
     with pytest.raises(SafetyGateError, match="collides"):
         hardware.compile_hardware_program(bar_robot, clean_report, config.pick_place, make_checker(bar_spec))
 
-    detour_report = preflight_pick_place(bar_robot, config, checker=make_checker(bar_spec))
+    detour_report = check_pick_place_trajectory(bar_robot, config, checker=make_checker(bar_spec))
     assert detour_report.ok and detour_report.segments["运送"].detour
     prog = hardware.compile_hardware_program(bar_robot, detour_report, config.pick_place, make_checker(bar_spec))
     assert prog.min_distance_m >= 0.0

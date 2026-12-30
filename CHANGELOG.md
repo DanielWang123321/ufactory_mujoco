@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Renamed `ufactory_mujoco.preflight` to `ufactory_mujoco.trajectory_check` (`PreflightReport` -> `TrajectoryCheckReport`, `preflight_pick_place` -> `check_pick_place_trajectory`, `preflight_box_pack` -> `check_box_pack_trajectory`, `tasks.dynamics.preflight_motion` -> `check_motion_trajectory`), `safety` parameter `preflight_ok` to `trajectory_ok`, and `--report` JSON keys `"preflight"` / `"preflight_ok"` to `"trajectory_check"` / `"trajectory_ok"`.
+
 ### Fixed
 
 - Hardware L3b now uses gravity at the measured joint angles (`q_real` in JSONL). In current mode, L3b applies the static friction band around this gravity torque. L1 keeps its PD hold center.

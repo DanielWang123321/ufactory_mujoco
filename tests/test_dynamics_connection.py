@@ -42,7 +42,7 @@ ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
 def test_sdk_path_z_reasons_and_removed_legacy_config_writers():
     from ufactory_mujoco.dynamics import connection as conn_mod
 
-    for removed in ("configure_for_dynamics", "restore_controller_config", "mark_preflight"):
+    for removed in ("configure_for_dynamics", "restore_controller_config"):
         assert not hasattr(XArmConnection, removed)
     assert not hasattr(conn_mod, "controller_tool_z_issues")
 
@@ -91,7 +91,7 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
     # Task-scoped MotionApproval cannot unlock XArmConnection
     calib_path = synthetic_calibration_path("xarm6", serial_number=arm.get_robot_sn()[1])
     task_approval = authorize_real_motion(
-        arm, robot="xarm6", calibration=calib_path, preflight_ok=True, confirm_real=True, cycles=1
+        arm, robot="xarm6", calibration=calib_path, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with pytest.raises(SafetyGateError, match="scope"):
         session.unlock_motion(task_approval)
@@ -251,7 +251,7 @@ def test_xarm_robot_caps_joint_speed_when_configured():
     arm.set_servo_angle.return_value = 0
 
     approval = authorize_real_motion(
-        arm, robot="xarm6", calibration=calib_path, preflight_ok=True, confirm_real=True, cycles=1
+        arm, robot="xarm6", calibration=calib_path, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6",

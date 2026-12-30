@@ -12,7 +12,7 @@ Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning
 | [dynamics/](dynamics/README.md) | Runtime joint dynamics injection (`joint_dynamics.yaml`), `dynamics-*` verification CLIs, and hardware torque validation records |
 | `tasks/` | Scripted `pick-place`, `box-pack`, and `dynamics` task runners (`_common.py`, shared with simulation examples `05`, `08`, and `10`) |
 | `configs/` | Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), and arm joint dynamics (`joint_dynamics.yaml`) |
-| Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `preflight.py`, `safety.py`, `ft_sensor.py`, `linear_motor.py`, `torque_monitor.py`, `collision_detection.py`, `collision_monitor.py`, `servo_lag.py` |
+| Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `trajectory_check.py`, `safety.py`, `ft_sensor.py`, `linear_motor.py`, `torque_monitor.py`, `collision_detection.py`, `collision_monitor.py`, `servo_lag.py` |
 
 ## Command-Line Interface
 
@@ -29,7 +29,7 @@ ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
 ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
-- **Tasks (`pick-place`, `box-pack`, `dynamics`)**: run the same code as `examples/simulation/` scripts `05`, `08`, and `10`. They open the 3D viewer by default (`--headless` disables it). `--report <file>` writes a JSON report relative to the current directory (creating parent directories). `--dry-run` runs only preflight without stepping physics on `pick-place` (`05`) and `box-pack` (`10`); `dynamics` (`08`) has no `--dry-run` option and enforces `torque_overload_steps == 0` in simulation checks.
+- **Tasks (`pick-place`, `box-pack`, `dynamics`)**: run the same code as `examples/simulation/` scripts `05`, `08`, and `10`. They open the 3D viewer by default (`--headless` disables it). `--report <file>` writes a JSON report relative to the current directory (creating parent directories). `--dry-run` runs only trajectory checks without stepping physics on `pick-place` (`05`) and `box-pack` (`10`); `dynamics` (`08`) has no `--dry-run` option and enforces `torque_overload_steps == 0` in simulation checks.
 - **Joint dynamics selection**: `--dynamics-profile {compensated,raw}`, `--dynamics-calibration <YAML|auto>`, and `--dynamics-calibration-dir <dir>` select arm joint dynamics for `pick-place` / `box-pack` / `dynamics` simulation and `export-model` (`auto` requires a known serial number via `--calibration <kinematics.yaml>` on tasks or on `dynamics-{sim,hardware}-check`; `export-model` accepts an explicit path or bare filename only; never auto-loaded implicitly, falls back to `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR`, and rejects non-`sim` modes on tasks; see [Runtime Monitoring and Servo Lag](#runtime-monitoring-and-servo-lag) and [dynamics/README.md](dynamics/README.md#runtime-joint-dynamics)).
 - **C31 collision detection (simulation)**: `pick-place`, `box-pack`, and `dynamics` accept `--collision-sensitivity {0..5}` (default `0` in `--mode sim`, disabled) and `--collision-rebound` only in `--mode sim`; explicitly passing either flag (including `--collision-sensitivity 0`) in non-`sim` modes (`dry-run`, `sdk-sim`, `real`, `real-read-only`) exits with code `2` (see [Runtime Monitoring and Servo Lag](#runtime-monitoring-and-servo-lag)). Triggered C31 halts preserve full JSON reports with `error_code: 31` and `collision_event`.
 - **`export-model`**: exports a standalone MJCF and `scene.xml` for named models or custom composition flags (`--arm`, `--linear-motor`, `--base-plate`, `--ft-sensor`, `--gripper`, `--camera`, `--camera-stand`). `--list` prints every model name. By default, exported XML omits `<compiler meshdir>` and references meshes by absolute local file paths; add `--copy-meshes` for self-contained portable exports.
@@ -45,7 +45,7 @@ On `xarm5`, `xarm6`, `xarm7`, and `uf850`, tasks mount `gripper_g2` by default (
 | `robotiq_2f_85`, `robotiq_2f_140` | `pick-place` and `box-pack`, all modes | Full gripper actuation and grasp simulation |
 | `bio_gripper_g2`, `vacuum_gripper` | `pick-place` `--mode dry-run` / `sdk-sim` / `real` only | Empty grasps without grasp physics; vacuum uses `--vacuum-hardware-version 1\|2` |
 
-Real controllers accept every task gripper the arm carries; each run is gated by the unit's calibration, controller TCP check, preflight and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
+Real controllers accept every task gripper the arm carries; each run is gated by the unit's calibration, controller TCP check, trajectory check and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
 
 ## Base Plate Mode
 
@@ -67,7 +67,7 @@ Real controllers accept every task gripper the arm carries; each run is gated by
 ## Real-Robot Task Runs
 
 - Combinations run on real arms so far: Gripper G2 `pick-place` and `box-pack` (firmware v2.8.0) and Robotiq 2F-85 `pick-place` (v2.8.2) on xArm 6, Bio Gripper G2 `pick-place` and Gripper G2 `box-pack` (v2.8.2) on xArm 7, and vacuum `pick-place` on xArm 5 (v2.8.2, vacuum hardware version 1; four single-cycle empty-grasp runs, suction switching confirmed on site).
-- **Report reproducibility**: task reports are byte-identical on MuJoCo 4.0.0 and 4.0.1; other MuJoCo versions can change results numerically (for example, between 4.1.0 and 4.2.0, rigid-body mass matrices, free-air RNEA, and box-pad gripper tasks remain bit-identical, while mesh-pad `gripper_g2` task reports shift by sub-millimetre amounts due to MuJoCo 4.2.0 convex-hull contact fixes; because preflight collision checks use zero safety margin (`dist < 0`), sub-millimetre contact-distance changes can flip borderline poses between collision and collision-free across 4.1.0 and 4.2.0).
+- **Report reproducibility**: task reports are byte-identical on MuJoCo 4.0.0 and 4.0.1; other MuJoCo versions can change results numerically (for example, between 4.1.0 and 4.2.0, rigid-body mass matrices, free-air RNEA, and box-pad gripper tasks remain bit-identical, while mesh-pad `gripper_g2` task reports shift by sub-millimetre amounts due to MuJoCo 4.2.0 convex-hull contact fixes; because trajectory collision checks use zero safety margin (`dist < 0`), sub-millimetre contact-distance changes can flip borderline poses between collision and collision-free across 4.1.0 and 4.2.0).
 
 ## Backend Semantics (`RobotInterface`)
 
@@ -92,4 +92,4 @@ Real controllers accept every task gripper the arm carries; each run is gated by
 | `XARM_DYNAMICS_CALIBRATION_DIR` | Default search directory for `--dynamics-calibration auto` or bare filenames (before `./calibrations`) |
 | `MUJOCO_GL` | Linux OpenGL backend (`egl`, `osmesa`); not needed for `--headless` |
 
-Exit codes: `0` success; `1` runtime, preflight, safety-gate, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure; `2` invalid arguments or configuration (including task/scene mismatch).
+Exit codes: `0` success; `1` runtime, trajectory check, safety-gate, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure; `2` invalid arguments or configuration (including task/scene mismatch).

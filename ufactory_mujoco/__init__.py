@@ -1,7 +1,7 @@
 """MuJoCo simulation suite for UFACTORY arms, grippers and depth cameras.
 
 The top level exports the user-facing API. Lower-level constants and helpers
-remain importable from their submodules (for example ``ufactory_mujoco.preflight``,
+remain importable from their submodules (for example ``ufactory_mujoco.trajectory_check``,
 ``ufactory_mujoco.collision_detection``, or ``ufactory_mujoco.servo_lag``).
 """
 

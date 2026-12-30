@@ -109,7 +109,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             calibration=CALIB_PATH,
             shadow_joint_stream_rad=shadow,
             checker=checker,
-            preflight_ok=True,
+            trajectory_ok=True,
             cycles=1,
             step_dt_s=0.0,
         )
@@ -136,7 +136,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -146,7 +146,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
     def test_servo_step_trajectory_guards_and_exception_stop(self):
         fake = FakeXArmAPI()
         approval = authorize_real_motion(
-            fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
@@ -201,7 +201,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         # Unhandled exception inside context manager sends STOP (state=4) before disconnect
         fake2 = FakeXArmAPI()
         approval2 = authorize_real_motion(
-            fake2, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake2, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with self.assertRaisesRegex(RuntimeError, "boom"):
             with XArmRobot(
@@ -219,7 +219,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         for bad_post_state in (4, REPORT_STATE_DECEL_STOP):
             fake = FakeXArmAPI()
             approval = authorize_real_motion(
-                fake, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+                fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
             with XArmRobot(
                 robot="xarm6",
@@ -244,7 +244,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         # state=5 is also treated as NOT ready by _check_stream_health and _prepare_mode cache hit
         fake5 = FakeXArmAPI()
         approval5 = authorize_real_motion(
-            fake5, robot="xarm6", calibration=CALIB_PATH, preflight_ok=True, confirm_real=True, cycles=1
+            fake5, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
             robot="xarm6",
@@ -311,7 +311,7 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         checker = CollisionChecker(model_dir(robot) / "scene.xml", ignore_pairs=[("link_base", "world")])
         with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
             return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
-                                      checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
+                                      checker=checker, trajectory_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
 
     def test_sdk_sim_evidence_records_rotation_and_flags(self):
         fake = FakeXArmAPI()
@@ -355,7 +355,7 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
         checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")],
                                    query_margin=1e-9)
         evidence = run_sdk_simulation(fake, robot="xarm6", calibration=CALIB_PATH, shadow_joint_stream_rad=shadow,
-                                      checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0)
+                                      checker=checker, trajectory_ok=True, cycles=1, step_dt_s=0.0)
         self.assertTrue(evidence.passed, evidence.failures)
         self.assertEqual(evidence.min_distance_m, math.inf)
         payload = evidence.as_dict()
@@ -440,7 +440,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -467,7 +467,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                     calibration=CALIB_PATH,
                     shadow_joint_stream_rad=shadow,
                     checker=checker,
-                    preflight_ok=True,
+                    trajectory_ok=True,
                     cycles=1,
                     step_dt_s=0.0,
                 )
@@ -494,7 +494,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -514,7 +514,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -709,7 +709,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             fake_arm,
             robot="xarm6",
             calibration=calib,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_sha,
@@ -725,7 +725,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             fake_arm,
             robot="xarm6",
             calibration=calib,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256=cfg_sha,
@@ -740,7 +740,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             fake_arm,
             robot="xarm6",
             calibration=calib,
-            preflight_ok=True,
+            trajectory_ok=True,
             confirm_real=True,
             cycles=1,
             config_sha256="d" * 64,
@@ -754,7 +754,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         fake_arm,
         robot="xarm6",
         calibration=calib,
-        preflight_ok=True,
+        trajectory_ok=True,
         confirm_real=True,
         cycles=1,
         config_sha256=cfg_sha,
@@ -771,7 +771,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
                 fake_arm,
                 robot="xarm6",
                 calibration=calib,
-                preflight_ok=True,
+                trajectory_ok=True,
                 confirm_real=True,
                 cycles=1,
                 config_sha256=cfg_sha,
@@ -837,7 +837,7 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
                     calibration=CALIB_PATH,
                     shadow_joint_stream_rad=shadow,
                     checker=checker,
-                    preflight_ok=True,
+                    trajectory_ok=True,
                     cycles=1,
                     step_dt_s=0.0,
                 )
@@ -975,7 +975,7 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
                 calibration=CALIB_PATH,
                 shadow_joint_stream_rad=shadow,
                 checker=checker,
-                preflight_ok=True,
+                trajectory_ok=True,
                 cycles=1,
                 step_dt_s=0.0,
             )
@@ -1029,7 +1029,7 @@ def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
                     calibration=CALIB_PATH,
                     shadow_joint_stream_rad=shadow,
                     checker=checker,
-                    preflight_ok=True,
+                    trajectory_ok=True,
                     cycles=1,
                     step_dt_s=0.0,
                 )

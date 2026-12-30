@@ -19,14 +19,14 @@ from ufactory_mujoco.planning import (
     plan_collision_free,
     shortcut_path,
 )
-from ufactory_mujoco.preflight import (
+from ufactory_mujoco.sim_robot import SimRobot
+from ufactory_mujoco.trajectory_check import (
     _CHECK_RES,
     make_box_pack_checker,
     make_checker,
     plan_detour_trajectory,
     plan_segment,
 )
-from ufactory_mujoco.sim_robot import SimRobot
 
 # ==========================================================================
 # Collision checking

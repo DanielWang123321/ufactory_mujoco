@@ -423,9 +423,9 @@ def _run_installed_command_checks(args, summary):
         preset_overrides.setdefault(section, {})[field] = [9.0, 9.0] if section == "pick_place" else [[9.0, 9.0]] * 3
         path = out / f"{task}-unreachable.yaml"
         path.write_text(yaml.safe_dump(preset_overrides), encoding="utf-8")
-        run(f"{task}-preflight-fail", [task, "--config", str(path), "--dry-run", "--headless",
-                                       "--report", f"{task}-preflight-fail.json"], 1, no_steps=True)
-        report = strict_json(out / f"{task}-preflight-fail.json")
+        run(f"{task}-trajectory-check-fail", [task, "--config", str(path), "--dry-run", "--headless",
+                                       "--report", f"{task}-trajectory-check-fail.json"], 1, no_steps=True)
+        report = strict_json(out / f"{task}-trajectory-check-fail.json")
         assert not report["ok"] and not report["success"]
 
 

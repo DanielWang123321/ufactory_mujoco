@@ -469,7 +469,7 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
                     robot_rw._arm,
                     robot="xarm6",
                     calibration=CALIB_PATH,
-                    preflight_ok=True,
+                    trajectory_ok=True,
                     confirm_real=True,
                 )
                 robot_rw.unlock_motion(approval)

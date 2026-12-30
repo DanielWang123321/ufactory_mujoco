@@ -5,7 +5,7 @@ By default, XArmRobot opens a strictly read-only connection:
     only query controller telemetry and never enable motors or change modes.
   - Any motion or gripper command raises SafetyGateError unless the connection was
     bound to a verified KinematicsCalibration AND unlocked with an unforgeable
-    MotionApproval token (requiring preflight PASS + --confirm-real + cycles == 1).
+    MotionApproval token (requiring trajectory check PASS + --confirm-real + cycles == 1).
 """
 
 from __future__ import annotations
