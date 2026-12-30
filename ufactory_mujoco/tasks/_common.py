@@ -25,7 +25,7 @@ from ..config import (
     load_task_config,
     task_gripper_mode_error,
 )
-from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
+from ..joint_dynamics import FRICTION_COMPENSATED, JOINT_FRICTION_MODES, selection_from_args
 from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
     SafetyError,
@@ -694,8 +694,13 @@ def manipulation_main(command, argv=None):
                         help="execution mode: sim (default), dry-run, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
     parser.add_argument("--calibration", help="robot-bound kinematic calibration YAML")
-    parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
-                        help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
+    parser.add_argument(
+        "--joint-friction", choices=JOINT_FRICTION_MODES, default=None,
+        help=(
+            "sim/dry-run arm joint dry-friction model: "
+            "compensated (default; frictionloss 0) or coulomb (physical Coulomb frictionloss)"
+        ),
+    )
     parser.add_argument("--dynamics-calibration",
                         help="sim/dry-run per-unit joint dynamics calibration YAML path, filename, or 'auto' "
                              "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
@@ -751,10 +756,10 @@ def manipulation_main(command, argv=None):
         if effective_mode in ("sdk-sim", "real") and (
             args.dynamics_calibration
             or args.dynamics_calibration_dir
-            or args.dynamics_profile not in (None, PROFILE_COMPENSATED)
+            or args.joint_friction not in (None, FRICTION_COMPENSATED)
         ):
             raise ConfigError(
-                "--dynamics-profile and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
+                "--joint-friction and --dynamics-calibration set the MuJoCo simulation (sim, dry-run); "
                 f"{effective_mode} runs on the controller"
             )
         if effective_mode != "sim" and (
@@ -783,7 +788,7 @@ def manipulation_main(command, argv=None):
             None
             if effective_mode in ("sdk-sim", "real")
             else selection_from_args(
-                args.dynamics_profile,
+                args.joint_friction,
                 args.dynamics_calibration,
                 robot=config.robot,
                 serial_number=offline_sn,

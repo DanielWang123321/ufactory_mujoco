@@ -360,7 +360,7 @@ def test_invalid_rail_configs_rejected() -> None:
             RailConfig(**kwargs)
 
 
-def test_force_saturation_and_tracking_error_gates(monkeypatch) -> None:
+def test_force_saturation_and_tracking_error_checks(monkeypatch) -> None:
     """Detect sustained actuator saturation, tracking error growth, and explicit force caps."""
     # Normal move stays well within limits and records new metrics
     sim_ok = RailSimulation("al0700")

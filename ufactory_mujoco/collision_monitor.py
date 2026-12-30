@@ -7,10 +7,10 @@ torque ``tau_drive = tau_ff + tau_fb`` (bias feedforward + actuator feedback) is
 passed directly to :class:`CurrentCollisionDetector` as ``tau_measured_nm``.
 
 Friction handling:
-- When ``include_friction`` is ``False`` (``compensated`` profile),
+- When ``include_friction`` is ``False`` (``compensated`` joint friction),
   ``mjDSBL_FRICTIONLOSS`` is enabled and arm ``dof_frictionloss`` is cleared on
   the dynamics clone.
-- When ``include_friction`` is ``True`` (``raw`` profile),
+- When ``include_friction`` is ``True`` (``coulomb`` joint friction),
   ``mjDSBL_FRICTIONLOSS`` stays cleared so ``mujoco.mj_inverse`` incorporates
   MuJoCo's Coulomb friction constraint directly; do NOT add ``frictionloss * sign(qd)``
   manually.
@@ -48,7 +48,7 @@ from .collision_detection import (
     resolve_joint_coefficients,
 )
 from .compose import load_model
-from .joint_dynamics import arm_for_model_name, model_name, profile_values
+from .joint_dynamics import FRICTION_COULOMB, arm_for_model_name, joint_dynamics_values, model_name
 
 logger = logging.getLogger(__name__)
 
@@ -446,9 +446,9 @@ class ArmCollisionMonitor:
                 self._standard_arm is not None
                 and not np.any(np.abs(dyn_model.dof_frictionloss[self._dyn_dof_ids]) > 1e-6)
             ):
-                raw_fl = profile_values(self._standard_arm, "raw").frictionloss
-                if len(raw_fl) == self._dof:
-                    dyn_model.dof_frictionloss[self._dyn_dof_ids] = np.asarray(raw_fl, dtype=np.float64)
+                coulomb_fl = joint_dynamics_values(self._standard_arm, FRICTION_COULOMB).frictionloss
+                if len(coulomb_fl) == self._dof:
+                    dyn_model.dof_frictionloss[self._dyn_dof_ids] = np.asarray(coulomb_fl, dtype=np.float64)
         else:
             dyn_model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS)
             dyn_model.dof_frictionloss[self._dyn_dof_ids] = 0.0

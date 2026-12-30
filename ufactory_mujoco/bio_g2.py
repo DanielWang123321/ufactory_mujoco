@@ -1,6 +1,6 @@
 """Bio Gripper G2 SDK units, calibrated parameters, force/speed mappings, and MuJoCo backend.
 
-Port of ``ufactory_genesis`` ``bio_g2_model`` (profile ``bio_g2_calibrated_v1``).
+Port of ``ufactory_genesis`` ``bio_g2_model`` (``bio_g2_calibrated_v1``).
 """
 
 from __future__ import annotations

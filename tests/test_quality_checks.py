@@ -162,7 +162,7 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch, tmp_
     assert "-n" in steps_yes["pytest-fast"] and "--dist=loadfile" in steps_yes["pytest-fast"]
 
 
-def test_quality_check_release_mode_steps_and_packaging_gates(monkeypatch, tmp_path: Path):
+def test_quality_check_release_mode_steps_and_packaging_checks(monkeypatch, tmp_path: Path):
     """--mode release schedules full pytest + smoke_examples, guards --out-dir, and snapshots clean git tree."""
     import argparse
     import subprocess
@@ -370,7 +370,7 @@ def test_accept_installed_verify_release_meta(tmp_path: Path):
         )
 
 
-def test_workflow_publish_and_ci_release_gates():
+def test_workflow_publish_and_ci_release_checks():
     """Verify publish delegates metadata check to accept_installed and CI release job dependencies."""
     import yaml
 

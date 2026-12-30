@@ -1974,7 +1974,7 @@ def test_sim_cleanup_interrupt_and_sim_lost_fail_closed():
     assert s_lost._stopped is True
 
 
-def test_session_unlock_rejects_cross_device_tokens_and_verifies_model_and_sn():
+def test_connection_unlock_rejects_cross_device_verified_motion_and_verifies_model_and_sn():
     """06: VerifiedMotion and VerifiedControllerSim cannot unlock another controller (even of the same model)."""
     arm_a = _make_sim_session_mock_arm()
     arm_a.get_robot_sn.return_value = (0, "XI130500AAAA01")

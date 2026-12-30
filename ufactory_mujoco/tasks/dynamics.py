@@ -32,7 +32,7 @@ from ufactory_mujoco.dynamics.report import _jsonable
 from ufactory_mujoco.ft_sensor import has_ft_sensor, is_hardware_ft_sensor_enabled
 from ufactory_mujoco.joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
-    PROFILES,
+    JOINT_FRICTION_MODES,
     JointDynamicsError,
     JointDynamicsSelection,
     selection_from_args,
@@ -910,8 +910,13 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly confirm single-cycle real robot motion")
-    parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
-                        help="sim: arm joint dynamics profile: compensated (default) or raw (Coulomb friction)")
+    parser.add_argument(
+        "--joint-friction", choices=JOINT_FRICTION_MODES, default=None,
+        help=(
+            "sim: arm joint dry-friction model: "
+            "compensated (default; frictionloss 0) or coulomb (physical Coulomb frictionloss)"
+        ),
+    )
     parser.add_argument("--dynamics-calibration", default=None,
                         help="sim: per-unit joint dynamics calibration YAML path, filename, or 'auto' "
                              "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
@@ -928,12 +933,12 @@ def main(argv=None) -> None:
             "--collision-sensitivity and --collision-rebound are only supported in --mode sim"
         )
     if args.mode != "sim" and (
-        args.dynamics_profile is not None
+        args.joint_friction is not None
         or args.dynamics_calibration is not None
         or args.dynamics_calibration_dir is not None
     ):
         parser.error(
-            "--dynamics-profile and --dynamics-calibration are only supported in --mode sim"
+            "--joint-friction and --dynamics-calibration are only supported in --mode sim"
         )
     resolved_collision_sensitivity = (
         0 if args.collision_sensitivity is None else args.collision_sensitivity
@@ -975,7 +980,7 @@ def main(argv=None) -> None:
             except CalibrationError as exc:
                 parser.error(str(exc))
         joint_dynamics = selection_from_args(
-            args.dynamics_profile,
+            args.joint_friction,
             args.dynamics_calibration,
             robot=None if args.robot == "all" else args.robot,
             serial_number=offline_sn,

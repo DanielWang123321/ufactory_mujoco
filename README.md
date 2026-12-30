@@ -40,7 +40,7 @@ Supports Lite6, xArm5, xArm6, xArm7, and UF850. See [supported models and access
 - [Model loading and visualization](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/examples/simulation/README.md#examples): 5 arms, 7 end effectors, depth cameras, AI1500 F/T sensor, base plates, and AL0700 linear motor (`MjSpec.attach` assembly and `export-model`).
 - [Kinematics and motion planning](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/examples/simulation/README.md#examples): FK/IK, collision checks, RRT-Connect, and trajectories; controller [FK/IK check](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#command-line-interface).
 - [Scripted manipulation tasks](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#command-line-interface): `ufactory-mujoco pick-place` and `box-pack` across grippers with trajectory check and JSON reports.
-- [Dynamics simulation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/dynamics/README.md#runtime-joint-dynamics): mass matrix, inverse/forward dynamics, payloads, and runtime `joint_dynamics.yaml` profiles.
+- [Dynamics simulation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/dynamics/README.md#runtime-joint-dynamics): mass matrix, inverse/forward dynamics, payloads, and runtime `joint_dynamics.yaml` parameters.
 
 ## Documentation
 

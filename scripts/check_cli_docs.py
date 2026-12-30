@@ -32,6 +32,7 @@ RETIRED_CLI_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("--source register8", "removed in 0.3.0; online export uses --source fk"),
     ("--urdf-path", "removed after dropping Pinocchio backend"),
     ("--reference-backend pinocchio", "removed after dropping Pinocchio backend"),
+    ("--dynamics-profile", "replaced by --joint-friction"),
 )
 
 

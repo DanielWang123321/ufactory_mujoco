@@ -93,7 +93,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
     arm joint angles ``(n_arm,)`` or a TCP pose ``(pos, quat)`` (wxyz), solved by IK from the
     ``ready`` keyframe. It is applied before the viewer opens.
 
-    ``joint_dynamics`` selects the arm joint dynamics profile and optional per-unit calibration
+    ``joint_dynamics`` selects the arm joint friction mode and optional per-unit calibration
     (default: ``compensated``; see ``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint
     values. It is not applied to an ``MjModel``.
 

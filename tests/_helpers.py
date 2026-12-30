@@ -240,25 +240,25 @@ def write_synthetic_dynamics_calibration_yaml(
     include_armature: bool = False,
 ) -> Path:
     """Write a deterministic synthetic per-unit dynamics calibration YAML."""
-    from ufactory_mujoco.joint_dynamics import profile_values
+    from ufactory_mujoco.joint_dynamics import FRICTION_COULOMB, joint_dynamics_values
 
-    raw = profile_values(robot, "raw")
+    coulomb = joint_dynamics_values(robot, FRICTION_COULOMB)
     sn = serial_number or _SYNTHETIC_SNS[robot]
     joints: dict[str, dict[str, float]] = {}
-    for idx in range(raw.dof):
+    for idx in range(coulomb.dof):
         scale = 0.94 + 0.03 * ((idx + 1) % 3)
         entry: dict[str, float] = {
-            "damping": round(float(raw.damping[idx]) * scale, 4),
-            "frictionloss": round(float(raw.frictionloss[idx]) * (1.06 - 0.02 * (idx % 3)), 4),
+            "damping": round(float(coulomb.damping[idx]) * scale, 4),
+            "frictionloss": round(float(coulomb.frictionloss[idx]) * (1.06 - 0.02 * (idx % 3)), 4),
         }
         if include_armature:
-            entry["armature"] = round(float(raw.armature[idx]) * 1.05, 4)
+            entry["armature"] = round(float(coulomb.armature[idx]) * 1.05, 4)
         joints[f"joint{idx + 1}"] = entry
     payload = {
         "robot_key": f"{robot}_1305" if robot.startswith("xarm") else robot,
         "serial_number": sn,
         "source": "synthetic_unit_test",
-        "temperatures_c_ref": [30.0 + float(idx) for idx in range(raw.dof)],
+        "temperatures_c_ref": [30.0 + float(idx) for idx in range(coulomb.dof)],
         "joints": joints,
     }
     dest_dir.mkdir(parents=True, exist_ok=True)

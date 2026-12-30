@@ -1,4 +1,4 @@
-"""Runtime joint dynamics profiles, per-unit calibration, injection coverage and torque sources."""
+"""Runtime joint dynamics, friction modes, per-unit calibration, injection coverage and torque sources."""
 
 from __future__ import annotations
 
@@ -46,31 +46,31 @@ GENESIS_07B6D83 = {
         "kt": [6.7, 6.7, 5.73, 5.6, 5.6],
         "armature": [0.781, 0.756, 0.485, 0.295, 0.305],
         "damping": [15.24, 11.82, 5.22, 2.65, 3.41],
-        "raw_frictionloss": [4.67, 4.58, 3.12, 1.55, 1.64],
+        "coulomb_frictionloss": [4.67, 4.58, 3.12, 1.55, 1.64],
     },
     "xarm6": {
         "kt": [6.7, 6.7, 5.73, 5.73, 5.6, 5.6],
         "armature": [0.781, 0.806, 0.434, 0.469, 0.293, 0.291],
         "damping": [13.31, 6.24, 3.83, 5.85, 1.99, 2.04],
-        "raw_frictionloss": [4.53, 4.16, 3.17, 2.36, 1.40, 1.51],
+        "coulomb_frictionloss": [4.53, 4.16, 3.17, 2.36, 1.40, 1.51],
     },
     "xarm7": {
         "kt": [6.7, 6.7, 5.73, 5.73, 5.73, 5.6, 5.6],
         "armature": [0.752, 0.785, 0.547, 0.529, 0.439, 0.325, 0.305],
         "damping": [10.39, 8.15, 6.24, 6.72, 5.96, 3.37, 2.39],
-        "raw_frictionloss": [3.61, 4.03, 3.05, 3.44, 3.18, 1.75, 1.34],
+        "coulomb_frictionloss": [3.61, 4.03, 3.05, 3.44, 3.18, 1.75, 1.34],
     },
     "lite6": {
         "kt": [6.12, 6.12, 6.78165, 0.67, 1.608, 0.67],
         "armature": [0.17, 0.048, 0.111, 0.002, 0.001, 0.001],
         "damping": [1.8, 1.79, 1.7, 0.002, 0.01, 0.002],
-        "raw_frictionloss": [2.43, 1.47, 1.79, 0.03, 0.19, 0.03],
+        "coulomb_frictionloss": [2.43, 1.47, 1.79, 0.03, 0.19, 0.03],
     },
     "uf850": {
         "kt": [14.0, 14.0, 12.51, 10.4286, 10.887, 10.887],
         "armature": [1.382, 1.008, 0.354, 0.429, 0.368, 0.286],
         "damping": [16.48, 9.71, 6.23, 4.53, 2.48, 1.92],
-        "raw_frictionloss": [5.67, 4.92, 4.81, 2.03, 1.78, 1.49],
+        "coulomb_frictionloss": [5.67, 4.92, 4.81, 2.03, 1.78, 1.49],
     },
 }
 
@@ -107,20 +107,23 @@ def test_config_matches_genesis_07b6d83(robot):
     arm = cfg.arms[robot]
     assert list(arm.kt_output_nm_per_a) == expected["kt"]
     np.testing.assert_array_equal(jd.kt_output(robot), expected["kt"])
-    for profile in jd.PROFILES:
-        values = arm.profiles[profile]
+    assert list(arm.values.armature) == expected["armature"]
+    assert list(arm.values.damping) == expected["damping"]
+    assert list(arm.values.frictionloss) == expected["coulomb_frictionloss"]
+    for joint_friction in jd.JOINT_FRICTION_MODES:
+        values = jd.joint_dynamics_values(robot, joint_friction)
         assert list(values.armature) == expected["armature"]
         assert list(values.damping) == expected["damping"]
-    assert list(arm.profiles["compensated"].frictionloss) == [0.0] * ARMS[robot].dof
-    assert list(arm.profiles["raw"].frictionloss) == expected["raw_frictionloss"]
+    assert list(jd.joint_dynamics_values(robot, "compensated").frictionloss) == [0.0] * ARMS[robot].dof
+    assert list(jd.joint_dynamics_values(robot, "coulomb").frictionloss) == expected["coulomb_frictionloss"]
 
 
 def test_firmware_variant_keys_resolve_to_arms():
-    assert jd.profile_values("xarm6_1305") == jd.profile_values("xarm6")
+    assert jd.joint_dynamics_values("xarm6_1305") == jd.joint_dynamics_values("xarm6")
     with pytest.raises(jd.JointDynamicsError):
-        jd.profile_values("xarm9")
+        jd.joint_dynamics_values("xarm9")
     with pytest.raises(jd.JointDynamicsError):
-        jd.profile_values("xarm6", "stiff")
+        jd.joint_dynamics_values("xarm6", "stiff")
 
 
 def _config_data() -> dict:
@@ -133,10 +136,11 @@ def _config_data() -> dict:
         lambda d: d.update(extra=1),
         lambda d: d.update(schema_version=1),
         lambda d: d["arms"].pop("lite6"),
-        lambda d: d["arms"]["xarm6"]["profiles"].pop("raw"),
-        lambda d: d["arms"]["xarm6"]["profiles"]["raw"]["damping"].pop(),
-        lambda d: d["arms"]["xarm6"]["profiles"]["raw"]["damping"].__setitem__(0, -1.0),
-        lambda d: d["arms"]["xarm6"]["profiles"]["raw"]["damping"].__setitem__(0, True),
+        lambda d: d["arms"]["xarm6"].pop("frictionloss"),
+        lambda d: d["arms"]["xarm6"].update(profiles={}),
+        lambda d: d["arms"]["xarm6"]["damping"].pop(),
+        lambda d: d["arms"]["xarm6"]["damping"].__setitem__(0, -1.0),
+        lambda d: d["arms"]["xarm6"]["damping"].__setitem__(0, True),
         lambda d: d["arms"]["xarm6"]["kt_output_nm_per_a"].__setitem__(0, 0.0),
     ],
 )
@@ -206,25 +210,25 @@ def test_unit_file_serial_and_robot_mismatch():
         jd.load_dynamics_calibration(unit_file.with_name("missing.yaml"), robot="xarm7")
 
 
-def test_calibration_overrides_damping_always_and_friction_only_raw(tmp_path):
+def test_calibration_overrides_damping_always_and_friction_only_coulomb(tmp_path):
     data = _unit_data()
     expected_d1 = data["joints"]["joint1"]["damping"]
     expected_f1 = data["joints"]["joint1"]["frictionloss"]
     data["joints"]["joint2"]["armature"] = 0.9
     calib = jd.load_dynamics_calibration(_write_yaml(tmp_path / "unit.yaml", data), robot="xarm7")
-    nominal = jd.profile_values("xarm7", "compensated")
+    nominal = jd.joint_dynamics_values("xarm7", "compensated")
     comp = jd.resolve_joint_dynamics("xarm7", "compensated", calib)
-    raw = jd.resolve_joint_dynamics("xarm7", "raw", calib)
-    assert comp.damping[0] == pytest.approx(expected_d1) and raw.damping[0] == pytest.approx(expected_d1)
+    coulomb = jd.resolve_joint_dynamics("xarm7", "coulomb", calib)
+    assert comp.damping[0] == pytest.approx(expected_d1) and coulomb.damping[0] == pytest.approx(expected_d1)
     assert comp.armature[1] == pytest.approx(0.9) and comp.armature[0] == nominal.armature[0]
     assert comp.frictionloss == (0.0,) * 7
-    assert raw.frictionloss[0] == pytest.approx(expected_f1)
-    zeroed = jd.resolve_joint_dynamics("xarm7", "raw", calib, zero_frictionloss=True)
-    assert zeroed.frictionloss == (0.0,) * 7 and zeroed.damping == raw.damping
+    assert coulomb.frictionloss[0] == pytest.approx(expected_f1)
+    zeroed = jd.resolve_joint_dynamics("xarm7", "coulomb", calib, zero_frictionloss=True)
+    assert zeroed.frictionloss == (0.0,) * 7 and zeroed.damping == coulomb.damping
     with pytest.raises(jd.JointDynamicsError):
-        jd.resolve_joint_dynamics("xarm6", "raw", calib)
+        jd.resolve_joint_dynamics("xarm6", "coulomb", calib)
     selection = jd.JointDynamicsSelection(calibration=calib)
-    assert selection.physical_values("xarm7") == raw
+    assert selection.physical_values("xarm7") == coulomb
     record = selection.record("xarm7")
     assert record["calibration"]["serial_number"] == SYNTHETIC_XARM7_SN
     assert record["values"]["frictionloss"] == [0.0] * 7
@@ -235,11 +239,11 @@ def test_selection_from_args_needs_robot_for_a_calibration(monkeypatch):
     monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_ENV, raising=False)
     monkeypatch.delenv(jd.DYNAMICS_CALIBRATION_DIR_ENV, raising=False)
     assert jd.selection_from_args(None, None, robot=None) == jd.DEFAULT_JOINT_DYNAMICS
-    assert jd.selection_from_args("raw", None, robot=None).profile == "raw"
+    assert jd.selection_from_args("coulomb", None, robot=None).joint_friction == "coulomb"
     with pytest.raises(jd.JointDynamicsError):
         jd.selection_from_args(None, _unit_file(), robot=None)
     with pytest.raises(jd.JointDynamicsError):
-        jd.JointDynamicsSelection(profile="stiff")
+        jd.JointDynamicsSelection(joint_friction="stiff")
 
 
 def test_dynamics_calibration_reference_lookup_env_and_auto(monkeypatch, tmp_path):
@@ -262,7 +266,7 @@ def test_dynamics_calibration_reference_lookup_env_and_auto(monkeypatch, tmp_pat
 
     # Explicit 'auto' resolves by SN inside calibration_dir and supports suffix naming fallback
     sel_auto = jd.selection_from_args(
-        "raw", "auto", robot="xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=dyn_dir
+        "coulomb", "auto", robot="xarm6", serial_number=SYNTHETIC_XARM6_SN, calibration_dir=dyn_dir
     )
     assert sel_auto.calibration is not None
     assert Path(sel_auto.calibration.source_path) == unit_full.resolve()
@@ -323,7 +327,7 @@ def test_arm_for_model_name(name, arm):
 
 
 def test_load_paths_inject_the_compensated_default():
-    nominal = jd.profile_values("xarm6")
+    nominal = jd.joint_dynamics_values("xarm6")
     expected = (list(nominal.armature), list(nominal.damping), [0.0] * 6)
     assert _arm_values(load_model("xarm6"), "xarm6") == expected
     assert _arm_values(load_model(model_dir("xarm6") / "xarm6.xml"), "xarm6") == expected
@@ -342,9 +346,9 @@ def test_none_keeps_mjcf_values_and_mjmodel_is_never_modified():
     assert load_model(raw_model) is raw_model
     assert _arm_values(raw_model, "xarm6")[0] == [0.1] * 6
     with pytest.raises(ValueError, match="compiled MjModel"):
-        load_model(raw_model, joint_dynamics=jd.JointDynamicsSelection(profile="raw"))
+        load_model(raw_model, joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb"))
     with pytest.raises(ValueError, match="compiled MjModel"):
-        SimRobot(raw_model, joint_dynamics=jd.JointDynamicsSelection(profile="raw"))
+        SimRobot(raw_model, joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb"))
 
 
 def test_unknown_models_are_left_alone_unless_a_selection_is_requested():
@@ -353,7 +357,7 @@ def test_unknown_models_are_left_alone_unless_a_selection_is_requested():
     reference = mujoco.MjModel.from_xml_path(str(path))
     np.testing.assert_array_equal(model.dof_armature, reference.dof_armature)
     with pytest.raises(jd.JointDynamicsError, match="cannot identify the arm"):
-        load_model(path, joint_dynamics=jd.JointDynamicsSelection(profile="raw"))
+        load_model(path, joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb"))
 
 
 def test_calibration_must_match_the_model_arm():
@@ -362,13 +366,13 @@ def test_calibration_must_match_the_model_arm():
     calib = jd.load_dynamics_calibration(unit_file, robot="xarm7")
     with pytest.raises(jd.JointDynamicsError, match="model arm"):
         load_model("xarm6", joint_dynamics=jd.JointDynamicsSelection(calibration=calib))
-    model = load_model("xarm7", joint_dynamics=jd.JointDynamicsSelection(profile="raw", calibration=calib))
+    model = load_model("xarm7", joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb", calibration=calib))
     assert _arm_values(model, "xarm7")[1][0] == pytest.approx(raw["joints"]["joint1"]["damping"])
     assert _arm_values(model, "xarm7")[2][0] == pytest.approx(raw["joints"]["joint1"]["frictionloss"])
 
 
 def test_runtime_injection_equals_compiling_the_values():
-    selection = jd.JointDynamicsSelection(profile="raw")
+    selection = jd.JointDynamicsSelection(joint_friction="coulomb")
     for name in ("xarm5_with_gripper", "lite6_with_gripper", "uf850"):
         spec = compose_spec(name)
         jd.inject_joint_dynamics_into_spec(spec, selection)
@@ -380,12 +384,14 @@ def test_runtime_injection_equals_compiling_the_values():
 
 
 def test_export_writes_the_selected_values(tmp_path):
-    scene = export_model("xarm5_with_gripper", tmp_path, joint_dynamics=jd.JointDynamicsSelection(profile="raw"))
+    scene = export_model(
+        "xarm5_with_gripper", tmp_path, joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb")
+    )
     xml = (tmp_path / "xarm5_with_gripper.xml").read_text(encoding="utf-8")
     joint1 = re.search(r'<joint name="joint1"[^>]*>', xml).group(0)
     assert 'armature="0.781"' in joint1 and 'damping="15.24"' in joint1 and 'frictionloss="4.67"' in joint1
     assert _arm_values(mujoco.MjModel.from_xml_path(str(scene)), "xarm5")[2] == GENESIS_07B6D83["xarm5"][
-        "raw_frictionloss"
+        "coulomb_frictionloss"
     ]
     legacy_dir = tmp_path / "legacy"
     export_model("xarm5_with_gripper", legacy_dir, joint_dynamics=None)
@@ -396,7 +402,7 @@ def test_export_writes_the_selected_values(tmp_path):
 def test_sim_robot_dynamics_payload_and_rail_paths():
     with SimRobot(compose_spec("xarm7_with_gripper"), viewer=False) as robot:
         record = robot.joint_dynamics_record
-        assert record["robot"] == "xarm7" and record["profile"] == "compensated"
+        assert record["robot"] == "xarm7" and record["joint_friction"] == "compensated"
         assert record["values"]["armature"] == GENESIS_07B6D83["xarm7"]["armature"]
     with SimRobot(mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "scene.xml"))) as robot:
         assert robot.joint_dynamics_record is None
@@ -407,15 +413,15 @@ def test_sim_robot_dynamics_payload_and_rail_paths():
     assert _arm_values(rail.model, "xarm6")[0] == GENESIS_07B6D83["xarm6"]["armature"]
 
 
-def test_probe_scene_profile_and_zero_friction_override():
+def test_probe_scene_joint_friction_and_zero_friction_override():
     ctx = build_mujoco_scene("uf850")
     assert read_joint_armature(ctx).tolist() == GENESIS_07B6D83["uf850"]["armature"]
     assert read_joint_damping(ctx).tolist() == GENESIS_07B6D83["uf850"]["damping"]
     assert read_joint_frictionloss(ctx).tolist() == [0.0] * 6
-    raw = build_mujoco_scene("uf850", joint_dynamics=jd.JointDynamicsSelection(profile="raw"))
-    assert read_joint_frictionloss(raw).tolist() == GENESIS_07B6D83["uf850"]["raw_frictionloss"]
+    coulomb = build_mujoco_scene("uf850", joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb"))
+    assert read_joint_frictionloss(coulomb).tolist() == GENESIS_07B6D83["uf850"]["coulomb_frictionloss"]
     zeroed = build_mujoco_scene(
-        "uf850", joint_dynamics=jd.JointDynamicsSelection(profile="raw"), zero_joint_frictionloss=True
+        "uf850", joint_dynamics=jd.JointDynamicsSelection(joint_friction="coulomb"), zero_joint_frictionloss=True
     )
     assert read_joint_frictionloss(zeroed).tolist() == [0.0] * 6
     legacy = build_mujoco_scene("uf850", joint_dynamics=None)
@@ -436,13 +442,13 @@ def _step_and_hold(robot: str, selection: jd.JointDynamicsSelection | None) -> t
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("profile", jd.PROFILES)
+@pytest.mark.parametrize("joint_friction", jd.JOINT_FRICTION_MODES)
 @pytest.mark.parametrize("robot", sorted(ARMS))
-def test_position_servos_settle_with_injected_values(robot, profile):
+def test_position_servos_settle_with_injected_values(robot, joint_friction):
     # The PD servos sag under gravity (up to ~75 mrad on xArm 6 here) with any joint values;
-    # the injected profiles must settle and hold like the MJCF baseline, including the Lite 6
+    # the injected friction modes must settle and hold like the MJCF baseline, including the Lite 6
     # wrist joints whose armature drops from 0.05 to 0.001-0.002.
-    error, qvel = _step_and_hold(robot, jd.JointDynamicsSelection(profile=profile))
+    error, qvel = _step_and_hold(robot, jd.JointDynamicsSelection(joint_friction=joint_friction))
     legacy_error, _ = _step_and_hold(robot, None)
     assert float(np.max(np.abs(qvel))) < 1e-2
     assert float(np.max(np.abs(np.abs(error) - np.abs(legacy_error)))) < 1.5e-3
@@ -479,10 +485,10 @@ def test_arm_dynamics_expected_torque_sources():
     damping = np.array(GENESIS_07B6D83["xarm6"]["damping"])
     np.testing.assert_allclose(est, dyn.inverse_dynamics(q, qd, qdd) - damping * qd, atol=1e-9)
     cur, cur_band = dyn.expected_torque(q, qd, qdd, source="current")
-    raw = GENESIS_07B6D83["xarm6"]["raw_frictionloss"]
-    assert cur[0] - est[0] == pytest.approx(13.31 * 0.3 + raw[0])
-    assert cur[5] - est[5] == pytest.approx(2.04 * -0.2 - raw[5])
-    assert cur_band.tolist() == [0.0, raw[1], raw[2], raw[3], raw[4], 0.0]
+    coulomb = GENESIS_07B6D83["xarm6"]["coulomb_frictionloss"]
+    assert cur[0] - est[0] == pytest.approx(13.31 * 0.3 + coulomb[0])
+    assert cur[5] - est[5] == pytest.approx(2.04 * -0.2 - coulomb[5])
+    assert cur_band.tolist() == [0.0, coulomb[1], coulomb[2], coulomb[3], coulomb[4], 0.0]
     unknown = ArmDynamics(FIXTURES / "planar_arm.xml")
     with pytest.raises(ValueError, match="pass values"):
         unknown.expected_torque(np.zeros(unknown.n_arm), np.zeros(unknown.n_arm), np.zeros(unknown.n_arm),
@@ -521,12 +527,12 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
     run_config = next(r["data"] for r in records if r["type"] == "run_config")
     assert run_config["torque_source"] == "current"
     assert run_config["kt_output_nm_per_a"] == GENESIS_07B6D83["xarm6"]["kt"]
-    assert run_config["dynamics_profile"] == "compensated"
+    assert run_config["joint_friction"] == "compensated"
     assert run_config["joint_armature"] == GENESIS_07B6D83["xarm6"]["armature"]
     assert run_config["joint_frictionloss"] == [0.0] * 6
     samples = [r["data"] for r in records if r["type"] == "sample"]
     assert samples and all(s["tau_current"] is not None for s in samples)
-    band = GENESIS_07B6D83["xarm6"]["raw_frictionloss"]
+    band = GENESIS_07B6D83["xarm6"]["coulomb_frictionloss"]
     assert samples[0]["friction_band_nm"] == band
     for s in samples:
         # L3b uses the hardware pose. L1 and the per-joint report keep the PD center.
@@ -622,13 +628,13 @@ def test_hold_current_only_prints_the_current_based_torque(capsys):
 # -- CLI surfaces ------------------------------------------------------------------
 
 
-def test_export_model_cli_profile_and_calibration(tmp_path):
+def test_export_model_cli_joint_friction_and_calibration(tmp_path):
     from ufactory_mujoco.cli import main
 
     unit_file = _unit_file()
     raw = yaml.safe_load(unit_file.read_text(encoding="utf-8"))
     out = tmp_path / "x7"
-    assert main(["export-model", "xarm7_with_gripper", "--out-dir", str(out), "--dynamics-profile", "raw",
+    assert main(["export-model", "xarm7_with_gripper", "--out-dir", str(out), "--joint-friction", "coulomb",
                  "--dynamics-calibration", str(unit_file)]) == 0
     model = mujoco.MjModel.from_xml_path(str(out / "scene.xml"))
     assert _arm_values(model, "xarm7")[1][0] == pytest.approx(raw["joints"]["joint1"]["damping"])
@@ -638,7 +644,7 @@ def test_export_model_cli_profile_and_calibration(tmp_path):
 
     out_dir_lookup = tmp_path / "x7_dir"
     assert main([
-        "export-model", "xarm7_with_gripper", "--out-dir", str(out_dir_lookup), "--dynamics-profile", "raw",
+        "export-model", "xarm7_with_gripper", "--out-dir", str(out_dir_lookup), "--joint-friction", "coulomb",
         "--dynamics-calibration", unit_file.name, "--dynamics-calibration-dir", str(unit_file.parent),
     ]) == 0
 
@@ -650,7 +656,7 @@ def test_dynamics_cli_auto_resolves_from_kinematics_calibration_sn(tmp_path):
     jsonl = tmp_path / "dry.jsonl"
     rc = dyn_cli.cli_hardware_check([
         "--robot", "xarm6", "--dry-run", "--kinematics-yaml", str(kin_path),
-        "--dynamics-profile", "raw", "--dynamics-calibration", "auto",
+        "--joint-friction", "coulomb", "--dynamics-calibration", "auto",
         "--dynamics-calibration-dir", str(kin_dir), "--poses", "0",
         "--report", str(tmp_path / "dry.csv"), "--jsonl-report", str(jsonl),
     ])
@@ -672,7 +678,7 @@ def test_task_cli_rejects_dynamics_options_on_the_controller(monkeypatch, tmp_pa
     from ufactory_mujoco.tasks._common import manipulation_main
 
     report = tmp_path / "r.json"
-    rc = manipulation_main("pick-place", ["--robot", "xarm6", "--mode", "real", "--dynamics-profile", "raw",
+    rc = manipulation_main("pick-place", ["--robot", "xarm6", "--mode", "real", "--joint-friction", "coulomb",
                                           "--headless", "--report", str(report)])
     assert rc == 2
     assert "runs on the controller" in json.loads(report.read_text(encoding="utf-8"))["error"]

@@ -1,4 +1,4 @@
-"""Dynamics profiles, static layers, reporting, RNEA, and inertial tests."""
+"""Dynamics specs, static layers, reporting, RNEA, and inertial tests."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def test_xarm6_second_leg_starts_after_first():
     ("robot_key", "expected_dof"),
     [("xarm5", 5), ("xarm6", 6), ("xarm7", 7), ("lite6", 6), ("uf850", 6)],
 )
-def test_runtime_profile_matches_mjcf(robot_key: str, expected_dof: int):
+def test_robot_dynamics_spec_matches_mjcf(robot_key: str, expected_dof: int):
     runtime = get_robot_dynamics_spec(robot_key)
     assert not hasattr(runtime.dynamics, "supports_hardware_validation")
     assert runtime.model.dof == expected_dof
@@ -971,7 +971,7 @@ def test_compare_report_records_rejects_mismatched_joint_counts(tmp_path: Path):
 
 
 def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path):
-    """P2-7..P2-14: FAIL_BIAS selection, profile L2 defaults, unsettled consistency, PD check, CLI & connection."""
+    """P2-7..P2-14: FAIL_BIAS selection, spec L2 defaults, unsettled consistency, PD check, CLI & connection."""
     # P2-7: status_reason reports failing small-limit wrist joint (J4), not passing large-limit J2
     lite6 = get_robot_dynamics_spec("lite6")
     lite_sim = _sim_sample(6)

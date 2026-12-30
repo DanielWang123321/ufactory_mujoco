@@ -23,7 +23,7 @@
 ## 模型说明
 
 - **运动学与惯量**：来自 UFACTORY 官方定义（[xarm_ros](https://github.com/xArm-Developer/xarm_ros)、[xarm_ros2](https://github.com/xArm-Developer/xarm_ros2)、[ufactory_genesis](https://github.com/xArm-Developer/ufactory_genesis)）；其中 xArm 5/6/7（`>= 1305`）连杆惯量采用官方 `UJ_BR_2403` 参数集。
-- **运行时关节动力学**：armature、damping 与 frictionloss 在运行时由 `ufactory_mujoco/configs/joint_dynamics.yaml` 注入（默认 `compensated` 将 frictionloss 置 0，`raw` 含库仑摩擦；静态 MJCF 文件保留旧版基线）。详见 [dynamics/README_zh.md](../dynamics/README_zh.md#运行时关节动力学注入)。
+- **运行时关节动力学**：armature、damping 与 frictionloss 在运行时由 `ufactory_mujoco/configs/joint_dynamics.yaml` 注入（默认 `compensated` 将 frictionloss 置 0，`coulomb` 含库仑摩擦；静态 MJCF 文件保留旧版基线）。详见 [dynamics/README_zh.md](../dynamics/README_zh.md#运行时关节动力学注入)。
 - **执行器规范**：遵循 [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) 规范；Lite 6 关节位置执行器 PD 增益按统一时间常数 `0.04 s` 调优以提升笛卡尔直线跟踪精度，Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用实测/标定伺服模型。
 - **视觉、碰撞与安装位点组**：视觉网格（`group=2`，`contype=0 conaffinity=0`）与简化凸包碰撞网格（`group=3`，对齐 `ufactory_genesis` 凸分解）分离；相机与支架安装基准及螺钉孔以 `group=4` 的 `<site>` 提供（D435 含 `0.055 mm` 法向间隙以避免 ROS 视觉网格越过支架安装面；安装在机械臂上的 `d435` 采用与人眼一致的正向视野朝向，工具朝下姿态下 USB-C 口位于法兰 `+Y` / 基座 `Y-` 侧）。
 - **运行时监测与伺服滞后**：力矩过载监测（`ArmTorqueMonitor`）、C31 电流/动力学碰撞检测（`CurrentCollisionDetector` / `ArmCollisionMonitor`）与可选伺服滞后层（`servo_lag.py`）见 [ufactory_mujoco/README_zh.md](../README_zh.md#运行时监测与伺服滞后)。

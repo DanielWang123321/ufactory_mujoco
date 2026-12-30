@@ -142,7 +142,7 @@ class CalibrationAndTransformTests(unittest.TestCase):
 
 
 
-class XArmRobotAndSafetyGateTests(unittest.TestCase):
+class XArmRobotAndSafetyTests(unittest.TestCase):
     def test_read_only_observations_never_send_motion_commands(self):
         fake = FakeXArmAPI()
         with XArmRobot(

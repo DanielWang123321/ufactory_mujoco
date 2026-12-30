@@ -20,7 +20,7 @@ _ALL_COMMANDS = (*_TASK_COMMANDS, "export-model")
 
 def _export_model_cli(argv: list[str]) -> int:
     from .compose import COMPOSED_MODELS, available_models, export_model
-    from .joint_dynamics import PROFILES, JointDynamicsError, arm_for_model_name, selection_from_args
+    from .joint_dynamics import JOINT_FRICTION_MODES, JointDynamicsError, arm_for_model_name, selection_from_args
     from .robots import ARMS, ModelResourceError
 
     parser = argparse.ArgumentParser(
@@ -52,8 +52,11 @@ def _export_model_cli(argv: list[str]) -> int:
     parser.add_argument("--camera", default=None, help="custom composition camera (d405, d435, gemini_305, zed_x_nano)")
     parser.add_argument("--camera-stand", action="store_true", help="custom composition: include camera stand")
     parser.add_argument(
-        "--dynamics-profile", choices=PROFILES, default=None,
-        help="arm joint dynamics written to the export: compensated (default) or raw (Coulomb friction)",
+        "--joint-friction", choices=JOINT_FRICTION_MODES, default=None,
+        help=(
+            "arm joint dry-friction model written to the export: "
+            "compensated (default; frictionloss 0) or coulomb (physical Coulomb frictionloss)"
+        ),
     )
     parser.add_argument(
         "--dynamics-calibration", default=None,
@@ -91,7 +94,7 @@ def _export_model_cli(argv: list[str]) -> int:
     try:
         arm = args.arm or (arm_for_model_name(args.model) if args.model else None)
         joint_dynamics = selection_from_args(
-            args.dynamics_profile,
+            args.joint_friction,
             args.dynamics_calibration,
             robot=arm,
             calibration_dir=args.dynamics_calibration_dir,

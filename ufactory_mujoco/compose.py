@@ -506,7 +506,7 @@ def compose_model(
 ) -> mujoco.MjModel:
     """Compile ``compose_spec(name, ...)`` into an ``MjModel`` with the arm joint dynamics injected.
 
-    ``joint_dynamics`` selects the profile and optional per-unit calibration
+    ``joint_dynamics`` selects the joint friction mode and optional per-unit calibration
     (``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint values.
     """
     model = compose_spec(name, scene=scene, **components).compile()
@@ -742,7 +742,7 @@ def load_model(
     """Compile a model given by name, MJCF path, ``MjSpec`` or ``MjModel`` (returned as is).
 
     Names, paths and specs get the arm joint dynamics of ``joint_dynamics`` (default: the
-    ``compensated`` profile) when the model name identifies a package arm; None keeps the MJCF
+    ``compensated`` joint friction) when the model name identifies a package arm; None keeps the MJCF
     joint values. An ``MjModel`` is never modified.
     """
     if isinstance(model, mujoco.MjModel):
@@ -836,7 +836,7 @@ def export_model(
     """Write a standalone ``<name>.xml`` and ``scene.xml`` to ``out_dir``; return the scene path.
 
     Mesh paths are absolute unless ``copy_meshes`` copies them to ``out_dir/assets``. The arm
-    joints carry the ``joint_dynamics`` values (default: the ``compensated`` profile); None
+    joints carry the ``joint_dynamics`` values (default: ``compensated`` joint friction); None
     keeps the MJCF joint values.
     """
     components = dict(arm=arm, base_plate=base_plate, ft_sensor=ft_sensor, gripper=gripper,

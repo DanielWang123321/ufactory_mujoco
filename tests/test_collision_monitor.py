@@ -32,8 +32,8 @@ from ufactory_mujoco import (
 from ufactory_mujoco._sim_step import step_with_arm_feedforward
 from ufactory_mujoco.cli import main as cli_main
 from ufactory_mujoco.joint_dynamics import (
-    PROFILE_COMPENSATED,
-    PROFILE_RAW,
+    FRICTION_COMPENSATED,
+    FRICTION_COULOMB,
     JointDynamicsSelection,
 )
 from ufactory_mujoco.safety import verify_real_motion
@@ -69,10 +69,10 @@ def _make_collision_free_goal(robot: str) -> np.ndarray:
     return np.array([0.35, -0.45, -0.45, 0.35, 0.25, 0.30])
 
 
-@pytest.mark.parametrize("profile", [PROFILE_COMPENSATED, PROFILE_RAW])
+@pytest.mark.parametrize("joint_friction", [FRICTION_COMPENSATED, FRICTION_COULOMB])
 @pytest.mark.parametrize("arm", ["lite6", "xarm5", "xarm6", "xarm7", "uf850"])
-def test_freespace_motion_zero_false_c31_triggers(arm: str, profile: str) -> None:
-    sel = JointDynamicsSelection(profile=profile)
+def test_freespace_motion_zero_false_c31_triggers(arm: str, joint_friction: str) -> None:
+    sel = JointDynamicsSelection(joint_friction=joint_friction)
     with SimRobot(
         arm,
         joint_dynamics=sel,
@@ -252,7 +252,7 @@ def test_ultra_low_speed_pressing_suppressed_by_speed_gate() -> None:
 
 
 def test_unmodeled_payload_triggers_c31() -> None:
-    sel = JointDynamicsSelection(profile=PROFILE_COMPENSATED)
+    sel = JointDynamicsSelection(joint_friction=FRICTION_COMPENSATED)
     mass = 4.0
     com = [0.01, -0.02, 0.05]
     phys_model = attach_payload("xarm6", mass, com, joint_dynamics=sel)
@@ -271,7 +271,7 @@ def test_unmodeled_payload_triggers_c31() -> None:
         assert exc_info.value.error_code == ERROR_COLLISION == 31
 
 
-def test_latch_gates_reset_rebound_lock_hook_isolation_and_modes() -> None:
+def test_latch_checks_reset_rebound_lock_callback_isolation_and_modes() -> None:
     q_start = np.array([0.0, 0.3, -0.8, 0.0, 0.0, 0.0])
     q_goal = q_start + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 0.0])
     obs_spec = _xarm6_with_obstacle_spec()
@@ -452,7 +452,7 @@ def test_dynamics_run_checks_preserves_collision_event_on_interrupt() -> None:
     assert rep["motion"]["collision_event"]["error_code"] == 31
 
 
-def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
+def test_xarm_robot_collision_sensitivity_and_rebound_checks() -> None:
     calib_path = synthetic_calibration_path("xarm6", serial_number=SYNTHETIC_XARM6_SN)
 
     class _MinimalArm:
@@ -858,12 +858,12 @@ def test_non_sim_modes_reject_explicit_zero_sensitivity_before_dispatch() -> Non
 
 def test_genesis_reference_4kg_trajectory_metrics() -> None:
     """Record Genesis reference 4 kg LSPB trajectory diagnostics without tuning thresholds."""
-    raw = JointDynamicsSelection(profile=PROFILE_RAW)
+    coulomb = JointDynamicsSelection(joint_friction=FRICTION_COULOMB)
     start = np.array([0.0, 0.15, -0.50, 0.0, 0.35, 0.0])
     end = start.copy()
     end[1] = 0.45
     commands = _lspb_joint_positions(start, end, rate_hz=250.0, v_max=0.5, a_max=3.0)
-    payload = attach_payload("xarm6", 4.0, [0.0, 0.0, 0.021], joint_dynamics=raw)
+    payload = attach_payload("xarm6", 4.0, [0.0, 0.0, 0.021], joint_dynamics=coulomb)
     ixx = 4.0 * (3.0 * 0.055**2 + 0.042**2) / 12.0
     payload.body("tcp_payload").inertia[:] = [ixx, ixx, 0.5 * 4.0 * 0.055**2]
     mujoco.mj_setConst(payload, mujoco.MjData(payload))
@@ -925,7 +925,7 @@ def test_genesis_reference_4kg_trajectory_metrics() -> None:
 
 def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
     """Compare rebound vs hold-at-trigger normal contact impulse via mj_contactForce."""
-    raw = JointDynamicsSelection(profile=PROFILE_RAW)
+    coulomb = JointDynamicsSelection(joint_friction=FRICTION_COULOMB)
     # 1) Genesis reference sliding obstacle scenario.
     start = np.array([0.0, 0.35, -0.55, 0.0, 0.2, 0.0])
     end = start.copy()
@@ -933,7 +933,7 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
     hit = start.copy()
     hit[0] = 0.45
     commands = _lspb_joint_positions(start, end, rate_hz=250.0, v_max=0.6, a_max=4.0)
-    fk_model = load_model("xarm6", joint_dynamics=raw)
+    fk_model = load_model("xarm6", joint_dynamics=coulomb)
     fk_data = mujoco.MjData(fk_model)
     fk_data.qpos[:6] = hit
     mujoco.mj_forward(fk_model, fk_data)
@@ -945,7 +945,7 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
     geom = box.add_geom(name="obs_box", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.07, 0.07, h / 2.0])
     geom.density = 10000.0
     geom.friction = [0.8, 0.005, 0.0001]
-    ref_model = load_model(ref_spec, joint_dynamics=raw)
+    ref_model = load_model(ref_spec, joint_dynamics=coulomb)
     with SimRobot(
         ref_model,
         start=start,
@@ -979,7 +979,7 @@ def test_genesis_sliding_obstacle_and_same_state_rebound_impulse() -> None:
             if fixed
             else _xarm6_with_obstacle_spec(pos=(0.35, 0.20, 0.20), size=(0.08, 0.08, 0.20), fixed=False)
         )
-        model = load_model(spec, joint_dynamics=raw)
+        model = load_model(spec, joint_dynamics=coulomb)
         with SimRobot(
             model,
             start=q_start,

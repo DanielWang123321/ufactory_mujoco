@@ -48,7 +48,7 @@ def tearDownModule() -> None:
     FakeXArmAPI.clear_shared_model_cache()
 
 
-class CliAndDynamicsGateTests(unittest.TestCase):
+class CliAndDynamicsSafetyTests(unittest.TestCase):
     def _run_cli(self, args: list[str]) -> int:
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             try:
@@ -256,7 +256,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
         self.assertEqual(bad_fake.physical_servo_j, 0)
 
     @pytest.mark.slow
-    def test_ft_sensor_read_only_and_safety_gates(self):
+    def test_ft_sensor_read_only_and_safety_checks(self):
         from ufactory_mujoco.tasks.dynamics import run_hardware_dynamics_validation
 
         fake = FakeXArmAPI()
@@ -768,7 +768,7 @@ def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
 
 
 
-def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, capsys) -> None:
+def test_no_calibration_readonly_checks_and_cli_validation(monkeypatch, tmp_path, capsys) -> None:
     """kinematics-check and dynamics real-read-only support --no-calibration; sdk-sim/real refuse it."""
     from ufactory_mujoco import kinematics_validation
     from ufactory_mujoco.tasks import dynamics as tasks_dyn

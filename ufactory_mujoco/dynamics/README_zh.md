@@ -9,11 +9,11 @@
 机械臂关节的 armature、damping 与 frictionloss 在运行时由 `ufactory_mujoco/configs/joint_dynamics.yaml` 注入（数值与 `ufactory_genesis` `07b6d83` 相同，由实测电机电流按官方 `kt_output` = 电机 kt × 减速比辨识）：
 
 - **`compensated`（默认）**：取物理 armature 与 damping，frictionloss 为 0，因为控制器伺服补偿了干摩擦。
-- **`raw`**：在 `compensated` 基础上叠加物理库仑 frictionloss。
-- **单机标定 YAML**（绑定机型与完整序列号）：覆盖 armature 与 damping，frictionloss 仅在 `raw` 下覆盖。默认**绝不隐式加载**——仅在显式传入 `--dynamics-calibration <路径|文件名|auto>` 或设置 `XARM_DYNAMICS_CALIBRATION` 时启用；其中纯文件名与 `auto` 依次检索 `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations`（匹配 `dynamics_calibration_<SN>.yaml`、`<arm>_dynamics_<SN>.yaml` 或 `<arm>_dynamics_<SN后6位>.yaml`），并按机型与已知 SN 严格校验（`auto` 需 `dynamics-{sim,hardware}-check` 的 `--ip`/运动学标定，或 `pick-place`/`box-pack`/`dynamics` 仿真搭配 `--calibration <运动学YAML>`；离线 `export-model` 仅接受显式路径或文件名）。
-- **注入范围**：`load_model`、`compose_model`、`SimRobot`、`ArmDynamics`、`RailSimulation`、`dynamics-*` 验证命令、`pick-place`/`box-pack`/`dynamics` 仿真与 `export-model` 均会自动注入；随包 MJCF 文件中的关节值是旧版基线，请经由本包加载或使用 `export-model` 导出以应用所选 profile。
+- **`coulomb`**：在 `compensated` 基础上叠加物理库仑 frictionloss。
+- **单机标定 YAML**（绑定机型与完整序列号）：覆盖 armature 与 damping，frictionloss 仅在 `coulomb` 下覆盖。默认**绝不隐式加载**——仅在显式传入 `--dynamics-calibration <路径|文件名|auto>` 或设置 `XARM_DYNAMICS_CALIBRATION` 时启用；其中纯文件名与 `auto` 依次检索 `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations`（匹配 `dynamics_calibration_<SN>.yaml`、`<arm>_dynamics_<SN>.yaml` 或 `<arm>_dynamics_<SN后6位>.yaml`），并按机型与已知 SN 严格校验（`auto` 需 `dynamics-{sim,hardware}-check` 的 `--ip`/运动学标定，或 `pick-place`/`box-pack`/`dynamics` 仿真搭配 `--calibration <运动学YAML>`；离线 `export-model` 仅接受显式路径或文件名）。
+- **注入范围**：`load_model`、`compose_model`、`SimRobot`、`ArmDynamics`、`RailSimulation`、`dynamics-*` 验证命令、`pick-place`/`box-pack`/`dynamics` 仿真与 `export-model` 均会自动注入；随包 MJCF 文件中的关节值是旧版基线，请经由本包加载或使用 `export-model` 导出以应用所选关节摩擦模式。
 - **真机力矩口径**：控制器估计力矩不含固件摩擦（刚体 + armature，`ArmDynamics.expected_torque(..., source="estimated")`；静止时即固件重力模型输出，含所设负载），电机电流 × `kt_output` 还包含阻尼与库仑摩擦（`source="current"`）。
-- **40 s 激励回放**：用 `ufactory_genesis` 记录的 xArm 5、xArm 6、xArm 7、UF850 各一台 40 s 激励数据在 MuJoCo 中回放，`raw` 预测电机电流比旧版 MJCF 值好 40–63%，`compensated` 则没有改善。
+- **40 s 激励回放**：用 `ufactory_genesis` 记录的 xArm 5、xArm 6、xArm 7、UF850 各一台 40 s 激励数据在 MuJoCo 中回放，`coulomb` 预测电机电流比旧版 MJCF 值好 40–63%，`compensated` 则没有改善。
 
 ## 动力学验证命令
 
@@ -21,9 +21,9 @@
 
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
-| `dynamics-sim-check` | MuJoCo 同模型自检（`mujoco-rnea`） | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真，支持 `--no-calibration`（`--nominal-model`） |
+| `dynamics-sim-check` | MuJoCo 同模型自检（`mujoco-rnea`） | `--joint-friction`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真，支持 `--no-calibration`（`--nominal-model`） |
 | `dynamics-sim-collision-check` | 控制器内部仿真自碰撞检查（不动实体关节） | 不接收 | 须传 `--confirm-controller-sim`；不写工具/动力学配置（不改 `tcp_offset`、`tcp_load`、`gravity_direction`、`report_tau_or_i`，传 `--clear-tcp-offset` 返回退出码 `2`）；按需切换仿真模式、自碰撞与就绪/停机；退出回读发现设置被改写或报错即失败 |
-| `dynamics-hardware-check` | 真机 20 姿态力矩验证（关节速度硬限制 `<= 40 °/s`） | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 只读检查正装裸臂配置（`is_simulation_robot=False`、F/T 未启用、`tcp_load` 质量与质心为 `0`、`tcp_offset=0`、`world_offset=0`、`gravity_direction=[0, 0, -1]`，`estimated` 模式要求 `report_tau_or_i=0`、`current` 模式检查 `arm.currents` 可读；全程不改写工具/动力学配置，传已废弃的 `--clear-tcp-offset` / `--clear-tcp-load` 返回退出码 `2`，退出回读发现设置被外部改动即判失败）；首点路径检查失败立即中止；拒绝不安全 `return_home()`；`--dry-run` 仍算 MuJoCo PD 持位力矩但不连真机；真机运动须 `--confirm-real` |
+| `dynamics-hardware-check` | 真机 20 姿态力矩验证（关节速度硬限制 `<= 40 °/s`） | `--joint-friction`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 只读检查正装裸臂配置（`is_simulation_robot=False`、F/T 未启用、`tcp_load` 质量与质心为 `0`、`tcp_offset=0`、`world_offset=0`、`gravity_direction=[0, 0, -1]`，`estimated` 模式要求 `report_tau_or_i=0`、`current` 模式检查 `arm.currents` 可读；全程不改写工具/动力学配置，传已废弃的 `--clear-tcp-offset` / `--clear-tcp-load` 返回退出码 `2`，退出回读发现设置被外部改动即判失败）；首点路径检查失败立即中止；拒绝不安全 `return_home()`；`--dry-run` 仍算 MuJoCo PD 持位力矩但不连真机；真机运动须 `--confirm-real` |
 | `dynamics-report-compare` | 对比两份 JSONL / CSV 验证报告 | 不接收 | 拒绝比较 `--torque-source` 不同的报告 |
 
 - **标定查找顺序（`dynamics-*-check`）**：`--kinematics-yaml` → `--kinematics-suffix` → 环境变量 `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配（传入 `--ip` 时），或传 `--no-calibration`（兼容别名 `--nominal-model`）。

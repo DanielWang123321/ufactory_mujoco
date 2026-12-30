@@ -429,21 +429,21 @@ class DynamicsCliTest(unittest.TestCase):
                     self.assertEqual(main_exit(["--mode", mode, *extra]), 2)
                     hw_run.assert_not_called()
 
-    def test_dynamics_profile_and_calibration_options_forward_and_guard(self):
+    def test_joint_friction_and_calibration_options_forward_and_guard(self):
         from _helpers import synthetic_dynamics_calibration_path
 
         from ufactory_mujoco.joint_dynamics import JointDynamicsSelection, load_dynamics_calibration
 
         calib_path = synthetic_dynamics_calibration_path("xarm6")
         expected_sel = JointDynamicsSelection(
-            profile="raw",
+            joint_friction="coulomb",
             calibration=load_dynamics_calibration(calib_path, robot="xarm6"),
         )
         report = deepcopy(five_arm_report())
         report["robots"] = [by_robot()["xarm6"]]
         with patch.object(validation, "run_validation", return_value=report) as run:
             code = main_exit([
-                "--robot", "xarm6", "--headless", "--dynamics-profile", "raw",
+                "--robot", "xarm6", "--headless", "--joint-friction", "coulomb",
                 "--dynamics-calibration", calib_path.name,
                 "--dynamics-calibration-dir", str(calib_path.parent),
             ])
@@ -453,12 +453,12 @@ class DynamicsCliTest(unittest.TestCase):
             joint_dynamics=expected_sel,
         )
 
-        # --robot all accepts --dynamics-profile but rejects per-unit --dynamics-calibration
+        # --robot all accepts --joint-friction but rejects per-unit --dynamics-calibration
         with patch.object(validation, "run_validation", return_value=five_arm_report()) as run:
-            self.assertEqual(main_exit(["--robot", "all", "--headless", "--dynamics-profile", "raw"]), 0)
+            self.assertEqual(main_exit(["--robot", "all", "--headless", "--joint-friction", "coulomb"]), 0)
             run.assert_called_once_with(
                 "all", 32, 0, headless=True, collision_sensitivity=0, collision_rebound=False,
-                joint_dynamics=JointDynamicsSelection(profile="raw"),
+                joint_dynamics=JointDynamicsSelection(joint_friction="coulomb"),
             )
         with patch.object(validation, "run_validation") as run:
             self.assertEqual(
@@ -467,10 +467,10 @@ class DynamicsCliTest(unittest.TestCase):
             )
             run.assert_not_called()
 
-        # Hardware modes reject dynamics profile/calibration flags before dispatch
+        # Hardware modes reject joint friction/calibration flags before dispatch
         for mode in ("real-read-only", "sdk-sim", "real"):
             for extra in (
-                ["--dynamics-profile", "raw"],
+                ["--joint-friction", "coulomb"],
                 ["--dynamics-calibration", str(calib_path)],
                 ["--dynamics-calibration-dir", str(calib_path.parent)],
             ):
@@ -488,10 +488,10 @@ class DynamicsCliTest(unittest.TestCase):
 
         calib_path = synthetic_dynamics_calibration_path("xarm6")
         calib = load_dynamics_calibration(calib_path, robot="xarm6")
-        sel = JointDynamicsSelection(profile="raw", calibration=calib)
+        sel = JointDynamicsSelection(joint_friction="coulomb", calibration=calib)
         report = validation.run_checks("xarm6", samples=2, seed=1, viewer=False, joint_dynamics=sel)
         self.assertTrue(report["success"], report["failures"])
-        self.assertEqual(report["joint_dynamics"]["profile"], "raw")
+        self.assertEqual(report["joint_dynamics"]["joint_friction"], "coulomb")
         self.assertEqual(report["joint_dynamics"]["calibration"]["serial_number"], calib.serial_number)
         self.assertEqual(report["joint_dynamics"]["calibration"]["sha256"], calib.sha256)
 

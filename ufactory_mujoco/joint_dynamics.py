@@ -1,18 +1,18 @@
-"""Arm joint dynamics profiles, per-unit calibration, and runtime injection.
+"""Arm joint dynamics parameters, friction modes, per-unit calibration, and runtime injection.
 
 Model-level values live in ``configs/joint_dynamics.yaml`` (the same numbers as ufactory_genesis
 07b6d83). They are written into every arm model the package compiles; the joint attributes in the
 static MJCF files are a legacy baseline and stay unchanged.
 
-Profiles:
+Joint friction modes:
 
 * ``compensated`` (default): physical armature and damping, frictionloss 0, because the
   controller servo compensates dry friction.
-* ``raw``: ``compensated`` plus the physical Coulomb frictionloss.
+* ``coulomb``: ``compensated`` plus the physical Coulomb frictionloss.
 
 A per-unit calibration (per-unit YAML) is bound to one robot model
-and one complete serial number. It overrides armature and damping in both profiles and
-frictionloss only under ``raw``.
+and one complete serial number. It overrides armature and damping in both modes and
+frictionloss only under ``coulomb``.
 
 Torque comparisons: the controller's estimated joint torque already subtracts the firmware
 friction model, so it matches rigid-body plus armature torque. Motor current times
@@ -37,9 +37,9 @@ import yaml
 
 from .robots import ARMS, CONFIGS_ROOT, MODEL_ASSEMBLIES, ConfigError, is_valid_serial_number, resolve_robot_alias
 
-PROFILE_COMPENSATED = "compensated"
-PROFILE_RAW = "raw"
-PROFILES = (PROFILE_COMPENSATED, PROFILE_RAW)
+FRICTION_COMPENSATED = "compensated"
+FRICTION_COULOMB = "coulomb"
+JOINT_FRICTION_MODES = (FRICTION_COMPENSATED, FRICTION_COULOMB)
 TORQUE_SOURCE_ESTIMATED = "estimated"
 TORQUE_SOURCE_CURRENT = "current"
 TORQUE_SOURCES = (TORQUE_SOURCE_ESTIMATED, TORQUE_SOURCE_CURRENT)
@@ -54,7 +54,7 @@ REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[1] / "calibrations"
 
 _FIELDS = ("armature", "damping", "frictionloss")
 _CONFIG_ROOT_KEYS = frozenset({"source", "arms"})
-_CONFIG_ARM_KEYS = frozenset({"kt_output_nm_per_a", "profiles"})
+_CONFIG_ARM_KEYS = frozenset({"kt_output_nm_per_a", *_FIELDS})
 _CALIBRATION_ROOT_KEYS = frozenset(
     # temperatures_c_ref and optional version keys accepted as ignored metadata for existing calibration YAMLs.
     {"robot_key", "serial_number", "joints", "source", "temperatures_c_ref", "schema_version", "format_version"}
@@ -120,7 +120,7 @@ class ArmJointDynamics:
     """Model-level joint dynamics of one arm."""
 
     kt_output_nm_per_a: tuple[float, ...]
-    profiles: Mapping[str, JointDynamicsValues]
+    values: JointDynamicsValues
 
 
 @dataclass(frozen=True)
@@ -156,17 +156,10 @@ def _load_config(path_str: str) -> JointDynamicsConfig:
             raise JointDynamicsError(f"{context} must have exactly {sorted(_CONFIG_ARM_KEYS)}")
         dof = ARMS[arm].dof
         kt = _numbers(entry["kt_output_nm_per_a"], field=f"{context}.kt_output_nm_per_a", size=dof, positive=True)
-        profiles_raw = entry["profiles"]
-        if not isinstance(profiles_raw, Mapping) or set(profiles_raw) != set(PROFILES):
-            raise JointDynamicsError(f"{context}.profiles must define exactly {list(PROFILES)}")
-        profiles: dict[str, JointDynamicsValues] = {}
-        for profile, values in profiles_raw.items():
-            if not isinstance(values, Mapping) or set(values) != set(_FIELDS):
-                raise JointDynamicsError(f"{context}.profiles.{profile} must define exactly {list(_FIELDS)}")
-            profiles[profile] = JointDynamicsValues(
-                *(_numbers(values[name], field=f"{context}.profiles.{profile}.{name}", size=dof) for name in _FIELDS)
-            )
-        arms[arm] = ArmJointDynamics(kt_output_nm_per_a=kt, profiles=profiles)
+        values = JointDynamicsValues(
+            *(_numbers(entry[name], field=f"{context}.{name}", size=dof) for name in _FIELDS)
+        )
+        arms[arm] = ArmJointDynamics(kt_output_nm_per_a=kt, values=values)
     return JointDynamicsConfig(
         source=source.strip(), sha256=hashlib.sha256(raw_bytes).hexdigest(), path=str(path), arms=arms
     )
@@ -178,11 +171,16 @@ def load_joint_dynamics_config(path: str | Path | None = None) -> JointDynamicsC
     return _load_config(str(resolved))
 
 
-def profile_values(robot: str, profile: str = PROFILE_COMPENSATED) -> JointDynamicsValues:
-    """Model-level values of ``profile`` for ``robot``."""
-    if profile not in PROFILES:
-        raise JointDynamicsError(f"unknown dynamics profile {profile!r}; expected one of {list(PROFILES)}")
-    return load_joint_dynamics_config().arms[normalize_arm_key(robot)].profiles[profile]
+def joint_dynamics_values(robot: str, joint_friction: str = FRICTION_COMPENSATED) -> JointDynamicsValues:
+    """Model-level joint dynamics values for ``robot`` under ``joint_friction``."""
+    if joint_friction not in JOINT_FRICTION_MODES:
+        raise JointDynamicsError(
+            f"unknown joint friction mode {joint_friction!r}; expected one of {list(JOINT_FRICTION_MODES)}"
+        )
+    physical = load_joint_dynamics_config().arms[normalize_arm_key(robot)].values
+    if joint_friction == FRICTION_COMPENSATED:
+        return JointDynamicsValues(physical.armature, physical.damping, (0.0,) * physical.dof)
+    return physical
 
 
 def kt_output(robot: str) -> np.ndarray:
@@ -298,17 +296,17 @@ def load_dynamics_calibration(
 
 def resolve_joint_dynamics(
     robot: str,
-    profile: str = PROFILE_COMPENSATED,
+    joint_friction: str = FRICTION_COMPENSATED,
     calibration: DynamicsCalibration | None = None,
     *,
     zero_frictionloss: bool = False,
 ) -> JointDynamicsValues:
-    """Effective values: the profile, then the per-unit calibration, then an optional zero-friction override.
+    """Effective values: the friction mode, then the per-unit calibration, then an optional zero-friction override.
 
-    The calibration overrides armature and damping in both profiles and frictionloss only under ``raw``.
+    The calibration overrides armature and damping in both modes and frictionloss only under ``coulomb``.
     """
     key = normalize_arm_key(robot)
-    base = profile_values(key, profile)
+    base = joint_dynamics_values(key, joint_friction)
     armature, damping, frictionloss = list(base.armature), list(base.damping), list(base.frictionloss)
     if calibration is not None:
         if calibration.robot_key != key:
@@ -321,7 +319,7 @@ def resolve_joint_dynamics(
                 armature[i] = override.armature
             if override.damping is not None:
                 damping[i] = override.damping
-            if profile == PROFILE_RAW and override.frictionloss is not None:
+            if joint_friction == FRICTION_COULOMB and override.frictionloss is not None:
                 frictionloss[i] = override.frictionloss
     if zero_frictionloss:
         frictionloss = [0.0] * base.dof
@@ -330,15 +328,17 @@ def resolve_joint_dynamics(
 
 @dataclass(frozen=True)
 class JointDynamicsSelection:
-    """What to inject: a profile, an optional per-unit calibration, and an optional zero-friction override."""
+    """What to inject: a friction mode, an optional per-unit calibration, and an optional zero-friction override."""
 
-    profile: str = PROFILE_COMPENSATED
+    joint_friction: str = FRICTION_COMPENSATED
     calibration: DynamicsCalibration | None = None
     zero_frictionloss: bool = False
 
     def __post_init__(self) -> None:
-        if self.profile not in PROFILES:
-            raise JointDynamicsError(f"unknown dynamics profile {self.profile!r}; expected one of {list(PROFILES)}")
+        if self.joint_friction not in JOINT_FRICTION_MODES:
+            raise JointDynamicsError(
+                f"unknown joint friction mode {self.joint_friction!r}; expected one of {list(JOINT_FRICTION_MODES)}"
+            )
 
     @property
     def is_default(self) -> bool:
@@ -346,18 +346,18 @@ class JointDynamicsSelection:
 
     def values(self, robot: str) -> JointDynamicsValues:
         return resolve_joint_dynamics(
-            robot, self.profile, self.calibration, zero_frictionloss=self.zero_frictionloss
+            robot, self.joint_friction, self.calibration, zero_frictionloss=self.zero_frictionloss
         )
 
     def physical_values(self, robot: str) -> JointDynamicsValues:
-        """``raw`` values with this selection's calibration: the reference for motor-current comparisons."""
-        return resolve_joint_dynamics(robot, PROFILE_RAW, self.calibration)
+        """``coulomb`` values with this selection's calibration: the reference for motor-current comparisons."""
+        return resolve_joint_dynamics(robot, FRICTION_COULOMB, self.calibration)
 
     def record(self, robot: str | None = None) -> dict[str, Any]:
         """JSON-ready description for reports."""
         config = load_joint_dynamics_config()
         out: dict[str, Any] = {
-            "profile": self.profile,
+            "joint_friction": self.joint_friction,
             "zero_frictionloss": self.zero_frictionloss,
             "config_source": config.source,
             "config_sha256": config.sha256,
@@ -489,7 +489,7 @@ def resolve_dynamics_calibration_path(
 
 
 def selection_from_args(
-    profile: str | None,
+    joint_friction: str | None,
     calibration_path: str | Path | None,
     *,
     robot: str | None,
@@ -512,7 +512,9 @@ def selection_from_args(
             raise JointDynamicsError("--dynamics-calibration needs a known robot")
         calibration = load_dynamics_calibration(resolved_path, robot=robot, serial_number=serial_number)
     return JointDynamicsSelection(
-        profile=profile or PROFILE_COMPENSATED, calibration=calibration, zero_frictionloss=zero_frictionloss
+        joint_friction=joint_friction or FRICTION_COMPENSATED,
+        calibration=calibration,
+        zero_frictionloss=zero_frictionloss,
     )
 
 

@@ -232,7 +232,7 @@ def validate_dynamics_move_speed(speed_rad_s: float) -> float:
         )
     return min(val, MAX_DYNAMICS_MOVE_SPEED_RAD_S)
 
-_PROFILE_KEYS = {
+_FIRMWARE_ROBOT_KEYS = {
     "xarm5": "xarm5_1305",
     "xarm6": "xarm6_1305",
     "xarm7": "xarm7_1305",
@@ -333,7 +333,7 @@ def _build_robot_dynamics_spec(robot_name: str) -> RobotDynamicsSpec:
     model_path = arm_dir / f"{robot_name}.xml"
     scene_path = arm_dir / "scene.xml"
     model_spec = RobotModelSpec(
-        key=_PROFILE_KEYS[robot_name],
+        key=_FIRMWARE_ROBOT_KEYS[robot_name],
         robot_name=robot_name,
         dof=spec.dof,
         ee_site=spec.tcp_site,

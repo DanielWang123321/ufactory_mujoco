@@ -10,8 +10,8 @@ import numpy as np
 
 from ..calibration import validate_ipv4_address
 from ..joint_dynamics import (
-    PROFILE_COMPENSATED,
-    PROFILES,
+    FRICTION_COMPENSATED,
+    JOINT_FRICTION_MODES,
     TORQUE_SOURCE_CURRENT,
     TORQUE_SOURCE_ESTIMATED,
     TORQUE_SOURCES,
@@ -73,13 +73,14 @@ def _shared_model_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--zero-joint-frictionloss",
         action="store_true",
-        help="Set per-joint frictionloss to 0 for this run (applied after the dynamics profile)",
+        help="Set per-joint frictionloss to 0 for this run (applied after --joint-friction)",
     )
     parser.add_argument(
-        "--dynamics-profile",
-        choices=PROFILES,
-        default=PROFILE_COMPENSATED,
-        help="Arm joint dynamics profile: compensated (default; frictionloss 0) or raw (Coulomb friction)",
+        "--joint-friction",
+        choices=JOINT_FRICTION_MODES,
+        default=FRICTION_COMPENSATED,
+        help="Arm joint dry-friction model: compensated (default; frictionloss 0) or "
+        "coulomb (physical Coulomb frictionloss)",
     )
     parser.add_argument(
         "--dynamics-calibration",
@@ -106,7 +107,7 @@ def _joint_dynamics_selection(
     args: argparse.Namespace, runtime: Any, serial_number: str | None = None
 ) -> JointDynamicsSelection:
     return selection_from_args(
-        args.dynamics_profile,
+        args.joint_friction,
         args.dynamics_calibration,
         robot=runtime.model.robot_name,
         serial_number=serial_number,

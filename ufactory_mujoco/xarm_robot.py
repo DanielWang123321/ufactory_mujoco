@@ -232,7 +232,7 @@ class _VerifiedProgramCursor:
             )
         self.init_entered_position = True
 
-    def consume_preposition(self, q_target: np.ndarray) -> None:
+    def begin_preposition(self, q_target: np.ndarray) -> None:
         if self.in_stream or self.pending_action is not None or self.pre_idx >= len(self.preposition):
             raise SafetyError(
                 "move_joints refused: no matching preposition waypoint remains in verified hardware program"
@@ -952,7 +952,7 @@ class XArmRobot(RobotInterface):
             raise ValueError("duration must be finite and positive")
         q_target = self._check_joint_limits(q_goal, "q_goal")
         if program_bound and cursor is not None:
-            cursor.consume_preposition(q_target)
+            cursor.begin_preposition(q_target)
         q_now = self.get_joint_positions()
         disp = float(np.max(np.abs(q_target - q_now)))
         cap = min(1.0, self._max_joint_speed_rad_s)

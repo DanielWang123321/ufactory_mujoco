@@ -20,7 +20,7 @@ inverse of inverse_dynamics. To compare with a hardware reading use
 expected_torque: the controller's estimated torque already has the firmware
 friction model removed (rigid body + armature), while motor current times
 kt_output also contains damping and Coulomb friction. Arm joint armature,
-damping and frictionloss come from the selected joint dynamics profile
+damping and frictionloss come from the selected joint dynamics configuration
 (ufactory_mujoco.joint_dynamics), not from the MJCF files. The individual terms gravity()/coriolis() are
 pure RNE terms. Arm-only velocity and acceleration inputs pad gripper DOFs
 with zeros; a full position vector selects the gripper opening. Arm-only
@@ -273,7 +273,7 @@ class ArmDynamics:
         M(q) qdd + C(q,qd) qd + g(q) with armature in M and no passive terms; band 0.
         ``source="current"`` (motor current times ``joint_dynamics.kt_output``): additionally
         damping * qd and frictionloss * sign(qd) on moving joints, and a +-frictionloss band on
-        joints at standstill. ``values`` defaults to the ``raw`` profile, with the per-unit
+        joints at standstill. ``values`` defaults to ``coulomb`` friction values, with the per-unit
         calibration this model was built with. Non-arm joints are held at zero acceleration.
         """
         qdd_full = self._full_dof(qdd)

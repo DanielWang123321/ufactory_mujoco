@@ -34,7 +34,7 @@ from ..controller_fk import (
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
 from ..joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
-    PROFILE_RAW,
+    FRICTION_COULOMB,
     TORQUE_SOURCE_CURRENT,
     TORQUE_SOURCE_ESTIMATED,
     JointDynamicsSelection,
@@ -1109,12 +1109,12 @@ def _build_probe(
             print(f"DynCl: {selection.calibration.source_path} (SN={selection.calibration.serial_number})")
         print(
             f"z_min: {args.z_min_mm:.1f} mm  speed: {args.speed:.4f} rad/s  move_strategy: {args.move_strategy}  "
-            f"dynamics_profile: {selection.profile}  zero_joint_frictionloss: {args.zero_joint_frictionloss}  "
+            f"joint_friction: {selection.joint_friction}  zero_joint_frictionloss: {args.zero_joint_frictionloss}  "
             f"torque_source: {args.torque_source}"
         )
-        if selection.profile == PROFILE_RAW:
+        if selection.joint_friction == FRICTION_COULOMB:
             print(
-                "[WARN] --dynamics-profile raw adds Coulomb friction to the MuJoCo PD hold; the estimated torque "
+                "[WARN] --joint-friction coulomb adds Coulomb friction to the MuJoCo PD hold; the estimated torque "
                 "has the firmware friction removed, and --torque-source current already allows a +-frictionloss band"
             )
     ctx = build_mujoco_scene(

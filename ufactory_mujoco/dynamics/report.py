@@ -92,7 +92,7 @@ class DynamicsRunConfig:
     joint_frictionloss: list[float] | None = None
     joint_armature: list[float] | None = None
     joint_damping: list[float] | None = None
-    dynamics_profile: str | None = None
+    joint_friction: str | None = None
     dynamics_calibration_path: str | None = None
     dynamics_calibration_sha256: str | None = None
     torque_source: str | None = None
