@@ -2,7 +2,7 @@
 
 # 模型与限制
 
-仓库只在 `ufactory_mujoco/models/` 下按 `robots/`、`end_effectors/`、`cameras/`、`mounts/` 与 `accessories/` 五类目录保存原子级 MJCF 部件（对照 `ufactory_genesis` 分类；建议通过 `model_dir("<名称>")` 解析路径）。所有机械臂+配件组合与任务场景都在运行时由 MuJoCo 原生 `MjSpec.attach` 装配（`compose.py`），也支持自定义多配件叠加与 `ufactory-mujoco export-model` 静态导出。视觉网格与多凸包碰撞体分离；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用标定动力学与限速位置/力伺服（`g2.py`、`bio_g2.py`、`robotiq.py`）。
+仓库只在 `ufactory_mujoco/models/` 下按 `robots/`、`end_effectors/`、`cameras/`、`mounts/` 与 `accessories/` 五类目录保存原子级 MJCF 部件（对照 `ufactory_genesis` 分类；建议通过 `model_dir("<名称>")` 解析路径）。所有机械臂+配件组合与任务场景都在运行时由 MuJoCo 原生 `MjSpec.attach` 装配（`compose.py`），也支持自定义多配件叠加与 `ufactory-mujoco export-model` 静态导出。视觉网格与多凸包碰撞体分离；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 采用标定动力学与限速位置/力伺服，并统一接入 `SimGripperProtocol`（`grippers.py`、`gripper_protocol.py`、`g2.py`、`bio_g2.py`、`robotiq.py`）。
 
 ## 支持的模型
 

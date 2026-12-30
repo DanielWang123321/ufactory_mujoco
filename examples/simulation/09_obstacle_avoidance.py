@@ -6,10 +6,11 @@ sweep between keyframes 'start' and 'goal' plus a horizontal board overhead.
 The straight joint interpolation between the keyframes collides with the
 pillar (printed as the baseline); the planner detours around it.
 
-Pipeline: RRT-Connect -> random shortcutting -> C2 spline time parameterization
-(velocity/acceleration limited) -> SimRobot execution with per-step penetration
-monitoring. If the spline cuts a corner into collision, a stop-and-go quintic
-parameterization is used instead (its segments are straight in joint space).
+Pipeline: RRT-Connect -> random shortcutting -> optional clearance optimization
+(--target-clearance) -> C2 spline time parameterization (velocity/acceleration
+limited) -> SimRobot execution with per-step penetration monitoring. If the
+spline cuts a corner into collision, a stop-and-go quintic parameterization is
+used instead (its segments are straight in joint space).
 
 Usage:
     python examples/simulation/09_obstacle_avoidance.py                # GUI

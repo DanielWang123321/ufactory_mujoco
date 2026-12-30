@@ -2,7 +2,7 @@
 
 # Models and Limitations
 
-Only atomic parts are stored as MJCF under `ufactory_mujoco/models/`, grouped into five directories matching `ufactory_genesis`: `robots/`, `end_effectors/`, `cameras/`, `mounts/`, and `accessories/` (resolve paths via `model_dir("<name>")`). Every arm + accessory combination and task scene is assembled at runtime with MuJoCo's native `MjSpec.attach` (`compose.py`), including custom multi-accessory stacks and static export via `ufactory-mujoco export-model`. Visual meshes and multi-convex collision shapes stay separate; Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 use calibrated dynamics and rate-limited position/force servos (`g2.py`, `bio_g2.py`, `robotiq.py`).
+Only atomic parts are stored as MJCF under `ufactory_mujoco/models/`, grouped into five directories matching `ufactory_genesis`: `robots/`, `end_effectors/`, `cameras/`, `mounts/`, and `accessories/` (resolve paths via `model_dir("<name>")`). Every arm + accessory combination and task scene is assembled at runtime with MuJoCo's native `MjSpec.attach` (`compose.py`), including custom multi-accessory stacks and static export via `ufactory-mujoco export-model`. Visual meshes and multi-convex collision shapes stay separate; Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 use calibrated dynamics and rate-limited position/force servos unified under `SimGripperProtocol` (`grippers.py`, `gripper_protocol.py`, `g2.py`, `bio_g2.py`, `robotiq.py`).
 
 ## Supported Models
 
