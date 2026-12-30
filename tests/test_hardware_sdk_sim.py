@@ -313,13 +313,12 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
             return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
                                       checker=checker, preflight_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
 
-    def test_schema_two_records_rotation_and_flags(self):
+    def test_sdk_sim_evidence_records_rotation_and_flags(self):
         fake = FakeXArmAPI()
         shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
                              np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 6)
         evidence = self._run(fake, shadow)
         self.assertTrue(evidence.passed, evidence.failures)
-        self.assertEqual(evidence.schema_version, 2)
         # 2 * acos(1 - 1 ULP) ~= 2.98e-8 rad on float64 when identical quats dot to 1 - 1.11e-16
         self.assertLess(evidence.max_ee_rotation_error_rad, 1e-7)
         self.assertFalse(evidence.self_motion_allowed)

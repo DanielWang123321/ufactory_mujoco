@@ -70,7 +70,7 @@ class CommandTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             minimal = Path(tmp) / "minimal.yaml"
-            minimal.write_text("schema_version: 1\n", encoding="utf-8")
+            minimal.write_text("{}\n", encoding="utf-8")
             bp_xarm6 = Path(tmp) / "bp_xarm6.yaml"
             bp_xarm6.write_text(yaml.safe_dump(get_task_preset("box_pack", "xarm6")), encoding="utf-8")
             pp_xarm6 = Path(tmp) / "pp_xarm6.yaml"

@@ -219,7 +219,6 @@ def validate_fk_ik_with_controller(
     passed = not failures
 
     return {
-        "schema_version": 1,
         "mode": "read-only-fk-ik",
         "passed": passed,
         "success": passed,
@@ -301,7 +300,6 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"FK/IK validation failed: {exc}", file=sys.stderr)
         report = {
-            "schema_version": 1,
             "mode": "read-only-fk-ik",
             "passed": False,
             "success": False,

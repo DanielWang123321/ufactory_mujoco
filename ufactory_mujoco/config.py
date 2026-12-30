@@ -26,7 +26,7 @@ from .robots import (
 
 DEFAULT_CONFIG_PATH = CONFIGS_ROOT / "default.yaml"
 EXECUTORS = ("servo_cartesian", "servo_j")
-_HASH_FIELDS = ("schema_version", "robot", "gripper", "scene", "executor",
+_HASH_FIELDS = ("robot", "gripper", "scene", "executor",
                 "pick_place", "box_pack")
 
 
@@ -75,7 +75,6 @@ class BoxPackConfig:
 class TaskConfig:
     """Resolved task selection and scene configuration."""
 
-    schema_version: int
     robot: str
     gripper: str | None
     scene: str
@@ -341,14 +340,11 @@ def load_task_config(
         _merge_strict(base, layer)
         if source is not None:
             sources.append(source)
-    schema_version = base["schema_version"]
     robot = base["robot"]
     gripper = base["gripper"]
     scene = base["scene"]
     executor = base["executor"]
     base_plate = base["base_plate"]
-    if type(schema_version) is not int or schema_version != 1:
-        raise ConfigError("schema_version must be 1")
     if type(base_plate) is not bool:
         raise ConfigError("base_plate must be true or false")
     if not isinstance(robot, str) or not robot:
@@ -364,7 +360,6 @@ def load_task_config(
     select_arm_scene(robot, gripper, scene)
     _require_plate_scene(scene, base_plate)
     payload = {
-        "schema_version": schema_version,
         "robot": robot,
         "gripper": gripper,
         "scene": scene,
@@ -374,7 +369,7 @@ def load_task_config(
         "base_plate": base_plate,
     }
     return TaskConfig(
-        schema_version, robot, gripper, scene, executor, pick_place, box_pack,
+        robot, gripper, scene, executor, pick_place, box_pack,
         config_sha256(payload), tuple(sources), base_plate,
     )
 

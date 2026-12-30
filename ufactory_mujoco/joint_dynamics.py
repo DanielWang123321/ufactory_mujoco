@@ -10,7 +10,7 @@ Profiles:
   controller servo compensates dry friction.
 * ``raw``: ``compensated`` plus the physical Coulomb frictionloss.
 
-A per-unit calibration (schema-v1 YAML, the ufactory_genesis format) is bound to one robot model
+A per-unit calibration (per-unit YAML) is bound to one robot model
 and one complete serial number. It overrides armature and damping in both profiles and
 frictionloss only under ``raw``.
 
@@ -53,11 +53,11 @@ DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[1] / "calibrations"
 
 _FIELDS = ("armature", "damping", "frictionloss")
-_CONFIG_ROOT_KEYS = frozenset({"schema_version", "source", "arms"})
+_CONFIG_ROOT_KEYS = frozenset({"source", "arms"})
 _CONFIG_ARM_KEYS = frozenset({"kt_output_nm_per_a", "profiles"})
 _CALIBRATION_ROOT_KEYS = frozenset(
-    # temperatures_c_ref kept as ignored optional schema-v1 metadata for existing calibration YAMLs.
-    {"schema_version", "robot_key", "serial_number", "joints", "source", "temperatures_c_ref"}
+    # temperatures_c_ref and legacy version key accepted as ignored optional metadata for existing calibration YAMLs.
+    {"robot_key", "serial_number", "joints", "source", "temperatures_c_ref", "schema_version"}
 )
 
 
@@ -143,8 +143,6 @@ def _load_config(path_str: str) -> JointDynamicsConfig:
     unknown = sorted(set(data) - _CONFIG_ROOT_KEYS)
     if unknown:
         raise JointDynamicsError(f"{path}: unknown top-level field(s): {unknown}")
-    if data.get("schema_version") != 1 or isinstance(data.get("schema_version"), bool):
-        raise JointDynamicsError(f"{path}: schema_version must be 1")
     source = data.get("source")
     if not isinstance(source, str) or not source.strip():
         raise JointDynamicsError(f"{path}: source is required")
@@ -228,7 +226,7 @@ class DynamicsCalibration:
 def load_dynamics_calibration(
     path: str | Path, *, robot: str, serial_number: str | None = None
 ) -> DynamicsCalibration:
-    """Load a schema-v1 per-unit dynamics calibration with strict robot and serial checks."""
+    """Load a per-unit dynamics calibration with strict robot and serial checks."""
     resolved = Path(path).expanduser().resolve()
     try:
         raw_bytes = resolved.read_bytes()
@@ -240,8 +238,6 @@ def load_dynamics_calibration(
         raise JointDynamicsError(f"{resolved}: invalid YAML: {exc}") from exc
     if not isinstance(data, Mapping):
         raise JointDynamicsError(f"{resolved}: dynamics calibration root must be a mapping")
-    if data.get("schema_version") != 1 or isinstance(data.get("schema_version"), bool):
-        raise JointDynamicsError(f"{resolved}: schema_version must be 1")
     unknown = sorted(set(data) - _CALIBRATION_ROOT_KEYS)
     if unknown:
         raise JointDynamicsError(f"{resolved}: unknown top-level field(s): {unknown}")

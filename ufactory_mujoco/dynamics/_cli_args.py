@@ -85,7 +85,7 @@ def _shared_model_parser() -> argparse.ArgumentParser:
         "--dynamics-calibration",
         type=str,
         default=None,
-        help="Per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' (checked against robot and SN; "
+        help="Per-unit joint dynamics calibration YAML path, filename, or 'auto' (checked against robot and SN; "
         "falls back to XARM_DYNAMICS_CALIBRATION)",
     )
     parser.add_argument(

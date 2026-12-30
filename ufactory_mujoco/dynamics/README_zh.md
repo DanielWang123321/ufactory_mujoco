@@ -2,7 +2,7 @@
 
 # 动力学与力矩验证
 
-提供刚体动力学计算（`ArmDynamics`）、运行时关节动力学注入（`joint_dynamics.py`）、对齐 Schema v4 的力矩校验命令行工具（`dynamics-*`）以及真机力矩验证记录。
+提供刚体动力学计算（`ArmDynamics`）、运行时关节动力学注入（`joint_dynamics.py`）、20 姿态力矩校验命令行工具（`dynamics-*`）以及真机力矩验证记录。
 
 ## 运行时关节动力学注入
 
@@ -10,14 +10,14 @@
 
 - **`compensated`（默认）**：取物理 armature 与 damping，frictionloss 为 0，因为控制器伺服补偿了干摩擦。
 - **`raw`**：在 `compensated` 基础上叠加物理库仑 frictionloss。
-- **单机标定 YAML**（schema v1，即 `ufactory_genesis` 格式，绑定机型与完整序列号）：覆盖 armature 与 damping，frictionloss 仅在 `raw` 下覆盖。默认**绝不隐式加载**——仅在显式传入 `--dynamics-calibration <路径|文件名|auto>` 或设置 `XARM_DYNAMICS_CALIBRATION` 时启用；其中纯文件名与 `auto` 依次检索 `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations`（匹配 `dynamics_calibration_<SN>.yaml`、`<arm>_dynamics_<SN>.yaml` 或 `<arm>_dynamics_<SN后6位>.yaml`），并按机型与已知 SN 严格校验（`auto` 需 `dynamics-{sim,hardware}-check` 的 `--ip`/运动学标定，或 `pick-place`/`box-pack`/`dynamics` 仿真搭配 `--calibration <运动学YAML>`；离线 `export-model` 仅接受显式路径或文件名）。
+- **单机标定 YAML**（绑定机型与完整序列号）：覆盖 armature 与 damping，frictionloss 仅在 `raw` 下覆盖。默认**绝不隐式加载**——仅在显式传入 `--dynamics-calibration <路径|文件名|auto>` 或设置 `XARM_DYNAMICS_CALIBRATION` 时启用；其中纯文件名与 `auto` 依次检索 `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations`（匹配 `dynamics_calibration_<SN>.yaml`、`<arm>_dynamics_<SN>.yaml` 或 `<arm>_dynamics_<SN后6位>.yaml`），并按机型与已知 SN 严格校验（`auto` 需 `dynamics-{sim,hardware}-check` 的 `--ip`/运动学标定，或 `pick-place`/`box-pack`/`dynamics` 仿真搭配 `--calibration <运动学YAML>`；离线 `export-model` 仅接受显式路径或文件名）。
 - **注入范围**：`load_model`、`compose_model`、`SimRobot`、`ArmDynamics`、`RailSimulation`、`dynamics-*` 验证命令、`pick-place`/`box-pack`/`dynamics` 仿真与 `export-model` 均会自动注入；随包 MJCF 文件中的关节值是旧版基线，请经由本包加载或使用 `export-model` 导出以应用所选 profile。
 - **真机力矩口径**：控制器估计力矩不含固件摩擦（刚体 + armature，`ArmDynamics.expected_torque(..., source="estimated")`；静止时即固件重力模型输出，含所设负载），电机电流 × `kt_output` 还包含阻尼与库仑摩擦（`source="current"`）。
 - **40 s 激励回放**：用 `ufactory_genesis` 记录的 xArm 5、xArm 6、xArm 7、UF850 各一台 40 s 激励数据在 MuJoCo 中回放，`raw` 预测电机电流比旧版 MJCF 值好 40–63%，`compensated` 则没有改善。
 
 ## 动力学验证命令
 
-下列独立的 `dynamics-*` 命令用于对齐 `ufactory_genesis` Schema v4 的 20 姿态静态力矩、控制器内部仿真自碰撞与 30000 端口电机电流验证；若需自包含 MuJoCo 动力学自检或单轨迹 `sdk-sim` / `real` 任务验证，请使用 `ufactory-mujoco dynamics`（见[核心包命令行](../README_zh.md#命令行)）。
+下列独立的 `dynamics-*` 命令用于 20 姿态静态力矩、控制器内部仿真自碰撞与 30000 端口电机电流验证；若需自包含 MuJoCo 动力学自检或单轨迹 `sdk-sim` / `real` 任务验证，请使用 `ufactory-mujoco dynamics`（见[核心包命令行](../README_zh.md#命令行)）。
 
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
@@ -41,7 +41,7 @@ NumPy 测试用同一份 MJCF 交叉核对算法。另有测试将每个活动�
 
 > **历史快照背景**：下方初轮裸臂数据采集于 `UJ_BR_2403` 合入公开 xArm 5/6/7 模型（`>= 0.1.5`）之前，对应 `HT_BR2` / `ufactory_genesis v0.3.11` 连杆惯量、Python 3.14.6、MuJoCo 4.0.1 与文中标注的控制器固件版本。当前仓库随包发布的 xArm 5/6/7 模型默认已包含 `UJ_BR_2403` 惯量，因此离线脚本若要复现 `HT_BR2` vs `UJ_BR_2403` 的 A/B 对照，需显式指定合入前的历史基线模型快照；已采集的本地离线回放数据集与各固件下的历史测试数值仍然有效。
 
-对齐 `ufactory_genesis` Schema v4 的 20 姿态静态力矩对账（`dynamics-hardware-check`，默认 `--torque-source estimated`，真机关节运动速度硬限制 `<= 40 °/s`）比对的是**控制器估计力矩**（经 SDK `get_joint_states` / `get_joints_torque` 读取，与控制器 [TCP 30000 端口](https://docs.supportarticle.ufactory.cc/support_articles/developer/firmware/data-description-of-tcp-port.html#_1-port-30000) 字节 229–256 的 `Estimated Joint Torques` 同源）。按控制器设计，静止时该输出为固件内置重力模型（含所设负载，改变负载设置会直接移动估计力矩而电机电流不变），因此下述 L2 误差反映的是本包刚体模型与固件模型的一致性，而非独立物理力矩测量。
+20 姿态静态力矩对账（`dynamics-hardware-check`，默认 `--torque-source estimated`，真机关节运动速度硬限制 `<= 40 °/s`）比对的是**控制器估计力矩**（经 SDK `get_joint_states` / `get_joints_torque` 读取，与控制器 [TCP 30000 端口](https://docs.supportarticle.ufactory.cc/support_articles/developer/firmware/data-description-of-tcp-port.html#_1-port-30000) 字节 229–256 的 `Estimated Joint Torques` 同源）。按控制器设计，静止时该输出为固件内置重力模型（含所设负载，改变负载设置会直接移动估计力矩而电机电流不变），因此下述 L2 误差反映的是本包刚体模型与固件模型的一致性，而非独立物理力矩测量。
 
 | 机型 | 初轮裸臂数据（Python 3.14.6、MuJoCo 4.0.1） | `UJ_BR_2403` A/B 复测 |
 | :--- | :--- | :--- |

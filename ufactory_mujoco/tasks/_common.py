@@ -700,7 +700,7 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim/dry-run arm joint dynamics: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration",
-                        help="sim/dry-run per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' "
+                        help="sim/dry-run per-unit joint dynamics calibration YAML path, filename, or 'auto' "
                              "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
     parser.add_argument("--dynamics-calibration-dir",
                         help="directory searched for bare --dynamics-calibration filenames "

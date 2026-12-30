@@ -178,7 +178,7 @@ def write_synthetic_calibration_yaml(
     serial_number: str | None = None,
     perturb: bool = True,
 ) -> Path:
-    """Write a deterministic schema-v1 calibration YAML derived from the nominal MJCF chain."""
+    """Write a deterministic per-unit calibration YAML derived from the nominal MJCF chain."""
     from ufactory_mujoco.controller_fk import load_nominal_chain
 
     chain = load_nominal_chain(robot)
@@ -195,7 +195,6 @@ def write_synthetic_calibration_yaml(
             for axis, val in zip(("x", "y", "z", "roll", "pitch", "yaw"), row, strict=True)
         }
     payload = {
-        "schema_version": 1,
         "robot_key": f"{robot}_1305" if robot.startswith("xarm") else robot,
         "serial_number": sn,
         "units": {"position": "m", "angle": "rad"},
@@ -214,7 +213,7 @@ def synthetic_calibration_path(
     serial_number: str | None = None,
     perturb: bool = True,
 ) -> Path:
-    """Return a cached synthetic schema-v1 calibration YAML inside an auto-cleaned temp directory."""
+    """Return a cached synthetic calibration YAML inside an auto-cleaned temp directory."""
     global _SYNTHETIC_CALIB_DIR
     sn = serial_number or _SYNTHETIC_SNS[robot]
     key = (robot, sn, bool(perturb))
@@ -240,7 +239,7 @@ def write_synthetic_dynamics_calibration_yaml(
     filename: str | None = None,
     include_armature: bool = False,
 ) -> Path:
-    """Write a deterministic synthetic schema-v1 per-unit dynamics calibration YAML."""
+    """Write a deterministic synthetic per-unit dynamics calibration YAML."""
     from ufactory_mujoco.joint_dynamics import profile_values
 
     raw = profile_values(robot, "raw")
@@ -256,7 +255,6 @@ def write_synthetic_dynamics_calibration_yaml(
             entry["armature"] = round(float(raw.armature[idx]) * 1.05, 4)
         joints[f"joint{idx + 1}"] = entry
     payload = {
-        "schema_version": 1,
         "robot_key": f"{robot}_1305" if robot.startswith("xarm") else robot,
         "serial_number": sn,
         "source": "synthetic_unit_test",
@@ -275,7 +273,7 @@ def synthetic_dynamics_calibration_path(
     serial_number: str | None = None,
     include_armature: bool = False,
 ) -> Path:
-    """Return a cached synthetic schema-v1 dynamics calibration YAML in an auto-cleaned temp dir."""
+    """Return a cached synthetic dynamics calibration YAML in an auto-cleaned temp dir."""
     global _SYNTHETIC_CALIB_DIR
     sn = serial_number or _SYNTHETIC_SNS[robot]
     key = (robot, sn, bool(include_armature))
@@ -300,7 +298,7 @@ def instant_tcp_offset_settled(arm, **_kw):
 
 
 def write_nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Path) -> Path:
-    """Write a schema-v1 calibration YAML holding the nominal joint origins of ``robot``."""
+    """Write a calibration YAML holding the nominal joint origins of ``robot``."""
     from ufactory_mujoco.calibration import quat_wxyz_to_rpy
     from ufactory_mujoco.robots import ARMS, model_dir
 
@@ -312,7 +310,6 @@ def write_nominal_calibration_yaml(robot: str, robot_key: str, sn: str, path: Pa
         x, y, z = (float(v) for v in model.body_pos[body])
         joints[f"joint{idx}"] = {"x": x, "y": y, "z": z, "roll": roll, "pitch": pitch, "yaw": yaw}
     payload = {
-        "schema_version": 1,
         "robot_key": robot_key,
         "serial_number": sn,
         "units": {"position": "m", "angle": "rad"},
@@ -659,7 +656,7 @@ def make_sim_dynamics_sample(
 
 
 def load_jsonl_records(path: Path) -> list[Any]:
-    """Read Schema v4 JSONL records as sample dicts and ``('run_config', dict)`` tuples."""
+    """Read dynamics validation JSONL records as sample dicts and ``('run_config', dict)`` tuples."""
     out: list[Any] = []
     with path.open(encoding="utf-8") as f:
         for line in f:

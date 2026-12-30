@@ -2,7 +2,7 @@
 
 # Dynamics and Torque Validation
 
-Rigid-body dynamics utilities (`ArmDynamics`), runtime joint dynamics injection (`joint_dynamics.py`), Schema v4 torque comparison CLIs (`dynamics-*`), and hardware torque validation records.
+Rigid-body dynamics utilities (`ArmDynamics`), runtime joint dynamics injection (`joint_dynamics.py`), 20-pose torque validation CLIs (`dynamics-*`), and hardware torque validation records.
 
 ## Runtime Joint Dynamics
 
@@ -10,14 +10,14 @@ Arm joint armature, damping, and frictionloss are injected at runtime from `ufac
 
 - **`compensated` (default)**: uses the physical armature and damping with zero frictionloss, because the controller servo compensates dry friction.
 - **`raw`**: adds the physical Coulomb frictionloss.
-- **Per-unit calibration YAML** (schema v1, the `ufactory_genesis` format, bound to one robot model and full serial number): overrides armature and damping, and frictionloss under `raw` only. Never loaded implicitly—opt in via `--dynamics-calibration <path|filename|auto>` (or `XARM_DYNAMICS_CALIBRATION`), with bare filenames and `auto` searched in `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations` (`dynamics_calibration_<SN>.yaml`, `<arm>_dynamics_<SN>.yaml`, `<arm>_dynamics_<SN[-6:]>.yaml`) and strictly validated against the robot key and known SN (`auto` requires `--ip` or a kinematic calibration YAML on `dynamics-{sim,hardware}-check`, or `--calibration <kinematics.yaml>` on `pick-place`/`box-pack`/`dynamics` simulation; offline `export-model` accepts an explicit path or bare filename only).
+- **Per-unit calibration YAML** (bound to one robot model and full serial number): overrides armature and damping, and frictionloss under `raw` only. Never loaded implicitly—opt in via `--dynamics-calibration <path|filename|auto>` (or `XARM_DYNAMICS_CALIBRATION`), with bare filenames and `auto` searched in `--dynamics-calibration-dir` → `XARM_DYNAMICS_CALIBRATION_DIR` → `./calibrations` → `<repo>/calibrations` (`dynamics_calibration_<SN>.yaml`, `<arm>_dynamics_<SN>.yaml`, `<arm>_dynamics_<SN[-6:]>.yaml`) and strictly validated against the robot key and known SN (`auto` requires `--ip` or a kinematic calibration YAML on `dynamics-{sim,hardware}-check`, or `--calibration <kinematics.yaml>` on `pick-place`/`box-pack`/`dynamics` simulation; offline `export-model` accepts an explicit path or bare filename only).
 - **Injection scope**: `load_model`, `compose_model`, `SimRobot`, `ArmDynamics`, `RailSimulation`, the `dynamics-*` checks, `pick-place`/`box-pack`/`dynamics` simulation, and `export-model` apply this selection. The joint values stored inside the bundled MJCF files are the legacy baseline, so load models through the package or export them with `export-model` to obtain the active profile.
 - **Hardware torque definitions**: the controller's estimated torque excludes firmware friction (rigid body + armature, `ArmDynamics.expected_torque(..., source="estimated")`; at standstill it is the firmware gravity model output including the configured payload), while motor current × `kt_output` also includes damping and Coulomb friction (`source="current"`).
 - **40 s excitation replays**: in MuJoCo replays of the 40 s excitation runs recorded in `ufactory_genesis` on one xArm 5, xArm 6, xArm 7, and UF850, `raw` predicts motor current 40–63% better than the legacy MJCF values, while `compensated` does not.
 
 ## Verification CLI
 
-Use these standalone `dynamics-*` commands for 20-pose `ufactory_genesis` Schema v4 static-torque, controller-sim self-collision, and port-30000 motor-current validation (for self-contained MuJoCo dynamics checks or single-trajectory `sdk-sim` / `real` task runs, use `ufactory-mujoco dynamics` in [Package README](../README.md#command-line-interface)).
+Use these standalone `dynamics-*` commands for 20-pose static-torque, controller-sim self-collision, and port-30000 motor-current validation (for self-contained MuJoCo dynamics checks or single-trajectory `sdk-sim` / `real` task runs, use `ufactory-mujoco dynamics` in [Package README](../README.md#command-line-interface)).
 
 | Command | Purpose | Dynamics flags | Calibration / safety gates |
 | :--- | :--- | :--- | :--- |
@@ -41,7 +41,7 @@ The NumPy tests cross-check the algorithms using the same MJCF. Separate tests c
 
 > **Historical Snapshot Context**: The initial bare-arm readings below were collected against pre-`UJ_BR_2403` (`HT_BR2` / `ufactory_genesis v0.3.11`) inertials under Python 3.14.6, MuJoCo 4.0.1, and the noted firmware versions, before `UJ_BR_2403` was merged into the public xArm 5/6/7 models (`>= 0.1.5`). Because bundled xArm 5/6/7 MJCFs now ship with `UJ_BR_2403` inertials by default, offline `HT_BR2` vs `UJ_BR_2403` A/B scripts require passing an explicit pre-merge baseline model snapshot; the recorded offline replay datasets and firmware-scoped historical runs remain valid provenance records.
 
-The 20-pose static torque comparison (`dynamics-hardware-check`, default `--torque-source estimated`, aligned with `ufactory_genesis` Schema v4, hardware joint speed capped at `<= 40 °/s`) compares against the **controller's estimated torque** (SDK `get_joint_states` / `get_joints_torque`, matching `Estimated Joint Torques` in bytes 229–256 of controller [TCP port 30000](https://docs.supportarticle.ufactory.cc/support_articles/developer/firmware/data-description-of-tcp-port.html#_1-port-30000)). By controller design, at standstill this output is the firmware's built-in gravity model including the configured payload (changing the payload setting shifts it directly while motor current does not change), so these L2 errors check agreement between this package's rigid-body model and the firmware model rather than an independent physical torque measurement.
+The 20-pose static torque comparison (`dynamics-hardware-check`, default `--torque-source estimated`, hardware joint speed capped at `<= 40 °/s`) compares against the **controller's estimated torque** (SDK `get_joint_states` / `get_joints_torque`, matching `Estimated Joint Torques` in bytes 229–256 of controller [TCP port 30000](https://docs.supportarticle.ufactory.cc/support_articles/developer/firmware/data-description-of-tcp-port.html#_1-port-30000)). By controller design, at standstill this output is the firmware's built-in gravity model including the configured payload (changing the payload setting shifts it directly while motor current does not change), so these L2 errors check agreement between this package's rigid-body model and the firmware model rather than an independent physical torque measurement.
 
 | Arm | Initial bare-arm run (Python 3.14.6, MuJoCo 4.0.1) | `UJ_BR_2403` A/B re-validation |
 | :--- | :--- | :--- |

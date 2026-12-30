@@ -67,7 +67,7 @@ calibrations/              Local gitignored output dir for per-unit kinematic ca
 ufactory_mujoco/           Core Python package (see ufactory_mujoco/README.md for module details)
   models/                  Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`, `accessories/`) and model docs
   configs/                 Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), joint dynamics (`joint_dynamics.yaml`)
-  dynamics/                Rigid-body dynamics, Schema v4 torque validation CLIs (`dynamics-*`), and validation docs
+  dynamics/                Rigid-body dynamics, 20-pose torque validation CLIs (`dynamics-*`), and validation docs
   tasks/                   Scripted `pick-place`, `box-pack`, and `dynamics` task runners
 examples/simulation/       Headless/interactive examples 01–12
 scripts/                   Static quality gates, architecture/link/CLI checkers, wheel acceptance, and example smoke checks

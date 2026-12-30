@@ -142,7 +142,6 @@ class FiveArmValidationTest(unittest.TestCase):
         report = five_arm_report()
         encoded = json.dumps(report, allow_nan=False)
         self.assertEqual(json.loads(encoded), report)
-        self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["sampling"], {"samples": 32, "seed": 0})
         for name in ("python", "executable", "mujoco", "numpy", "platform", "machine"):
             self.assertTrue(report["environment"][name])

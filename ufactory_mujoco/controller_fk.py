@@ -2,7 +2,7 @@
 
 The controller's FK is a rigid chain: every joint is a fixed screw axis. With all other joints
 at 0, moving one joint shows its axis directly, so the zero pose plus a few single-joint sweeps
-identify the whole chain (product of exponentials). This module turns those axes into schema-v1
+identify the whole chain (product of exponentials). This module turns those axes into per-unit
 calibration joint origins (``joint<i>: {x, y, z, roll, pitch, yaw}``) for the bare-arm MJCF:
 
 * joints 1..N-1: the nominal joint frame, minimally rotated onto the identified axis, at the
@@ -123,7 +123,7 @@ class ControllerFkIdentification:
     max_origin_deviation_m: float
 
     def joints(self, joint_names: Sequence[str]) -> dict[str, dict[str, float]]:
-        """Schema-v1 ``joints`` mapping."""
+        """Calibration ``joints`` mapping."""
         return {
             name: {field: float(value) for field, value in zip(CALIBRATION_FIELDS, row, strict=True)}
             for name, row in zip(joint_names, self.origins, strict=True)
@@ -531,7 +531,7 @@ def export_controller_fk_calibration(
     verification_samples: int = VERIFICATION_SAMPLES,
     settle_timeout_s: float = 2.0,
 ) -> int:
-    """Identify and write a schema-v1 calibration from controller FK; returns exit code 0/1/2.
+    """Identify and write a per-unit calibration from controller FK; returns exit code 0/1/2.
 
     Read-only: it queries ``get_forward_kinematics`` 31-43 times plus ``verification_samples``
     times and never enables or moves the arm. ``arm`` injects an already connected SDK handle.
@@ -608,7 +608,6 @@ def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, veri
         return 1
 
     payload = {
-        "schema_version": 1,
         "robot_key": f"{robot_name}_1305" if robot_name.startswith("xarm") else robot_name,
         "serial_number": sn,
         "units": {"position": "m", "angle": "rad"},
@@ -641,7 +640,7 @@ def export_kinematics_calibration(
     timeout: float | None = None,
     source: str = "fk",
 ) -> int:
-    """Export per-robot schema-v1 kinematics YAML from an xArm controller; returns exit code (0/1/2).
+    """Export per-robot kinematics YAML from an xArm controller; returns exit code (0/1/2).
 
     ``source="fk"`` (default and only supported source) identifies joint origins from controller
     forward kinematics. ``source="register8"`` is explicitly rejected without silent fallback.

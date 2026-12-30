@@ -128,7 +128,7 @@ STACK_CASES = tuple(
 @pytest.mark.slow
 @pytest.mark.parametrize("robot,tool,camera", STACK_CASES)
 def test_ft_sensor_stacks_stand_adapter_and_every_xarm_tool(robot, tool, camera):
-    """Flange -> AI1500 (+58.6) -> [stand (+3) + camera] -> [Robotiq adapter (+11)] -> tool (genesis schema 6)."""
+    """Flange -> AI1500 (+58.6) -> [stand (+3) + camera] -> [Robotiq adapter (+11)] -> tool."""
     from ufactory_mujoco.compose import compose_model
 
     # Scenes include the floor, so the contact checks below cover the floor as well as the arm.

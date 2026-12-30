@@ -192,7 +192,6 @@ class ControllerSimApproval:
 class SdkSimEvidence:
     """Validation evidence from controller internal simulation (sdk-sim)."""
 
-    schema_version: int
     passed: bool
     robot: str
     serial_number: str
@@ -223,7 +222,6 @@ class SdkSimEvidence:
             return float(value) if math.isfinite(value) else None
 
         return {
-            "schema_version": self.schema_version,
             "passed": self.passed,
             "robot": self.robot,
             "serial_number": self.serial_number,
@@ -1481,7 +1479,6 @@ def evaluate_sdk_sim_replay(
     prog_hash = program_sha256 or sh_hash
 
     return SdkSimEvidence(
-        schema_version=2,
         passed=not failures,
         robot=calib.robot_key,
         serial_number=serial_number,

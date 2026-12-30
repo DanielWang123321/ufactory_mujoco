@@ -96,7 +96,7 @@ class CalibrationAndTransformTests(unittest.TestCase):
         self.assertGreater(diff_mm, 0.1)
         self.assertLess(diff_mm, 15.0)
 
-    def test_calibration_rejects_mismatched_sn_robot_or_schema(self):
+    def test_calibration_rejects_mismatched_sn_robot_or_unknown_keys(self):
         with self.assertRaisesRegex(CalibrationError, "serial_number"):
             load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number="XI130505WRONG99")
         with self.assertRaisesRegex(CalibrationError, "robot_key"):
@@ -105,10 +105,15 @@ class CalibrationAndTransformTests(unittest.TestCase):
         raw = yaml.safe_load(CALIB_PATH.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             bad_path = Path(tmp) / "bad.yaml"
+            legacy = copy.deepcopy(raw)
+            legacy["schema_version"] = 1
+            bad_path.write_text(yaml.safe_dump(legacy), encoding="utf-8")
+            self.assertEqual(load_kinematics_calibration(bad_path, robot="xarm6").serial_number, SN)
+
             bad = copy.deepcopy(raw)
-            bad["schema_version"] = 2
+            bad["unknown_key"] = 1
             bad_path.write_text(yaml.safe_dump(bad), encoding="utf-8")
-            with self.assertRaisesRegex(CalibrationError, "schema_version"):
+            with self.assertRaisesRegex(CalibrationError, "root fields"):
                 load_kinematics_calibration(bad_path)
 
             bad = copy.deepcopy(raw)
@@ -264,7 +269,6 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             )
         calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
         valid_ev = SdkSimEvidence(
-            schema_version=2,
             passed=True,
             robot="xarm6",
             serial_number=SN,
@@ -1181,7 +1185,6 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     fake_auth = FakeXArmAPI()
     calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
     valid_ev = SdkSimEvidence(
-        schema_version=2,
         passed=True,
         robot="xarm6",
         serial_number=SN,
@@ -1863,7 +1866,6 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
     def _make_ev(cfg: str, prog: str, stream: np.ndarray, *, step_dt_s: float | None = 0.02) -> SdkSimEvidence:
         sh = stream_sha256(stream)
         return SdkSimEvidence(
-            schema_version=2,
             passed=True,
             robot="xarm6",
             serial_number=SN,

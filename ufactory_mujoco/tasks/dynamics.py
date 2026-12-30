@@ -599,7 +599,7 @@ def run_validation(robot="xarm6", samples=32, seed=0, *, headless=True,
         raise ValueError("seed must be a nonnegative integer")
     names = tuple(ARMS) if robot == "all" else (robot,)
     report = {
-        "schema_version": 1, "validation_version": VALIDATION_VERSION,
+        "validation_version": VALIDATION_VERSION,
         "environment": {
             "python": platform.python_version(), "executable": sys.executable,
             "mujoco": mujoco.__version__, "numpy": np.__version__,
@@ -672,7 +672,6 @@ def run_hardware_dynamics_validation(
     """Validate dynamics on a real xArm controller with fail-closed confirmation gates."""
     resolved_ip = resolve_xarm_ip(ip)
     report = {
-        "schema_version": 1,
         "validation_version": VALIDATION_VERSION,
         "mode": mode,
         "robot": robot,
@@ -937,7 +936,7 @@ def main(argv=None) -> None:
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim: arm joint dynamics profile: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration", default=None,
-                        help="sim: per-unit schema-v1 joint dynamics YAML path, filename, or 'auto' "
+                        help="sim: per-unit joint dynamics calibration YAML path, filename, or 'auto' "
                              "(with --calibration; falls back to XARM_DYNAMICS_CALIBRATION)")
     parser.add_argument("--dynamics-calibration-dir", default=None,
                         help="sim: directory searched for bare --dynamics-calibration filenames "

@@ -131,7 +131,7 @@ def _config_data() -> dict:
     "mutate",
     [
         lambda d: d.update(extra=1),
-        lambda d: d.update(schema_version=2),
+        lambda d: d.update(schema_version=1),
         lambda d: d["arms"].pop("lite6"),
         lambda d: d["arms"]["xarm6"]["profiles"].pop("raw"),
         lambda d: d["arms"]["xarm6"]["profiles"]["raw"]["damping"].pop(),
@@ -167,10 +167,16 @@ def test_synthetic_unit_file_loads_with_robot_and_serial_checks():
         calib.validate_serial("XS130500OTHER9")
 
 
+def test_unit_file_ignores_legacy_schema_version_key(tmp_path):
+    data = _unit_data()
+    data["schema_version"] = 1
+    calib = jd.load_dynamics_calibration(_write_yaml(tmp_path / "legacy_unit.yaml", data), robot="xarm7")
+    assert calib.robot_key == "xarm7" and calib.serial_number == SYNTHETIC_XARM7_SN
+
+
 @pytest.mark.parametrize(
     "mutate, match",
     [
-        (lambda d: d.update(schema_version=2), "schema_version"),
         (lambda d: d.update(units={}), "unknown top-level"),
         (lambda d: d.update(robot_key="xarm6_1305"), "robot_key mismatch"),
         (lambda d: d.update(serial_number="XS13"), "complete hardware serial"),

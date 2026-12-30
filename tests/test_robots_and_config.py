@@ -119,7 +119,6 @@ class ArmRegistryTests(unittest.TestCase):
 class TaskConfigTests(unittest.TestCase):
     def test_default(self):
         config = load_task_config()
-        self.assertEqual(config.schema_version, 1)
         self.assertEqual(config.robot, "xarm6")
         self.assertIsNone(config.gripper)
         self.assertEqual(config.scene, "scene")
@@ -131,10 +130,11 @@ class TaskConfigTests(unittest.TestCase):
                 load_task_config(self.overlay_path)
         self.assertIn("unknown config field", str(caught.exception))
 
-    def test_schema_version_must_be_one(self):
-        with self._overlay("schema_version: 2\n"):
-            with self.assertRaises(ConfigError):
+    def test_schema_version_rejected_as_unknown_field(self):
+        with self._overlay("schema_version: 1\n"):
+            with self.assertRaises(ConfigError) as caught:
                 load_task_config(self.overlay_path)
+        self.assertIn("unknown config field", str(caught.exception))
 
     def test_root_must_be_mapping(self):
         with self._overlay("- a\n- b\n"):

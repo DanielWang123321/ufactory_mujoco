@@ -1,4 +1,4 @@
-"""Dynamics profiles, static layers, Schema v4 reporting, RNEA, and inertial tests."""
+"""Dynamics profiles, static layers, reporting, RNEA, and inertial tests."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from _helpers import (
 )
 
 from ufactory_mujoco.dynamics import (
-    REPORT_SCHEMA_VERSION,
     ArmDynamics,
     DynamicsRunConfig,
     SafePose,
@@ -95,6 +94,7 @@ def test_package_exports():
 
     assert ufactory_mujoco.ArmDynamics is ArmDynamics
     assert ufactory_mujoco.attach_payload is attach_payload
+    assert "REPORT_SCHEMA_VERSION" not in dir(ufactory_mujoco.dynamics)
     assert DYNAMICS_VALIDATION_POSES_YAML.is_file()
     assert DEFAULT_REPORT_ROOT == Path("reports")
 
@@ -388,11 +388,14 @@ def test_report_jsonl_and_csv_roundtrip(tmp_path: Path):
     write_jsonl_report([sample], jsonl, run_config=run_config, runtime_profile=runtime)
     write_csv_report([sample], csv_file, runtime_profile=runtime)
 
-    assert read_report_records(jsonl)[0]["pose"] == "0"
+    jsonl_recs = read_report_records(jsonl)
+    assert jsonl_recs[0]["pose"] == "0"
+    assert "schema_version" not in jsonl_recs[0]
     csv_recs = read_report_records(csv_file)
     assert csv_recs[0]["pose"] == "0"
-    assert csv_recs[0]["schema_version"] == REPORT_SCHEMA_VERSION
+    assert "schema_version" not in csv_recs[0]
     csv_text = csv_file.read_text(encoding="utf-8")
+    assert csv_text.splitlines()[0].startswith("pose,")
     assert "mujoco_tau_J1_nm" in csv_text
     assert "sdk_tau_mean_J1_nm" in csv_text
     assert "l3a_mass_rel_fro" in csv_text
@@ -432,7 +435,7 @@ def test_read_report_records_cross_repo_genesis_csv(tmp_path: Path):
         encoding="utf-8",
     )
     rec = read_report_records(genesis_csv)[0]
-    assert rec["schema_version"] == "4"
+    assert rec["l2_err"] == 1.0
     assert rec["signed_err"] == [1.5]
 
 
@@ -1181,7 +1184,7 @@ def test_m05_jsonable_and_jsonl_sanitize_numpy_non_finite(tmp_path):
 
 
 def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(tmp_path: Path, capsys):
-    """14: Legacy v1/v2 CSV headers fail closed with exit 2; pure-sim Schema v4 CSVs still parse."""
+    """14: Legacy v1/v2 CSV headers fail closed with exit 2; pure-sim CSVs still parse."""
     old_a = tmp_path / "old_v2.csv"
     old_b = tmp_path / "new_v2.csv"
     old_a.write_text(
@@ -1198,7 +1201,7 @@ def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(
     assert dyn_cli.cli_report_compare([str(old_a), str(old_b)]) == 2
     assert "Report compare error" in capsys.readouterr().err
 
-    # Pure simulation Schema v4 CSV (has q_cmd_J*_rad, empty sdk_tau_mean_J*_nm) remains readable.
+    # Pure simulation CSV (has q_cmd_J*_rad, empty sdk_tau_mean_J*_nm) remains readable.
     from ufactory_mujoco.dynamics.report import make_run_config
 
     sim_csv = tmp_path / "sim_v4.csv"

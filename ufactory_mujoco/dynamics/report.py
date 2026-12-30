@@ -1,4 +1,4 @@
-"""Dataclasses, Schema v4 report I/O, and report comparison for dynamics validation."""
+"""Dataclasses, 20-pose dynamics validation report I/O, and report comparison."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ SATURATION_MARGIN = 0.995
 ABS_ERR_LIMITS = np.array((17.94445, 17.94445, 9.2, 8.1558, 3.06, 3.06), dtype=np.float64)
 L2_ERR_LIMIT = float(np.linalg.norm(ABS_ERR_LIMITS))
 REL_ERR_LIMIT = 0.15  # fraction of effort limit
-REPORT_SCHEMA_VERSION = "4"
 REPORT_STEM = "dyn_ver"
 DEFAULT_REPORT_ROOT = Path("reports")
 
@@ -73,7 +72,7 @@ class ModelDynamicsIssue:
 
 @dataclass
 class DynamicsRunConfig:
-    """Metadata header for a Schema v4 JSONL dynamics report."""
+    """Metadata header for a 20-pose JSONL dynamics validation report."""
 
     robot_key: str
     model_path: str
@@ -99,7 +98,6 @@ class DynamicsRunConfig:
     torque_source: str | None = None
     kt_output_nm_per_a: list[float] | None = None
     git_sha: str | None = None
-    version: str = REPORT_SCHEMA_VERSION
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     mode: str = "dry-run"
 
@@ -479,11 +477,10 @@ def sample_json_record(
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
 ) -> dict[str, Any]:
-    """Serialize one sample to Schema v4 JSON record dict."""
+    """Serialize one sample to a JSONL dynamics report record dict."""
     data = _jsonable(sample)
     rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
     summary = torque_summary(sample, runtime_profile=runtime_profile, _rows=rows)
-    data["schema_version"] = REPORT_SCHEMA_VERSION
     data.update(summary)
     data["torque_compare"] = {
         "source_theory": "mujoco_pd_hold_tau",
@@ -583,7 +580,7 @@ def write_jsonl_report(
     runtime_profile: RobotRuntimeProfile | None = None,
     motion_current: Any | None = None,
 ) -> None:
-    """Write Schema v4 JSONL report."""
+    """Write a 20-pose JSONL dynamics validation report."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", encoding="utf-8") as f:
@@ -619,7 +616,7 @@ def write_csv_report(
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
 ) -> None:
-    """Write Schema v4 CSV report."""
+    """Write a 20-pose CSV dynamics validation report."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     dof = 0
@@ -630,7 +627,6 @@ def write_csv_report(
     with p.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         header = [
-            "schema_version",
             "pose",
             "ee_z_mm",
             "settled",
@@ -681,7 +677,6 @@ def write_csv_report(
         for result in results:
             summary = torque_summary(result, runtime_profile=runtime_profile)
             row = [
-                REPORT_SCHEMA_VERSION,
                 result.pose,
                 f"{result.ee_z_mm:.3f}",
                 int(result.settled),
@@ -739,11 +734,10 @@ def write_csv_report(
 
 
 def read_report_records(path: str | Path) -> list[dict[str, Any]]:
-    """Read JSONL or Schema v3/v4 CSV reports (``q_cmd_J*_rad``, ``mujoco_tau_*`` / ``genesis_tau_*``)."""
+    """Read JSONL or CSV dynamics reports (``q_cmd_J*_rad``, ``mujoco_tau_*`` / ``genesis_tau_*``)."""
     p = Path(path)
     if p.suffix == ".jsonl":
         records = []
-        schema_version = "1"
         torque_source = TORQUE_SOURCE_ESTIMATED
         with p.open("r", encoding="utf-8") as f:
             for line_no, line in enumerate(f, start=1):
@@ -753,13 +747,11 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
                 if not isinstance(item, dict):
                     raise ValueError(f"Invalid JSONL record in {p}:{line_no}: expected JSON object")
                 if item.get("type") == "run_config" and isinstance(item.get("data"), dict):
-                    schema_version = str(item["data"].get("version", schema_version))
                     torque_source = str(item["data"].get("torque_source") or torque_source)
                 elif item.get("type") == "sample":
                     data = item.get("data")
                     if not isinstance(data, dict):
                         raise ValueError(f"Invalid JSONL sample record in {p}:{line_no}: expected object 'data'")
-                    data.setdefault("_schema_version", schema_version)
                     data.setdefault("_torque_source", torque_source)
                     records.append(data)
         return records
@@ -776,20 +768,18 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
     if not header_indices:
         raise ValueError(
             f"Unsupported or unrecognized dynamics CSV header in {p}: "
-            "expected Schema v3/v4 'q_cmd_J<N>_rad' columns"
+            "expected 'q_cmd_J<N>_rad' columns"
         )
     # CSVs carry no run config: motor-current runs are recognized by their band columns.
     csv_source = TORQUE_SOURCE_CURRENT if "friction_band_J1_nm" in fieldnames else TORQUE_SOURCE_ESTIMATED
     records = []
     for row in rows:
-        schema_version = row.get("schema_version") or "1"
-        l2_value = row.get("torque_l2_err_nm") if schema_version in {"3", "4"} else row.get("l2_err")
+        l2_value = row.get("torque_l2_err_nm") or row.get("l2_err")
         rec: dict[str, Any] = {
             "pose": row.get("pose"),
             "status": row.get("status") or ("PASS" if row.get("passed") == "1" else "FAIL_MODEL"),
             "l2_err": float(l2_value) if l2_value else None,
             "torque_l2_err_nm": float(l2_value) if l2_value else None,
-            "schema_version": schema_version,
             "abs_err": [],
             "signed_err": [],
             "_torque_source": csv_source,
@@ -808,20 +798,18 @@ def read_report_records(path: str | Path) -> list[dict[str, Any]]:
 
 
 def _record_dof(record: Mapping[str, Any]) -> int | None:
-    """Determine joint count from residuals or Schema v3/v4 sample metadata."""
+    """Determine joint count from residuals or sample metadata."""
     signed = record.get("signed_err")
     if isinstance(signed, (list, tuple)) and signed:
         return len(signed)
-    schema_version = str(record.get("schema_version") or record.get("_schema_version") or "")
-    if schema_version in {"3", "4"}:
-        torque_compare = record.get("torque_compare")
-        if isinstance(torque_compare, Mapping):
-            joints = torque_compare.get("joints")
-            if isinstance(joints, (list, tuple)) and joints:
-                return len(joints)
-        q = record.get("q")
-        if isinstance(q, (list, tuple)) and q:
-            return len(q)
+    torque_compare = record.get("torque_compare")
+    if isinstance(torque_compare, Mapping):
+        joints = torque_compare.get("joints")
+        if isinstance(joints, (list, tuple)) and joints:
+            return len(joints)
+    q = record.get("q")
+    if isinstance(q, (list, tuple)) and q:
+        return len(q)
     return None
 
 

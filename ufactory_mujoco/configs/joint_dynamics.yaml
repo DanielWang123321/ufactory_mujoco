@@ -10,7 +10,6 @@
 #                          (the controller servo compensates dry friction)
 #   raw:                   compensated plus physical Coulomb frictionloss
 # Units: armature kg*m^2, damping N*m*s/rad, frictionloss N*m, kt_output_nm_per_a N*m/A.
-schema_version: 1
 source: ufactory_genesis 07b6d83
 arms:
   xarm5:

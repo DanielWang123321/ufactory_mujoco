@@ -1,7 +1,6 @@
 """Per-unit kinematic calibration loader, MuJoCo model patching, and TCP transforms.
 
-Schema v1 YAML format (aligned with ufactory_genesis):
-  schema_version: 1
+Per-unit YAML format:
   robot_key: xarm6_1305   # or canonical xarm6 / lite6 / xarm5 / xarm7 / uf850
   serial_number: XI130505L56A01
   units:
@@ -30,7 +29,8 @@ from ._rotations import matrix_to_rpy as matrix_to_rpy, pose_to_se3, rpy_to_matr
 from ._sdk import open_xarm_sdk, parse_tcp_load, strict_int as _strict_int
 from .robots import ARMS, ConfigError, is_valid_serial_number, resolve_robot_alias
 
-_CALIBRATION_ROOT_KEYS = frozenset({"schema_version", "robot_key", "serial_number", "units", "joints"})
+_CALIBRATION_ROOT_KEYS = frozenset({"robot_key", "serial_number", "units", "joints"})
+_CALIBRATION_LEGACY_IGNORED_KEYS = frozenset({"schema_version"})
 _JOINT_AXIS_KEYS = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
 
 # SN positions 3-6 (1-based) = four-digit model code, e.g. XI130505L56A01 -> 1305
@@ -46,7 +46,6 @@ class CalibrationError(ConfigError):
 class KinematicsCalibration:
     """Strictly validated, robot-bound kinematic calibration."""
 
-    schema_version: int
     robot_key: str
     raw_robot_key: str
     serial_number: str
@@ -353,7 +352,7 @@ def load_kinematics_calibration(
     robot: str | None = None,
     serial_number: str | None = None,
 ) -> KinematicsCalibration:
-    """Load and validate a schema-v1 kinematic calibration YAML file."""
+    """Load and validate a per-unit kinematic calibration YAML file."""
     if not yaml_path:
         raise CalibrationError("calibration YAML path is required")
     path = Path(yaml_path).expanduser().resolve()
@@ -368,13 +367,10 @@ def load_kinematics_calibration(
     if not isinstance(data, Mapping):
         raise CalibrationError(f"{path}: calibration YAML root must be a mapping")
     root_keys = set(map(str, data.keys()))
-    if root_keys != _CALIBRATION_ROOT_KEYS:
+    if root_keys - _CALIBRATION_LEGACY_IGNORED_KEYS != _CALIBRATION_ROOT_KEYS:
         raise CalibrationError(
             f"{path}: root fields must be {sorted(_CALIBRATION_ROOT_KEYS)}, got {sorted(root_keys)}"
         )
-    version = data["schema_version"]
-    if type(version) is not int or version != 1:
-        raise CalibrationError(f"{path}: schema_version must be integer 1")
 
     raw_robot_key = str(data["robot_key"]).strip()
     robot_key = canonical_robot_key(raw_robot_key)
@@ -409,7 +405,6 @@ def load_kinematics_calibration(
     digest = hashlib.sha256(raw_bytes).hexdigest()
 
     return KinematicsCalibration(
-        schema_version=1,
         robot_key=robot_key,
         raw_robot_key=raw_robot_key,
         serial_number=file_sn,

@@ -10,6 +10,7 @@
 ### Removed
 
 - Optional Pinocchio reference backend (`dynamics.backends.PinocchioReference`, `default_urdf_for_robot`, `genesis_urdf_root`), `--reference-backend pinocchio`, and `--urdf-path` on `dynamics-sim-check` / `dynamics-hardware-check`. Tests cross-check the same MJCF with NumPy RNEA and a Jacobian-based mass matrix. `--reference-backend none --require-reference` now exits with code `2`.
+- `REPORT_SCHEMA_VERSION`, `TaskConfig.schema_version`, `KinematicsCalibration.schema_version`, `SdkSimEvidence.schema_version`, `DynamicsRunConfig.version`, and `schema_version` fields/columns from packaged configs, validation JSON/CSV/JSONL reports, and newly exported calibration YAMLs (report comparison and calibration loaders remain compatible with existing files).
 
 ## [0.3.0] - 2026-12-29
 
@@ -52,7 +53,7 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
   - `RealRobotSession(..., is_radian=..., motion_mode=...)` and `RealRobotSession.move_to(..., wait=...)` (always radians, position mode, blocking `wait=True`).
   - `RealRobotSession.configure_for_dynamics`, `RealRobotSession.restore_controller_config`, `RealRobotSession.mark_preflight`, and `dynamics.session.controller_tool_z_issues`.
   - `safety.verify_controller_robot(..., strict=False)` (always strict), `safety.evaluate_sdk_sim_replay(..., extra_failures=...)`, and public `safety.is_controller_in_simulation_mode` (privatized).
-  - `DynamicsCalibration.temperatures_c_ref` field (still accepted as ignored legacy YAML metadata in schema v1).
+  - `DynamicsCalibration.temperatures_c_ref` field (still accepted as ignored legacy YAML metadata in per-unit calibration YAMLs).
   - `controller_fk.matrix_rpy` and `controller_fk.pose_mm_rad_to_matrix` (use `_rotations.matrix_to_rpy` / `pose_to_se3`).
 
 ## [0.2.3] - 2026-12-18

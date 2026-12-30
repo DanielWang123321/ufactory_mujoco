@@ -57,7 +57,7 @@ def _export_model_cli(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--dynamics-calibration", default=None,
-        help="per-unit schema-v1 joint dynamics YAML path or filename (falls back to XARM_DYNAMICS_CALIBRATION)",
+        help="per-unit joint dynamics calibration YAML path or filename (falls back to XARM_DYNAMICS_CALIBRATION)",
     )
     parser.add_argument(
         "--dynamics-calibration-dir", default=None,

@@ -9,7 +9,6 @@ from .profiles import (
     validate_dynamics_move_speed,
 )
 from .report import (
-    REPORT_SCHEMA_VERSION,
     DynamicsRunConfig,
     DynamicsSample,
     ModelDynamicsIssue,
@@ -32,7 +31,6 @@ __all__ = [
     "DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S",
     "MAX_DYNAMICS_MOVE_SPEED_DEG_S",
     "MAX_DYNAMICS_MOVE_SPEED_RAD_S",
-    "REPORT_SCHEMA_VERSION",
     "DynamicsRunConfig",
     "DynamicsSample",
     "ModelDynamicsIssue",
