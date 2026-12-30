@@ -1075,6 +1075,52 @@ class PreflightTests(unittest.TestCase):
             _, q_exec_bp = box_task_heights(robot, bp_cfg.box_pack)
             np.testing.assert_allclose(q_exec_bp[:7], q_bp_ref[:7], atol=1e-12)
 
+    def test_p2_held_cube_checked_during_transport_for_pick_place_and_box_pack(self):
+        # 1) pick-place: bar placed only at held-cube height (arm/gripper clear by ~6.4 mm) must trigger detour.
+        pp_cfg = load_task_config(preset=("pick_place", "xarm6"))
+        pp_spec = pp_cfg.scene_spec()
+        bar = pp_spec.worldbody.add_body(name="low_bar", pos=[0.30, 0.15, 0.10])
+        bar.add_geom(name="low_bar_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.01, 0.03])
+        with SimRobot(pp_spec, viewer=False, start=TASK_START) as robot:
+            checker = make_checker(pp_spec)
+            rep = preflight_pick_place(robot, pp_cfg, checker=checker)
+            self.assertTrue(rep.ok, rep.phases)
+            tr = rep.segments["运送"]
+            self.assertTrue(tr.detour)
+            self.assertIsNotNone(tr.trajectory)
+            assert tr.trajectory is not None
+            heights, q_home = tcp_task_heights(robot, pp_cfg.pick_place)
+            q_grasp, ok_g = robot.solve_tcp(
+                [*pp_cfg.pick_place.cube_xy, heights["grasp_z"]], GRIP_DOWN_QUAT, q_init=q_home
+            )
+            self.assertTrue(ok_g)
+            rel_pos, rel_quat = checker.body_relative_pose(q_grasp[:6], "cube", "link6")
+            with checker.attached_body(
+                "cube", "link6", rel_pos, rel_quat, ignore_bodies=tuple(checker._intra_gripper_bodies)
+            ):
+                self.assertFalse(any(checker.in_collision(q) for q in tr.trajectory.q))
+
+        # 2) pick-place: cube-only blocker at transport endpoint must fail closed.
+        pp_end_spec = pp_cfg.scene_spec()
+        end_blk = pp_end_spec.worldbody.add_body(name="cube_blocker", pos=[0.30, 0.30, 0.11])
+        end_blk.add_geom(name="cube_blocker_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.04, 0.04, 0.015])
+        with SimRobot(pp_end_spec, viewer=False, start=TASK_START) as robot:
+            rep_end = preflight_pick_place(robot, pp_cfg, checker=make_checker(pp_end_spec))
+            self.assertFalse(rep_end.ok)
+            self.assertTrue(
+                any(p.name == "运送" and p.status == "fail" and p.reason == "collision" for p in rep_end.phases)
+            )
+
+        # 3) box-pack: cube-only bar across transport must trigger detour for cube_0.
+        bp_cfg = load_task_config(preset=("box_pack", "xarm6"))
+        bp_spec = bp_cfg.scene_spec()
+        bp_bar = bp_spec.worldbody.add_body(name="bp_bar", pos=[0.23, 0.05, 0.10])
+        bp_bar.add_geom(name="bp_bar_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.15, 0.01, 0.03])
+        with SimRobot(bp_spec, viewer=False, start=TASK_START) as robot:
+            rep_bp = preflight_box_pack(robot, bp_cfg, cycles=1, checker=make_box_pack_checker(bp_spec))
+            self.assertTrue(rep_bp.ok, rep_bp.phases)
+            self.assertTrue(rep_bp.segments["运送#1"].detour)
+
 
 # ==========================================================================
 # Task scenes on the base plate

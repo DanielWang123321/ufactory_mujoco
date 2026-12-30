@@ -22,7 +22,8 @@ from ..calibration import apply_calibration_to_model
 from ..g2 import gripper_g2_gap_m_to_sim_drive
 from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
-from ..planning import CollisionChecker
+from ..planning import CollisionChecker, _edge_free
+from ..preflight import held_object_context
 from ..robotiq import ROBOTIQ_ADAPTERS, robotiq_gap_m_to_sim_drive
 from ..safety import SafetyGateError, _strict_int, hardware_program_sha256
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
@@ -58,6 +59,18 @@ def _is_grasp_end(name: str) -> bool:
 
 def _is_release_end(name: str) -> bool:
     return name == "放置" or name.startswith("释放#")
+
+
+def _held_cube_for_segment(name: str) -> str:
+    if "#" in name:
+        _, _, suffix = name.partition("#")
+        if suffix.isdigit():
+            return f"cube_{int(suffix) - 1}"
+    return "cube"
+
+
+def _allow_held_support_contact(name: str) -> bool:
+    return name.startswith("抬起") or name == "放置"
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -366,6 +379,10 @@ def _detour_samples(
     hi: np.ndarray,
     max_speed: float,
     dt: float,
+    held_body: str | None = None,
+    flange_body: str | None = None,
+    grasp_q: np.ndarray | None = None,
+    allow_support_contact: bool = False,
 ) -> np.ndarray:
     """Compile a hardware detour segment: try smooth ``spline``, falling back to ``stop``.
 
@@ -378,29 +395,37 @@ def _detour_samples(
     else:
         states.apply(None)
     q_last = way
+    held_ctx = (
+        held_object_context(
+            checker, held_body, flange_body, grasp_q, allow_support_contact=allow_support_contact
+        )
+        if fingers == "closed"
+        else nullcontext()
+    )
     try:
-        for method in ("spline", "stop"):
-            q_seg = plan_joint_waypoints(
-                way,
-                max_vel=0.8 * max_speed,
-                max_acc=DETOUR_MAX_ACC_RAD_S2,
-                dt=dt,
-                method=method,
-            ).q
-            q_last = q_seg
-            steps = np.abs(np.diff(q_seg, axis=0))
-            if steps.size and float(np.max(steps)) / dt > max_speed * 1.05:
-                continue
-            if (
-                len(q_seg) > 2
-                and float(np.max(np.abs(np.diff(q_seg, n=2, axis=0)))) / dt**2 > MAX_JOINT_ACC_RAD_S2
-            ):
-                continue
-            if np.any((q_seg < lo) | (q_seg > hi)):
-                continue
-            if any(checker.in_collision(q) for q in q_seg):
-                continue
-            return q_seg
+        with held_ctx:
+            for method in ("spline", "stop"):
+                q_seg = plan_joint_waypoints(
+                    way,
+                    max_vel=0.8 * max_speed,
+                    max_acc=DETOUR_MAX_ACC_RAD_S2,
+                    dt=dt,
+                    method=method,
+                ).q
+                q_last = q_seg
+                steps = np.abs(np.diff(q_seg, axis=0))
+                if steps.size and float(np.max(steps)) / dt > max_speed * 1.05:
+                    continue
+                if (
+                    len(q_seg) > 2
+                    and float(np.max(np.abs(np.diff(q_seg, n=2, axis=0)))) / dt**2 > MAX_JOINT_ACC_RAD_S2
+                ):
+                    continue
+                if np.any((q_seg < lo) | (q_seg > hi)):
+                    continue
+                if any(checker.in_collision(q) for q in q_seg):
+                    continue
+                return q_seg
     finally:
         states.apply(None)
     return q_last
@@ -442,6 +467,10 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     rows: list[np.ndarray] = [q_cur[None, :]]
     count = 1
     fingers = "open"
+    flange_body = f"link{n}"
+    active_grasp_q: np.ndarray | None = None
+    active_held_body: str | None = None
+    segment_held_meta: list[tuple[str | None, np.ndarray | None]] = []
     segments: list[ProgramSegment] = []
     actions: list[ProgramAction] = []
     for name in names[1:]:
@@ -463,6 +492,10 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                 hi=hi,
                 max_speed=max_speed,
                 dt=dt,
+                held_body=active_held_body,
+                flange_body=flange_body,
+                grasp_q=active_grasp_q,
+                allow_support_contact=_allow_held_support_contact(name),
             )
             full = base_qpos.copy()
             pts = np.empty((len(q_seg), 3))
@@ -482,12 +515,17 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         segments.append(ProgramSegment(
             name, kind, start, count - 1, fingers,
             tuple(float(v) for v in p0), tuple(float(v) for v in p1), dev, rot))
+        segment_held_meta.append((active_held_body, active_grasp_q) if fingers == "closed" else (None, None))
         if _is_grasp_end(name):
             actions.append(ProgramAction(count - 1, GRASP))
             fingers = "closed"
+            active_grasp_q = q_cur.copy()
+            active_held_body = _held_cube_for_segment(name)
         elif _is_release_end(name):
             actions.append(ProgramAction(count - 1, RELEASE))
             fingers = "open"
+            active_grasp_q = None
+            active_held_body = None
     stream = np.vstack(rows)
 
     steps = np.abs(np.diff(stream, axis=0))
@@ -545,6 +583,10 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         if tool_geoms:
             clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
         for seg_idx, (qa, qb) in enumerate(zip(preposition[:-1], preposition[1:], strict=True)):
+            if not _edge_free(checker, qa, qb, 0.02, None):
+                raise SafetyGateError(
+                    f"hardware program: preposition segment {seg_idx} collides (open fingers)"
+                )
             dist = float(np.linalg.norm(qb - qa))
             n_sub = max(int(np.ceil(dist / 0.02)), 1)
             for t in np.linspace(0.0, 1.0, n_sub + 1)[1:]:
@@ -558,20 +600,32 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                 if tool_geoms:
                     clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
 
-    for seg in segments:
+    for seg, (held_body, grasp_q) in zip(segments, segment_held_meta, strict=True):
         if jaw:
             states.apply(float(spec.open_gap_m) if seg.fingers == "open" else grasp_gap)
         else:
             states.apply(None)
-        for idx in range(seg.start, seg.stop + 1):
-            q = stream[idx]
-            colliding, sample_dist = _clearance_at(q)
-            if colliding:
-                raise SafetyGateError(
-                    f"hardware program: {seg.name!r} sample {idx} collides ({seg.fingers} fingers)")
-            min_dist = min(min_dist, sample_dist)
-            if tool_geoms:
-                clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
+        held_ctx = (
+            held_object_context(
+                checker,
+                held_body,
+                flange_body,
+                grasp_q,
+                allow_support_contact=_allow_held_support_contact(seg.name),
+            )
+            if seg.fingers == "closed"
+            else nullcontext()
+        )
+        with held_ctx:
+            for idx in range(seg.start, seg.stop + 1):
+                q = stream[idx]
+                colliding, sample_dist = _clearance_at(q)
+                if colliding:
+                    raise SafetyGateError(
+                        f"hardware program: {seg.name!r} sample {idx} collides ({seg.fingers} fingers)")
+                min_dist = min(min_dist, sample_dist)
+                if tool_geoms:
+                    clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
     if states.enabled:
         gaps = np.linspace(grasp_gap, float(spec.open_gap_m), STOP_GAP_SAMPLES)
         for act in actions:

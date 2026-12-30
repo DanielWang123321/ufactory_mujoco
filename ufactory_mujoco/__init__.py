@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     from .planning import (
         CollisionChecker as CollisionChecker,
         PlanningError as PlanningError,
+        optimize_path_clearance as optimize_path_clearance,
         plan_collision_free as plan_collision_free,
         shortcut_path as shortcut_path,
     )
@@ -183,7 +184,13 @@ _EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "apply_ft_sensor_wrench", "clear_ft_sensor_wrench",
         "is_hardware_ft_sensor_enabled", "read_hardware_ft_sensor", "read_hardware_ft_sensor_config",
     ),
-    ".planning": ("CollisionChecker", "plan_collision_free", "shortcut_path", "PlanningError"),
+    ".planning": (
+        "CollisionChecker",
+        "plan_collision_free",
+        "shortcut_path",
+        "optimize_path_clearance",
+        "PlanningError",
+    ),
     ".g2": ("G2Controller",),
     ".bio_g2": ("BioGripperG2Controller",),
     ".robotiq": ("RobotiqController",),

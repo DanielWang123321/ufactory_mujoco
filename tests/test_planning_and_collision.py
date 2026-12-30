@@ -13,11 +13,19 @@ from ufactory_mujoco import model_dir
 from ufactory_mujoco.planning import (
     CollisionChecker,
     PlanningError,
+    _edge_free,
     arm_joint_limits,
+    optimize_path_clearance,
     plan_collision_free,
     shortcut_path,
 )
-from ufactory_mujoco.preflight import plan_detour_trajectory
+from ufactory_mujoco.preflight import (
+    _CHECK_RES,
+    make_box_pack_checker,
+    make_checker,
+    plan_detour_trajectory,
+    plan_segment,
+)
 from ufactory_mujoco.sim_robot import SimRobot
 
 # ==========================================================================
@@ -507,6 +515,140 @@ class P1PlanningAndCollisionTests(unittest.TestCase):
             (strict_g2.in_collision(ready, safety_margin=0.01), strict_g2.min_distance(ready)),
         )
         self.assertNotEqual(res_open, res_closed)
+
+
+class CollisionAndPlanningHardeningTests(unittest.TestCase):
+    """Regression coverage for P0-P2 collision, adaptive edge, native filter, cache, and clearance fixes."""
+
+    def test_p0_multiccd_grazing_poses_match_exact_geom_distance(self):
+        checker = CollisionChecker(SCENE, safety_margin=0.0, query_margin=0.05)
+        self.assertTrue(bool(checker.model.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_MULTICCD))
+
+        q_pen = np.array([0.811, -0.578, -1.0, 0.9, 0.5, 0.0])
+        col0, dist0 = checker.collision_and_distance(q_pen, safety_margin=0.0)
+        self.assertTrue(col0)
+        self.assertTrue(checker.in_collision(q_pen, safety_margin=0.0))
+        self.assertLess(dist0, -2.5e-4)
+
+        q_near = np.array([0.811, -0.5835, -1.0, 0.9, 0.5, 0.0])
+        col2, dist2 = checker.collision_and_distance(q_near, safety_margin=0.002)
+        self.assertTrue(col2)
+        self.assertTrue(checker.in_collision(q_near, safety_margin=0.002))
+        self.assertAlmostEqual(dist2 * 1000.0, 1.765, delta=0.01)
+
+    def test_p0_body_margin_refreshed_and_pairwise_window_not_doubled(self):
+        q_start = avoidance.key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
+        checker = CollisionChecker(SCENE, safety_margin=0.04, query_margin=0.05)
+        self.assertTrue(np.any(checker.model.body_margin > 0.0))
+        col, dist = checker.collision_and_distance(q_start)
+        self.assertTrue(col)
+        self.assertAlmostEqual(dist * 1000.0, 38.2875, delta=0.02)
+
+        # Declared 30 mm window must not report the 38.287 mm pair or the 85.239 mm board pair.
+        narrow = CollisionChecker(SCENE, safety_margin=0.0, query_margin=0.03)
+        self.assertEqual(narrow.min_distance(q_start), float("inf"))
+
+    def test_p0_short_edge_interior_collision_is_detected_by_adaptive_bisection(self):
+        checker = CollisionChecker(SCENE, safety_margin=0.0, query_margin=0.05)
+        qa = np.array([0.810, -0.5787, -1.0, 0.9, 0.5, 0.0])
+        qb = qa.copy()
+        qb[0] = 0.829  # 0.019 rad < _CHECK_RES=0.02 rad
+        qm = 0.5 * (qa + qb)
+        self.assertFalse(checker.in_collision(qa))
+        self.assertFalse(checker.in_collision(qb))
+        self.assertTrue(checker.in_collision(qm))
+        self.assertFalse(_edge_free(checker, qa, qb, _CHECK_RES, 0.0))
+
+        path, reason = plan_segment(qa, qb, checker, seed=0)
+        self.assertIsNone(reason)
+        self.assertGreater(path.shape[0], 2)
+
+    def test_p1_native_filtering_avoids_ignored_contacts_for_spec_and_model(self):
+        from ufactory_mujoco.config import load_task_config
+
+        for preset, factory in (
+            (("pick_place", "xarm6"), make_checker),
+            (("box_pack", "xarm6"), make_box_pack_checker),
+        ):
+            cfg = load_task_config(preset=preset)
+            for label, scene_in in (("spec", cfg.scene_spec()), ("model", cfg.scene_spec().compile())):
+                with self.subTest(preset=preset, kind=label):
+                    ch = factory(scene_in)
+                    q_ready = ch.data.qpos[:ch.n_arm_qpos].copy()
+                    self.assertFalse(ch.in_collision(q_ready))
+                    self.assertEqual(ch.data.ncon, 0)
+
+    def test_p1_shortcut_path_caches_edges_without_duplicate_checks(self):
+        import ufactory_mujoco.planning as pl
+
+        checker = CollisionChecker(SCENE, safety_margin=0.002)
+        m = mujoco.MjModel.from_xml_path(str(SCENE))
+        q0, q1 = avoidance.key_qpos(m, "start"), avoidance.key_qpos(m, "goal")
+        rrt = plan_collision_free(q0, q1, checker=checker, seed=0, step=0.15)
+        seen_edges: list[tuple[bytes, bytes]] = []
+        orig = pl._edge_free
+
+        def spy_edge(ch, qa, qb, res, margin):
+            key = pl._edge_key(np.asarray(qa, dtype=float), np.asarray(qb, dtype=float))
+            seen_edges.append(key)
+            return orig(ch, qa, qb, res, margin)
+
+        with patch.object(pl, "_edge_free", side_effect=spy_edge):
+            short = shortcut_path(checker, rrt, seed=0)
+        self.assertEqual(len(seen_edges), len(set(seen_edges)))
+        self.assertLessEqual(len(short), len(rrt))
+
+    def test_p1_boolean_query_uses_narrow_window_without_far_candidates(self):
+        checker = CollisionChecker(SCENE, safety_margin=0.002, query_margin=0.05)
+        q_start = avoidance.key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
+        # Nearest pair at start is 38.287 mm; boolean query at 2 mm must generate 0 contacts.
+        self.assertFalse(checker.in_collision(q_start))
+        self.assertEqual(checker.data.ncon, 0)
+        # Distance query still restores full 50 mm window and reports exact 38.287 mm.
+        self.assertAlmostEqual(checker.min_distance(q_start) * 1000.0, 38.2875, delta=0.02)
+
+    def test_p2_clearance_gradient_and_optimize_path_clearance(self):
+        checker = CollisionChecker(SCENE, safety_margin=0.0, query_margin=0.05)
+        m = mujoco.MjModel.from_xml_path(str(SCENE))
+        q0, q1 = avoidance.key_qpos(m, "start"), avoidance.key_qpos(m, "goal")
+
+        # Finite-difference check on clearance_gradient at a single-active-pair pose.
+        q_probe = np.array([0.811, -0.5835, -1.0, 0.9, 0.5, 0.0])
+        d0, grad = checker.clearance_gradient(q_probe, target_clearance=0.005)
+        eps = 1e-6
+        fd = np.zeros(6)
+        for j in range(6):
+            qp = q_probe.copy()
+            qp[j] += eps
+            qm = q_probe.copy()
+            qm[j] -= eps
+            fd[j] = (checker.min_distance(qp) - checker.min_distance(qm)) / (2.0 * eps)
+        expected_grad = (0.005 - d0) * fd
+        np.testing.assert_allclose(grad, expected_grad, atol=1e-4)
+
+        rrt = plan_collision_free(q0, q1, checker=checker, seed=3, step=0.15)
+        short = shortcut_path(checker, rrt, seed=3)
+        opt = optimize_path_clearance(checker, short, target_clearance=0.02)
+
+        def dense_min(path: np.ndarray) -> float:
+            dmin = float("inf")
+            for a, b in zip(path[:-1], path[1:], strict=True):
+                n = max(int(np.ceil(np.linalg.norm(b - a) / 0.005)), 1)
+                for t in np.linspace(0.0, 1.0, n + 1):
+                    dmin = min(dmin, checker.min_distance(a + float(t) * (b - a)))
+            return dmin
+
+        before_mm = dense_min(short) * 1000.0
+        after_mm = dense_min(opt) * 1000.0
+        self.assertLess(before_mm, 1.0)
+        self.assertGreater(after_mm, 6.0)
+        np.testing.assert_allclose(opt[0], q0)
+        np.testing.assert_allclose(opt[-1], q1)
+        for a, b in zip(opt[:-1], opt[1:], strict=True):
+            self.assertTrue(_edge_free(checker, a, b, 0.02, 0.0))
+
+        guarded = shortcut_path(checker, rrt, seed=3, min_clearance=0.0015)
+        self.assertGreaterEqual(dense_min(guarded) * 1000.0, 1.5 - 1e-2)
 
 if __name__ == "__main__":
     unittest.main()

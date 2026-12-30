@@ -5,15 +5,25 @@ Waypoint IK and height probes use ``robot.eval_data`` and never step physics.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
 
 from .calibration import apply_calibration_to_model
+from .compose import load_spec
 from .kinematics import fk_pose, solve_ik_trajectory, tcp_line_targets
-from .planning import CollisionChecker, PlanningError, _edge_free, plan_collision_free
+from .planning import (
+    CollisionChecker,
+    PlanningError,
+    _edge_free,
+    _path_free,
+    optimize_path_clearance,
+    plan_collision_free,
+)
 from .trajectory import JointTrajectory, plan_joint_waypoints
 
 if TYPE_CHECKING:
@@ -244,7 +254,7 @@ def plan_detour_trajectory(
 
 
 def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
-                 seed: int = 0) -> tuple[np.ndarray, str | None]:
+                 seed: int = 0, target_clearance: float = 0.0) -> tuple[np.ndarray, str | None]:
     """Return arm waypoints and a failure reason."""
     q0, q1, ends, reason = _check_segment_endpoints(q0, q1, checker)
     if reason is not None:
@@ -255,11 +265,15 @@ def plan_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, *,
         path = plan_collision_free(q0, q1, checker=checker, check_res=_CHECK_RES, seed=seed)
     except PlanningError:
         return ends, "collision"
+    if target_clearance > 0.0 and path.shape[0] > 2:
+        path = optimize_path_clearance(
+            checker, path, target_clearance=target_clearance, check_res=_CHECK_RES
+        )
     return path, None
 
 
 def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker, line: np.ndarray | None, *,
-                      seed: int = 0) -> tuple[np.ndarray, str | None, bool]:
+                      seed: int = 0, target_clearance: float = 0.0) -> tuple[np.ndarray, str | None, bool]:
     """Check a segment the executor runs as a TCP straight line; return ``(waypoints, reason, detour)``.
 
     ``line`` holds the arm joints along that line (``tcp_line_path``), ``None`` when IK fails on it.
@@ -269,8 +283,8 @@ def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker,
     q0, q1, ends, reason = _check_segment_endpoints(q0, q1, checker)
     if reason is not None:
         return ends, reason, False
-    if line is not None and all(_within_limits(q, checker) for q in line) and not any(
-            _segment_blocked(checker, qa, qb) for qa, qb in zip(line[:-1], line[1:], strict=True)):
+    if line is not None and all(_within_limits(q, checker) for q in line) and _path_free(
+            checker, line, _CHECK_RES, None):
         return ends, None, False
     if not _segment_blocked(checker, q0, q1):
         return ends, None, True
@@ -278,6 +292,10 @@ def plan_line_segment(q0: np.ndarray, q1: np.ndarray, checker: CollisionChecker,
         path = plan_collision_free(q0, q1, checker=checker, check_res=_CHECK_RES, seed=seed)
     except PlanningError:
         return ends, "collision", False
+    if target_clearance > 0.0 and path.shape[0] > 2:
+        path = optimize_path_clearance(
+            checker, path, target_clearance=target_clearance, check_res=_CHECK_RES
+        )
     return path, None, True
 
 
@@ -319,12 +337,82 @@ def _base_world_pairs(names: set[str]) -> list[tuple[str, str]]:
     return [(base_name, "world") for base_name in _BASE_BODIES if base_name in names]
 
 
+_SUPPORT_GEOM_NAMES = ("floor", "pick_stand", "place_stand")
+
+
+def _support_geom_names(model: mujoco.MjModel) -> tuple[str, ...]:
+    names: list[str] = []
+    for g in range(model.ngeom):
+        gname = model.geom(g).name
+        if gname and (gname in _SUPPORT_GEOM_NAMES or gname.startswith("feed_stand")):
+            names.append(gname)
+    return tuple(names)
+
+
+def held_object_context(
+    checker: CollisionChecker,
+    body_name: str | None,
+    flange_body: str | None,
+    grasp_q: np.ndarray | None,
+    *,
+    allow_support_contact: bool = False,
+):
+    """Attach free-joint ``body_name`` rigidly to ``flange_body`` at ``grasp_q`` while held.
+
+    Returns a no-op context when ``body_name`` is absent or not a free-joint body in ``checker.model``.
+    ``allow_support_contact=True`` ignores resting contacts between the held cube and the table/stands
+    during lift-off and table placement while still checking all obstacles and arm links.
+    """
+    if body_name is None or flange_body is None or grasp_q is None:
+        return contextlib.nullcontext()
+    body_id = mujoco.mj_name2id(checker.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+    if body_id < 0:
+        return contextlib.nullcontext()
+    jnt_num = int(checker.model.body_jntnum[body_id])
+    jnt_adr = int(checker.model.body_jntadr[body_id])
+    if jnt_num != 1 or int(checker.model.jnt_type[jnt_adr]) != int(mujoco.mjtJoint.mjJNT_FREE):
+        return contextlib.nullcontext()
+    qadr = int(checker.model.jnt_qposadr[jnt_adr])
+    saved_cube = checker.data.qpos[qadr:qadr + 7].copy()
+    try:
+        checker.data.qpos[qadr:qadr + 7] = checker.model.qpos0[qadr:qadr + 7]
+        rel_pos, rel_quat = checker.body_relative_pose(grasp_q, body_name, flange_body)
+    finally:
+        checker.data.qpos[qadr:qadr + 7] = saved_cube
+    ignore_geoms = _support_geom_names(checker.model) if allow_support_contact else ()
+    return checker.attached_body(
+        body_name,
+        flange_body,
+        rel_pos,
+        rel_quat,
+        ignore_bodies=tuple(checker._intra_gripper_bodies),
+        ignore_geoms=ignore_geoms,
+    )
+
+
+def _scene_body_names(scene) -> tuple[Any, set[str]]:
+    if isinstance(scene, mujoco.MjModel):
+        return scene, {scene.body(i).name for i in range(scene.nbody)}
+    if isinstance(scene, mujoco.MjSpec):
+        spec = scene.copy()
+    elif isinstance(scene, str) and scene.lstrip().startswith("<"):
+        spec = mujoco.MjSpec.from_string(scene)
+    elif isinstance(scene, (str, Path)):
+        spec = load_spec(scene, scene=True)
+    else:
+        return scene, set()
+    return spec, {b.name for b in spec.bodies if b.name}
+
+
 def _make_task_checker(scene, ignore_bodies: Any) -> CollisionChecker:
-    checker = CollisionChecker(scene, safety_margin=0.0, query_margin=0.01)
-    names = {checker.model.body(i).name for i in range(checker.model.nbody)}
-    checker.add_ignore_pairs([*_finger_pairs(names), *_base_world_pairs(names)])
-    checker.add_ignore_bodies(ignore_bodies(names))
-    return checker
+    resolved_scene, names = _scene_body_names(scene)
+    return CollisionChecker(
+        resolved_scene,
+        safety_margin=0.0,
+        query_margin=0.01,
+        ignore_pairs=[*_finger_pairs(names), *_base_world_pairs(names)],
+        ignore_bodies=ignore_bodies(names),
+    )
 
 
 def make_checker(scene) -> CollisionChecker:
@@ -428,6 +516,9 @@ def _plan_cycle_phases(
     grasp_phase_name: str,
     drop_phase_name: str,
     extra_drop_reasons: tuple[str | None, ...] = (),
+    held_body: str | None = None,
+    flange_body: str | None = None,
+    allow_drop_support_contact: bool = False,
     detour_max_vel: float = DETOUR_MAX_VEL,
     detour_max_acc: float = DETOUR_MAX_ACC,
     dt: float = _DETOUR_DEFAULT_DT,
@@ -453,25 +544,43 @@ def _plan_cycle_phases(
 
     phases.append(_check_grasp_phase(grasp_phase_name, spec, grasp_gap_m, allow_vacuum=allow_vacuum))
 
-    def motion(base_name: str, q0: np.ndarray | None, q1: np.ndarray | None) -> None:
+    def motion(
+        base_name: str,
+        q0: np.ndarray | None,
+        q1: np.ndarray | None,
+        *,
+        with_held: bool = False,
+        allow_support: bool = False,
+    ) -> None:
         phase_name = f"{base_name}{tag}"
         if q0 is None or q1 is None:
             phases.append(PhaseResult(phase_name, "fail", "ik"))
             return
-        reasons = _connect(base_name, [(phase_name, q0, q1)], checker, segments, line, **connect_kw)
+        ctx = (
+            held_object_context(
+                checker, held_body, flange_body, grasp_q, allow_support_contact=allow_support
+            )
+            if with_held
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            reasons = _connect(base_name, [(phase_name, q0, q1)], checker, segments, line, **connect_kw)
         phases.append(_phase(phase_name, reasons))
 
-    motion("抬起", grasp_q, home_q)
-    motion("运送", home_q, above_q)
+    motion("抬起", grasp_q, home_q, with_held=True, allow_support=True)
+    motion("运送", home_q, above_q, with_held=True, allow_support=False)
 
     drop_reasons: list[str | None] = []
     drop_base = drop_phase_name[:-len(tag)] if tag and drop_phase_name.endswith(tag) else drop_phase_name
     if above_q is None or drop_q is None:
         drop_reasons.append("ik")
     else:
-        drop_reasons.extend(_connect(drop_base, [
-            (drop_phase_name, above_q, drop_q),
-        ], checker, segments, line, **connect_kw))
+        with held_object_context(
+            checker, held_body, flange_body, grasp_q, allow_support_contact=allow_drop_support_contact
+        ):
+            drop_reasons.extend(_connect(drop_base, [
+                (drop_phase_name, above_q, drop_q),
+            ], checker, segments, line, **connect_kw))
     drop_reasons.extend(extra_drop_reasons)
     phases.append(_phase(drop_phase_name, drop_reasons))
 
@@ -530,6 +639,9 @@ def preflight_pick_place(robot, config, *, checker: CollisionChecker | None = No
         line=line,
         grasp_phase_name="闭合",
         drop_phase_name="放置",
+        held_body="cube",
+        flange_body=f"link{n_arm}",
+        allow_drop_support_contact=True,
         detour_max_vel=DETOUR_MAX_VEL,
         detour_max_acc=DETOUR_MAX_ACC,
         dt=_robot_dt(robot),
@@ -608,6 +720,9 @@ def preflight_box_pack(robot, config, cycles: int = 1, *, checker: CollisionChec
             grasp_phase_name=f"抓取{tag}",
             drop_phase_name=f"释放{tag}",
             extra_drop_reasons=extra_drop,
+            held_body=f"cube_{i}",
+            flange_body=f"link{n_arm}",
+            allow_drop_support_contact=False,
             detour_max_vel=DETOUR_MAX_VEL * speed_scale,
             detour_max_acc=DETOUR_MAX_ACC * speed_scale,
             dt=dt,

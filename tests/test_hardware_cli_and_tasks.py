@@ -1002,3 +1002,44 @@ def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fa
     obs_prog = hardware.compile_hardware_program(obs_robot, obs_report, config.pick_place, make_checker(obs_model))
     assert any(s.kind == "joint" for s in obs_prog.segments)
     assert obs_prog.min_distance_m >= 0.0
+
+
+def test_hardware_program_checks_held_cube_against_transport_obstacles():
+    """compile_hardware_program rejects a straight line whose held cube hits a low bar, and compiles the detour."""
+    fake = FakeXArmAPI()
+    fake.tcp_offset = [0.0, 0.0, 178.6, 0.0, 0.0, 0.0]
+    fake.tcp_load = [0.75, [0.0, 0.0, 65.0]]
+    fake.physical_q[:6] = HARDWARE_START_Q6
+    config = load_pick_place("xarm6", "gripper_g2", None, None)
+
+    clean_robot = XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        scene=config.scene,
+        model_path=config.scene_spec(),
+        calibration=CALIB_PATH,
+        read_only=True,
+        arm_api=fake,
+    )
+    clean_report = preflight_pick_place(clean_robot, config)
+    assert clean_report.ok and not clean_report.segments["运送"].detour
+
+    bar_spec = config.scene_spec()
+    bar = bar_spec.worldbody.add_body(name="low_bar", pos=[0.30, 0.15, 0.10])
+    bar.add_geom(name="low_bar_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.01, 0.03])
+    bar_robot = XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        scene=config.scene,
+        model_path=bar_spec,
+        calibration=CALIB_PATH,
+        read_only=True,
+        arm_api=fake,
+    )
+    with pytest.raises(SafetyGateError, match="collides"):
+        hardware.compile_hardware_program(bar_robot, clean_report, config.pick_place, make_checker(bar_spec))
+
+    detour_report = preflight_pick_place(bar_robot, config, checker=make_checker(bar_spec))
+    assert detour_report.ok and detour_report.segments["运送"].detour
+    prog = hardware.compile_hardware_program(bar_robot, detour_report, config.pick_place, make_checker(bar_spec))
+    assert prog.min_distance_m >= 0.0

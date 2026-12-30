@@ -28,7 +28,12 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import SimRobot, plan_joint_waypoints
-from ufactory_mujoco.planning import CollisionChecker, plan_collision_free, shortcut_path
+from ufactory_mujoco.planning import (
+    CollisionChecker,
+    optimize_path_clearance,
+    plan_collision_free,
+    shortcut_path,
+)
 from ufactory_mujoco.robots import model_dir
 
 SCENE = model_dir("xarm6") / "scene_obstacles.xml"
@@ -67,6 +72,7 @@ def _timed_trajectory(checker: CollisionChecker, path: np.ndarray):
 
 def run_avoidance(robot: SimRobot, checker: CollisionChecker, *, seed: int = 0,
                   step: float = 0.15, max_iter: int = 2000,
+                  target_clearance: float = 0.0,
                   preview: bool = False) -> dict:
     """Plan and execute start->goal around the obstacles; returns metric dict."""
     q_start = key_qpos(robot.model, START_KEY)
@@ -76,10 +82,12 @@ def run_avoidance(robot: SimRobot, checker: CollisionChecker, *, seed: int = 0,
     waypoints = plan_collision_free(q_start, q_goal, checker=checker,
                                     seed=seed, step=step, max_iter=max_iter)
     short = shortcut_path(checker, waypoints, seed=seed)
+    if target_clearance > 0.0:
+        short = optimize_path_clearance(checker, short, target_clearance=target_clearance)
     traj, method = _timed_trajectory(checker, short)
 
     path_states = np.linspace(0.0, 1.0, 61)[:, None] * (q_goal - q_start) + q_start
-    clearances = [checker.min_distance(q) for q in np.vstack([short, traj.q[::20]])]
+    clearances = [checker.min_distance(q) for q in np.vstack([short, traj.q])]
     finite = [d for d in clearances if np.isfinite(d)]
 
     metrics = {
@@ -167,6 +175,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0, help="RRT/shortcut seed (default: 0)")
     ap.add_argument("--safety-margin", type=_nonnegative_float, default=0.002,
                     help="planning clearance in meters (default: 0.002)")
+    ap.add_argument("--target-clearance", type=_nonnegative_float, default=0.0,
+                    help="optional clearance optimization target in meters (default: 0.0, disabled)")
     ap.add_argument("--step", type=_positive_float, default=0.15, help="RRT steer step (rad)")
     ap.add_argument("--max-iter", type=_positive_int, default=2000)
     args = ap.parse_args()
@@ -174,7 +184,9 @@ def main() -> None:
     checker = CollisionChecker(SCENE, safety_margin=args.safety_margin)
     with SimRobot(SCENE, viewer=not args.headless) as robot:
         metrics = run_avoidance(robot, checker, seed=args.seed, step=args.step,
-                                max_iter=args.max_iter, preview=not args.headless)
+                                max_iter=args.max_iter,
+                                target_clearance=args.target_clearance,
+                                preview=not args.headless)
 
     print(f"\nstraight-line baseline: blocked={metrics['straight_blocked']} "
           f"({metrics['straight_colliding_samples']}/{SAMPLES} samples collide, "
