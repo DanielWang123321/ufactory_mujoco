@@ -1,4 +1,4 @@
-"""Independent rigid-body dynamics reference backend (MuJoCo RNEA) and simulation probes."""
+"""Same-model MuJoCo rigid-body reference calculations and simulation probes."""
 
 from __future__ import annotations
 
@@ -29,7 +29,11 @@ DEFAULT_GRAVITY_VECTOR = (0.0, 0.0, -9.81)
 
 
 class MujocoRneaReference:
-    """Isolated zero-armature, zero-damping, zero-friction MuJoCo RNEA/CRBA oracle."""
+    """Run RNEA and CRBA on a separate instance of the same arm MJCF.
+
+    Clearing armature, damping and friction isolates rigid-body terms. Both
+    instances still share the link masses, centers of mass and inertias.
+    """
 
     backend_name = "mujoco_rnea"
 
@@ -75,7 +79,7 @@ def load_reference_backend(
     required: bool = False,
     gravity_vector: Sequence[float] | None = None,
 ) -> MujocoRneaReference | None:
-    """Load the requested independent reference dynamics backend."""
+    """Load the same-model MuJoCo reference unless explicitly disabled."""
     choice = (backend or "auto").strip().lower()
     if choice == "none":
         if required:

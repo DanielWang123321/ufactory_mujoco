@@ -21,13 +21,21 @@
 
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
-| `dynamics-sim-check` | MuJoCo 与解析 RNEA（`mujoco-rnea`）对账 | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真；支持 `--no-calibration`（`--nominal-model`） |
+| `dynamics-sim-check` | MuJoCo 同模型自检（`mujoco-rnea`） | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真，支持 `--no-calibration`（`--nominal-model`） |
 | `dynamics-sim-collision-check` | 控制器内部仿真自碰撞检查（不动实体关节） | 不接收 | 须传 `--confirm-controller-sim`；不写工具/动力学配置（不改 `tcp_offset`、`tcp_load`、`gravity_direction`、`report_tau_or_i`，传 `--clear-tcp-offset` 返回退出码 `2`）；按需切换仿真模式、自碰撞与就绪/停机；退出回读发现设置被改写或报错即失败 |
 | `dynamics-hardware-check` | 真机 20 姿态力矩验证（关节速度硬限制 `<= 40 °/s`） | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 只读预检正装裸臂配置（`is_simulation_robot=False`、F/T 未启用、`tcp_load` 质量与质心为 `0`、`tcp_offset=0`、`world_offset=0`、`gravity_direction=[0, 0, -1]`，`estimated` 模式要求 `report_tau_or_i=0`、`current` 模式检查 `arm.currents` 可读；全程不改写工具/动力学配置，传已废弃的 `--clear-tcp-offset` / `--clear-tcp-load` 返回退出码 `2`，退出回读发现设置被外部改动即判失败）；首点预检失败立即中止；拒绝不安全 `return_home()`；`--dry-run` 仍算 MuJoCo PD 持位力矩但不连真机；真机运动须 `--confirm-real` |
 | `dynamics-report-compare` | 对比两份 JSONL / CSV 验证报告 | 不接收 | 拒绝比较 `--torque-source` 不同的报告 |
 
 - **标定查找顺序（`dynamics-*-check`）**：`--kinematics-yaml` → `--kinematics-suffix` → 环境变量 `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配（传入 `--ip` 时），或传 `--no-calibration`（兼容别名 `--nominal-model`）。
 - **电机电流模式（`dynamics-hardware-check --torque-source current`）**：改用电机电流 × `kt_output` 代替控制器估计力矩比对，静止时只判定 `±frictionloss` 区间之外的部分；报告保留实测力矩，并逐关节给出区间、区间占比和区间外力矩。真机运行期间还会只读录制 30000 端口 250 Hz 流（可用 `--save-rt30000` 保存原始 `.npz`），并在控制台与 JSONL 中输出只作信息展示的运动段检查（逐关节刚体 / +阻尼 / 完整模型 RMS、库仑幅值与 `frictionloss` 之比及正负向模型偏差）。
+
+### 如何解读静态检查
+
+`--reference-backend auto` 默认选择 `mujoco-rnea`。它在单独的 MuJoCo 实例中加载同一份机械臂 MJCF，将 armature、阻尼和摩擦清零。**L2b** 在仿真角 `q_actual` 下比较 PD 持位力矩与重力矩。**L3a** 在同一仿真角下扣除仿真侧的 armature 后比较质量矩阵。两侧共用的连杆参数即使有误，这两项也可能通过。
+
+**L3b** 用真机实测角 `q_real` 下的重力矩与原始实测力矩比较。电流模式下，L3b 只计算超出 `G(q_real) ± frictionloss` 的部分。**L1** 和逐关节报告仍以 PD 持位力矩为摩擦带中心。JSONL 中的目标角 `q`、仿真角 `q_actual` 和真机角 `q_real` 均以弧度表示。纯仿真不计算 L3b。旧版报告的 L3b 使用仿真角，可能未记录 `q_real`。
+
+NumPy 测试用同一份 MJCF 交叉核对算法。另有测试将每个活动连杆的质量、质心和惯量张量与[固定版本的 xarm_ros2 数据](../../tests/fixtures/arm_inertial_reference.yaml)逐项对照，可发现模型参数偏离发布值的情况，无法据此确认某台真机的实际参数。
 
 ## 静态力矩验证（控制器估计值）
 

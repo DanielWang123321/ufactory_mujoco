@@ -21,13 +21,21 @@ Use these standalone `dynamics-*` commands for 20-pose `ufactory_genesis` Schema
 
 | Command | Purpose | Dynamics flags | Calibration / safety gates |
 | :--- | :--- | :--- | :--- |
-| `dynamics-sim-check` | MuJoCo vs analytical RNEA (`mujoco-rnea`) | `--dynamics-profile`, `--dynamics-calibration`, `--dynamics-calibration-dir` | Simulation only; supports `--no-calibration` (`--nominal-model`) |
+| `dynamics-sim-check` | Same-model MuJoCo consistency checks (`mujoco-rnea`) | `--dynamics-profile`, `--dynamics-calibration`, `--dynamics-calibration-dir` | Simulation only, supports `--no-calibration` (`--nominal-model`) |
 | `dynamics-sim-collision-check` | Controller internal sim check without moving physical joints | Not accepted | Requires `--confirm-controller-sim`; does not write tool/dynamics config (leaves `tcp_offset`, `tcp_load`, `gravity_direction`, `report_tau_or_i` unchanged; rejects `--clear-tcp-offset` with exit `2`); switches sim mode, self-collision, and ready/stop as needed; fails closed on exit readback change/error |
 | `dynamics-hardware-check` | Real 20-pose torque check (joint speed capped at `<= 40 °/s`) | `--dynamics-profile`, `--dynamics-calibration`, `--dynamics-calibration-dir` | Read-only bare-arm precheck (`is_simulation_robot=False`, F/T off, `tcp_load` mass & CoM `0`, `tcp_offset=0`, `world_offset=0`, `gravity_direction=[0, 0, -1]`, `report_tau_or_i=0` for `estimated` or readable `arm.currents` for `current`; never writes tool/dynamics config, rejects retired `--clear-tcp-offset` / `--clear-tcp-load` with exit `2`, and fails closed on exit readback drift); aborts if pose 1 fails; refuses unsafe `return_home()`; `--dry-run` computes MuJoCo PD hold torques without connecting to hardware; `--confirm-real` required for hardware motion |
 | `dynamics-report-compare` | Compare two JSONL/CSV validation reports | Not accepted | Refuses to compare reports with different `--torque-source` |
 
 - **Calibration lookup (`dynamics-*-check`)**: `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → automatic match from the last 6 characters of the connected controller SN (when `--ip` is set), or `--no-calibration` (alias `--nominal-model`).
 - **Motor-current mode (`dynamics-hardware-check --torque-source current`)**: compares motor current × `kt_output` instead of controller estimated torque, judging only the part outside a `±frictionloss` band at standstill. Reports retain the measured torque and add the band, band use, and outside-band torque per joint. Hardware runs also record the read-only port-30000 250 Hz stream during pose-to-pose moves (`--save-rt30000` saves the raw `.npz`) and print an informational motion-segment check (per-joint rigid / +damping / full-model RMS, Coulomb ratio to `frictionloss`, and pos/neg model bias in the console and JSONL).
+
+### Reading the static checks
+
+`--reference-backend auto` selects `mujoco-rnea`. It loads the same arm MJCF in a separate MuJoCo instance and clears armature, damping and friction. **L2b** compares the PD hold with gravity at the simulated angles `q_actual`. **L3a** compares the mass matrices there after subtracting the simulated armature. Both checks can pass with the same incorrect link parameters on both sides.
+
+**L3b** compares gravity at the measured angles `q_real` with the raw hardware torque. In current mode L3b counts only the excess outside `G(q_real) ± frictionloss`. **L1** and the joint report use the PD hold as their band center. JSONL keeps the command `q`, simulated `q_actual` and measured `q_real` in radians. Simulation-only runs omit L3b. Older reports used simulated angles for L3b and may lack `q_real`.
+
+The NumPy tests cross-check the algorithms using the same MJCF. Separate tests compare each moving link's mass, center of mass and inertia tensor with the [pinned xarm_ros2 data](../../tests/fixtures/arm_inertial_reference.yaml). This detects changes from the published parameters. It cannot establish the physical parameters of a particular arm.
 
 ## Static Torque Validation (Estimated)
 

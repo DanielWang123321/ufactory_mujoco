@@ -13,8 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
+import mujoco
 import numpy as np
 import pytest
+import yaml
 from _helpers import (
     body_inertia_tensor,
     load_jsonl_records as _load_jsonl,
@@ -270,9 +272,65 @@ def test_build_static_pose_analysis_and_l1_isolation():
     assert sample.status == ValidationStatus.PASS
     l2b = next(layer for layer in sample.static_layers if layer.layer == LAYER_L2B)
     assert l2b.severity in {"warn", "fail"}
+    assert sample.l3b_l2_err is None and sample.reference_gravity_tau is None
+    assert any("L3b" in warning for warning in sample.static_warnings)
 
     analysis = build_static_pose_analysis("0", np.zeros(6), _sim_sample(), runtime_profile=runtime, reference=None)
     assert [layer.layer for layer in analysis.layers] == [LAYER_L2A]
+
+
+@pytest.mark.parametrize(
+    ("measured", "band", "expected_l1", "expected_l3b"),
+    [(10.7, None, 2.7, -0.7), (10.7, 1.0, 1.7, 0.0), (8.7, 1.0, 0.0, 0.3), (11.3, 1.0, 2.3, -0.3)],
+)
+def test_l3b_uses_recorded_hardware_gravity_and_raw_torque(measured, band, expected_l1, expected_l3b):
+    # A replay can have G(q_real) but no recorded hardware angles.
+    j2 = np.eye(6)[1]
+    sim = _sim_sample(pd_hold=8.0 * j2)
+    reference = create_autospec(MujocoRneaReference, instance=True)
+    reference.gravity.return_value = 7.5 * j2
+    reference.rnea.return_value = 7.5 * j2
+    reference.mass_matrix.return_value = np.eye(6)
+    sample = build_dynamics_sample(
+        SafePose("0", np.zeros(6), 108.0),
+        sim,
+        tau_real=measured * j2,
+        reference=reference,
+        reference_gravity_tau=10.0 * j2,
+        friction_band=None if band is None else np.full(6, band),
+    )
+    assert sample.l2_err == pytest.approx(expected_l1)
+    np.testing.assert_allclose(sample.signed_err, (8.0 - measured) * j2)
+    assert sample.l2b_l2_err == pytest.approx(0.5)
+    assert sample.l3a_mass_rel_fro == 0.0
+    assert sample.pin_G_l2 == 10.0
+    assert sample.l3b_l2_err == pytest.approx(abs(expected_l3b))
+    layer = next(layer for layer in sample.static_layers if layer.layer == LAYER_L3B)
+    np.testing.assert_allclose(layer.signed_err, expected_l3b * j2, atol=1e-12)
+
+
+def test_l3b_requires_settled_measurement_and_valid_gravity():
+    reference = load_reference_backend("xarm6")
+    q_real = np.linspace(0.1, 0.6, 6)
+    pose = SafePose("0", np.zeros(6), 108.0)
+    measured = reference.gravity(q_real)
+    sample = build_dynamics_sample(pose, _sim_sample(), reference=reference, tau_real=measured, q_real=q_real)
+    assert sample.l3b_l2_err == pytest.approx(0.0)
+    np.testing.assert_allclose(sample.reference_gravity_tau, measured)
+    for kwargs in (
+        {"tau_real": measured, "q_real": q_real, "real_settled": False},
+        {"tau_real": np.full(6, np.nan), "q_real": q_real},
+        {"tau_real": measured, "q_real": np.full(6, np.nan)},
+        {"tau_real": measured, "reference_gravity_tau": np.full(6, np.nan)},
+        {"tau_real": measured, "reference_gravity_tau": np.ones(1)},
+    ):
+        sample = build_dynamics_sample(pose, _sim_sample(), reference=reference, **kwargs)
+        assert sample.l3b_l2_err is None
+        assert any("L3b skipped" in warning for warning in sample.static_warnings)
+        assert [layer.layer for layer in sample.static_layers] == [LAYER_L2A, LAYER_L2B, LAYER_L3A]
+    sim_only = build_dynamics_sample(pose, _sim_sample(), reference=reference)
+    assert sim_only.l3b_l2_err is None
+    np.testing.assert_allclose(sim_only.reference_gravity_tau, reference.gravity(sim_only.q_actual))
 
 
 
@@ -668,7 +726,7 @@ def _numpy_rnea(
 
 
 def _numpy_mass_matrix(chain: list[dict[str, object]], q: np.ndarray) -> np.ndarray:
-    """Independent pure-NumPy composite rigid-body mass matrix via geometric Jacobians."""
+    """Sum each link's mass and inertia contributions using geometric Jacobians."""
     n = len(chain)
     rot_w: list[np.ndarray] = []
     pos_w: list[np.ndarray] = []
@@ -699,8 +757,8 @@ def _numpy_mass_matrix(chain: list[dict[str, object]], q: np.ndarray) -> np.ndar
 
 
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
-def test_mujoco_rnea_matches_independent_numpy_rnea_and_crba(robot_key: str):
-    """Cross-check MuJoCo RNEA/CRBA against an independent pure-NumPy MJCF-XML solver (0 external deps)."""
+def test_mujoco_rnea_and_crba_match_numpy_dynamics(robot_key: str):
+    """Cross-check MuJoCo's algorithms with NumPy using the same MJCF parameters."""
     runtime = get_robot_runtime_profile(robot_key)
     chain = _parse_mjcf_serial_chain(runtime.model.model_path)
     assert len(chain) == runtime.model.dof
@@ -727,7 +785,7 @@ def test_mujoco_rnea_matches_independent_numpy_rnea_and_crba(robot_key: str):
 
 
 def test_mujoco_rnea_calibrated_matches_independent_numpy_rnea(tmp_path: Path):
-    """Calibrated KinematicsCalibration origin shifts match independent pure-NumPy RNEA/CRBA."""
+    """Cross-check calibrated joint origins with NumPy RNEA and a Jacobian-based mass matrix."""
     from _helpers import write_synthetic_calibration_yaml
 
     from ufactory_mujoco.calibration import load_kinematics_calibration
@@ -764,74 +822,65 @@ def test_reference_backend_rejects_pinocchio_and_removed_symbols():
 
 
 
-@pytest.mark.parametrize(
-    ("robot_key", "expected_masses", "expected_coms", "expected_total_mass"),
-    [
-        (
-            "xarm5",
-            (2.527, 2.242, 2.24, 1.345, 0.173),
-            (
-                (-0.000164, 0.03594, -0.0065),
-                (0.04084, -0.2403, 0.03254),
-                (0.072, 0.2363, 0.00083),
-                (0.06824, 0.03342, 0.00264),
-                (0.0008, -0.00359, -0.01326),
-            ),
-            8.5270,
-        ),
-        (
-            "xarm6",
-            (2.531, 2.242, 2.019, 1.361, 1.345, 0.173),
-            (
-                (-0.00017, 0.03575, -0.00647),
-                (0.04084, -0.2403, 0.0324),
-                (0.0714, 0.1268, 0.0109),
-                (0.000185, 0.01466, -0.02197),
-                (0.0682, 0.03342, 0.00263),
-                (0.00084, -0.00359, -0.01326),
-            ),
-            9.6710,
-        ),
-        (
-            "xarm7",
-            (2.507, 2.2812, 2.0, 2.1212, 1.36, 1.345, 0.17),
-            (
-                (0.0002, 0.03578, -0.006443),
-                (-0.00022, -0.13322, 0.02018),
-                (0.0464, -0.022, -0.00804),
-                (0.0703, -0.12318, 0.0131),
-                (0.000192, 0.014597, -0.02198),
-                (0.06824, 0.033418, 0.00264),
-                (0.0, -0.0036, -0.01325),
-            ),
-            11.7844,
-        ),
-    ],
-)
-def test_xarm_1305_uj_br_2403_link_inertials(
-    robot_key: str,
-    expected_masses: tuple[float, ...],
-    expected_coms: tuple[tuple[float, float, float], ...],
-    expected_total_mass: float,
-):
-    import mujoco
+@pytest.fixture(scope="module")
+def arm_inertial_reference():
+    path = ROOT / "tests" / "fixtures" / "arm_inertial_reference.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert set(data) == set(ALL_ROBOTS)
+    return data
 
+
+def _inertia_matrix(components: Sequence[float]) -> np.ndarray:
+    ixx, iyy, izz, ixy, ixz, iyz = components
+    return np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
+
+
+def _assert_link_inertials(model: mujoco.MjModel, robot_key: str, links: dict) -> None:
+    # Lite6 and UF850 encode rounded principal moments and quaternions in the MJCF.
+    tolerance = 5e-6 if robot_key in {"lite6", "uf850"} else 1e-10
+    assert set(links) == {f"link{i + 1}" for i in range(model.nv)}
+    for name, expected in links.items():
+        body = model.body(name)
+        label = f"{robot_key}.{name}"
+        assert body.mass[0] == pytest.approx(expected["mass"], rel=0.0, abs=1e-12), f"{label} mass"
+        np.testing.assert_allclose(body.ipos, expected["com"], rtol=0.0, atol=1e-12, err_msg=f"{label} COM")
+        tensor = _inertia_matrix(expected["inertia"])
+        relative_error = np.linalg.norm(body_inertia_tensor(model, body.id) - tensor) / np.linalg.norm(tensor)
+        assert relative_error < tolerance, f"{label} inertia relative Frobenius error {relative_error:.3e}"
+
+
+@pytest.mark.parametrize(
+    ("robot_key", "expected_total_mass"),
+    [("xarm5", 8.527), ("xarm6", 9.671), ("xarm7", 11.7844), ("lite6", 5.922), ("uf850", 13.975)],
+)
+def test_arm_link_inertials(robot_key: str, expected_total_mass: float, arm_inertial_reference):
     runtime = get_robot_runtime_profile(robot_key)
     model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))
-    dof = runtime.model.dof
-    assert dof == len(expected_masses)
-    masses = []
-    for i, (exp_m, exp_com) in enumerate(zip(expected_masses, expected_coms, strict=True), start=1):
-        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"link{i}")
-        assert bid >= 0
-        m_val = float(model.body_mass[bid])
-        masses.append(m_val)
-        assert math.isclose(m_val, exp_m, rel_tol=0.0, abs_tol=1e-12)
-        np.testing.assert_allclose(model.body_ipos[bid], exp_com, rtol=0.0, atol=1e-12)
-    assert math.isclose(sum(masses), expected_total_mass, rel_tol=0.0, abs_tol=1e-9)
-    issues = validate_mjcf_dynamics(model, dof=dof)
+    links = arm_inertial_reference[robot_key]["links"]
+    assert model.nv == runtime.model.dof
+    _assert_link_inertials(model, robot_key, links)
+    mass = sum(model.body(name).mass[0] for name in links)
+    assert mass == pytest.approx(expected_total_mass, rel=0.0, abs=1e-9)
+    issues = validate_mjcf_dynamics(model, dof=runtime.model.dof)
     assert [issue for issue in issues if issue.severity == "ERROR"] == []
 
+
+@pytest.mark.parametrize("field", ["mass", "COM", "inertia", "inertia orientation"])
+def test_link_inertial_reference_rejects_plausible_edits(field, arm_inertial_reference):
+    runtime = get_robot_runtime_profile("xarm6")
+    model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))
+    body = model.body("link3")
+    if field == "mass":
+        body.mass[0] *= 1.1
+    elif field == "COM":
+        body.ipos[0] += 0.005
+    elif field == "inertia":
+        body.inertia[:] *= 2
+    else:
+        body.iquat[:] = [1, 0, 0, 0]
+    assert not any(issue.severity == "ERROR" for issue in validate_mjcf_dynamics(model, dof=runtime.model.dof))
+    with pytest.raises(AssertionError, match=f"xarm6[.]link3 {field.split()[0]}"):
+        _assert_link_inertials(model, "xarm6", arm_inertial_reference["xarm6"]["links"])
 
 
 _XARM_BASE_INERTIAL = (
@@ -867,11 +916,8 @@ def test_xarm_and_uf850_link_base_inertials(
     expected_bare_total_mass: float,
 ):
     """xArm5/6/7 (Xarm+_P01) and UF850 (Arm850_P01) share SolidWorks link_base inertials."""
-    import mujoco
-
     expected_mass, expected_com, fi, expected_principal = base_inertial
-    ixx, iyy, izz, ixy, ixz, iyz = fi
-    expected_tensor = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
+    expected_tensor = _inertia_matrix(fi)
 
     runtime = get_robot_runtime_profile(robot_key)
     model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))

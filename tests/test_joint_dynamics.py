@@ -494,6 +494,9 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
         return tau / kt
 
     session = fake_hardware_session(currents)
+    sample_at_hold = session.sample_at_hold.side_effect
+    measured_offset = np.array([0.0, 0.001, 0.0, 0.0, 0.0, 0.0])
+    session.sample_at_hold.side_effect = lambda q, **kw: sample_at_hold(np.asarray(q) + measured_offset, **kw)
     monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr(
         dyn_cli,
@@ -519,7 +522,10 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
     band = GENESIS_07B6D83["xarm6"]["raw_frictionloss"]
     assert samples[0]["friction_band_nm"] == band
     for s in samples:
-        # the reports keep the measured kt_out * current; only the verdict uses the band
+        # L3b uses the hardware pose. L1 and the per-joint report keep the PD center.
+        np.testing.assert_allclose(s["q_real"], np.asarray(s["q"]) + measured_offset)
+        np.testing.assert_allclose(s["reference_gravity_tau"], gravity.gravity(s["q_real"]), atol=1e-10)
+        assert s["l3b_l2_err"] == pytest.approx(max(offset_nm - band[1], 0.0), abs=1e-8)
         assert s["tau_real"] == pytest.approx(s["tau_current"])
         assert s["torque_compare"]["source_sdk"] == "kt_output_x_motor_current_mean"
         j2 = s["torque_compare"]["joints"][1]

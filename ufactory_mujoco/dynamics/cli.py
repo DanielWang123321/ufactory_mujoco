@@ -888,7 +888,6 @@ def _sample_hardware_poses(
                     session.stop()
                 raise
 
-            ref_g = reference.gravity(real.q) if reference is not None else None
             tau_measured = real.tau
             tau_stats = (real.tau_median, real.tau_std, real.tau_min, real.tau_max)
             friction_band = None
@@ -928,6 +927,7 @@ def _sample_hardware_poses(
                 pose,
                 sim_for_compare,
                 runtime_profile=runtime,
+                q_real=real.q,
                 tau_real=tau_measured,
                 tau_real_median=tau_stats[0],
                 tau_real_std=tau_stats[1],
@@ -935,7 +935,6 @@ def _sample_hardware_poses(
                 tau_real_max=tau_stats[3],
                 tau_direct=real.tau_direct,
                 n_real_samples=real.n_samples,
-                reference_gravity_tau=ref_g,
                 reference=reference,
                 skip_reason="" if real.settled else "not settled",
                 friction_band=friction_band,

@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Hardware L3b now uses gravity at the measured joint angles (`q_real` in JSONL). In current mode, L3b applies the static friction band around this gravity torque. L1 keeps its PD hold center.
+- Documented the shared MJCF parameters in the L2b and L3a consistency checks. Regression tests now check mass, center of mass and full inertia tensors for all 30 moving links against a pinned xarm_ros2 snapshot.
+
 ### Removed
 
-- Optional Pinocchio reference backend (`dynamics.backends.PinocchioReference`, `default_urdf_for_robot`, `genesis_urdf_root`), `--reference-backend pinocchio`, and `--urdf-path` on `dynamics-sim-check` / `dynamics-hardware-check` (replaced cross-check tests with an independent pure-NumPy MJCF RNEA/CRBA verifier; `--reference-backend none --require-reference` now exits with code `2`).
+- Optional Pinocchio reference backend (`dynamics.backends.PinocchioReference`, `default_urdf_for_robot`, `genesis_urdf_root`), `--reference-backend pinocchio`, and `--urdf-path` on `dynamics-sim-check` / `dynamics-hardware-check`. Tests cross-check the same MJCF with NumPy RNEA and a Jacobian-based mass matrix. `--reference-backend none --require-reference` now exits with code `2`.
 
 ## [0.3.0] - 2026-12-29
 

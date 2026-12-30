@@ -124,7 +124,7 @@ class SimDynamicsSample:
 
 @dataclass
 class DynamicsSample:
-    """Combined simulation, analytical reference, and hardware record for one pose."""
+    """Combined simulation, rigid-body reference, and hardware record for one pose."""
 
     pose: str
     q: np.ndarray
@@ -166,6 +166,7 @@ class DynamicsSample:
     current_std_a: np.ndarray | None = None
     tau_current: np.ndarray | None = None
     friction_band_nm: np.ndarray | None = None
+    q_real: np.ndarray | None = None  # Mean measured hardware angles (rad) over the torque sample window.
 
 
 def sha256_file(path: str | Path | None) -> str | None:

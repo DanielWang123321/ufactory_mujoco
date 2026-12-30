@@ -275,7 +275,7 @@ def analyze_pd_vs_reference(
     reference: Any,
     runtime_profile: RobotRuntimeProfile,
 ) -> StaticLayerResult:
-    """L2b: closed-loop simulation PD-hold torque vs analytical gravity oracle ``G(q_actual)``."""
+    """L2b compares the PD hold with same-model gravity at the simulated pose."""
     dyn = runtime_profile.dynamics
     limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
     ref_gravity = np.asarray(reference.gravity(np.asarray(q_actual, dtype=np.float64)), dtype=np.float64)
@@ -301,7 +301,7 @@ def analyze_mass_matrices(
     runtime_profile: RobotRuntimeProfile,
     armature: Sequence[float] | np.ndarray | None = None,
 ) -> tuple[StaticLayerResult, float]:
-    """L3a: armature-aligned mass matrix relative Frobenius norm error."""
+    """L3a compares same-model mass matrices after removing the simulated armature."""
     m_sim = np.asarray(mass_sim, dtype=np.float64)
     m_ref = np.asarray(mass_ref, dtype=np.float64)
     if m_sim.shape != m_ref.shape:
@@ -345,13 +345,19 @@ def analyze_ref_vs_real(
     tau_real: np.ndarray,
     *,
     runtime_profile: RobotRuntimeProfile,
+    friction_band: np.ndarray | None = None,
 ) -> StaticLayerResult:
-    """L3b: analytical gravity oracle ``G(q)`` vs hardware SDK torque."""
+    """L3b compares G(q_real) with raw measured torque, allowing for static friction."""
     dyn = runtime_profile.dynamics
     limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
     base_abs = np.asarray(dyn.abs_err_limits, dtype=np.float64)
     ref_abs = base_abs * dyn.ref_vs_real_abs_scale
-    signed = ref_gravity - tau_real
+    if friction_band is None:
+        signed = ref_gravity - tau_real
+        notes = "G(q_real) vs tau_real"
+    else:
+        signed = -band_excess(tau_real, ref_gravity, friction_band)
+        notes = "G(q_real) vs tau_current outside the static friction band"
     return _layer_result(
         LAYER_L3B,
         signed,
@@ -361,7 +367,7 @@ def analyze_ref_vs_real(
         effort_limits=limits,
         warn_scale=1.0,
         fail_scale=1.0,
-        notes="ref_G vs tau_real",
+        notes=notes,
     )
 
 
@@ -389,8 +395,10 @@ def build_static_pose_analysis(
     runtime_profile: RobotRuntimeProfile,
     reference: Any | None = None,
     tau_real: np.ndarray | None = None,
+    real_gravity_tau: np.ndarray | None = None,
+    friction_band: np.ndarray | None = None,
 ) -> StaticPoseAnalysis:
-    """Compute L2a/L2b/L3a/L3b static analysis layers for one pose."""
+    """Evaluate simulation layers at q_actual and L3b only with gravity at the measured pose."""
     analysis = StaticPoseAnalysis(pose=pose_name)
     pd_residual = estimate_pd_residual(
         q_target,
@@ -415,7 +423,6 @@ def build_static_pose_analysis(
         return analysis
 
     static_ref = reference_static_at_q(reference, sim_sample.q_actual)
-    ref_g = static_ref["ref_gravity"]
     if static_ref["rnea_delta"] > 1e-4:
         analysis.warnings.append(f"ref rnea(q,0,0) delta={static_ref['rnea_delta']:.2e}")
 
@@ -437,10 +444,22 @@ def build_static_pose_analysis(
     analysis.mass_rel_fro = rel_fro
     analysis.reference_mass_matrix = static_ref["mass_ref"]
 
-    if tau_real is not None and np.isfinite(np.asarray(tau_real, dtype=np.float64)).all():
-        analysis.layers.append(
-            analyze_ref_vs_real(ref_g, np.asarray(tau_real, dtype=np.float64), runtime_profile=runtime_profile)
-        )
+    if tau_real is not None:
+        measured = np.asarray(tau_real, dtype=np.float64)
+        if measured.shape != (runtime_profile.model.dof,) or not np.isfinite(measured).all():
+            analysis.warnings.append("L3b skipped: invalid measured torque")
+        elif (
+            real_gravity_tau is None
+            or np.shape(real_gravity_tau) != measured.shape
+            or not np.isfinite(real_gravity_tau).all()
+        ):
+            analysis.warnings.append("L3b skipped: missing or invalid G(q_real)")
+        else:
+            analysis.layers.append(
+                analyze_ref_vs_real(
+                    real_gravity_tau, measured, runtime_profile=runtime_profile, friction_band=friction_band
+                )
+            )
 
     for layer in analysis.layers:
         if layer.severity == "warn":
@@ -550,8 +569,6 @@ def classify_torque_result(
 def _apply_static_analysis_fields(
     sample: DynamicsSample,
     analysis: StaticPoseAnalysis,
-    *,
-    reference_gravity_tau: np.ndarray | None = None,
 ) -> None:
     sample.clamp_slack_est = analysis.clamp_slack_est
     sample.armature = analysis.armature
@@ -564,10 +581,7 @@ def _apply_static_analysis_fields(
     sample.l3b_l2_err = static_layer_l2(analysis, LAYER_L3B)
     if analysis.clamp_slack_est is not None:
         sample.clamp_slack_l2 = float(np.linalg.norm(analysis.clamp_slack_est))
-    ref_g = reference_gravity_tau
-    if ref_g is not None:
-        sample.pin_G_l2 = float(np.linalg.norm(np.asarray(ref_g, dtype=np.float64)))
-    elif sample.reference_gravity_tau is not None:
+    if sample.reference_gravity_tau is not None:
         sample.pin_G_l2 = float(np.linalg.norm(np.asarray(sample.reference_gravity_tau, dtype=np.float64)))
 
 
@@ -576,6 +590,7 @@ def build_dynamics_sample(
     sim_sample: SimDynamicsSample,
     *,
     runtime_profile: RobotRuntimeProfile | None = None,
+    q_real: np.ndarray | None = None,
     tau_real: np.ndarray | None = None,
     tau_real_median: np.ndarray | None = None,
     tau_real_std: np.ndarray | None = None,
@@ -592,22 +607,22 @@ def build_dynamics_sample(
 ) -> DynamicsSample:
     """Assemble ``DynamicsSample`` with L1 verdict and L2/L3 diagnostics.
 
-    ``tau_real`` is the measured torque and ``signed_err`` is ``pd_hold_tau - tau_real``. With
-    ``friction_band`` (motor-current source at standstill) the L1 errors, the verdict and L3b count
-    only the part of ``tau_real`` outside ``pd_hold_tau +- friction_band``.
+    L1 keeps the raw signed PD residual. In current mode L1 and L3b count excess
+    outside bands centered on the PD hold and G(q_real), respectively. Hardware
+    replays may supply ``reference_gravity_tau`` already evaluated at q_real.
     """
     runtime = runtime_profile or get_robot_runtime_profile("xarm6")
     abs_err = rel_err = signed_err = None
     l2_err: float | None = None
-    tau_judged = tau_real
     if tau_real is not None and np.isfinite(np.asarray(tau_real, dtype=np.float64)).all():
         tau_measured = np.asarray(tau_real, dtype=np.float64)
+        tau_for_l1 = tau_measured
         if friction_band is not None:
-            tau_judged = sim_sample.pd_hold_tau + band_excess(tau_measured, sim_sample.pd_hold_tau, friction_band)
+            tau_for_l1 = sim_sample.pd_hold_tau + band_excess(tau_measured, sim_sample.pd_hold_tau, friction_band)
         signed_err = sim_sample.pd_hold_tau - tau_measured
         abs_err, rel_err, l2_err, _ = compare_torques(
             sim_sample.pd_hold_tau,
-            tau_judged,
+            tau_for_l1,
             runtime_profile=runtime,
             l2_limit=runtime.dynamics.l2_err_limit,
             rel_limit=runtime.dynamics.rel_err_limit,
@@ -630,6 +645,15 @@ def build_dynamics_sample(
     if skip_reason == "dry-run" and status == ValidationStatus.INSUFFICIENT_DATA:
         notes = [*(notes or []), "dry-run: no real robot torque data"]
 
+    if q_real is not None:
+        q_real = np.array(q_real, dtype=np.float64, copy=True)
+        if q_real.shape != (runtime.model.dof,) or not np.isfinite(q_real).all():
+            reference_gravity_tau = None
+        elif reference_gravity_tau is None and reference is not None:
+            reference_gravity_tau = reference.gravity(q_real)
+    elif tau_real is None and reference_gravity_tau is None and reference is not None:
+        reference_gravity_tau = reference.gravity(sim_sample.q_actual)
+
     sample = DynamicsSample(
         pose=pose.name,
         q=pose.q,
@@ -638,6 +662,7 @@ def build_dynamics_sample(
         settled=effective_settled,
         saturated=sim_sample.saturated,
         q_actual=sim_sample.q_actual,
+        q_real=q_real,
         qvel=sim_sample.qvel,
         pd_hold_tau=sim_sample.pd_hold_tau,
         actual_dof_force=sim_sample.actual_dof_force,
@@ -664,15 +689,13 @@ def build_dynamics_sample(
         sim_sample,
         runtime_profile=runtime,
         reference=reference,
-        tau_real=tau_judged if effective_settled else None,
+        tau_real=tau_real if effective_settled else None,
+        real_gravity_tau=reference_gravity_tau,
+        friction_band=friction_band,
     )
-    _apply_static_analysis_fields(sample, static_analysis, reference_gravity_tau=reference_gravity_tau)
-    if reference_gravity_tau is None and reference is not None:
-        try:
-            sample.reference_gravity_tau = reference.gravity(sim_sample.q_actual)
-            sample.pin_G_l2 = float(np.linalg.norm(sample.reference_gravity_tau))
-        except Exception:
-            pass
+    if tau_real is not None and sim_sample.settled and not effective_settled:
+        static_analysis.warnings.append("L3b skipped: hardware not settled")
+    _apply_static_analysis_fields(sample, static_analysis)
     return sample
 
 

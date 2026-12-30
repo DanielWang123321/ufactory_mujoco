@@ -67,7 +67,7 @@ def _shared_model_parser() -> argparse.ArgumentParser:
         "--reference-backend",
         choices=("auto", "mujoco-rnea", "none"),
         default="auto",
-        help="Analytical reference backend (default: auto -> mujoco-rnea; use 'none' to disable)",
+        help="Same-model MuJoCo reference (auto selects mujoco-rnea, none disables it)",
     )
     parser.add_argument("--require-reference", action="store_true", help="Fail if reference backend is unavailable")
     parser.add_argument(
