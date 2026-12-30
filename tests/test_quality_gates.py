@@ -162,6 +162,118 @@ def test_n05_quality_check_probes_target_interpreter_for_xdist(monkeypatch, tmp_
     assert "-n" in steps_yes["pytest-fast"] and "--dist=loadfile" in steps_yes["pytest-fast"]
 
 
+def test_quality_check_release_mode_steps_and_packaging_gates(monkeypatch, tmp_path: Path):
+    """--mode release schedules full pytest + smoke_examples, guards --out-dir, and snapshots clean git tree."""
+    import argparse
+    import subprocess
+    import zipfile
+
+    qc = _load_script("quality_check")
+
+    rel_args = argparse.Namespace(
+        mode="release",
+        workers=1,
+        python="/fake/py",
+        tools_python=None,
+        out_dir=None,
+        skip_mypy=False,
+        keep_going=False,
+    )
+    step_names = [name for name, _ in qc._build_steps(rel_args)]
+    assert "pytest-full" in step_names
+    assert "smoke-examples" in step_names
+
+    # --out-dir refuses non-release mode, existing directories, and symlinks.
+    with pytest.raises(SystemExit):
+        qc.main(["--mode", "static", "--out-dir", str(tmp_path / "unused")])
+    existing = tmp_path / "existing_out"
+    existing.mkdir()
+    (existing / "keep.txt").write_text("safe", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        qc.main(["--mode", "release", "--out-dir", str(existing)])
+    assert (existing / "keep.txt").read_text(encoding="utf-8") == "safe"
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(existing, target_is_directory=True)
+    with pytest.raises(SystemExit):
+        qc.main(["--mode", "release", "--out-dir", str(sym_out)])
+
+    # Clean worktree snapshot copies tracked + untracked non-ignored files while excluding gitignored/deleted files.
+    repo = tmp_path / "mini_repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / ".gitignore").write_text("dev/\n", encoding="utf-8")
+    (repo / "tracked.txt").write_text("ok", encoding="utf-8")
+    (repo / "deleted.txt").write_text("gone", encoding="utf-8")
+    (repo / "scripts" / "accept_installed.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "requirements-lock.txt").write_text("numpy==2.0.0\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    (repo / "deleted.txt").unlink()
+    (repo / "untracked.txt").write_text("new", encoding="utf-8")
+    (repo / "dev").mkdir()
+    (repo / "dev" / "secret.txt").write_text("ignored", encoding="utf-8")
+
+    snap_dst = tmp_path / "snap"
+    qc._export_clean_worktree(repo, snap_dst)
+    assert (snap_dst / "tracked.txt").is_file()
+    assert (snap_dst / "untracked.txt").is_file()
+    assert not (snap_dst / "deleted.txt").exists()
+    assert not (snap_dst / "dev").exists()
+
+    # Missing build/twine fails fast with release-tools stage.
+    monkeypatch.setattr(qc, "_interpreter_has_module", lambda _py, _mod: False)
+    monkeypatch.setattr(qc.shutil, "which", lambda _name: None)
+    fail_res = qc._run_release_packaging("/fake/py", tools_python=None, work_dir=tmp_path / "w1", keep_going=False)
+    assert fail_res == [("release-tools", False, 0.0)]
+
+    # Simulated full packaging pipeline with --tools-python executes all 8 stages cleanly.
+    monkeypatch.setattr(
+        qc,
+        "_interpreter_has_module",
+        lambda py, mod: (py == "/tools/py" and mod in ("build", "twine")),
+    )
+    executed: list[tuple[str, list[str]]] = []
+
+    def _fake_run_step(name: str, cmd: list[str], *, cwd: Path = ROOT, env=None) -> tuple[bool, float]:
+        del cwd, env
+        executed.append((name, cmd))
+        if name == "pkg-build":
+            out_idx = cmd.index("--outdir") + 1
+            d = Path(cmd[out_idx])
+            d.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(d / "ufactory_mujoco-0.3.0-py3-none-any.whl", "w") as zf:
+                zf.writestr("ufactory_mujoco/__init__.py", "")
+            (d / "ufactory_mujoco-0.3.0.tar.gz").write_bytes(b"sdist")
+        return True, 0.01
+
+    monkeypatch.setattr(qc, "_run_step", _fake_run_step)
+    ok_res = qc._run_release_packaging(
+        "/target/py",
+        tools_python="/tools/py",
+        work_dir=tmp_path / "w2",
+        keep_going=False,
+        src_root=repo,
+    )
+    assert [name for name, ok, _ in ok_res if ok] == [
+        "pkg-snapshot",
+        "pkg-reference",
+        "pkg-build",
+        "pkg-twine",
+        "pkg-check-dist",
+        "venv-create",
+        "venv-install",
+        "venv-pip-check",
+        "pkg-install-accept",
+    ]
+    cmds_by_name = dict(executed)
+    assert cmds_by_name["pkg-build"][:3] == ["/tools/py", "-m", "build"]
+    assert cmds_by_name["pkg-twine"][:3] == ["/tools/py", "-m", "twine"]
+    assert "-c" in cmds_by_name["venv-install"]
+    assert "-I" in cmds_by_name["pkg-install-accept"]
+
+
 def test_accept_installed_verify_release_meta(tmp_path: Path):
     """verify_release_meta enforces tag/HEAD/version parity, prerelease refusal, and CHANGELOG heading."""
     import subprocess

@@ -22,6 +22,7 @@ Dependencies are declared only in `pyproject.toml`. Core runtime dependencies ex
 ```bash
 python scripts/quality_check.py --mode static               # Ruff E/F/W/B/I, core mypy, AST layering, links, CLI docs
 python scripts/quality_check.py --mode fast --workers 2     # static gates + pytest -m "not slow" -n 2 --dist=loadfile
+python scripts/quality_check.py --mode release              # full pre-release gate + build/twine + clean-venv wheel check
 python -m pytest tests -m "not slow" -n 2 --dist=loadfile   # day to day (parallel via pytest-xdist)
 python -m pytest tests                                      # full suite (CI runs this serially on py3.14 and on v* tags)
 ```
@@ -49,7 +50,7 @@ PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.y
 
 ### Release Acceptance
 
-Maintainers run full release acceptance before publishing using gitignored scripts under `dev/` (absent in clean checkouts): `dev/accept.sh [--all-envs] <label>` (static gates, full `pytest`, `scripts/smoke_examples.sh`, sdist/wheel build, `twine check --strict`, and clean-venv `scripts/accept_installed.py`; defaults to `py314`, with `--all-envs` for Python 3.12–3.14) and `dev/accept_golden.sh [--all-envs] record|compare <label> [baseline_dir]` for 30-report byte-for-byte refactor drift checks. Commits that are not pushed do not need this acceptance.
+Before tagging a release, maintainers run `python scripts/quality_check.py --mode release` (requires `build` and `twine`; runs static gates, full `pytest`, `scripts/smoke_examples.sh`, clean-worktree sdist/wheel build, `twine check --strict`, archive verification, and clean-venv wheel acceptance via `scripts/accept_installed.py`). Pass `--python <interpreter>` to validate additional Python 3.12–3.14 environments, `--tools-python <interpreter>` when `build`/`twine` live in a separate tooling environment, and `--out-dir <dir>` to retain built distributions and acceptance reports. Local commits that are not pushed and ordinary branch pushes do not need full release acceptance.
 
 ## Changes That Need Extra Care
 
