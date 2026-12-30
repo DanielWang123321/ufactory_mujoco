@@ -2268,3 +2268,50 @@ def test_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
     assert any("post-sim ready restore failed" in e for e in errs)
     assert s._stopped is True
     assert arm.state == 4
+
+
+def test_session_unlock_motion_binds_connection_digests_and_single_use():
+    """RealRobotSession.unlock_motion enforces connection/session binding, digest match, and one-time use."""
+    from ufactory_mujoco.safety import is_motion_approval_consumed
+
+    arm_a1 = _make_sim_session_mock_arm()
+    arm_a1.get_robot_sn.return_value = (0, "XI130500AAAA01")
+    arm_a2 = _make_sim_session_mock_arm()
+    arm_a2.get_robot_sn.return_value = (0, "XI130500AAAA01")  # same model + same SN, separate connection
+
+    sess_a1 = _init_manual_session(arm_a1)
+    sess_a1_dup = _init_manual_session(arm_a1)
+    sess_a2 = _init_manual_session(arm_a2)
+
+    cfg_sha = "1" * 64
+    prog_sha = "2" * 64
+    tok = authorize_dynamics_hardware_check(
+        arm_a1,
+        robot="xarm6",
+        confirm_real=True,
+        config_sha256=cfg_sha,
+        program_sha256=prog_sha,
+        bound_session=sess_a1,
+    )
+
+    with pytest.raises(SafetyGateError, match="different controller connection"):
+        sess_a2.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
+    with pytest.raises(SafetyGateError, match="different robot session"):
+        sess_a1_dup.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
+    with pytest.raises(SafetyGateError, match="config_sha256"):
+        sess_a1.unlock_motion(tok, config_sha256="9" * 64, program_sha256=prog_sha)
+    with pytest.raises(SafetyGateError, match="program_sha256"):
+        sess_a1.unlock_motion(tok, config_sha256=cfg_sha, program_sha256="9" * 64)
+    assert not is_motion_approval_consumed(tok)
+    assert sess_a1.motion_unlocked is False
+
+    sess_a1.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
+    assert is_motion_approval_consumed(tok)
+    assert sess_a1.motion_unlocked is True
+
+    with pytest.raises(SafetyGateError, match="already been used"):
+        sess_a1.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
+
+    sess_a1.disconnect()
+    assert sess_a1.motion_unlocked is False
+    assert sess_a1.read_only is True

@@ -23,6 +23,7 @@ Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo
 
 ### Fixed
 
+- Bound real-robot `MotionApproval` tokens to the issuing controller connection/session, configuration and program SHA-256 digests, and one-time consumption: `XArmRobot.unlock_motion()` now verifies `config_sha256`/`program_sha256` and marks tokens spent on unlock, `sdk-sim`-verified sessions reject unverified primitive calls or swapped/modified programs (`HardwareProgram` arrays are read-only and re-hashed on execution, with step-by-step verification and single-run automatic relock), and `RealRobotSession.unlock_motion()` enforces the same connection, digest, and single-use checks.
 - Aligned `pick-place` and `box-pack` joint-space detour preflight with execution: RRT detour search now uses `_CHECK_RES = 0.02 rad` consistently, `preflight` time-parameterizes and verifies every sample of detour trajectories against joint limits and collisions (`spline` with automatic `stop` fallback, fail-closed otherwise), `Mover.segment` executes the verified preflight trajectory directly (defaulting manual `SegmentPlan`s to `stop`), and `compile_hardware_program` falls back from `spline` to `stop` before failing closed on detour safety gates.
 
 ### Removed

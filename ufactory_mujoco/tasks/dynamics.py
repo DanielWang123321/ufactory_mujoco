@@ -882,8 +882,13 @@ def run_hardware_dynamics_validation(
                 sdk_evidence=evidence,
                 expected_start_q=start_q,
                 live_q=lambda: hw_robot.get_joint_positions(),
+                bound_session=hw_robot,
             )
-            hw_robot.unlock_motion(approval)
+            hw_robot.unlock_motion(
+                approval,
+                config_sha256=cfg_hash,
+                program_sha256=prog_hash,
+            )
             stream_stats = hw_robot.stream_joint_positions(shadow_q, dt=0.02)
             q_end = hw_robot.get_joint_positions()
             arrival_err = float(np.max(np.abs(q_end - ready)))

@@ -565,6 +565,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         model_path=config.scene_spec(),
         calibration=args.calibration,
         read_only=True,
+        config_sha256=config.sha256,
         vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1),
     ) as robot:
         table_z = scene_table_z(robot.model)
@@ -635,8 +636,13 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             sdk_evidence=evidence,
             expected_start_q=program.preposition[0],
             live_q=lambda: robot.get_joint_positions(),
+            bound_session=robot,
         )
-        robot.unlock_motion(approval)
+        robot.unlock_motion(
+            approval,
+            config_sha256=config.sha256,
+            program_sha256=program.sha256,
+        )
         grasp_gap_m = float(task_cfg.grasp_gap_m)
         vacuum = robot.gripper_kind == "vacuum"
         error = None

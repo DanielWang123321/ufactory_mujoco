@@ -643,16 +643,18 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
 
 
 def _empty_hardware_program() -> hardware.HardwareProgram:
+    pre = np.zeros((1, 6))
+    stream = np.zeros((2, 6))
     return hardware.HardwareProgram(
         dt=0.02,
-        preposition=np.zeros((1, 6)),
-        stream=np.zeros((2, 6)),
+        preposition=pre,
+        stream=stream,
         segments=(),
         actions=(),
         min_distance_m=0.1,
         min_floor_clearance_m=0.1,
         finger_states_checked=False,
-        sha256="0" * 64,
+        sha256=hardware.program_sha256(0.02, pre, stream, ()),
     )
 
 

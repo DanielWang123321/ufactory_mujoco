@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,12 +78,16 @@ from .safety import (
     _strict_int,
     _wait_for_servo_ready,
     assert_controller_healthy,
+    consume_motion_approval,
+    hardware_program_sha256,
     prepare_arm_for_motion,
     read_arm_joint_positions,
     read_measured_arm_joint_positions,
+    stream_sha256,
     tool_load_in_flange,
     verify_controller_identity,
     verify_hardware_identity_and_calibration,
+    verify_motion_approval_binding,
 )
 from .trajectory import JointTrajectory
 
@@ -189,6 +195,158 @@ def _connect_xarm_sdk(ip: str) -> Any:
     )
 
 
+class _VerifiedProgramCursor:
+    """Enforces exact step-by-step execution of a single verified hardware program."""
+
+    def __init__(
+        self,
+        *,
+        dt: float,
+        preposition: np.ndarray,
+        stream: np.ndarray,
+        actions: tuple[tuple[int, str], ...],
+        gripper_kind: str,
+    ) -> None:
+        self.dt = float(dt)
+        self.preposition = preposition
+        self.stream = stream
+        self.gripper_kind = gripper_kind
+        self.chunks: list[tuple[int, int, str | None]] = []
+        first = 0
+        for index, action in actions:
+            self.chunks.append((first, int(index), str(action)))
+            first = int(index)
+        if first < len(stream) - 1:
+            self.chunks.append((first, len(stream) - 1, None))
+        self.init_entered_position = False
+        self.init_effector_done = False
+        self.pre_idx = 1
+        self.chunk_idx = 0
+        self.in_stream = False
+        self.pending_action: str | None = None
+        self.in_gap_call = False
+        self.started_motion = False
+
+    def allow_enter_position_mode(self) -> None:
+        if self.started_motion or self.in_stream or self.pending_action is not None or self.init_entered_position:
+            raise SafetyGateError(
+                "enter_position_mode refused: unexpected step outside verified hardware program sequence"
+            )
+        self.init_entered_position = True
+
+    def consume_preposition(self, q_target: np.ndarray) -> None:
+        if self.in_stream or self.pending_action is not None or self.pre_idx >= len(self.preposition):
+            raise SafetyGateError(
+                "move_joints refused: no matching preposition waypoint remains in verified hardware program"
+            )
+        expected = self.preposition[self.pre_idx]
+        if q_target.shape != expected.shape or not np.array_equal(q_target, expected):
+            raise SafetyGateError(
+                f"move_joints refused: waypoint does not match verified preposition[{self.pre_idx}]"
+            )
+        self.started_motion = True
+        self.pre_idx += 1
+
+    def begin_stream_chunk(self, q: np.ndarray, dt: float) -> None:
+        if self.in_stream or self.pending_action is not None:
+            raise SafetyGateError(
+                "stream_joint_positions refused: verified hardware program expects a different step first"
+            )
+        if self.pre_idx < len(self.preposition):
+            raise SafetyGateError(
+                "stream_joint_positions refused: verified preposition waypoints have not completed"
+            )
+        if self.chunk_idx >= len(self.chunks):
+            raise SafetyGateError(
+                "stream_joint_positions refused: all verified hardware program chunks have already executed"
+            )
+        first, last, _action = self.chunks[self.chunk_idx]
+        expected = self.stream[first : last + 1]
+        if q.shape != expected.shape or not np.array_equal(q, expected):
+            raise SafetyGateError(
+                f"stream_joint_positions refused: chunk {self.chunk_idx} does not match verified hardware program"
+            )
+        if not math.isclose(float(dt), self.dt, rel_tol=0.0, abs_tol=1e-9):
+            raise SafetyGateError(
+                f"stream_joint_positions refused: dt={dt!r} does not match verified hardware program dt={self.dt!r}"
+            )
+        self.started_motion = True
+        self.in_stream = True
+
+    def finish_stream_chunk(self) -> None:
+        if not self.in_stream:
+            return
+        self.in_stream = False
+        _first, _last, action = self.chunks[self.chunk_idx]
+        if action is not None and self.gripper_kind in ("jaw", "vacuum"):
+            self.pending_action = action
+        else:
+            self.chunk_idx += 1
+
+    def consume_gripper_gap(self) -> None:
+        if self.gripper_kind != "jaw" or self.in_stream or self.pending_action != "grasp":
+            raise SafetyGateError(
+                "set_gripper_gap refused: not authorized at the current step of the verified hardware program"
+            )
+        self.in_gap_call = True
+
+    def finish_gripper_gap(self, succeeded: bool) -> None:
+        self.in_gap_call = False
+        if succeeded and self.pending_action == "grasp":
+            self.pending_action = None
+            self.chunk_idx += 1
+
+    def consume_gripper_pos(self, pos_clamped: float) -> None:
+        if self.in_gap_call:
+            return
+        if self.gripper_kind != "jaw" or self.in_stream:
+            raise SafetyGateError(
+                "set_gripper refused: not authorized at the current step of the verified hardware program"
+            )
+        if not self.started_motion and not self.init_effector_done and self.pending_action is None:
+            if pos_clamped != 0.0:
+                raise SafetyGateError(
+                    "set_gripper refused: initial verified program gripper command must open (pos=0.0)"
+                )
+            self.init_effector_done = True
+            return
+        if self.pending_action == "release":
+            if pos_clamped != 0.0:
+                raise SafetyGateError(
+                    "set_gripper refused: verified program release step must open gripper (pos=0.0)"
+                )
+            self.pending_action = None
+            self.chunk_idx += 1
+            return
+        raise SafetyGateError(
+            "set_gripper refused: not authorized at the current step of the verified hardware program"
+        )
+
+    def consume_suction(self, on: bool) -> None:
+        if self.gripper_kind != "vacuum" or self.in_stream:
+            raise SafetyGateError(
+                "set_suction refused: not authorized at the current step of the verified hardware program"
+            )
+        if not self.started_motion and not self.init_effector_done and self.pending_action is None:
+            if on is not False:
+                raise SafetyGateError(
+                    "set_suction refused: initial verified program vacuum command must release suction (False)"
+                )
+            self.init_effector_done = True
+            return
+        if self.pending_action == "grasp" and on is True:
+            self.pending_action = None
+            self.chunk_idx += 1
+            return
+        if self.pending_action == "release" and on is False:
+            self.pending_action = None
+            self.chunk_idx += 1
+            return
+        raise SafetyGateError(
+            f"set_suction({on!r}) refused: not authorized at the current step of the verified hardware program"
+        )
+
+
 class XArmRobot(RobotInterface):
     """Real xArm hardware adapter implementing ``RobotInterface``."""
 
@@ -203,6 +361,8 @@ class XArmRobot(RobotInterface):
         calibration: KinematicsCalibration | str | Path | None = None,
         read_only: bool = True,
         approval: MotionApproval | None = None,
+        config_sha256: str | None = None,
+        program_sha256: str | None = None,
         arm_api: Any | None = None,
         max_joint_speed_rad_s: float = 1.0,
         vacuum_hardware_version: int = 1,
@@ -219,12 +379,17 @@ class XArmRobot(RobotInterface):
             raise ValueError(
                 f"max_joint_speed_rad_s must be finite and > 0 rad/s, got {max_joint_speed_rad_s!r}"
             )
+        if config_sha256 is not None and (not isinstance(config_sha256, str) or not config_sha256.strip()):
+            raise ValueError("config_sha256 must be a non-empty string when provided")
         self.ip = str(ip)
         self.robot_key = canonical_robot_key(robot)
         self.gripper_name = gripper
         self.read_only = bool(read_only)
         self._max_joint_speed_rad_s = max_speed
+        self._session_config_sha256: str | None = config_sha256
         self._approval: MotionApproval | None = None
+        self._verified_execution: _VerifiedProgramCursor | None = None
+        self._ever_unlocked: bool = False
         self._calibration: KinematicsCalibration | None = None
         self._owns_connection = arm_api is None
         if arm_api is not None and is_xarm_sdk_instance(arm_api):
@@ -289,7 +454,11 @@ class XArmRobot(RobotInterface):
             mujoco.mj_forward(self.model, self.eval_data)
 
             if approval is not None:
-                self.unlock_motion(approval)
+                self.unlock_motion(
+                    approval,
+                    config_sha256=config_sha256,
+                    program_sha256=program_sha256,
+                )
             elif not self.read_only:
                 raise SafetyGateError(
                     "non-read-only XArmRobot session requires a valid MotionApproval token"
@@ -356,10 +525,30 @@ class XArmRobot(RobotInterface):
                 "'ft_sensor_and_vacuum_gripper'"
             )
 
-    def unlock_motion(self, approval: MotionApproval) -> None:
-        """Unlock motion on this session after verifying the MotionApproval token."""
+    def _is_program_bound(self) -> bool:
+        return bool(
+            self._verified_execution is not None
+            or (self._approval is not None and self._approval.sdk_verified)
+        )
+
+    def _relock_motion(self) -> None:
+        """Revoke active motion unlock and return this session to read-only."""
+        self._verified_execution = None
+        self._approval = None
+        self.read_only = True
+
+    def unlock_motion(
+        self,
+        approval: MotionApproval,
+        *,
+        config_sha256: str | None = None,
+        program_sha256: str | None = None,
+    ) -> None:
+        """Unlock motion on this session after verifying and consuming the MotionApproval token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
+        if self._verified_execution is not None:
+            raise SafetyGateError("unlock_motion refused: a verified hardware program is currently executing")
         if approval.scope != "task":
             raise SafetyGateError(
                 f"approval scope {approval.scope!r} cannot unlock XArmRobot (expected 'task')"
@@ -378,11 +567,28 @@ class XArmRobot(RobotInterface):
             raise SafetyGateError("approval calibration_sha256 does not match loaded calibration")
         if approval.cycles != 1:
             raise SafetyGateError(f"approval cycles must be 1, got {approval.cycles}")
+        if self._session_config_sha256 is not None:
+            if config_sha256 is not None and config_sha256 != self._session_config_sha256:
+                raise SafetyGateError(
+                    "config_sha256 does not match the configuration bound to this XArmRobot session"
+                )
+            if approval.config_sha256 != self._session_config_sha256:
+                raise SafetyGateError(
+                    "approval config_sha256 does not match the configuration bound to this XArmRobot session"
+                )
+        verify_motion_approval_binding(
+            approval,
+            arm=self._arm,
+            session=self,
+            config_sha256=config_sha256,
+            program_sha256=program_sha256,
+            require_digests=bool(approval.sdk_verified),
+        )
         if self._stopped_mid_session:
             raise SafetyGateError(
                 "unlock_motion refused: session entered STOP (state=4); refusing to auto-resume motion"
             )
-        reject_stop = bool(getattr(approval, "sdk_verified", False) or self._has_prepared_motion)
+        reject_stop = bool(approval.sdk_verified or self._has_prepared_motion)
         try:
             assert_controller_healthy(self._arm, reject_stop=reject_stop)
         except SafetyGateError as exc:
@@ -391,15 +597,74 @@ class XArmRobot(RobotInterface):
                 self._motion_prepared_mode = None
             raise
         self._assert_ft_sensor_model_match()
-        if getattr(approval, "sdk_verified", False):
+        consume_motion_approval(approval)
+        if approval.sdk_verified:
             self._has_prepared_motion = True
         self._approval = approval
+        self._verified_execution = None
+        self._ever_unlocked = True
         self.read_only = False
 
-    def _require_motion_unlocked(self, action: str) -> int | None:
+    @contextmanager
+    def _verified_program_execution(
+        self,
+        *,
+        dt: float,
+        preposition: np.ndarray,
+        stream: np.ndarray,
+        actions: Sequence[tuple[int, str]],
+    ) -> Iterator[None]:
+        """Bind an unlocked session to one exact verified hardware program, then relock."""
+        if self.read_only or self._approval is None:
+            raise SafetyGateError(
+                "execute_hardware_program refused: session is read-only or lacks MotionApproval (--confirm-real)"
+            )
+        if self._verified_execution is not None:
+            raise SafetyGateError(
+                "execute_hardware_program refused: another verified hardware program is already executing"
+            )
+        dt_f = float(dt)
+        pre_ro = np.array(preposition, dtype=np.float64, copy=True)
+        pre_ro.setflags(write=False)
+        stream_ro = np.array(stream, dtype=np.float64, copy=True)
+        stream_ro.setflags(write=False)
+        action_pairs = tuple((int(index), str(action)) for index, action in actions)
+        actual_prog_sha = hardware_program_sha256(dt_f, pre_ro, stream_ro, action_pairs)
+        if actual_prog_sha != self._approval.program_sha256:
+            raise SafetyGateError(
+                "execute_hardware_program refused: hardware program digest does not match MotionApproval program_sha256"
+            )
+        expected_shadow = getattr(self._approval, "_shadow_stream_sha256", "")
+        if expected_shadow and stream_sha256(stream_ro) != expected_shadow:
+            raise SafetyGateError(
+                "execute_hardware_program refused: hardware program stream does not match sdk-sim shadow stream"
+            )
+        expected_dt = getattr(self._approval, "_step_dt_s", None)
+        if expected_dt is not None and not math.isclose(dt_f, expected_dt, rel_tol=0.0, abs_tol=1e-9):
+            raise SafetyGateError(
+                f"execute_hardware_program refused: dt={dt_f!r} does not match sdk-sim step_dt_s={expected_dt!r}"
+            )
+        self._verified_execution = _VerifiedProgramCursor(
+            dt=dt_f,
+            preposition=pre_ro,
+            stream=stream_ro,
+            actions=action_pairs,
+            gripper_kind=self.gripper_kind,
+        )
+        try:
+            yield
+        finally:
+            self._relock_motion()
+
+    def _require_motion_unlocked(self, action: str, *, allow_program_step: bool = False) -> int | None:
         if self.read_only or self._approval is None:
             raise SafetyGateError(
                 f"{action} refused: session is read-only or lacks MotionApproval (--confirm-real)"
+            )
+        if self._is_program_bound() and not allow_program_step:
+            raise SafetyGateError(
+                f"{action} refused: session is bound to an sdk-sim verified program; "
+                "execute only the authorized program"
             )
         assert_controller_healthy(self._arm)
         if self._stopped_mid_session:
@@ -421,8 +686,10 @@ class XArmRobot(RobotInterface):
         self._assert_ft_sensor_model_match()
         return state_val
 
-    def _prepare_mode(self, mode: int) -> None:
-        actual_state = self._require_motion_unlocked(f"set_mode({mode})")
+    def _prepare_mode(self, mode: int, *, allow_program_step: bool = False) -> None:
+        actual_state = self._require_motion_unlocked(
+            f"set_mode({mode})", allow_program_step=allow_program_step
+        )
         already_prepared = self._has_prepared_motion or (self._motion_prepared_mode is not None)
         actual_mode_raw = getattr(self._arm, "mode", _MISSING)
         actual_mode = (
@@ -481,7 +748,16 @@ class XArmRobot(RobotInterface):
 
     def enter_position_mode(self) -> None:
         """Hold the arm in position mode (mode 0), where point-to-point moves and gripper commands run."""
-        self._prepare_mode(0)
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        if program_bound:
+            if cursor is None:
+                raise SafetyGateError(
+                    "enter_position_mode refused: session is bound to an sdk-sim verified program; "
+                    "execute only the authorized program"
+                )
+            cursor.allow_enter_position_mode()
+        self._prepare_mode(0, allow_program_step=program_bound)
 
     def _sync_qpos(self) -> None:
         self.get_joint_positions()
@@ -674,17 +950,26 @@ class XArmRobot(RobotInterface):
         mujoco.mj_forward(self.model, self.data)
 
     def move_joints(self, q_goal: np.ndarray, duration: float, wait: bool = True) -> None:
-        self._require_motion_unlocked("move_joints")
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        if program_bound and cursor is None:
+            raise SafetyGateError(
+                "move_joints refused: session is bound to an sdk-sim verified program; "
+                "execute only the authorized program"
+            )
+        self._require_motion_unlocked("move_joints", allow_program_step=program_bound)
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("duration must be finite and positive")
         q_target = self._check_joint_limits(q_goal, "q_goal")
+        if program_bound and cursor is not None:
+            cursor.consume_preposition(q_target)
         q_now = self.get_joint_positions()
         disp = float(np.max(np.abs(q_target - q_now)))
         cap = min(1.0, self._max_joint_speed_rad_s)
         floor_lo = min(0.05, cap)
         floor_default = min(0.1, cap)
         speed = float(np.clip(max(disp / duration * 1.5, floor_default), floor_lo, cap))
-        self._prepare_mode(0)
+        self._prepare_mode(0, allow_program_step=program_bound)
         try:
             raw_code = self._arm.set_servo_angle(
                 angle=q_target.tolist(),
@@ -792,7 +1077,10 @@ class XArmRobot(RobotInterface):
         the session then returns to position mode. Any failure stops the arm (state 4) and raises
         ``SafetyGateError``.
         """
-        self._require_motion_unlocked("stream_joint_positions")
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        single_stream_verified = bool(program_bound and cursor is None)
+        self._require_motion_unlocked("stream_joint_positions", allow_program_step=program_bound)
         q = np.asarray(q, dtype=np.float64)
         if q.ndim != 2 or q.shape[1] != self.n_arm or len(q) < 2:
             raise ValueError(f"q must have shape (N >= 2, {self.n_arm}), got {q.shape}")
@@ -801,20 +1089,49 @@ class XArmRobot(RobotInterface):
         dt = float(dt)
         if not math.isfinite(dt) or not STREAM_MIN_DT_S <= dt <= STREAM_MAX_DT_S:
             raise ValueError(f"dt must lie in [{STREAM_MIN_DT_S}, {STREAM_MAX_DT_S}] s, got {dt!r}")
+        if single_stream_verified:
+            assert self._approval is not None
+            actual_sha = stream_sha256(q)
+            if actual_sha != self._approval.program_sha256:
+                raise SafetyGateError(
+                    "stream_joint_positions refused: joint stream digest does not match MotionApproval program_sha256"
+                )
+            expected_shadow = getattr(self._approval, "_shadow_stream_sha256", "")
+            if expected_shadow and actual_sha != expected_shadow:
+                raise SafetyGateError(
+                    "stream_joint_positions refused: joint stream does not match sdk-sim shadow stream"
+                )
+            expected_dt = getattr(self._approval, "_step_dt_s", None)
+            if expected_dt is not None and not math.isclose(dt, expected_dt, rel_tol=0.0, abs_tol=1e-9):
+                raise SafetyGateError(
+                    f"stream_joint_positions refused: dt={dt!r} does not match sdk-sim step_dt_s={expected_dt!r}"
+                )
+        elif program_bound and cursor is not None:
+            cursor.begin_stream_chunk(q, dt)
         peak = float(np.max(np.abs(np.diff(q, axis=0)))) / dt
         if peak > self._max_joint_speed_rad_s * 1.05:
+            if program_bound and cursor is not None:
+                cursor.in_stream = False
             raise SafetyGateError(
                 f"stream peak joint speed {peak:.4f} rad/s exceeds "
                 f"max_joint_speed_rad_s {self._max_joint_speed_rad_s:.4f} rad/s"
             )
         if np.any(q < self._q_lo[None, :] - 1e-6) or np.any(q > self._q_hi[None, :] + 1e-6):
+            if program_bound and cursor is not None:
+                cursor.in_stream = False
             raise ValueError("stream contains joint positions outside arm joint limits")
         start_tol = float(start_tol_rad)
         if not math.isfinite(start_tol) or start_tol < 0.0:
+            if program_bound and cursor is not None:
+                cursor.in_stream = False
             raise ValueError(f"start_tol_rad must be finite and >= 0, got {start_tol_rad!r}")
         q_now = read_measured_arm_joint_positions(self._arm, self.n_arm)
         start_err = float(np.max(np.abs(q[0] - q_now)))
         if not math.isfinite(start_err) or start_err > start_tol:
+            if program_bound and cursor is not None:
+                cursor.in_stream = False
+            if single_stream_verified:
+                self._relock_motion()
             raise SafetyGateError(
                 f"stream start error {start_err:.4f} rad from the measured joints exceeds {start_tol:.4f} rad"
             )
@@ -827,7 +1144,7 @@ class XArmRobot(RobotInterface):
         max_track = 0.0
         max_lag = 0.0
         try:
-            self._prepare_mode(1)
+            self._prepare_mode(1, allow_program_step=program_bound)
             _wait_for_servo_ready(self._arm)
             q_ready = read_measured_arm_joint_positions(self._arm, self.n_arm)
             ready_start_err = float(np.max(np.abs(q[0] - q_ready)))
@@ -895,10 +1212,17 @@ class XArmRobot(RobotInterface):
                         f"after {STREAM_SETTLE_TIMEOUT_S:g} s)"
                     )
                 clk.sleep(dt)
-            self._prepare_mode(0)
+            self._prepare_mode(0, allow_program_step=program_bound)
         except BaseException:
+            if program_bound and cursor is not None:
+                cursor.in_stream = False
             self.stop()
             raise
+        finally:
+            if single_stream_verified:
+                self._relock_motion()
+        if program_bound and cursor is not None:
+            cursor.finish_stream_chunk()
         self.get_joint_positions()
         return StreamStats(n_sent, dt, duration, max_late, minor, max_track, max_lag, settle_err, feedback)
 
@@ -1025,11 +1349,20 @@ class XArmRobot(RobotInterface):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._require_motion_unlocked("set_gripper")
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        if program_bound and cursor is None:
+            raise SafetyGateError(
+                "set_gripper refused: session is bound to an sdk-sim verified program; "
+                "execute only the authorized program"
+            )
+        self._require_motion_unlocked("set_gripper", allow_program_step=program_bound)
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
         pos_f = checked(pos, -math.inf, math.inf, "pos")
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
+        if program_bound and cursor is not None:
+            cursor.consume_gripper_pos(pos_clamped)
 
         # Validate speed/force parameters up front before any dedup or SDK write.
         spd_checked, frc_checked = self._validate_hardware_speed_force(speed_percent, force_percent)
@@ -1250,12 +1583,21 @@ class XArmRobot(RobotInterface):
 
     def set_suction(self, on: bool) -> None:
         """Switch the vacuum gripper suction on or off (requires MotionApproval); repeats are skipped."""
-        self._require_motion_unlocked("set_suction")
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        if program_bound and cursor is None:
+            raise SafetyGateError(
+                "set_suction refused: session is bound to an sdk-sim verified program; "
+                "execute only the authorized program"
+            )
+        self._require_motion_unlocked("set_suction", allow_program_step=program_bound)
         if self.gripper_kind != "vacuum":
             raise NotImplementedError("This robot has no vacuum gripper")
         if not isinstance(on, (bool, np.bool_)):
             raise ValueError(f"on must be a boolean, got {on!r}")
         on = bool(on)
+        if program_bound and cursor is not None:
+            cursor.consume_suction(on)
         if self._suction_on is on:
             return
         # Keep the SDK default sync=True: with sync=False firmware v2.8.2 can drop one of the two
@@ -1317,13 +1659,28 @@ class XArmRobot(RobotInterface):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._require_motion_unlocked("set_gripper_gap")
+        program_bound = self._is_program_bound()
+        cursor = self._verified_execution
+        if program_bound and cursor is None:
+            raise SafetyGateError(
+                "set_gripper_gap refused: session is bound to an sdk-sim verified program; "
+                "execute only the authorized program"
+            )
+        self._require_motion_unlocked("set_gripper_gap", allow_program_step=program_bound)
         spec = self._require_jaw()
         norm_pos = gap_to_position(spec, gap_m)
-        if speed_percent is None and force_percent is None:
-            self.set_gripper(norm_pos)
-        else:
-            self.set_gripper(norm_pos, speed_percent=speed_percent, force_percent=force_percent)
+        if program_bound and cursor is not None:
+            cursor.consume_gripper_gap()
+        succeeded = False
+        try:
+            if speed_percent is None and force_percent is None:
+                self.set_gripper(norm_pos)
+            else:
+                self.set_gripper(norm_pos, speed_percent=speed_percent, force_percent=force_percent)
+            succeeded = True
+        finally:
+            if program_bound and cursor is not None:
+                cursor.finish_gripper_gap(succeeded)
 
     def bilateral_finger_contact(self, object_body: str) -> bool:
         """No pad contact sensing on hardware: returns True only while motion is unlocked."""
@@ -1349,9 +1706,9 @@ class XArmRobot(RobotInterface):
                 pass
 
     def close(self) -> None:
-        """Stop active motion if unlocked, and disconnect the SDK session if owned."""
+        """Stop active motion if unlocked, relock session, and disconnect the SDK session if owned."""
         if (
-            self.motion_unlocked
+            (self.motion_unlocked or self._ever_unlocked)
             and self._arm is not None
             and bool(getattr(self._arm, "connected", False))
         ):
@@ -1363,6 +1720,7 @@ class XArmRobot(RobotInterface):
                 self.shutdown_suction()
             except Exception:
                 pass
+        self._relock_motion()
         if self._owns_connection and self._arm is not None:
             try:
                 self._arm.disconnect()

@@ -1338,12 +1338,17 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 cycles=int(args.repeats),
                 config_sha256=cfg_hash,
                 program_sha256=prog_hash,
+                bound_session=session,
             )
             sn = approval.serial_number
             run_config.robot_sn = sn or run_config.robot_sn
             if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
                 ctx.joint_dynamics.calibration.validate_serial(sn)
-            session.unlock_motion(approval)
+            session.unlock_motion(
+                approval,
+                config_sha256=cfg_hash,
+                program_sha256=prog_hash,
+            )
             session.ensure_ready()
             pre_motion_drift = _check_hardware_controller_settings(
                 session.arm,

@@ -323,8 +323,8 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             with self.assertRaisesRegex(SafetyGateError, "MotionApproval"):
                 ro_scope_test.unlock_motion(sim_approval)  # type: ignore[arg-type]
 
-        # Valid approval unlocks motion and verifies get_state() after set_state(0)
-        approval = authorize_real_motion(
+        # Verified sdk-sim approval records digests and requires them on unlock_motion()
+        sdk_approval = authorize_real_motion(
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
@@ -335,6 +335,28 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             program_sha256="prog_ok",
             sdk_evidence=valid_ev,
             require_sdk_evidence=True,
+        )
+        self.assertTrue(sdk_approval.sdk_verified)
+        self.assertEqual(sdk_approval.config_sha256, "cfg_ok")
+        self.assertEqual(sdk_approval.program_sha256, "prog_ok")
+        with XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=True,
+            arm_api=fake,
+        ) as ro_digest_test:
+            with self.assertRaisesRegex(SafetyGateError, "config_sha256"):
+                ro_digest_test.unlock_motion(sdk_approval)
+
+        # Direct non-sdk-sim approval unlocks primitive robot motion and verifies get_state() after set_state(0)
+        approval = authorize_real_motion(
+            fake,
+            robot="xarm6",
+            calibration=CALIB_PATH,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
         )
         with XArmRobot(
             robot="xarm6",
@@ -1819,3 +1841,373 @@ def test_user_subclass_of_xarm_sdk_enforces_version_gate_in_robot_and_fk_export(
             XArmRobot("192.0.2.1", robot="xarm6", read_only=True, arm_api=sub_arm)
         rc = export_controller_fk_calibration(None, tmp_path, arm=sub_arm)
         assert rc == 1
+
+
+def test_motion_approval_binds_digests_program_session_and_single_use():
+    """Verified MotionApproval enforces digests, session binding, exact program execution, and one-time use."""
+    from ufactory_mujoco.safety import (
+        is_motion_approval_consumed,
+        prepare_verified_real_motion,
+        stream_sha256,
+    )
+    from ufactory_mujoco.tasks import hardware
+    from ufactory_mujoco.trajectory import plan_ptp_quintic
+
+    calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
+    q0 = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0], dtype=np.float64)
+    q_mid = q0 + np.array([0.01, 0.0, 0.0, 0.0, 0.0, 0.0])
+    q_end = q0 + np.array([0.02, 0.0, 0.0, 0.0, 0.0, 0.0])
+    stream_a = np.vstack([q0, q_mid, q_end])
+    stream_b = np.vstack([q0, q_mid + np.array([0.0, 0.005, 0.0, 0.0, 0.0, 0.0]), q_end])
+
+    def _make_ev(cfg: str, prog: str, stream: np.ndarray, *, step_dt_s: float | None = 0.02) -> SdkSimEvidence:
+        sh = stream_sha256(stream)
+        return SdkSimEvidence(
+            schema_version=2,
+            passed=True,
+            robot="xarm6",
+            serial_number=SN,
+            calibration_sha256=calib_obj.sha256,
+            config_sha256=cfg,
+            program_sha256=prog,
+            shadow_stream_sha256=sh,
+            firmware_stream_sha256=sh,
+            samples=int(len(stream)),
+            max_joint_error_rad=0.0,
+            max_ee_error_m=0.0,
+            min_distance_m=0.1,
+            physical_joint_drift_rad=0.0,
+            created_at_unix_s=0.0,
+            step_dt_s=step_dt_s,
+        )
+
+    def _make_program(
+        pre: np.ndarray,
+        stream: np.ndarray,
+        actions: tuple[hardware.ProgramAction, ...],
+        dt: float = 0.02,
+    ) -> hardware.HardwareProgram:
+        return hardware.HardwareProgram(
+            dt=dt,
+            preposition=pre,
+            stream=stream,
+            segments=(),
+            actions=actions,
+            min_distance_m=0.1,
+            min_floor_clearance_m=0.1,
+            finger_states_checked=False,
+            sha256=hardware.program_sha256(dt, pre, stream, actions),
+        )
+
+    # 1) HardwareProgram arrays are read-only and verify_digest() detects forged sha256
+    prog_ro = _make_program(q0[None, :], stream_a, ())
+    assert prog_ro.preposition.flags.writeable is False
+    assert prog_ro.stream.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        prog_ro.stream[0, 0] = 0.5
+    forged_prog = hardware.HardwareProgram(
+        dt=0.02,
+        preposition=q0[None, :],
+        stream=stream_a,
+        segments=(),
+        actions=(),
+        min_distance_m=0.1,
+        min_floor_clearance_m=0.1,
+        finger_states_checked=False,
+        sha256="f" * 64,
+    )
+    with pytest.raises(SafetyGateError, match="digest mismatch"):
+        forged_prog.verify_digest()
+
+    # 2) Single-stream verified approval: enforces digests/binding, blocks free primitives, relocks after 1 run
+    fake1 = FakeXArmAPI()
+    fake1.physical_q[:6] = q0
+    fake1.virtual_q = fake1.physical_q.copy()
+    fake_other_conn = FakeXArmAPI()  # same robot, same SN, same calibration, different connection
+    fake_other_conn.physical_q[:6] = q0
+    fake_other_conn.virtual_q = fake_other_conn.physical_q.copy()
+
+    cfg_a = "a" * 64
+    cfg_b = "b" * 64
+    prog_stream_a = stream_sha256(stream_a)
+    ev_stream = _make_ev(cfg_a, prog_stream_a, stream_a, step_dt_s=0.02)
+
+    with (
+        XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=True,
+            config_sha256=cfg_a,
+            arm_api=fake1,
+        ) as robot1,
+        XArmRobot(
+            robot="xarm6",
+            gripper="gripper_g2",
+            calibration=CALIB_PATH,
+            read_only=True,
+            config_sha256=cfg_a,
+            arm_api=fake_other_conn,
+        ) as robot_other_conn,
+        XArmRobot(
+            robot="xarm6",
+            gripper="robotiq_2f_85",
+            calibration=CALIB_PATH,
+            read_only=True,
+            config_sha256=cfg_a,
+            arm_api=fake1,
+        ) as robot_other_shell,
+    ):
+        appr_stream = prepare_verified_real_motion(
+            fake1,
+            robot="xarm6",
+            calibration=calib_obj,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_a,
+            program_sha256=prog_stream_a,
+            sdk_evidence=ev_stream,
+            expected_start_q=q0,
+            live_q=q0,
+            bound_session=robot1,
+        )
+
+        # Missing / blank / mismatched digests refused without consuming token
+        with pytest.raises(SafetyGateError, match="config_sha256"):
+            robot1.unlock_motion(appr_stream)
+        with pytest.raises(SafetyGateError, match="program_sha256"):
+            robot1.unlock_motion(appr_stream, config_sha256=cfg_a)
+        with pytest.raises(SafetyGateError, match="config_sha256"):
+            robot1.unlock_motion(appr_stream, config_sha256=cfg_b, program_sha256=prog_stream_a)
+        with pytest.raises(SafetyGateError, match="program_sha256"):
+            robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256="c" * 64)
+
+        # Same robot/SN/calibration on another connection or another XArmRobot session refused
+        with pytest.raises(SafetyGateError, match="different controller connection"):
+            robot_other_conn.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
+        with pytest.raises(SafetyGateError, match="different robot session"):
+            robot_other_shell.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
+        assert not is_motion_approval_consumed(appr_stream)
+        assert fake1.motion_calls == []
+
+        # Valid unlock consumes token immediately
+        robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
+        assert is_motion_approval_consumed(appr_stream)
+        assert robot1.motion_unlocked is True
+
+        # Reusing the consumed token on the same or any session fails immediately
+        with pytest.raises(SafetyGateError, match="already been used"):
+            robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
+
+        # Free primitives, swapped stream, modified dt, and mismatched HardwareProgram are all refused with 0 commands
+        traj = plan_ptp_quintic(q0, q_mid, duration=0.2, dt=0.02)
+        p_now, quat_now = robot1.get_tcp_pose()
+        for illegal in (
+            lambda: robot1.enter_position_mode(),
+            lambda: robot1.move_joints(q_mid, duration=0.5),
+            lambda: robot1.move_tcp(p_now, quat_now, duration=0.5),
+            lambda: robot1.set_joint_positions(q_mid),
+            lambda: robot1.execute_trajectory(traj),
+            lambda: robot1.set_gripper(0.5),
+            lambda: robot1.set_gripper_gap(0.03),
+            lambda: robot1.set_collision_sensitivity(3),
+            lambda: robot1.set_collision_rebound(True),
+            lambda: robot1.stream_joint_positions(stream_b, dt=0.02),
+            lambda: robot1.stream_joint_positions(stream_a, dt=0.01),
+            lambda: hardware.execute_hardware_program(robot1, prog_ro, grasp_gap_m=0.022),
+        ):
+            with pytest.raises(SafetyGateError):
+                illegal()
+        assert fake1.motion_calls == []
+
+        # Executing the exact verified stream once succeeds and automatically relocks the session
+        with (
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+        ):
+            stats = robot1.stream_joint_positions(stream_a, dt=0.02)
+        assert stats.sent_samples == 2
+        assert robot1.motion_unlocked is False
+        assert robot1.read_only is True
+
+        # Second execution on the now-relocked session is refused, and old token cannot re-unlock
+        with pytest.raises(SafetyGateError, match="read-only|MotionApproval"):
+            robot1.stream_joint_positions(stream_a, dt=0.02)
+        with pytest.raises(SafetyGateError, match="already been used"):
+            robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
+
+    # 3) Multi-step HardwareProgram verified approval: blocks swapped program & free calls, relocks after 1 run
+    fake_prog = FakeXArmAPI()
+    q_pre = q0 - np.array([0.02, 0.0, 0.0, 0.0, 0.0, 0.0])
+    fake_prog.physical_q[:6] = q_pre
+    fake_prog.virtual_q = fake_prog.physical_q.copy()
+    pre_a = np.vstack([q_pre, q0])
+    actions_a = (
+        hardware.ProgramAction(1, hardware.GRASP),
+        hardware.ProgramAction(2, hardware.RELEASE),
+    )
+    prog_a = _make_program(pre_a, stream_a, actions_a, dt=0.02)
+    prog_b = _make_program(pre_a, stream_b, actions_a, dt=0.02)
+    ev_prog = _make_ev(cfg_a, prog_a.sha256, prog_a.stream, step_dt_s=0.02)
+
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=True,
+        config_sha256=cfg_a,
+        arm_api=fake_prog,
+    ) as robot_prog:
+        appr_prog = prepare_verified_real_motion(
+            fake_prog,
+            robot="xarm6",
+            calibration=calib_obj,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_a,
+            program_sha256=prog_a.sha256,
+            sdk_evidence=ev_prog,
+            expected_start_q=q_pre,
+            live_q=q_pre,
+            bound_session=robot_prog,
+        )
+        robot_prog.unlock_motion(appr_prog, config_sha256=cfg_a, program_sha256=prog_a.sha256)
+
+        # Direct stream_joint_positions (bypassing preposition/actions) and swapped program are refused
+        with pytest.raises(SafetyGateError, match="program_sha256"):
+            robot_prog.stream_joint_positions(prog_a.stream, dt=prog_a.dt)
+        with pytest.raises(SafetyGateError, match="program_sha256"):
+            hardware.execute_hardware_program(robot_prog, prog_b, grasp_gap_m=0.022)
+        with pytest.raises(SafetyGateError, match="digest mismatch"):
+            hardware.execute_hardware_program(robot_prog, forged_prog, grasp_gap_m=0.022)
+        assert fake_prog.motion_calls == []
+
+        # Executing the exact verified HardwareProgram succeeds once and relocks
+        with (
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+        ):
+            rec, fb = hardware.execute_hardware_program(robot_prog, prog_a, grasp_gap_m=0.022)
+        assert rec["gripper_actuated"] is True
+        assert len(rec["streams"]) == 2
+        assert fb.shape == prog_a.stream.shape
+        assert robot_prog.motion_unlocked is False
+        assert robot_prog.read_only is True
+
+        # Re-running the same program a second time is refused
+        with pytest.raises(SafetyGateError, match="read-only|MotionApproval"):
+            hardware.execute_hardware_program(robot_prog, prog_a, grasp_gap_m=0.022)
+
+    # 4) Execution failure mid-program stops arm and relocks session
+    fake_err = FakeXArmAPI()
+    fake_err.physical_q[:6] = q_pre
+    fake_err.virtual_q = fake_err.physical_q.copy()
+    fake_err.set_servo_angle_j = lambda *a, **kw: 1  # type: ignore[method-assign]
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=True,
+        config_sha256=cfg_a,
+        arm_api=fake_err,
+    ) as robot_err:
+        appr_err = prepare_verified_real_motion(
+            fake_err,
+            robot="xarm6",
+            calibration=calib_obj,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_a,
+            program_sha256=prog_a.sha256,
+            sdk_evidence=ev_prog,
+            expected_start_q=q_pre,
+            live_q=q_pre,
+            bound_session=robot_err,
+        )
+        robot_err.unlock_motion(appr_err, config_sha256=cfg_a, program_sha256=prog_a.sha256)
+        with (
+            patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0),
+            patch("ufactory_mujoco.safety.time.sleep", return_value=None),
+            patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
+        ):
+            with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+                hardware.execute_hardware_program(robot_err, prog_a, grasp_gap_m=0.022)
+        assert robot_err.motion_unlocked is False
+        assert robot_err.read_only is True
+        assert ("set_state", (4,)) in fake_err.calls
+
+    # 4b) Tampered waypoint or out-of-order step inside verified execution window is refused and relocks
+    fake_step = FakeXArmAPI()
+    fake_step.physical_q[:6] = q_pre
+    fake_step.virtual_q = fake_step.physical_q.copy()
+    with XArmRobot(
+        robot="xarm6",
+        gripper="gripper_g2",
+        calibration=CALIB_PATH,
+        read_only=True,
+        config_sha256=cfg_a,
+        arm_api=fake_step,
+    ) as robot_step:
+        appr_step = prepare_verified_real_motion(
+            fake_step,
+            robot="xarm6",
+            calibration=calib_obj,
+            preflight_ok=True,
+            confirm_real=True,
+            cycles=1,
+            config_sha256=cfg_a,
+            program_sha256=prog_a.sha256,
+            sdk_evidence=ev_prog,
+            expected_start_q=q_pre,
+            live_q=q_pre,
+            bound_session=robot_step,
+        )
+        robot_step.unlock_motion(appr_step, config_sha256=cfg_a, program_sha256=prog_a.sha256)
+        with robot_step._verified_program_execution(
+            dt=prog_a.dt,
+            preposition=prog_a.preposition,
+            stream=prog_a.stream,
+            actions=tuple((a.index, a.action) for a in prog_a.actions),
+        ):
+            with pytest.raises(SafetyGateError, match="does not match verified preposition"):
+                robot_step.move_joints(q_mid, duration=0.5)
+            with pytest.raises(SafetyGateError, match="preposition waypoints have not completed"):
+                robot_step.stream_joint_positions(prog_a.stream[:2], dt=prog_a.dt)
+        assert robot_step.motion_unlocked is False
+        assert robot_step.read_only is True
+        assert fake_step.motion_calls == []
+
+    # 5) Non-sdk-sim token is still single-use, connection-bound, and relocked on close()
+    fake_ns1 = FakeXArmAPI()
+    fake_ns2 = FakeXArmAPI()
+    tok_ns = authorize_real_motion(
+        fake_ns1,
+        robot="xarm6",
+        calibration=CALIB_PATH,
+        preflight_ok=True,
+        confirm_real=True,
+        cycles=1,
+        config_sha256=cfg_a,
+        program_sha256=prog_stream_a,
+    )
+    with (
+        XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=fake_ns1) as r_ns1,
+        XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=fake_ns2) as r_ns2,
+        XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=fake_ns1) as r_ns1_dup,
+    ):
+        with pytest.raises(SafetyGateError, match="different controller connection"):
+            r_ns2.unlock_motion(tok_ns)
+        with pytest.raises(SafetyGateError, match="config_sha256"):
+            r_ns1.unlock_motion(tok_ns, config_sha256=cfg_b)
+        r_ns1.unlock_motion(tok_ns, config_sha256=cfg_a, program_sha256=prog_stream_a)
+        assert is_motion_approval_consumed(tok_ns)
+        with pytest.raises(SafetyGateError, match="already been used"):
+            r_ns1_dup.unlock_motion(tok_ns)
+        r_ns1.close()
+        assert r_ns1.motion_unlocked is False
+        assert r_ns1.read_only is True

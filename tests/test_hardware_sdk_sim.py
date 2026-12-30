@@ -889,8 +889,8 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
                 injected_flag["done"] = True
             return ev
 
-        def hook_unlock(self_robot, approval):
-            orig_unlock(self_robot, approval)
+        def hook_unlock(self_robot, approval, **kwargs):
+            orig_unlock(self_robot, approval, **kwargs)
             if inject_point == "after_unlock_before_stream" and not injected_flag["done"]:
                 fake_hw.state = 4
                 injected_flag["done"] = True

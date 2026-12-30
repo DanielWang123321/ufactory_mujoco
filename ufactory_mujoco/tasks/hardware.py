@@ -8,9 +8,8 @@ the path the checks see is the path the arm moves.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,8 +24,9 @@ from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker
 from ..robotiq import ROBOTIQ_ADAPTERS, robotiq_gap_m_to_sim_drive
-from ..safety import SafetyGateError, _strict_int, stream_sha256
+from ..safety import SafetyGateError, _strict_int, hardware_program_sha256
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
+from ..xarm_robot import XArmRobot
 
 HARDWARE_EXECUTOR = "servo_j"   # TCP lines through IK, streamed as joint positions
 HARDWARE_DT_S = 0.02            # 50 Hz, the sdk-sim replay rate
@@ -126,6 +126,23 @@ class HardwareProgram:
     finger_states_checked: bool
     sha256: str
 
+    def __post_init__(self) -> None:
+        pre = np.array(self.preposition, dtype=np.float64, copy=True)
+        pre.setflags(write=False)
+        stream = np.array(self.stream, dtype=np.float64, copy=True)
+        stream.setflags(write=False)
+        object.__setattr__(self, "preposition", pre)
+        object.__setattr__(self, "stream", stream)
+
+    def verify_digest(self) -> str:
+        """Recompute the canonical SHA-256 from array contents and refuse mismatches."""
+        computed = program_sha256(self.dt, self.preposition, self.stream, self.actions)
+        if computed != self.sha256:
+            raise SafetyGateError(
+                "hardware program digest mismatch: contents do not match HardwareProgram.sha256"
+            )
+        return computed
+
     def chunks(self) -> list[tuple[int, int, str | None]]:
         """``(first, last, action)`` stream ranges between gripper actions; ``last`` is inclusive."""
         out: list[tuple[int, int, str | None]] = []
@@ -160,14 +177,12 @@ class HardwareProgram:
 def program_sha256(dt: float, preposition: np.ndarray, stream: np.ndarray,
                    actions: tuple[ProgramAction, ...]) -> str:
     """SHA-256 binding the deploy waypoints, the joint stream, its rate and the gripper actions."""
-    payload = {
-        "dt": float(dt),
-        "preposition": stream_sha256(preposition),
-        "stream": stream_sha256(stream),
-        "actions": [[int(act.index), act.action] for act in actions],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return hardware_program_sha256(
+        dt,
+        preposition,
+        stream,
+        tuple((act.index, act.action) for act in actions),
+    )
 
 
 # -- finger states for collision checks --------------------------------------------------------
@@ -596,66 +611,78 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
     nothing was measured). On a failure the arm is stopped and the exception carries on, with the
     partial record in ``exc.hardware_record``.
     """
+    program.verify_digest()
     jaw = robot.gripper_kind == "jaw"
     vacuum = robot.gripper_kind == "vacuum"
     record: dict[str, Any] = {"streams": [], "gripper_status": {}, "gripper_actuated": False}
     feedback = np.full(program.stream.shape, np.nan)
     primary_exc: BaseException | None = None
-    try:
-        robot.enter_position_mode()
-        if jaw:
-            robot.open_gripper(wait=True)
-            robot.settle(0.3)
-            record["gripper_actuated"] = True
-        elif vacuum:
-            robot.set_suction(False)
-            record["gripper_actuated"] = True
-        for q in program.preposition[1:]:
-            robot.move_joints(q, duration=PREPOSITION_DURATION_S, wait=True)
-        q_start = robot.get_joint_positions()
-        feedback[0] = q_start
-        record["preposition_error_rad"] = float(np.max(np.abs(q_start - program.stream[0])))
-        for first, last, action in program.chunks():
-            stats = robot.stream_joint_positions(program.stream[first:last + 1], program.dt, clock=clock)
-            feedback[first + 1:last + 1] = stats.feedback
-            record["streams"].append({"first": first, "last": last, "action": action, **stats.as_dict()})
-            if action == GRASP:
-                if jaw:
-                    robot.set_gripper_gap(float(grasp_gap_m))
-                    robot.settle(GRIPPER_SETTLE_S)
-                    record["measured_grasp_gap_m"] = float(robot.get_gripper_gap(measured=True))
-                    record["gripper_status"]["after_close"] = robot.gripper_status()
-                elif vacuum:
-                    robot.set_suction(True)
-                    robot.settle(GRIPPER_SETTLE_S)
-            elif action == RELEASE:
-                if jaw:
-                    record["gripper_status"]["before_release"] = robot.gripper_status()
-                    robot.open_gripper(wait=True)
-                    robot.settle(GRIPPER_SETTLE_S)
-                    record["gripper_status"]["after_release"] = robot.gripper_status()
-                elif vacuum:
-                    robot.set_suction(False)
-                    robot.settle(GRIPPER_SETTLE_S)
-    except BaseException as exc:
-        primary_exc = exc
-        robot.stop()
-        exc.hardware_record = record  # type: ignore[attr-defined]
-        exc.hardware_feedback = feedback  # type: ignore[attr-defined]
-        raise
-    finally:
-        if vacuum:
-            try:
-                shutdown_code = robot.shutdown_suction()
-                parsed_shutdown = _strict_int(shutdown_code)
-                if parsed_shutdown is None or parsed_shutdown != 0:
-                    raise SafetyGateError(
-                        f"shutdown_suction() failed with SDK code {shutdown_code!r}"
-                    )
-            except Exception as shutdown_exc:
-                record["suction_shutdown_error"] = str(shutdown_exc)
-                if primary_exc is None:
-                    raise
+    exec_ctx = (
+        robot._verified_program_execution(
+            dt=program.dt,
+            preposition=program.preposition,
+            stream=program.stream,
+            actions=tuple((act.index, act.action) for act in program.actions),
+        )
+        if isinstance(robot, XArmRobot)
+        else nullcontext()
+    )
+    with exec_ctx:
+        try:
+            robot.enter_position_mode()
+            if jaw:
+                robot.open_gripper(wait=True)
+                robot.settle(0.3)
+                record["gripper_actuated"] = True
+            elif vacuum:
+                robot.set_suction(False)
+                record["gripper_actuated"] = True
+            for q in program.preposition[1:]:
+                robot.move_joints(q, duration=PREPOSITION_DURATION_S, wait=True)
+            q_start = robot.get_joint_positions()
+            feedback[0] = q_start
+            record["preposition_error_rad"] = float(np.max(np.abs(q_start - program.stream[0])))
+            for first, last, action in program.chunks():
+                stats = robot.stream_joint_positions(program.stream[first:last + 1], program.dt, clock=clock)
+                feedback[first + 1:last + 1] = stats.feedback
+                record["streams"].append({"first": first, "last": last, "action": action, **stats.as_dict()})
+                if action == GRASP:
+                    if jaw:
+                        robot.set_gripper_gap(float(grasp_gap_m))
+                        robot.settle(GRIPPER_SETTLE_S)
+                        record["measured_grasp_gap_m"] = float(robot.get_gripper_gap(measured=True))
+                        record["gripper_status"]["after_close"] = robot.gripper_status()
+                    elif vacuum:
+                        robot.set_suction(True)
+                        robot.settle(GRIPPER_SETTLE_S)
+                elif action == RELEASE:
+                    if jaw:
+                        record["gripper_status"]["before_release"] = robot.gripper_status()
+                        robot.open_gripper(wait=True)
+                        robot.settle(GRIPPER_SETTLE_S)
+                        record["gripper_status"]["after_release"] = robot.gripper_status()
+                    elif vacuum:
+                        robot.set_suction(False)
+                        robot.settle(GRIPPER_SETTLE_S)
+        except BaseException as exc:
+            primary_exc = exc
+            robot.stop()
+            exc.hardware_record = record  # type: ignore[attr-defined]
+            exc.hardware_feedback = feedback  # type: ignore[attr-defined]
+            raise
+        finally:
+            if vacuum:
+                try:
+                    shutdown_code = robot.shutdown_suction()
+                    parsed_shutdown = _strict_int(shutdown_code)
+                    if parsed_shutdown is None or parsed_shutdown != 0:
+                        raise SafetyGateError(
+                            f"shutdown_suction() failed with SDK code {shutdown_code!r}"
+                        )
+                except Exception as shutdown_exc:
+                    record["suction_shutdown_error"] = str(shutdown_exc)
+                    if primary_exc is None:
+                        raise
     return record, feedback
 
 

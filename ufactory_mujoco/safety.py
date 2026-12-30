@@ -7,7 +7,9 @@ import json
 import math
 import os
 import sys
+import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field
 from typing import Any
@@ -41,6 +43,7 @@ from .planning import CollisionChecker
 from .robots import ARMS, CONTROLLER_DEVICE_TYPES, FT_SENSOR_LIFT, STAND_FLANGE_LIFT, TOOL_TCP_OFFSET_MM_DEG
 
 _ISSUER = object()
+_APPROVAL_CONSUME_LOCK = threading.Lock()
 
 # Controller reported states (xArm API)
 REPORT_STATE_IN_MOTION = 1
@@ -65,7 +68,7 @@ class ControllerStoppedError(SafetyGateError):
 
 @dataclass(frozen=True, kw_only=True)
 class MotionApproval:
-    """Unforgeable token authorizing a single-cycle real-robot motion."""
+    """Unforgeable, single-use token authorizing real-robot motion."""
 
     robot: str
     serial_number: str
@@ -76,6 +79,11 @@ class MotionApproval:
     issued_at_unix_s: float
     scope: str = "task"
     sdk_verified: bool = False
+    _bound_arm: Any = field(default=None, repr=False, compare=False)
+    _bound_session_ref: Any = field(default=None, repr=False, compare=False)
+    _shadow_stream_sha256: str = field(default="", repr=False, compare=False)
+    _step_dt_s: float | None = field(default=None, repr=False, compare=False)
+    _consumed: bool = field(default=False, init=False, repr=False, compare=False)
     _issuer: InitVar[object] = None
 
     def __post_init__(self, _issuer: object) -> None:
@@ -85,6 +93,83 @@ class MotionApproval:
         object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
         object.__setattr__(self, "scope", str(self.scope))
         object.__setattr__(self, "sdk_verified", bool(self.sdk_verified))
+        object.__setattr__(self, "_shadow_stream_sha256", str(self._shadow_stream_sha256))
+        if self._step_dt_s is not None:
+            dt_val = float(self._step_dt_s)
+            object.__setattr__(self, "_step_dt_s", dt_val if (math.isfinite(dt_val) and dt_val > 0.0) else None)
+
+
+def _make_session_ref(bound_session: Any) -> Any:
+    if bound_session is None:
+        return None
+    try:
+        return weakref.ref(bound_session)
+    except TypeError:
+        return bound_session
+
+
+def is_motion_approval_consumed(approval: MotionApproval) -> bool:
+    """Return True once ``approval`` has been consumed to unlock a session."""
+    return bool(getattr(approval, "_consumed", False))
+
+
+def consume_motion_approval(approval: MotionApproval) -> None:
+    """Atomically mark ``approval`` as spent so it cannot unlock any session again."""
+    if not isinstance(approval, MotionApproval):
+        raise SafetyGateError("consume_motion_approval requires a valid MotionApproval token")
+    with _APPROVAL_CONSUME_LOCK:
+        if getattr(approval, "_consumed", False):
+            raise SafetyGateError(
+                "MotionApproval token has already been used; re-authorize before unlocking motion again"
+            )
+        object.__setattr__(approval, "_consumed", True)
+
+
+def verify_motion_approval_binding(
+    approval: MotionApproval,
+    *,
+    arm: Any,
+    session: Any = None,
+    config_sha256: str | None = None,
+    program_sha256: str | None = None,
+    require_digests: bool = False,
+) -> None:
+    """Verify connection/session binding, config/program digests, and single-use availability."""
+    if is_motion_approval_consumed(approval):
+        raise SafetyGateError(
+            "MotionApproval token has already been used; re-authorize before unlocking motion again"
+        )
+    bound_arm = getattr(approval, "_bound_arm", None)
+    if bound_arm is not None and bound_arm is not arm:
+        raise SafetyGateError(
+            "MotionApproval is bound to a different controller connection/session; "
+            "re-authorize on this session's controller"
+        )
+    bound_ref = getattr(approval, "_bound_session_ref", None)
+    if bound_ref is not None:
+        bound_sess = bound_ref() if isinstance(bound_ref, weakref.ReferenceType) else bound_ref
+        if session is None or bound_sess is None or bound_sess is not session:
+            raise SafetyGateError(
+                "MotionApproval is bound to a different robot session; re-authorize on this session"
+            )
+    if require_digests or config_sha256 is not None:
+        if not isinstance(config_sha256, str) or not config_sha256.strip():
+            raise SafetyGateError(
+                "unlock_motion requires non-empty config_sha256 matching MotionApproval"
+            )
+        if config_sha256 != approval.config_sha256:
+            raise SafetyGateError(
+                "approval config_sha256 does not match the configuration being unlocked"
+            )
+    if require_digests or program_sha256 is not None:
+        if not isinstance(program_sha256, str) or not program_sha256.strip():
+            raise SafetyGateError(
+                "unlock_motion requires non-empty program_sha256 matching MotionApproval"
+            )
+        if program_sha256 != approval.program_sha256:
+            raise SafetyGateError(
+                "approval program_sha256 does not match the program being unlocked"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -126,6 +211,7 @@ class SdkSimEvidence:
     max_ee_rotation_error_rad: float = math.inf
     self_motion_allowed: bool = False
     joint_limit_margin_rad: float = 0.0
+    step_dt_s: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-ready copy of the evidence; a non-finite value is ``None``.
@@ -171,6 +257,23 @@ def stream_sha256(stream: np.ndarray) -> str:
     digest.update(json.dumps(list(values.shape)).encode("utf-8"))
     digest.update(np.ascontiguousarray(values).tobytes())
     return digest.hexdigest()
+
+
+def hardware_program_sha256(
+    dt: float,
+    preposition: np.ndarray,
+    stream: np.ndarray,
+    actions: Sequence[tuple[int, str]],
+) -> str:
+    """SHA-256 binding deploy waypoints, joint stream, stream dt, and gripper actions."""
+    payload = {
+        "dt": float(dt),
+        "preposition": stream_sha256(preposition),
+        "stream": stream_sha256(stream),
+        "actions": [[int(index), str(action)] for index, action in actions],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def enforce_single_cycle(cycles: int, mode: str) -> None:
@@ -828,6 +931,7 @@ def authorize_real_motion(
     program_sha256: str = "",
     sdk_evidence: SdkSimEvidence | None = None,
     require_sdk_evidence: bool = False,
+    bound_session: Any = None,
 ) -> MotionApproval:
     """Issue a task-scoped MotionApproval token only when every safety gate condition passes."""
     enforce_single_cycle(cycles, "real")
@@ -865,6 +969,10 @@ def authorize_real_motion(
             raise SafetyGateError("sdk-sim evidence config_sha256 mismatch; real motion is forbidden")
         if sdk_evidence.program_sha256 != program_sha256:
             raise SafetyGateError("sdk-sim evidence program_sha256 mismatch; real motion is forbidden")
+        if not isinstance(sdk_evidence.shadow_stream_sha256, str) or not sdk_evidence.shadow_stream_sha256.strip():
+            raise SafetyGateError(
+                "sdk-sim evidence is missing shadow_stream_sha256; real motion is forbidden"
+            )
         assert_controller_healthy(arm, reject_stop=True)
     if not confirm_real:
         raise SafetyGateError(
@@ -884,6 +992,10 @@ def authorize_real_motion(
         issued_at_unix_s=time.time(),
         scope="task",
         sdk_verified=(sdk_evidence is not None),
+        _bound_arm=arm,
+        _bound_session_ref=_make_session_ref(bound_session),
+        _shadow_stream_sha256=("" if sdk_evidence is None else sdk_evidence.shadow_stream_sha256),
+        _step_dt_s=(None if sdk_evidence is None else sdk_evidence.step_dt_s),
         _issuer=_ISSUER,
     )
 
@@ -898,6 +1010,7 @@ def authorize_dynamics_hardware_check(
     cycles: int = 1,
     config_sha256: str = "",
     program_sha256: str = "",
+    bound_session: Any = None,
 ) -> MotionApproval:
     """Issue a ``dynamics-hardware-check`` scoped MotionApproval after read-only prechecks."""
     if type(cycles) is not int or cycles < 1:
@@ -931,6 +1044,8 @@ def authorize_dynamics_hardware_check(
         cycles=cycles,
         issued_at_unix_s=time.time(),
         scope="dynamics-hardware-check",
+        _bound_arm=arm,
+        _bound_session_ref=_make_session_ref(bound_session),
         _issuer=_ISSUER,
     )
 
@@ -1279,6 +1394,7 @@ def run_sdk_simulation(
         physical_drift_tol_rad=physical_drift_tol_rad,
         config_sha256=config_sha256,
         program_sha256=program_sha256,
+        step_dt_s=(float(step_dt_s) if step_dt_s > 0.0 else None),
     )
 
 
@@ -1301,6 +1417,7 @@ def evaluate_sdk_sim_replay(
     physical_drift_tol_rad: float = 1e-3,
     config_sha256: str = "",
     program_sha256: str = "",
+    step_dt_s: float | None = None,
 ) -> SdkSimEvidence:
     """Pure verdict builder evaluating recorded firmware vs shadow stream against replay tolerances."""
     failures: list[str] = []
@@ -1383,6 +1500,11 @@ def evaluate_sdk_sim_replay(
         max_ee_rotation_error_rad=max_rot_err,
         self_motion_allowed=self_motion_allowed,
         joint_limit_margin_rad=float(joint_limit_margin_rad),
+        step_dt_s=(
+            float(step_dt_s)
+            if (step_dt_s is not None and math.isfinite(float(step_dt_s)) and float(step_dt_s) > 0.0)
+            else None
+        ),
     )
 
 
@@ -1400,6 +1522,7 @@ def prepare_verified_real_motion(
     expected_start_q: np.ndarray,
     live_q: np.ndarray | Callable[[], np.ndarray],
     max_drift_rad: float = 0.02,
+    bound_session: Any = None,
 ) -> MotionApproval:
     """Verify simulation mode is off and live arm did not drift, then issue ``MotionApproval``."""
     if read_simulation_robot_flag(arm) is not False:
@@ -1436,4 +1559,5 @@ def prepare_verified_real_motion(
         program_sha256=program_sha256,
         sdk_evidence=sdk_evidence,
         require_sdk_evidence=True,
+        bound_session=bound_session,
     )

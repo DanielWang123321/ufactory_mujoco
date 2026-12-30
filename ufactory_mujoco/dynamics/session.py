@@ -38,6 +38,7 @@ from ..safety import (
     assert_controller_healthy,
     assert_controller_in_simulation_mode,
     confirm_controller_stopped,
+    consume_motion_approval,
     exit_controller_simulation,
     parse_get_state_response,
     prepare_arm_for_motion,
@@ -45,6 +46,7 @@ from ..safety import (
     read_err_warn_code,
     read_simulation_robot_flag,
     verify_controller_robot,
+    verify_motion_approval_binding,
 )
 from ._session_helpers import (
     MOVE_STRATEGY_DIRECT,
@@ -285,8 +287,14 @@ class RealRobotSession:
         """True when controller internal simulation is authorized with a ``ControllerSimApproval``."""
         return self._sim_approval is not None
 
-    def unlock_motion(self, approval: MotionApproval) -> None:
-        """Unlock physical configuration and motion with an unforgeable ``dynamics-hardware-check`` token."""
+    def unlock_motion(
+        self,
+        approval: MotionApproval,
+        *,
+        config_sha256: str | None = None,
+        program_sha256: str | None = None,
+    ) -> None:
+        """Unlock physical motion with an unforgeable, single-use ``dynamics-hardware-check`` token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
         if approval.scope != "dynamics-hardware-check":
@@ -311,6 +319,15 @@ class RealRobotSession:
                 f"approval serial_number {expected_sn!r} != connected controller {actual_sn!r}; "
                 "refusing to unlock motion"
             )
+        verify_motion_approval_binding(
+            approval,
+            arm=self.arm,
+            session=self,
+            config_sha256=config_sha256,
+            program_sha256=program_sha256,
+            require_digests=False,
+        )
+        consume_motion_approval(approval)
         if robot_key is None:
             self._robot_key = canonical_robot_key(approval.robot)
         self._motion_approval = approval
@@ -1261,4 +1278,6 @@ class RealRobotSession:
         time.sleep(1.0)
 
     def disconnect(self) -> None:
+        self._motion_approval = None
+        self.read_only = True
         self.arm.disconnect()
