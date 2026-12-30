@@ -12,7 +12,7 @@
 | `02_joint_control.py` | 五次多项式关节运动；裸臂 `xarm6` 运行动力学校验的 20 个姿态 | 含机械臂的模型（不含 AL0700 滑轨组合） |
 | `03_cartesian_ik.py` | 用 DLS 逆解跟踪直线和圆 | `xarm6` |
 | `04_gripper_control.py` | 闭合、张开、半开；Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 支持 `--speed-percent` 和 `--force-percent` | 带可动夹爪的模型 |
-| `05_pick_place.py` | 带预检的方块抓放 | `--robot`，五款机械臂 |
+| `05_pick_place.py` | 带轨迹检查的方块抓放 | `--robot`，五款机械臂 |
 | `06_trajectory_planning.py` | 点到点五次多项式、C2 样条、笛卡尔直线、前馈力矩 | `xarm6` |
 | `07_kinematics.py` | 正运动学、雅可比与有限差分对照、速度级逆解、可操作度 | `xarm6` |
 | `08_dynamics.py` | 动力学检查，然后监测 home → ready → target → ready 运动 | `--robot`，五款裸臂 |
@@ -38,7 +38,7 @@ python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_senso
 python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2
 ```
 
-- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见[任务夹爪](../../ufactory_mujoco/README_zh.md#任务夹爪)）。`--report <文件>` 输出 JSON 报告；`--dry-run`（仅适用于 `05` 与 `10`，`08` 无此选项）只做预检、不步进物理。
+- `05`、`08`、`10` 与 `ufactory-mujoco pick-place`、`dynamics`、`box-pack` 运行同一套代码。`--robot` 选择机械臂（`lite6`、`xarm5`、`xarm6`、`xarm7`、`uf850`）；`05` 与 `10` 给 `lite6` 装 Lite 6 夹爪，给其余机械臂装 Gripper G2；`--gripper` 可换其他任务夹爪（见[任务夹爪](../../ufactory_mujoco/README_zh.md#任务夹爪)）。`--report <文件>` 输出 JSON 报告；`--dry-run`（仅适用于 `05` 与 `10`，`08` 无此选项）只做轨迹检查、不步进物理。
 - 对齐 `ufactory_genesis` 的静态力矩验证有单独的命令：仿真用 `dynamics-sim-check`，真机用 `dynamics-hardware-check`，比较两份报告用 `dynamics-report-compare`。
 
 ## 模型
@@ -65,7 +65,7 @@ python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-
 
 ## 真机
 
-真机模式需要 `pip install "xarm-python-sdk>=1.18.20"`（或 `pip install "ufactory_mujoco[real]"`），其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全门规则见[真机模式与安全门](../../ufactory_mujoco/README_zh.md#真机模式与安全门)。请将下方 IP 替换为自己的控制器地址。
+真机模式需要 `pip install "xarm-python-sdk>=1.18.20"`（或 `pip install "ufactory_mujoco[real]"`），其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全检查规则见[真机模式与安全检查](../../ufactory_mujoco/README_zh.md#真机模式与安全检查)。请将下方 IP 替换为自己的控制器地址。
 
 ```bash
 # 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml
@@ -84,9 +84,9 @@ python examples/simulation/05_pick_place.py --robot xarm6 --mode real --confirm-
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 
-- `--mode real` 只运行一个周期，并且要同时满足三个条件才会启动：传入 `--confirm-real`、控制器没有报错、从实测关节角出发的预检通过。`05` 与 `10` 还会驱动夹爪开合。
+- `--mode real` 只运行一个周期，并且要同时满足三个条件才会启动：传入 `--confirm-real`、控制器没有报错、从实测关节角出发的轨迹检查通过。`05` 与 `10` 还会驱动夹爪开合。
 - 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号）用 `--no-calibration`（兼容 `--nominal-model`）运行这些检查。
-- 装有工具时，给 `08` 传 `--gripper <名称>`，让预检把工具考虑进去。
+- 装有工具时，给 `08` 传 `--gripper <名称>`，让轨迹检查把工具考虑进去。
 
 ## 视窗操作
 

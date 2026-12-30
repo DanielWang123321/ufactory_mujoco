@@ -24,7 +24,7 @@ from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker, _edge_free
 from ..robotiq import ROBOTIQ_GRIPPER_KEYS, robotiq_gap_m_to_sim_drive
-from ..safety import SafetyGateError, _strict_int
+from ..safety import SafetyError, _strict_int
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
 from ..trajectory_check import held_object_context
 from ..xarm_robot import XArmRobot
@@ -307,7 +307,7 @@ def _line_samples(model: mujoco.MjModel, data: mujoco.MjData, site: str, base_qp
         q_init=full0, dt=dt, eval_data=data, ik_pos_tol=IK_POS_TOL_M, ik_rot_tol=IK_ROT_TOL_RAD,
     )
     if not ok:
-        raise SafetyGateError(f"hardware program: IK along the {name!r} TCP line did not converge")
+        raise SafetyError(f"hardware program: IK along the {name!r} TCP line did not converge")
     q_full = traj.q
 
     # SLERP targets of the planner, to measure the orientation error per sample
@@ -325,20 +325,20 @@ def _line_samples(model: mujoco.MjModel, data: mujoco.MjData, site: str, base_qp
         rot_err = max(rot_err, _quat_angle(quat, targets[i]))
     dev = float(np.max(_line_distance(points, p0, p1)))
     if dev > LINE_POS_TOL_M:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware program: {name!r} TCP leaves its straight line by {dev * 1000.0:.3f} mm "
             f"(limit {LINE_POS_TOL_M * 1000.0:g} mm)")
     if rot_err > LINE_ROT_TOL_RAD:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware program: {name!r} TCP orientation error {rot_err:.4f} rad exceeds {LINE_ROT_TOL_RAD:g} rad")
     end_pos, end_quat = fk_pose(model, data, site, q_full[-1])
     if float(np.linalg.norm(end_pos - p1)) > END_POS_TOL_M or _quat_angle(end_quat, quat1) > END_ROT_TOL_RAD:
-        raise SafetyGateError(f"hardware program: {name!r} TCP line does not end at the planned pose")
+        raise SafetyError(f"hardware program: {name!r} TCP line does not end at the planned pose")
     q_arm = q_full[:, :n].copy()
     if n <= 6:
         jump = float(np.max(np.abs(q_arm[-1] - q1)))
         if jump > END_JOINT_TOL_RAD:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"hardware program: {name!r} ends {jump:.4f} rad from the planned joints "
                 f"(limit {END_JOINT_TOL_RAD:g} rad; IK changed branch)")
     return q_arm, p0, p1, dev, rot_err
@@ -366,7 +366,7 @@ def _detour_samples(
 
     Returns the first candidate passing joint speed, acceleration, joint-limit margin, and
     finger-state collision checks; if neither passes, returns the ``stop`` samples so downstream
-    full-stream gates report the failing check and sample index.
+    full-stream checks report the failing check and sample index.
     """
     if jaw and spec is not None:
         states.apply(float(spec.open_gap_m) if fingers == "open" else grasp_gap)
@@ -414,17 +414,17 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
     """Compile trajectory check ``report`` into a checked :class:`HardwareProgram` for ``robot``.
 
     ``robot`` is a calibrated ``XArmRobot`` (its model plans the lines); ``checker`` is a fresh task
-    collision checker, which gets the same calibration. Raises :class:`SafetyGateError` before any
+    collision checker, which gets the same calibration. Raises :class:`SafetyError` before any
     motion when a check fails.
     """
     if not bool(getattr(report, "ok", False)):
-        raise SafetyGateError("trajectory check failed; no hardware program is compiled")
+        raise SafetyError("trajectory check failed; no hardware program is compiled")
     names = list(report.segments)
     if not names or not _is_deploy(names[0]):
-        raise SafetyGateError("hardware program: the first planned segment must be the deploy move")
+        raise SafetyError("hardware program: the first planned segment must be the deploy move")
     calib = getattr(robot, "calibration", None)
     if calib is None:
-        raise SafetyGateError("hardware program needs a calibrated robot model")
+        raise SafetyError("hardware program needs a calibrated robot model")
     apply_calibration_to_model(checker.model, calib, checker.data)
 
     n = int(robot.n_arm)
@@ -508,25 +508,25 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
 
     steps = np.abs(np.diff(stream, axis=0))
     if steps.size and float(np.max(steps)) / dt > max_speed * 1.05:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware program peak joint speed {float(np.max(steps)) / dt:.4f} rad/s exceeds "
             f"{max_speed:.4f} rad/s")
     if len(stream) > 2:
         acc = float(np.max(np.abs(np.diff(stream, n=2, axis=0)))) / dt**2
         if acc > MAX_JOINT_ACC_RAD_S2:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"hardware program peak joint acceleration {acc:.3f} rad/s^2 exceeds {MAX_JOINT_ACC_RAD_S2:g} rad/s^2")
     outside_pre = (preposition < lo) | (preposition > hi)
     if np.any(outside_pre):
         wp, joint = (int(v) for v in np.argwhere(outside_pre)[0])
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware program preposition comes within {JOINT_LIMIT_MARGIN_RAD:g} rad of a joint limit "
             f"(waypoint {wp}, joint{joint + 1})"
         )
     outside = (stream < lo) | (stream > hi)
     if np.any(outside):
         sample, joint = (int(v) for v in np.argwhere(outside)[0])
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware program comes within {JOINT_LIMIT_MARGIN_RAD:g} rad of a joint limit "
             f"(sample {sample}, joint{joint + 1})")
 
@@ -546,7 +546,7 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
             for gap in open_gaps:
                 states.apply(float(gap))
                 if checker.in_collision(q_init_pre):
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"hardware program: preposition start collides while opening fingers "
                         f"at {gap * 1000.0:.1f} mm"
                     )
@@ -556,13 +556,13 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         states.apply(float(spec.open_gap_m) if jaw else None)
         colliding, sample_dist = _clearance_at(q_init_pre)
         if colliding:
-            raise SafetyGateError("hardware program: preposition start collides (open fingers)")
+            raise SafetyError("hardware program: preposition start collides (open fingers)")
         min_dist = min(min_dist, sample_dist)
         if tool_geoms:
             clearance = min(clearance, _floor_clearance(checker, floor, tool_geoms))
         for seg_idx, (qa, qb) in enumerate(zip(preposition[:-1], preposition[1:], strict=True)):
             if not _edge_free(checker, qa, qb, 0.02, None):
-                raise SafetyGateError(
+                raise SafetyError(
                     f"hardware program: preposition segment {seg_idx} collides (open fingers)"
                 )
             dist = float(np.linalg.norm(qb - qa))
@@ -571,7 +571,7 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                 q_pre = qa + float(t) * (qb - qa)
                 colliding, sample_dist = _clearance_at(q_pre)
                 if colliding:
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"hardware program: preposition segment {seg_idx} collides (open fingers)"
                     )
                 min_dist = min(min_dist, sample_dist)
@@ -599,7 +599,7 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
                 q = stream[idx]
                 colliding, sample_dist = _clearance_at(q)
                 if colliding:
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"hardware program: {seg.name!r} sample {idx} collides ({seg.fingers} fingers)")
                 min_dist = min(min_dist, sample_dist)
                 if tool_geoms:
@@ -610,7 +610,7 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
             for gap in gaps:
                 states.apply(float(gap))
                 if checker.in_collision(stream[act.index]):
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"hardware program: fingers at {gap * 1000.0:.1f} mm collide where the arm "
                         f"stops to {act.action} (sample {act.index})")
                 if tool_geoms:
@@ -706,7 +706,7 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
                     shutdown_code = robot.shutdown_suction()
                     parsed_shutdown = _strict_int(shutdown_code)
                     if parsed_shutdown is None or parsed_shutdown != 0:
-                        raise SafetyGateError(
+                        raise SafetyError(
                             f"shutdown_suction() failed with SDK code {shutdown_code!r}"
                         )
                 except Exception as shutdown_exc:

@@ -27,7 +27,7 @@ from .calibration import (
 from .kinematics import fk_pose, solve_ik
 from .robots import ARMS, model_dir
 from .safety import (
-    SafetyGateError,
+    SafetyError,
     read_measured_arm_joint_positions,
     resolve_xarm_ip,
     verify_controller_identity,
@@ -137,7 +137,7 @@ def validate_fk_ik_with_controller(
             q.tolist(), input_is_radian=True, return_is_radian=True
         )
         if int(code_fk) != 0:
-            raise SafetyGateError(f"controller get_forward_kinematics({name}) failed: code={code_fk}")
+            raise SafetyError(f"controller get_forward_kinematics({name}) failed: code={code_fk}")
         sdk_tcp = np.asarray(sdk_pose_raw[:6], dtype=np.float64)
 
         mj_pos_m, mj_quat = fk_pose(model, data, site_name, q)
@@ -175,7 +175,7 @@ def validate_fk_ik_with_controller(
             q_ik.tolist(), input_is_radian=True, return_is_radian=True
         )
         if int(code_fk2) != 0:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"controller get_forward_kinematics(IK[{name}]) failed: code={code_fk2}"
             )
         ik_sdk_tcp = np.asarray(ik_sdk_raw[:6], dtype=np.float64)

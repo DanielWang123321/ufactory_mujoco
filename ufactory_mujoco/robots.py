@@ -145,7 +145,7 @@ TASK_GRIPPERS = {"lite6": "lite6_gripper", **{arm: "gripper_g2" for arm in _XARM
 # Grippers the task scenes accept (any arm that carries them) and the modes each supports.
 # Bio Gripper G2 and the vacuum gripper have no grasp physics in these scenes, so they plan
 # (dry-run) and drive a controller but do not simulate. Controller modes are open on every arm
-# that carries the gripper: each run is gated by the unit's calibration, the controller TCP,
+# that carries the gripper: each run is checked against the unit's calibration, the controller TCP,
 # trajectory check and program checks, and the sdk-sim replay before real motion.
 _ALL_MODES = ("sim", "dry-run", "sdk-sim", "real")
 _PLAN_AND_CONTROLLER = ("dry-run", "sdk-sim", "real")

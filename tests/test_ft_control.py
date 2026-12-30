@@ -19,7 +19,7 @@ from ufactory_mujoco.ft_control import (
     validate_collision_rebound_distance,
     validate_collision_thresholds,
 )
-from ufactory_mujoco.safety import SafetyGateError
+from ufactory_mujoco.safety import SafetyError
 
 
 class FakeFTArm:
@@ -148,14 +148,14 @@ def test_active_paths_need_confirmation_and_a_healthy_sensor():
     for call in (lambda: sensor.identify_load_offset(),
                  lambda: sensor.set_mode(FT_MODE_FORCE),
                  lambda: sensor.admittance_session(DEFAULT_ADMITTANCE).__enter__()):
-        with pytest.raises(SafetyGateError, match="confirm_real"):
+        with pytest.raises(SafetyError, match="confirm_real"):
             call()
     assert arm.calls == []
     faulty = FakeFTArm(ft_error=66)
-    with pytest.raises(SafetyGateError, match="66"):
+    with pytest.raises(SafetyError, match="66"):
         XArmFTSensor(faulty).set_mode(FT_MODE_ADMITTANCE, confirm_real=True)
     assert "set_ft_sensor_mode" not in faulty.names()
-    with pytest.raises(SafetyGateError, match="code 10"):
+    with pytest.raises(SafetyError, match="code 10"):
         XArmFTSensor(FakeFTArm(iden_code=10)).identify_load_offset(confirm_real=True)
 
 
@@ -219,7 +219,7 @@ def test_p2_24_warning_policy_zero_health_and_cleanup_resilience():
 
     # Mutating commands still fail closed on warning code 2.
     arm.set_ft_sensor_enable = lambda enable=True: 2  # type: ignore[method-assign]
-    with pytest.raises(SafetyGateError, match="code 2"):
+    with pytest.raises(SafetyError, match="code 2"):
         sensor.set_enable(True)
 
     # zero() checks controller health without calling get_ft_sensor_error (which drops state 2 -> 5 on v2.8.0).
@@ -234,7 +234,7 @@ def test_p2_24_warning_policy_zero_health_and_cleanup_resilience():
     arm3 = FakeFTArm()
     arm3.set_ft_sensor_mode = lambda mode=0: (arm3._log("set_ft_sensor_mode", mode), 99)[1]  # type: ignore[method-assign]
     arm3.set_ft_sensor_enable = lambda enable=True: (arm3._log("set_ft_sensor_enable", enable), 0)[1]  # type: ignore[method-assign]
-    with pytest.raises(SafetyGateError, match="code 99"):
+    with pytest.raises(SafetyError, match="code 99"):
         XArmFTSensor(arm3).stop_force_mode(disable_sensor=True)
     assert "set_ft_sensor_enable" in arm3.names()
 
@@ -277,7 +277,7 @@ def test_set_mode_allows_in_motion_state_1_and_rejects_paused_or_stopped():
 
         arm_bad.set_state = _set_state_bad  # type: ignore[method-assign]
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError, match=f"state={bad_state}"):
+            with pytest.raises(SafetyError, match=f"state={bad_state}"):
                 XArmFTSensor(arm_bad).set_mode(FT_MODE_FORCE, confirm_real=True)
         assert ("set_state", 4) in arm_bad.calls
         assert arm_bad.state == 4
@@ -333,7 +333,7 @@ def test_configure_collision_detection_validation_and_error_handling():
     arm_fail_code.set_ft_collision_rebound = (  # type: ignore[method-assign]
         lambda on_off: (arm_fail_code._log("set_ft_collision_rebound", on_off), 19)[1]
     )
-    with pytest.raises(SafetyGateError, match="code 19"):
+    with pytest.raises(SafetyError, match="code 19"):
         XArmFTSensor(arm_fail_code).configure_collision_detection(
             enabled=True,
             thresholds=valid_thresh,
@@ -366,12 +366,12 @@ def test_configure_collision_detection_validation_and_error_handling():
 
 
 def test_m01_identify_load_strict_code_and_interrupt_stop():
-    """M01: non-int SDK codes raise SafetyGateError and exceptions/interrupts stop the controller."""
+    """M01: non-int SDK codes raise SafetyError and exceptions/interrupts stop the controller."""
     for bad_raw in ((None, []), (True, []), ("10", []), ()):
         arm = FakeFTArm()
         arm.iden_ft_sensor_load_offset = lambda _raw=bad_raw: _raw  # type: ignore[method-assign]
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 XArmFTSensor(arm).identify_load_offset(confirm_real=True)
 
     for exc_cls in (RuntimeError, KeyboardInterrupt):
@@ -437,7 +437,7 @@ def test_m01_session_and_cli_active_stop_guarantees():
     with patch("ufactory_mujoco.safety.time.sleep", return_value=None), patch(
         "ufactory_mujoco.ft_control.time.sleep", return_value=None
     ):
-        with pytest.raises(SafetyGateError, match="code 9"):
+        with pytest.raises(SafetyError, match="code 9"):
             with XArmFTSensor(arm_sess).admittance_session(DEFAULT_ADMITTANCE, confirm_real=True):
                 pass
     assert ("set_state", 4) in arm_sess.calls
@@ -498,7 +498,7 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
     arm_tout.iden_ft_sensor_load_offset = lambda: (3, [])  # type: ignore[method-assign]
     arm_tout.set_state = lambda state=0: (arm_tout._log("set_state", state), -7 if state == 4 else 0)[1]  # type: ignore[method-assign]
     with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-        with pytest.raises(SafetyGateError, match="outcome unknown") as ei:
+        with pytest.raises(SafetyError, match="outcome unknown") as ei:
             XArmFTSensor(arm_tout).identify_load_offset(confirm_real=True)
     assert ("set_state", 4) in arm_tout.calls
     assert any("non-zero/invalid code: -7" in n for n in getattr(ei.value, "__notes__", []))
@@ -506,7 +506,7 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
     # identify_load_offset: explicit rejection (code 10) raises without calling STOP.
     arm_rej = FakeFTArm(iden_code=10)
     with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-        with pytest.raises(SafetyGateError, match="code 10"):
+        with pytest.raises(SafetyError, match="code 10"):
             XArmFTSensor(arm_rej).identify_load_offset(confirm_real=True)
     assert ("set_state", 4) not in arm_rej.calls
 
@@ -535,7 +535,7 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
     arm_m_tout.set_ft_sensor_mode = lambda m: (arm_m_tout._log("set_ft_sensor_mode", m), 3 if m == 2 else 0)[1]  # type: ignore[method-assign]
     arm_m_tout.set_state = lambda state=0: (arm_m_tout._log("set_state", state), 5 if state == 4 else 0)[1]  # type: ignore[method-assign]
     with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-        with pytest.raises(SafetyGateError, match="set_ft_sensor_mode\\(2\\)") as ei3:
+        with pytest.raises(SafetyError, match="set_ft_sensor_mode\\(2\\)") as ei3:
             XArmFTSensor(arm_m_tout).set_mode(FT_MODE_FORCE, confirm_real=True)
     assert ("set_state", 4) in arm_m_tout.calls
     assert ("set_ft_sensor_mode", 0) in arm_m_tout.calls
@@ -559,7 +559,7 @@ def test_b02_identify_load_and_set_mode_timeout_exception_reject_and_stop_failur
     arm_m_rej = FakeFTArm()
     arm_m_rej.set_ft_sensor_mode = lambda m: (arm_m_rej._log("set_ft_sensor_mode", m), 9)[1]  # type: ignore[method-assign]
     with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-        with pytest.raises(SafetyGateError, match="set_ft_sensor_mode\\(2\\)"):
+        with pytest.raises(SafetyError, match="set_ft_sensor_mode\\(2\\)"):
             XArmFTSensor(arm_m_rej).set_mode(FT_MODE_FORCE, confirm_real=True)
     assert ("set_state", 4) not in arm_m_rej.calls
     assert ("set_ft_sensor_mode", 0) not in arm_m_rej.calls
@@ -633,7 +633,7 @@ def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
     for uncertain_code in (1, 2, 3, 4, 5, 6, 7, 8, 11, -1):
         arm_id = FakeFTArm(iden_code=uncertain_code)
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 XArmFTSensor(arm_id).identify_load_offset(confirm_real=True)
         assert ("set_state", 4) in arm_id.calls
 
@@ -642,7 +642,7 @@ def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
             lambda m, _c=uncertain_code, _a=arm_m: (_a._log("set_ft_sensor_mode", m), _c if m != 0 else 0)[1]
         )
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 XArmFTSensor(arm_m).set_mode(FT_MODE_FORCE, confirm_real=True)
         assert ("set_state", 4) in arm_m.calls
         assert ("set_ft_sensor_mode", 0) in arm_m.calls
@@ -650,7 +650,7 @@ def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
     for reject_code in (9, 10, 12):
         arm_id_r = FakeFTArm(iden_code=reject_code)
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 XArmFTSensor(arm_id_r).identify_load_offset(confirm_real=True)
         assert ("set_state", 4) not in arm_id_r.calls
 
@@ -659,13 +659,13 @@ def test_a05_protocol_and_func_mismatch_codes_trigger_stop_and_mode_revert():
             lambda m, _c=reject_code, _a=arm_m_r: (_a._log("set_ft_sensor_mode", m), _c if m != 0 else 0)[1]
         )
         with patch("ufactory_mujoco.safety.time.sleep", return_value=None):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 XArmFTSensor(arm_m_r).set_mode(FT_MODE_FORCE, confirm_real=True)
         assert ("set_state", 4) not in arm_m_r.calls
         assert ("set_ft_sensor_mode", 0) not in arm_m_r.calls
 
 
-def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
+def test_direct_sdk_handle_enforces_version_and_model_checks_before_writes():
     """08: Direct SDK handles (and user subclasses) check SDK >= 1.18.20 and controller model before writing."""
     from ufactory_mujoco import _sdk
 
@@ -679,7 +679,7 @@ def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
     with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.19"):
         sensor_old = XArmFTSensor(old_arm, robot="xarm6")
         assert sensor_old.read_status()["mode"] == 0
-        with pytest.raises(SafetyGateError, match="1.18.19 is unsupported"):
+        with pytest.raises(SafetyError, match="1.18.19 is unsupported"):
             sensor_old.set_enable(True)
     assert old_arm.calls == []
 
@@ -688,7 +688,7 @@ def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
     mismatch_arm.axis = 7
     mismatch_arm.device_type = 7
     with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
-        with pytest.raises(SafetyGateError, match="does not match xarm6"):
+        with pytest.raises(SafetyError, match="does not match xarm6"):
             XArmFTSensor(mismatch_arm, robot="xarm6").set_enable(True)
     assert mismatch_arm.calls == []
 
@@ -696,7 +696,7 @@ def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
     uf850_arm.axis = 6
     uf850_arm.device_type = 12
     with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
-        with pytest.raises(SafetyGateError, match="controller reports uf850"):
+        with pytest.raises(SafetyError, match="controller reports uf850"):
             XArmFTSensor(uf850_arm, robot="xarm6").set_enable(True)
     assert uf850_arm.calls == []
 
@@ -705,6 +705,6 @@ def test_direct_sdk_handle_enforces_version_and_model_gates_before_writes():
     lite_arm.axis = 6
     lite_arm.device_type = 9
     with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.20"):
-        with pytest.raises(SafetyGateError, match="lite6 does not support"):
+        with pytest.raises(SafetyError, match="lite6 does not support"):
             XArmFTSensor(lite_arm).set_enable(True)
     assert lite_arm.calls == []

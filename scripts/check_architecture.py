@@ -64,7 +64,7 @@ LAYER_RANKS: dict[str, int] = {
     "ufactory_mujoco.calibration": 2,
     "ufactory_mujoco.compose": 2,
     "ufactory_mujoco.config": 2,
-    # Layer 3: interfaces, safety gates, hardware/dynamics orchestration
+    # Layer 3: interfaces, safety checks, hardware/dynamics orchestration
     "ufactory_mujoco.collision_monitor": 3,
     "ufactory_mujoco.robot_interface": 3,
     "ufactory_mujoco.safety": 3,

@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - name: Static quality gates (Ruff B/I, core mypy, AST architecture, links, CLI docs)
+      - name: Static quality checks (Ruff B/I, core mypy, AST architecture, links, CLI docs)
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-lock.txt -e .
@@ -121,9 +121,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-lock.txt "xarm-python-sdk==1.18.20" -e ".[test]"
           python -c "import importlib.metadata as m; v = m.version('xarm-python-sdk'); print('xarm-python-sdk', v); assert v == '1.18.20'"
-      - name: Run offline SDK packet, signature, and gate tests
+      - name: Run offline SDK packet, signature, and safety tests
         run: |
-          python -m pytest tests/test_hardware_robot_gate.py tests/test_controller_fk.py tests/test_ft_control.py -v
+          python -m pytest tests/test_hardware_robot_safety.py tests/test_controller_fk.py tests/test_ft_control.py -v
 
   build:
     runs-on: ubuntu-latest

@@ -41,7 +41,7 @@ PD_TRACKING_REF_GRAVITY_FRACTION = 0.25
 
 @dataclass(frozen=True)
 class PdHoldCheckResult:
-    """Gate deciding whether simulation PD-hold anomalies should block hardware."""
+    """Check result deciding whether simulation PD-hold anomalies should block hardware."""
 
     block_hardware: bool
     reason: str

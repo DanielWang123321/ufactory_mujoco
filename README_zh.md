@@ -30,7 +30,7 @@ pip install "ufactory_mujoco[real]"   # 或：pip install "xarm-python-sdk>=1.18
   </tr>
   <tr>
     <td align="center">多夹爪 <code>pick-place</code> 抓放</td>
-    <td align="center">带预检的 <code>box-pack</code> 装箱</td>
+    <td align="center">带轨迹检查的 <code>box-pack</code> 装箱</td>
     <td align="center">AL0700 直线滑轨</td>
   </tr>
 </table>
@@ -39,7 +39,7 @@ pip install "ufactory_mujoco[real]"   # 或：pip install "xarm-python-sdk>=1.18
 
 - [模型加载与可视化](examples/simulation/README_zh.md#示例)：5 款机械臂、7 款末端工具、深度相机、AI1500 六维力矩传感器、安装底板与 AL0700 直线滑轨（`MjSpec.attach` 装配及 `export-model`）。
 - [运动学与轨迹规划](examples/simulation/README_zh.md#示例)：正逆解、碰撞检测、RRT-Connect 与轨迹规划，以及对照控制器的 [FK/IK 校验](ufactory_mujoco/README_zh.md#命令行)。
-- [脚本化操作任务](ufactory_mujoco/README_zh.md#命令行)：支持多夹爪的 `ufactory-mujoco pick-place` 与 `box-pack`，带预检和 JSON 报告。
+- [脚本化操作任务](ufactory_mujoco/README_zh.md#命令行)：支持多夹爪的 `ufactory-mujoco pick-place` 与 `box-pack`，带轨迹检查和 JSON 报告。
 - [动力学仿真](ufactory_mujoco/dynamics/README_zh.md#运行时关节动力学注入)：质量矩阵、正逆动力学、负载与运行时 `joint_dynamics.yaml` 参数配置。
 
 ## 文档
@@ -49,7 +49,7 @@ pip install "ufactory_mujoco[real]"   # 或：pip install "xarm-python-sdk>=1.18
 - [动力学与力矩验证](ufactory_mujoco/dynamics/README_zh.md)
 - [贡献与测试指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [更新记录](CHANGELOG.md)
 
-真机接口默认只读；真实运动需单机标定、安全预检与显式 `--confirm-real`（各类安全门详见 [SECURITY.md](SECURITY.md) 与[真机模式与安全门](ufactory_mujoco/README_zh.md#真机模式与安全门)）。
+真机接口默认只读；真实运动需单机标定、轨迹检查与显式 `--confirm-real`（各类安全检查详见 [SECURITY.md](SECURITY.md) 与[真机模式与安全检查](ufactory_mujoco/README_zh.md#真机模式与安全检查)）。
 
 ## 许可
 

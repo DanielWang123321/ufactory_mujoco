@@ -43,12 +43,12 @@ from ..joint_dynamics import (
     measured_torque_model,
 )
 from ..safety import (
-    SafetyGateError,
-    authorize_controller_sim,
-    authorize_dynamics_hardware_check,
+    SafetyError,
     read_err_warn_code,
     read_simulation_robot_flag,
     resolve_xarm_ip,
+    verify_controller_sim,
+    verify_dynamics_hardware_check,
 )
 from ._cli_args import (
     _PD_HOLD_TORQUE_DEF,
@@ -796,12 +796,12 @@ def _sample_hardware_poses(
                     break
                 continue
 
-            gate = check_pd_hold_saturation(sim_sample, pose.q, robot_spec=runtime, reference=reference)
-            if gate.block_hardware:
+            hold_check = check_pd_hold_saturation(sim_sample, pose.q, robot_spec=runtime, reference=reference)
+            if hold_check.block_hardware:
                 status = ValidationStatus.NOT_SETTLED if not sim_sample.settled else ValidationStatus.SATURATED
                 print(
                     f"  [{pose.name}] repeat {repeat_i + 1}: {status.value}; "
-                    f"MuJoCo PD hold check failed ({gate.reason}); not moving hardware"
+                    f"MuJoCo PD hold check failed ({hold_check.reason}); not moving hardware"
                 )
                 results.append(
                     _skipped_dynamics_sample(
@@ -810,7 +810,7 @@ def _sample_hardware_poses(
                         status=status,
                         settled=sim_sample.settled,
                         skip_reason=status.value.lower(),
-                        notes=[f"MuJoCo PD hold check failed ({gate.reason})"],
+                        notes=[f"MuJoCo PD hold check failed ({hold_check.reason})"],
                     )
                 )
                 if not motion_started:
@@ -819,11 +819,11 @@ def _sample_hardware_poses(
                     break
                 continue
 
-            sim_for_compare = sim_sample_for_torque_compare(sim_sample, gate)
-            if gate.reason == "pd_tracking_saturation":
+            sim_for_compare = sim_sample_for_torque_compare(sim_sample, hold_check)
+            if hold_check.reason == "pd_tracking_saturation":
                 print(
                     f"  [{pose.name}] MuJoCo PD tracking saturation at joints "
-                    f"{list(gate.tracking_limited_joints)}; ref_G(target) used for theory torque"
+                    f"{list(hold_check.tracking_limited_joints)}; ref_G(target) used for theory torque"
                 )
 
             print(f"  Moving to [{pose.name}] repeat {repeat_i + 1}/{args.repeats} ...")
@@ -1310,7 +1310,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
             settings_before = read_controller_settings(session.arm)
-            approval = authorize_dynamics_hardware_check(
+            verified_motion = verify_dynamics_hardware_check(
                 session.arm,
                 robot=runtime.model.key,
                 confirm_real=bool(args.confirm_real),
@@ -1319,11 +1319,11 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 cycles=int(args.repeats),
                 bound_connection=session,
             )
-            sn = approval.serial_number
+            sn = verified_motion.serial_number
             run_config.robot_sn = sn or run_config.robot_sn
             if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
                 ctx.joint_dynamics.calibration.validate_serial(sn)
-            session.unlock_motion(approval)
+            session.unlock_motion(verified_motion)
             session.ensure_ready()
             pre_motion_drift = _check_hardware_controller_settings(
                 session.arm,
@@ -1334,7 +1334,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             )
             if pre_motion_drift:
                 session.stop()
-                raise SafetyGateError(
+                raise SafetyError(
                     "controller settings changed before motion start: " + "; ".join(pre_motion_drift)
                 )
             session.print_config()
@@ -1611,7 +1611,7 @@ def _evaluate_sim_collision_move(
 
     try:
         session.move_to(target_q, speed_rad_s=speed_rad_s, move_strategy=move_strategy)
-    except SafetyGateError:
+    except SafetyError:
         raise
     except (RobotMotionError, RuntimeError) as exc:
         wp_idx = exc.waypoint_index if isinstance(exc, RobotMotionError) else None
@@ -1815,12 +1815,12 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     sc_requested = False
     q_physical_before: np.ndarray | None = None
     try:
-        sim_approval, _ = authorize_controller_sim(
+        verified_sim, _ = verify_controller_sim(
             session.arm,
             robot=runtime.model.key,
             confirm_controller_sim=bool(args.confirm_controller_sim),
         )
-        session.unlock_controller_sim(sim_approval)
+        session.unlock_controller_sim(verified_sim)
         q_physical_before, _, _ = session.get_joint_states()
         settings_before = read_controller_settings(session.arm)
         session.configure_for_simulation_collision_check()

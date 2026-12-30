@@ -1,4 +1,4 @@
-"""Fail-closed hardware safety gate, single-cycle enforcement, and SDK-sim validation."""
+"""Fail-closed hardware safety checks, single-cycle enforcement, and SDK-sim validation."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ from .kinematics import fk_pose
 from .planning import CollisionChecker
 from .robots import ARMS, CONTROLLER_DEVICE_TYPES, FT_SENSOR_LIFT, STAND_FLANGE_LIFT, TOOL_TCP_OFFSET_MM_DEG
 
-_ISSUER = object()
-_APPROVAL_CONSUME_LOCK = threading.Lock()
+_VERIFIED_SENTINEL = object()
+_MOTION_USE_LOCK = threading.Lock()
 
 # Controller reported states (xArm API)
 REPORT_STATE_IN_MOTION = 1
@@ -56,11 +56,11 @@ STILLNESS_WINDOW_S = 0.5
 STILLNESS_TOL_RAD = 1e-4
 
 
-class SafetyGateError(RuntimeError):
-    """Raised when a hardware safety gate condition fails (fail-closed)."""
+class SafetyError(RuntimeError):
+    """Raised when a hardware safety check or interlock fails (fail-closed)."""
 
 
-class ControllerStoppedError(SafetyGateError):
+class ControllerStoppedError(SafetyError):
     """Raised when the controller is confirmed in STOP state (4)."""
 
 
@@ -87,13 +87,13 @@ def _snapshot_hardware_program(
         raw_stream = program.stream
         raw_actions = program.actions
     except AttributeError as exc:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program is missing required attribute: {exc}; real motion is forbidden"
         ) from exc
     if not math.isfinite(dt_f) or dt_f <= 0.0:
-        raise SafetyGateError(f"hardware_program.dt must be finite and > 0, got {dt_f!r}")
+        raise SafetyError(f"hardware_program.dt must be finite and > 0, got {dt_f!r}")
     if step_dt_s is not None and not math.isclose(dt_f, step_dt_s, rel_tol=0.0, abs_tol=1e-9):
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program.dt={dt_f!r} does not match sdk-sim step_dt_s={step_dt_s!r}; "
             "real motion is forbidden"
         )
@@ -101,11 +101,11 @@ def _snapshot_hardware_program(
         pre_ro = np.array(raw_pre, dtype=np.float64, copy=True)
         stream_ro = np.array(raw_stream, dtype=np.float64, copy=True)
     except (TypeError, ValueError) as exc:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program arrays must convert to float64: {exc}; real motion is forbidden"
         ) from exc
     if pre_ro.ndim != 2 or pre_ro.shape[1] != dof or len(pre_ro) < 1 or not np.all(np.isfinite(pre_ro)):
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program.preposition must be a finite (M >= 1, {dof}) array; real motion is forbidden"
         )
     if (
@@ -114,14 +114,14 @@ def _snapshot_hardware_program(
         or len(stream_ro) < 1
         or not np.all(np.isfinite(stream_ro))
     ):
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program.stream must be a finite (N >= 1, {dof}) array; real motion is forbidden"
         )
     if planned_trajectory_rad is not None and (
         stream_ro.shape != planned_trajectory_rad.shape
         or not np.array_equal(stream_ro, planned_trajectory_rad)
     ):
-        raise SafetyGateError(
+        raise SafetyError(
             "hardware_program.stream does not match sdk-sim planned_trajectory_rad; "
             "real motion is forbidden"
         )
@@ -136,7 +136,7 @@ def _snapshot_hardware_program(
                 idx, action = item.index, item.action
             action_pairs.append((int(idx), str(action)))
     except (AttributeError, TypeError, ValueError) as exc:
-        raise SafetyGateError(
+        raise SafetyError(
             f"hardware_program.actions contains invalid entry: {exc}; real motion is forbidden"
         ) from exc
     return _VerifiedProgramSpec(
@@ -148,8 +148,8 @@ def _snapshot_hardware_program(
 
 
 @dataclass(frozen=True, kw_only=True)
-class MotionApproval:
-    """Unforgeable, single-use token authorizing real-robot motion."""
+class VerifiedMotion:
+    """Single-use verified real-robot motion record."""
 
     robot: str
     serial_number: str
@@ -163,12 +163,15 @@ class MotionApproval:
     _planned_trajectory_rad: np.ndarray | None = field(default=None, repr=False, compare=False)
     _verified_program: _VerifiedProgramSpec | None = field(default=None, repr=False, compare=False)
     _step_dt_s: float | None = field(default=None, repr=False, compare=False)
-    _consumed: bool = field(default=False, init=False, repr=False, compare=False)
-    _issuer: InitVar[object] = None
+    _used: bool = field(default=False, init=False, repr=False, compare=False)
+    _sentinel: InitVar[object] = None
 
-    def __post_init__(self, _issuer: object) -> None:
-        if _issuer is not _ISSUER:
-            raise SafetyGateError("MotionApproval can only be issued by authorize_real_motion()")
+    def __post_init__(self, _sentinel: object) -> None:
+        if _sentinel is not _VERIFIED_SENTINEL:
+            raise SafetyError(
+                "VerifiedMotion can only be created by verify_real_motion() or "
+                "verify_dynamics_hardware_check()"
+            )
         object.__setattr__(self, "cycles", int(self.cycles))
         object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
         object.__setattr__(self, "scope", str(self.scope))
@@ -191,62 +194,62 @@ def _make_connection_ref(bound_connection: Any) -> Any:
         return bound_connection
 
 
-def is_motion_approval_consumed(approval: MotionApproval) -> bool:
-    """Return True once ``approval`` has been consumed to unlock a connection."""
-    return bool(getattr(approval, "_consumed", False))
+def is_verified_motion_used(motion: VerifiedMotion) -> bool:
+    """Return True once ``motion`` has been used to unlock a connection."""
+    return bool(getattr(motion, "_used", False))
 
 
-def consume_motion_approval(approval: MotionApproval) -> None:
-    """Atomically mark ``approval`` as spent so it cannot unlock any connection again."""
-    if not isinstance(approval, MotionApproval):
-        raise SafetyGateError("consume_motion_approval requires a valid MotionApproval token")
-    with _APPROVAL_CONSUME_LOCK:
-        if getattr(approval, "_consumed", False):
-            raise SafetyGateError(
-                "MotionApproval token has already been used; re-authorize before unlocking motion again"
+def mark_verified_motion_used(motion: VerifiedMotion) -> None:
+    """Atomically mark ``motion`` as used so it cannot unlock any connection again."""
+    if not isinstance(motion, VerifiedMotion):
+        raise SafetyError("mark_verified_motion_used requires a valid VerifiedMotion")
+    with _MOTION_USE_LOCK:
+        if getattr(motion, "_used", False):
+            raise SafetyError(
+                "VerifiedMotion has already been used; re-verify before unlocking motion again"
             )
-        object.__setattr__(approval, "_consumed", True)
+        object.__setattr__(motion, "_used", True)
 
 
-def verify_motion_approval_binding(
-    approval: MotionApproval,
+def verify_motion_connection(
+    motion: VerifiedMotion,
     *,
     arm: Any,
     connection: Any = None,
 ) -> None:
     """Verify connection binding and single-use availability."""
-    if is_motion_approval_consumed(approval):
-        raise SafetyGateError(
-            "MotionApproval token has already been used; re-authorize before unlocking motion again"
+    if is_verified_motion_used(motion):
+        raise SafetyError(
+            "VerifiedMotion has already been used; re-verify before unlocking motion again"
         )
-    bound_arm = getattr(approval, "_bound_arm", None)
+    bound_arm = getattr(motion, "_bound_arm", None)
     if bound_arm is not None and bound_arm is not arm:
-        raise SafetyGateError(
-            "MotionApproval is bound to a different controller connection; "
-            "re-authorize on this connection's controller"
+        raise SafetyError(
+            "VerifiedMotion is bound to a different controller connection; "
+            "re-verify on this connection's controller"
         )
-    bound_ref = getattr(approval, "_bound_connection_ref", None)
+    bound_ref = getattr(motion, "_bound_connection_ref", None)
     if bound_ref is not None:
         bound_conn = bound_ref() if isinstance(bound_ref, weakref.ReferenceType) else bound_ref
         if connection is None or bound_conn is None or bound_conn is not connection:
-            raise SafetyGateError(
-                "MotionApproval is bound to a different robot connection; re-authorize on this connection"
+            raise SafetyError(
+                "VerifiedMotion is bound to a different robot connection; re-verify on this connection"
             )
 
 
 @dataclass(frozen=True, kw_only=True)
-class ControllerSimApproval:
-    """Unforgeable token authorizing controller internal simulation (physical joints stationary)."""
+class VerifiedControllerSim:
+    """Verified controller internal simulation record (physical joints stationary)."""
 
     robot: str
     serial_number: str | None
     issued_at_unix_s: float
     _bound_arm: Any = field(default=None, repr=False, compare=False)
-    _issuer: InitVar[object] = None
+    _sentinel: InitVar[object] = None
 
-    def __post_init__(self, _issuer: object) -> None:
-        if _issuer is not _ISSUER:
-            raise SafetyGateError("ControllerSimApproval can only be issued by authorize_controller_sim()")
+    def __post_init__(self, _sentinel: object) -> None:
+        if _sentinel is not _VERIFIED_SENTINEL:
+            raise SafetyError("VerifiedControllerSim can only be created by verify_controller_sim()")
         object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
 
 
@@ -312,7 +315,7 @@ def resolve_xarm_ip(ip: str | None) -> str | None:
 def enforce_single_cycle(cycles: int, mode: str) -> None:
     """Reject multi-cycle requests in sdk-sim or real modes."""
     if type(cycles) is not int or cycles != 1:
-        raise SafetyGateError(
+        raise SafetyError(
             f"mode={mode!r} enforces a single-cycle cap (cycles must be 1, got {cycles})"
         )
 
@@ -320,11 +323,11 @@ def enforce_single_cycle(cycles: int, mode: str) -> None:
 def parse_get_state_response(res: Any, *, label: str = "get_state()") -> tuple[int, int]:
     """Strictly parse ``get_state()`` as ``(int_code, int_state)`` without truncating floats or strings."""
     if not isinstance(res, tuple) or len(res) != 2:
-        raise SafetyGateError(f"{label} returned invalid response {res!r}")
+        raise SafetyError(f"{label} returned invalid response {res!r}")
     code = _strict_int(res[0])
     state = _strict_int(res[1])
     if code is None or state is None:
-        raise SafetyGateError(f"{label} returned invalid response {res!r}")
+        raise SafetyError(f"{label} returned invalid response {res!r}")
     return code, state
 
 
@@ -339,35 +342,35 @@ def _is_controller_in_simulation_mode(arm: Any) -> bool:
 
 
 def assert_controller_in_simulation_mode(arm: Any, *, action: str = "simulation motion") -> None:
-    """Refuse simulation-authorized actions when the controller is not confirmed in simulation mode."""
+    """Refuse simulation-mode actions when the controller is not confirmed in simulation mode."""
     if read_simulation_robot_flag(arm) is not True:
         raw = getattr(arm, "is_simulation_robot", None)
-        raise SafetyGateError(
+        raise SafetyError(
             f"{action} refused: controller is not in confirmed simulation mode (is_simulation_robot={raw!r})"
         )
 
 
 def read_err_warn_code(arm: Any, *, label: str = "get_err_warn_code()") -> tuple[int, int]:
     """Read ``(error_code, warn_code)`` fail-closed from the SDK getter or integer attributes."""
-    return _sdk_read_err_warn_code(arm, label=label, error_cls=SafetyGateError)
+    return _sdk_read_err_warn_code(arm, label=label, error_cls=SafetyError)
 
 
 def assert_controller_healthy(arm: Any, *, reject_stop: bool = False) -> None:
     """Check controller connection and error/warning codes without auto-clearing faults."""
     if not bool(getattr(arm, "connected", False)):
-        raise SafetyGateError("controller is not connected")
+        raise SafetyError("controller is not connected")
     err_code, warn_code = read_err_warn_code(arm)
     if err_code != 0:
-        raise SafetyGateError(
+        raise SafetyError(
             f"controller has active error_code={err_code}; inspect and recover manually in xArm Studio"
         )
     if warn_code != 0:
-        raise SafetyGateError(
+        raise SafetyError(
             f"controller has active warn_code={warn_code}; inspect and recover manually in xArm Studio"
         )
     if reject_stop:
         state = require_controller_state(
-            arm, label="get_state()", error_cls=SafetyGateError, suffix="; refusing to continue"
+            arm, label="get_state()", error_cls=SafetyError, suffix="; refusing to continue"
         )
         if state == REPORT_STATE_STOPPING:
             raise ControllerStoppedError(
@@ -394,22 +397,22 @@ def verify_controller_robot(arm: Any, robot: str) -> str:
 
     Returns the arm key the controller reports. Any controller outside the five models mapped
     in ``CONTROLLER_DEVICE_TYPES`` (or with an unreadable ``axis``/``device_type``) is refused
-    with ``SafetyGateError`` before any write.
+    with ``SafetyError`` before any write.
     """
     robot_key = normalize_robot_key(robot)
     expected_dof = ARMS[robot_key].dof
     axis = _reported_positive_int(getattr(arm, "axis", None))
     if axis is not None and axis != expected_dof:
-        raise SafetyGateError(f"connected robot DOF ({axis}) does not match {robot_key} ({expected_dof})")
+        raise SafetyError(f"connected robot DOF ({axis}) does not match {robot_key} ({expected_dof})")
     device_type = _reported_positive_int(getattr(arm, "device_type", None))
     reported = robot_name_for_controller(axis, device_type)
     if reported is None:
-        raise SafetyGateError(
+        raise SafetyError(
             f"controller model is unknown or unreadable (axis={axis}, device_type={device_type}); "
             f"refusing to treat it as {robot_key}"
         )
     if reported != robot_key:
-        raise SafetyGateError(
+        raise SafetyError(
             f"controller reports {reported} (axis={axis}, device_type={device_type}) "
             f"but {robot_key} was selected; refusing to continue"
         )
@@ -423,7 +426,7 @@ def verify_controller_identity(arm: Any, robot: str) -> str:
     try:
         sn = get_robot_sn(arm)
     except CalibrationError as exc:
-        raise SafetyGateError(str(exc)) from exc
+        raise SafetyError(str(exc)) from exc
     verify_controller_robot(arm, robot_key)
     return sn
 
@@ -437,7 +440,7 @@ def verify_hardware_identity_and_calibration(
     """Verify controller health, DOF, serial number, and matching calibration file."""
     robot_key = normalize_robot_key(robot)
     if not calibration_path:
-        raise SafetyGateError(
+        raise SafetyError(
             "missing --calibration YAML; hardware connection requires a robot-bound calibration file"
         )
     sn = verify_controller_identity(arm, robot_key)
@@ -458,7 +461,7 @@ def verify_hardware_identity_and_calibration(
                 calibration_path, robot=robot_key, serial_number=sn
             )
     except CalibrationError as exc:
-        raise SafetyGateError(f"calibration check failed: {exc}") from exc
+        raise SafetyError(f"calibration check failed: {exc}") from exc
 
     return sn, calibration
 
@@ -559,7 +562,7 @@ def check_controller_tcp_offset(
             f"(limits {pos_tol_mm:g} mm / {rot_tol_deg:g} deg)"
         )
         if mode == "real" and enforce:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"real motion refused: {detail}; check that the mounted end effector and the UFACTORY Studio "
                 "TCP offset match --gripper"
             )
@@ -794,13 +797,13 @@ def verify_ready_state(
         state = require_controller_state(
             arm,
             label=f"get_state() after {label}",
-            error_cls=SafetyGateError,
+            error_cls=SafetyError,
             allow_attr_fallback=False,
             suffix="; controller stopped",
         )
         if state not in allowed:
             expected_desc = str(allowed[0]) if len(allowed) == 1 else repr(allowed)
-            raise SafetyGateError(
+            raise SafetyError(
                 f"controller did not enter ready state {expected_desc} after {label} "
                 f"(state={state}); controller stopped"
             )
@@ -843,7 +846,7 @@ def prepare_arm_for_motion(
             return require_controller_state(
                 arm,
                 label=f"get_state() during {step_label}",
-                error_cls=SafetyGateError,
+                error_cls=SafetyError,
                 allow_attr_fallback=False,
                 suffix="; refusing to continue",
             )
@@ -861,7 +864,7 @@ def prepare_arm_for_motion(
     initial_state = _read_prepare_state(ready_label)
     if not allow_initial_stop:
         if initial_state is None:
-            raise SafetyGateError("controller state is unreadable; refusing to continue")
+            raise SafetyError("controller state is unreadable; refusing to continue")
         if initial_state == REPORT_STATE_STOPPING:
             raise ControllerStoppedError(
                 "controller is in STOP state (4); refusing to resume motion automatically"
@@ -877,7 +880,7 @@ def prepare_arm_for_motion(
             if code is None or code != 0:
                 stopped = True
                 arm.set_state(REPORT_STATE_STOPPING)
-                raise SafetyGateError(f"{op_label} failed with SDK code {raw_code!r}; controller stopped")
+                raise SafetyError(f"{op_label} failed with SDK code {raw_code!r}; controller stopped")
             if idx + 1 < len(operations):
                 assert_controller_healthy(arm, reject_stop=False)
                 if require_simulation:
@@ -885,7 +888,7 @@ def prepare_arm_for_motion(
                 post_op_state = _read_prepare_state(op_label)
                 if left_initial_stop:
                     if post_op_state is None:
-                        raise SafetyGateError(
+                        raise SafetyError(
                             f"controller state is unreadable during {op_label}; controller stopped"
                         )
                     if post_op_state == REPORT_STATE_STOPPING:
@@ -933,11 +936,11 @@ def assert_arm_still(
     state_now = require_controller_state(
         arm,
         label=f"{context} get_state()",
-        error_cls=SafetyGateError,
+        error_cls=SafetyError,
         allow_attr_fallback=False,
     )
     if state_now == REPORT_STATE_IN_MOTION:
-        raise SafetyGateError(
+        raise SafetyError(
             f"controller reports state 1 (in motion); {context} refused until the arm is still"
         )
     q_probe = read_measured_arm_joint_positions(arm, dof)
@@ -946,13 +949,13 @@ def assert_arm_still(
     q_after = read_measured_arm_joint_positions(arm, dof)
     moved = float(np.max(np.abs(q_after - q_probe)))
     if moved > tol_rad:
-        raise SafetyGateError(
+        raise SafetyError(
             f"joints moved {moved:.3g} rad within {window_s:g} s; {context} refused until the arm is still"
         )
     return q_after
 
 
-def authorize_real_motion(
+def verify_real_motion(
     arm: Any,
     *,
     robot: str,
@@ -964,34 +967,34 @@ def authorize_real_motion(
     require_sim_result: bool = False,
     hardware_program: Any = None,
     bound_connection: Any = None,
-) -> MotionApproval:
-    """Issue a task-scoped MotionApproval token only when every safety gate condition passes."""
+) -> VerifiedMotion:
+    """Verify hardware preconditions and return a single-use VerifiedMotion."""
     enforce_single_cycle(cycles, "real")
     sn, calib = verify_hardware_identity_and_calibration(
         arm, robot=robot, calibration_path=calibration
     )
     if not trajectory_ok:
-        raise SafetyGateError("trajectory check failed; real motion is forbidden")
+        raise SafetyError("trajectory check failed; real motion is forbidden")
     if require_sim_result and sim_result is None:
-        raise SafetyGateError("sdk-sim validation result is required before real motion")
+        raise SafetyError("sdk-sim validation result is required before real motion")
     dof = ARMS[calib.robot_key].dof
     verified_traj: np.ndarray | None = None
     step_dt_s: float | None = None
     if sim_result is not None:
         if not isinstance(sim_result, SdkSimResult):
-            raise SafetyGateError("sim_result must be an SdkSimResult instance")
+            raise SafetyError("sim_result must be an SdkSimResult instance")
         if not sim_result.passed:
-            raise SafetyGateError("sdk-sim validation failed; real motion is forbidden")
+            raise SafetyError("sdk-sim validation failed; real motion is forbidden")
         if sim_result.robot != calib.robot_key:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"sdk-sim result robot {sim_result.robot!r} != {calib.robot_key!r}; real motion is forbidden"
             )
         if sim_result.serial_number != sn:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"sdk-sim result serial_number {sim_result.serial_number!r} != {sn!r}; real motion is forbidden"
             )
         if sim_result.calibration_sha256 != calib.sha256:
-            raise SafetyGateError("sdk-sim result calibration_sha256 mismatch; real motion is forbidden")
+            raise SafetyError("sdk-sim result calibration_sha256 mismatch; real motion is forbidden")
         traj = sim_result.planned_trajectory_rad
         if (
             not isinstance(traj, np.ndarray)
@@ -1000,7 +1003,7 @@ def authorize_real_motion(
             or len(traj) == 0
             or not np.all(np.isfinite(traj))
         ):
-            raise SafetyGateError(
+            raise SafetyError(
                 f"sdk-sim result planned_trajectory_rad must be a finite (N >= 1, {dof}) array; "
                 "real motion is forbidden"
             )
@@ -1017,10 +1020,10 @@ def authorize_real_motion(
             step_dt_s=step_dt_s,
         )
     if not confirm_real:
-        raise SafetyGateError(
+        raise SafetyError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
         )
-    return MotionApproval(
+    return VerifiedMotion(
         robot=calib.robot_key,
         serial_number=sn,
         calibration_sha256=calib.sha256,
@@ -1033,11 +1036,11 @@ def authorize_real_motion(
         _planned_trajectory_rad=verified_traj,
         _verified_program=verified_program,
         _step_dt_s=step_dt_s,
-        _issuer=_ISSUER,
+        _sentinel=_VERIFIED_SENTINEL,
     )
 
 
-def authorize_dynamics_hardware_check(
+def verify_dynamics_hardware_check(
     arm: Any,
     *,
     robot: str,
@@ -1046,10 +1049,10 @@ def authorize_dynamics_hardware_check(
     trajectory_ok: bool = True,
     cycles: int = 1,
     bound_connection: Any = None,
-) -> MotionApproval:
-    """Issue a ``dynamics-hardware-check`` scoped MotionApproval after read-only prechecks."""
+) -> VerifiedMotion:
+    """Verify read-only preconditions for ``dynamics-hardware-check`` and return ``VerifiedMotion``."""
     if type(cycles) is not int or cycles < 1:
-        raise SafetyGateError(f"cycles must be a positive integer, got {cycles!r}")
+        raise SafetyError(f"cycles must be a positive integer, got {cycles!r}")
     if calibration is not None:
         sn, calib = verify_hardware_identity_and_calibration(
             arm, robot=robot, calibration_path=calibration
@@ -1061,12 +1064,12 @@ def authorize_dynamics_hardware_check(
         sn = verify_controller_identity(arm, robot_key)
         calib_sha = "nominal"
     if not trajectory_ok:
-        raise SafetyGateError("trajectory check failed; real motion is forbidden")
+        raise SafetyError("trajectory check failed; real motion is forbidden")
     if not confirm_real:
-        raise SafetyGateError(
+        raise SafetyError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
         )
-    return MotionApproval(
+    return VerifiedMotion(
         robot=robot_key,
         serial_number=sn,
         calibration_sha256=calib_sha,
@@ -1075,20 +1078,20 @@ def authorize_dynamics_hardware_check(
         scope="dynamics-hardware-check",
         _bound_arm=arm,
         _bound_connection_ref=_make_connection_ref(bound_connection),
-        _issuer=_ISSUER,
+        _sentinel=_VERIFIED_SENTINEL,
     )
 
 
-def authorize_controller_sim(
+def verify_controller_sim(
     arm: Any,
     *,
     robot: str,
     confirm_controller_sim: bool,
     stillness_window_s: float = STILLNESS_WINDOW_S,
-) -> tuple[ControllerSimApproval, np.ndarray]:
-    """Authorize controller internal simulation mode only when healthy, model-matched, and still."""
+) -> tuple[VerifiedControllerSim, np.ndarray]:
+    """Verify controller internal simulation preconditions (healthy, model-matched, still)."""
     if not confirm_controller_sim:
-        raise SafetyGateError(
+        raise SafetyError(
             "controller simulation requires explicit confirmation (--confirm-controller-sim)"
         )
     robot_key = normalize_robot_key(robot)
@@ -1096,11 +1099,11 @@ def authorize_controller_sim(
     verify_controller_robot(arm, robot_key)
     sim_flag = read_simulation_robot_flag(arm)
     if sim_flag is None:
-        raise SafetyGateError(
-            "controller simulation state (is_simulation_robot) is unreadable; refusing controller-sim authorization"
+        raise SafetyError(
+            "controller simulation state (is_simulation_robot) is unreadable; refusing controller simulation"
         )
     if sim_flag is True:
-        raise SafetyGateError(
+        raise SafetyError(
             "controller is already in simulation mode; refusing takeover before any writes"
         )
     sn: str | None = None
@@ -1111,7 +1114,7 @@ def authorize_controller_sim(
     if sn:
         expected_robot = _SN_PREFIX_TO_ROBOT.get(sn[:2].upper())
         if expected_robot is not None and expected_robot != robot_key:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"connected SN {sn!r} ({expected_robot}) does not match selected robot {robot_key!r}"
             )
     q_before = assert_arm_still(
@@ -1121,12 +1124,12 @@ def authorize_controller_sim(
         context="controller-sim",
     )
     return (
-        ControllerSimApproval(
+        VerifiedControllerSim(
             robot=robot_key,
             serial_number=sn,
             issued_at_unix_s=time.time(),
             _bound_arm=arm,
-            _issuer=_ISSUER,
+            _sentinel=_VERIFIED_SENTINEL,
         ),
         q_before,
     )
@@ -1136,14 +1139,14 @@ def read_arm_joint_positions(arm: Any, dof: int) -> np.ndarray:
     """Read ``(dof,)`` controller target/simulation joint angles in radians without issuing motion."""
     res = arm.get_servo_angle(is_radian=True)
     if not isinstance(res, tuple) or len(res) != 2:
-        raise SafetyGateError(f"get_servo_angle returned invalid response {res!r}")
+        raise SafetyError(f"get_servo_angle returned invalid response {res!r}")
     raw_code, angles = res
     code = _strict_int(raw_code)
     if code is None or code != 0:
-        raise SafetyGateError(f"get_servo_angle failed with SDK code {raw_code!r}")
+        raise SafetyError(f"get_servo_angle failed with SDK code {raw_code!r}")
     q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
     if q.shape != (dof,) or not np.all(np.isfinite(q)):
-        raise SafetyGateError(f"invalid joint feedback shape {q.shape} for dof={dof}")
+        raise SafetyError(f"invalid joint feedback shape {q.shape} for dof={dof}")
     return q.copy()
 
 
@@ -1152,23 +1155,23 @@ def read_measured_arm_joint_positions(arm: Any, dof: int) -> np.ndarray:
     try:
         res = arm.get_servo_angle(is_radian=True, is_real=True)
     except TypeError as exc:
-        raise SafetyGateError(
+        raise SafetyError(
             "SDK get_servo_angle does not support is_real=True measured encoder feedback; "
             "refusing to fall back to target angles"
         ) from exc
     if not isinstance(res, tuple) or len(res) != 2:
-        raise SafetyGateError(
+        raise SafetyError(
             f"get_servo_angle(is_real=True) returned invalid response {res!r}"
         )
     raw_code, angles = res
     code = _strict_int(raw_code)
     if code is None or code != 0:
-        raise SafetyGateError(
+        raise SafetyError(
             f"get_servo_angle(is_real=True) failed with SDK code {raw_code!r}"
         )
     q = np.asarray(angles, dtype=np.float64).reshape(-1)[:dof]
     if q.shape != (dof,) or not np.all(np.isfinite(q)):
-        raise SafetyGateError(f"invalid measured joint feedback shape {q.shape} for dof={dof}")
+        raise SafetyError(f"invalid measured joint feedback shape {q.shape} for dof={dof}")
     return q.copy()
 
 
@@ -1184,7 +1187,7 @@ def _wait_for_servo_ready(arm: Any, timeout_s: float = 2.0, *, require_simulatio
         if state in REPORT_READY_STATES and mode_val == 1:
             return
         time.sleep(0.03)
-    raise SafetyGateError(f"controller did not enter servo-ready state within {timeout_s}s")
+    raise SafetyError(f"controller did not enter servo-ready state within {timeout_s}s")
 
 
 def run_sdk_simulation(
@@ -1215,14 +1218,14 @@ def run_sdk_simulation(
         arm, robot=robot, calibration_path=calibration
     )
     if not trajectory_ok:
-        raise SafetyGateError("trajectory check failed; sdk-sim replay is forbidden")
+        raise SafetyError("trajectory check failed; sdk-sim replay is forbidden")
 
     dof = ARMS[calib.robot_key].dof
     planned = np.asarray(planned_trajectory_rad, dtype=np.float64)
     if planned.ndim != 2 or planned.shape[1] != dof or len(planned) == 0:
-        raise SafetyGateError(f"planned_trajectory_rad must have shape (N, {dof}) with N >= 1")
+        raise SafetyError(f"planned_trajectory_rad must have shape (N, {dof}) with N >= 1")
     if not np.all(np.isfinite(planned)):
-        raise SafetyGateError("planned_trajectory_rad contains non-finite values")
+        raise SafetyError("planned_trajectory_rad contains non-finite values")
 
     # Apply calibration to checker's model and an FK evaluation model
     apply_calibration_to_model(checker.model, calib, checker.data)
@@ -1233,11 +1236,11 @@ def run_sdk_simulation(
 
     sim_before = read_simulation_robot_flag(arm)
     if sim_before is None:
-        raise SafetyGateError(
+        raise SafetyError(
             "sdk-sim refused: controller simulation state (is_simulation_robot) is unreadable"
         )
     if sim_before is True:
-        raise SafetyGateError(
+        raise SafetyError(
             "sdk-sim refused: controller is already in simulation mode; refusing takeover before any writes"
         )
 
@@ -1253,7 +1256,7 @@ def run_sdk_simulation(
     def _require_ok(label: str, code: Any) -> None:
         parsed = _strict_int(code)
         if parsed is None or parsed != 0:
-            raise SafetyGateError(f"sdk-sim {label} failed with SDK code {code}")
+            raise SafetyError(f"sdk-sim {label} failed with SDK code {code}")
 
     simulation_entered = False
     completed_normally = False
@@ -1268,7 +1271,7 @@ def run_sdk_simulation(
         while not _is_controller_in_simulation_mode(arm) and time.monotonic() < deadline:
             time.sleep(0.05)
         if not _is_controller_in_simulation_mode(arm):
-            raise SafetyGateError("controller did not confirm simulation mode (is_simulation_robot=False)")
+            raise SafetyError("controller did not confirm simulation mode (is_simulation_robot=False)")
 
         prepare_arm_for_motion(
             arm,
@@ -1292,7 +1295,7 @@ def run_sdk_simulation(
         virtual_start = read_arm_joint_positions(arm, dof)
         start_err = float(np.max(np.abs(virtual_start - start_q)))
         if start_err > 0.02:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"sdk-sim virtual start error {start_err:.4f} rad exceeds 0.0200 rad"
             )
 
@@ -1322,9 +1325,9 @@ def run_sdk_simulation(
             parsed_code = _strict_int(code)
             if parsed_code is None or parsed_code != 0:
                 arm.set_state(REPORT_STATE_STOPPING)
-                raise SafetyGateError(f"sdk-sim set_servo_angle_j failed with SDK code {code}")
+                raise SafetyError(f"sdk-sim set_servo_angle_j failed with SDK code {code}")
             if _strict_int(getattr(arm, "state", None)) == REPORT_STATE_STOPPING:
-                raise SafetyGateError("controller entered STOP state (4) during sdk-sim replay")
+                raise SafetyError("controller entered STOP state (4) during sdk-sim replay")
             if step_dt_s > 0.0:
                 time.sleep(step_dt_s)
             firmware_rows.append(read_arm_joint_positions(arm, dof))
@@ -1391,10 +1394,10 @@ def run_sdk_simulation(
             if cleanup_errors:
                 msg = "sdk-sim cleanup failed: " + "; ".join(cleanup_errors)
                 if primary_exc is not None:
-                    raise SafetyGateError(f"{primary_exc} | {msg}") from primary_exc
+                    raise SafetyError(f"{primary_exc} | {msg}") from primary_exc
                 if cleanup_entry_exc is not None:
-                    raise SafetyGateError(msg) from cleanup_entry_exc
-                raise SafetyGateError(msg)
+                    raise SafetyError(msg) from cleanup_entry_exc
+                raise SafetyError(msg)
 
     # Give controller report stream a brief moment to refresh real encoder values
     if step_dt_s > 0.0:
@@ -1537,10 +1540,10 @@ def prepare_verified_real_motion(
     max_drift_rad: float = 0.02,
     hardware_program: Any = None,
     bound_connection: Any = None,
-) -> MotionApproval:
-    """Verify simulation mode is off and live arm did not drift, then issue ``MotionApproval``."""
+) -> VerifiedMotion:
+    """Verify simulation mode is off and live arm did not drift, then return ``VerifiedMotion``."""
     if read_simulation_robot_flag(arm) is not False:
-        raise SafetyGateError(
+        raise SafetyError(
             "controller simulation mode unreadable or still active before real motion "
             f"(is_simulation_robot={getattr(arm, 'is_simulation_robot', None)!r}); "
             "refusing real motion"
@@ -1550,19 +1553,19 @@ def prepare_verified_real_motion(
         live_positions = np.asarray(live_q() if callable(live_q) else live_q, dtype=np.float64)
         expected_positions = np.asarray(expected_start_q, dtype=np.float64)
     except (TypeError, ValueError) as exc:
-        raise SafetyGateError(f"invalid joint position array before real motion: {exc}; refusing real motion") from exc
+        raise SafetyError(f"invalid joint position array before real motion: {exc}; refusing real motion") from exc
     if live_positions.shape != expected_positions.shape or live_positions.size == 0:
-        raise SafetyGateError(
+        raise SafetyError(
             f"live joint shape {live_positions.shape} does not match expected {expected_positions.shape}; "
             "refusing real motion"
         )
     live_drift = float(np.max(np.abs(live_positions - expected_positions)))
     if not math.isfinite(live_drift) or live_drift > max_drift_rad:
-        raise SafetyGateError(
+        raise SafetyError(
             f"joint positions drifted by {live_drift:.4f} rad since trajectory check (> {max_drift_rad:.4f} rad); "
             "refusing real motion"
         )
-    return authorize_real_motion(
+    return verify_real_motion(
         arm,
         robot=robot,
         calibration=calibration,

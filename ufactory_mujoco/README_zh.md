@@ -2,7 +2,7 @@
 
 # `ufactory_mujoco` 核心包
 
-提供 MuJoCo 仿真、运动学、动力学、轨迹规划、脚本化操作任务以及带安全门的 xArm 真机执行接口。
+提供 MuJoCo 仿真、运动学、动力学、轨迹规划、脚本化操作任务以及带安全检查的 xArm 真机执行接口。
 
 ## 目录与模块
 
@@ -29,7 +29,7 @@ ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
 ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
-- **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `05`、`08`、`10` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`05`）与 `box-pack`（`10`）支持 `--dry-run`（只做预检、不步进物理）；`dynamics`（`08`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
+- **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `05`、`08`、`10` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`05`）与 `box-pack`（`10`）支持 `--dry-run`（只做轨迹检查、不步进物理）；`dynamics`（`08`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
 - **关节动力学配置**：`--dynamics-profile {compensated,raw}`、`--dynamics-calibration <YAML|auto>` 与 `--dynamics-calibration-dir <目录>` 适用于 `pick-place` / `box-pack` / `dynamics` 仿真及 `export-model`（`auto` 需已知序列号：任务仿真须同时传 `--calibration <运动学YAML>`，或用于 `dynamics-{sim,hardware}-check`；`export-model` 仅接受显式路径或纯文件名；默认不隐式加载，可由 `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR` 显式指定，任务非 `sim` 模式拒绝传入；详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)与 [dynamics/README_zh.md](dynamics/README_zh.md#运行时关节动力学注入)）。
 - **C31 碰撞检测（仅仿真）**：`pick-place`、`box-pack` 与 `dynamics` 仅在 `--mode sim` 下接收 `--collision-sensitivity {0..5}`（`sim` 默认 `0` 关闭）与 `--collision-rebound`；在非 `sim` 模式（`dry-run`、`sdk-sim`、`real`、`real-read-only`）显式传入任一参数（含 `--collision-sensitivity 0`）直接报退出码 `2`（详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)）。触发 C31 中断时仍保留含 `error_code: 31` 与 `collision_event` 的完整 JSON 报告。
 - **`export-model`**：为命名模型或自定义组合（`--arm`、`--linear-motor`、`--base-plate`、`--ft-sensor`、`--gripper`、`--camera`、`--camera-stand`）导出独立 MJCF 与 `scene.xml`；`--list` 列出全部模型名。默认省略 `<compiler meshdir>` 并写入本机绝对网格文件路径，跨机器复制需加 `--copy-meshes`。
@@ -45,13 +45,13 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | `robotiq_2f_85`、`robotiq_2f_140` | `pick-place` 与 `box-pack`，全部模式 | 支持完整夹爪驱动与抓取物理 |
 | `bio_gripper_g2`、`vacuum_gripper` | 仅 `pick-place` 的 `--mode dry-run` / `sdk-sim` / `real` | 空抓，不模拟抓取物理；吸盘可用 `--vacuum-hardware-version 1\|2` |
 
-真机接受机械臂能装的全部任务夹爪；每次运行都须通过单机标定、控制器 TCP 校验、预检与程序检查，以及 `real` 前的 `sdk-sim` 回放。已实测的真机组合见[真机任务运行](#真机任务运行)。
+真机接受机械臂能装的全部任务夹爪；每次运行都须通过单机标定、控制器 TCP 校验、轨迹检查与程序检查，以及 `real` 前的 `sdk-sim` 回放。已实测的真机组合见[真机任务运行](#真机任务运行)。
 
 ## 安装底板
 
 `--base-plate`（配置 `base_plate: true`）让 `pick-place` / `box-pack` 的机械臂装在 UFACTORY 安装底板上（`xarm5`/`xarm6`/`xarm7`：8 mm，`uf850`：10 mm，`lite6`：5 mm）。臂座保持在原点（控制器基座坐标系），地面、道具以及从桌面算起的任务高度（`flange_grasp_z_m`、`lift_z_m`、`box_rim_z_m`、释放高度）一同下移一个板厚。仅在物理装有底板时启用，否则模型桌面会低于真实桌面。`sdk-sim` 与 `real` 开始时打印该设置与桌面高度并在报告记录 `base_plate` 和 `table_z_mm`；`sim` 与 `dry-run` 仅在开启底板时记录。
 
-## 真机模式与安全门
+## 真机模式与安全检查
 
 | 命令入口 | 机型校验（`device_type`） | 标定查找规则 | 控制器 TCP 偏移校验 | 运动确认门 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ## 真机任务运行
 
 - 已在真机上跑过的组合：xArm 6 的 Gripper G2 `pick-place`/`box-pack`（固件 v2.8.0）与 Robotiq 2F-85 `pick-place`（v2.8.2），xArm 7 的 Bio Gripper G2 `pick-place` 与 Gripper G2 `box-pack`（v2.8.2），以及 xArm 5 的吸盘 `pick-place`（v2.8.2，吸盘硬件版本 1，4 次单周期空抓，现场确认吸放切换）。
-- **报告可复现性**：任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同（例如 4.1.0 与 4.2.0 之间，刚体质量矩阵、无接触 RNEA 及原语盒指垫夹爪任务保持逐位一致，而网格凸包指垫 `gripper_g2` 任务报告会因 MuJoCo 4.2.0 凸包碰撞修复产生亚毫米级数值变化；由于预检以零安全裕量（`dist < 0`）判定碰撞，网格接触距离的亚毫米变化可能使临界姿态在 4.1.0 与 4.2.0 之间翻转碰撞与预检结果）。
+- **报告可复现性**：任务报告在 MuJoCo 4.0.0 与 4.0.1 下逐字节一致；其他 MuJoCo 版本可能使结果在数值上不同（例如 4.1.0 与 4.2.0 之间，刚体质量矩阵、无接触 RNEA 及原语盒指垫夹爪任务保持逐位一致，而网格凸包指垫 `gripper_g2` 任务报告会因 MuJoCo 4.2.0 凸包碰撞修复产生亚毫米级数值变化；由于轨迹检查以零安全裕量（`dist < 0`）判定碰撞，网格接触距离的亚毫米变化可能使临界姿态在 4.1.0 与 4.2.0 之间翻转碰撞与轨迹检查结果）。
 
 ## 跨后端语义（RobotInterface）
 
@@ -92,4 +92,4 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | `XARM_DYNAMICS_CALIBRATION_DIR` | 解析 `--dynamics-calibration auto` 或纯文件名时的默认检索目录（优先于 `./calibrations`） |
 | `MUJOCO_GL` | Linux OpenGL 后端（`egl`、`osmesa`）；`--headless` 不需要 |
 
-退出码：`0` 成功；`1` 运行、预检、安全门、模型资源缺失（`UFACTORY_MUJOCO_MODELS`）或报告失败；`2` 参数或配置非法（含任务与场景类型不匹配）。
+退出码：`0` 成功；`1` 运行、轨迹检查、安全检查、模型资源缺失（`UFACTORY_MUJOCO_MODELS`）或报告失败；`2` 参数或配置非法（含任务与场景类型不匹配）。

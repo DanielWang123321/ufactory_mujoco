@@ -2,7 +2,7 @@
 
 # `ufactory_mujoco` Package
 
-Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning, scripted manipulation tasks, and safety-gated xArm hardware execution.
+Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning, scripted manipulation tasks, and safety-checked xArm hardware execution.
 
 ## Package Layout
 
@@ -45,13 +45,13 @@ On `xarm5`, `xarm6`, `xarm7`, and `uf850`, tasks mount `gripper_g2` by default (
 | `robotiq_2f_85`, `robotiq_2f_140` | `pick-place` and `box-pack`, all modes | Full gripper actuation and grasp simulation |
 | `bio_gripper_g2`, `vacuum_gripper` | `pick-place` `--mode dry-run` / `sdk-sim` / `real` only | Empty grasps without grasp physics; vacuum uses `--vacuum-hardware-version 1\|2` |
 
-Real controllers accept every task gripper the arm carries; each run is gated by the unit's calibration, controller TCP check, trajectory check and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
+Real controllers accept every task gripper the arm carries; each run is checked against the unit's calibration, controller TCP check, trajectory check and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
 
 ## Base Plate Mode
 
 `--base-plate` (config `base_plate: true`) mounts the `pick-place` / `box-pack` arm on its UFACTORY base plate (`xarm5`/`xarm6`/`xarm7`: 8 mm, `uf850`: 10 mm, `lite6`: 5 mm). The arm base remains at the origin (the controller base frame), while the floor, props, and table-relative task heights (`flange_grasp_z_m`, `lift_z_m`, `box_rim_z_m`, and the release height) shift down by the plate thickness. Enable it only when the plate is physically fitted; otherwise the model table lies below the real table. `sdk-sim` and `real` print this setting and table height at startup and record `base_plate` and `table_z_mm` in reports; `sim` and `dry-run` reports record them when enabled.
 
-## Real-Robot Modes and Safety Gates
+## Real-Robot Modes and Safety Checks
 
 | Entry point | Model check (`device_type`) | Calibration resolution | Controller TCP offset check | Motion confirmation |
 | :--- | :--- | :--- | :--- | :--- |
@@ -92,4 +92,4 @@ Real controllers accept every task gripper the arm carries; each run is gated by
 | `XARM_DYNAMICS_CALIBRATION_DIR` | Default search directory for `--dynamics-calibration auto` or bare filenames (before `./calibrations`) |
 | `MUJOCO_GL` | Linux OpenGL backend (`egl`, `osmesa`); not needed for `--headless` |
 
-Exit codes: `0` success; `1` runtime, trajectory check, safety-gate, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure; `2` invalid arguments or configuration (including task/scene mismatch).
+Exit codes: `0` success; `1` runtime, trajectory check, safety-check, missing model resource (`UFACTORY_MUJOCO_MODELS`), or report failure; `2` invalid arguments or configuration (including task/scene mismatch).

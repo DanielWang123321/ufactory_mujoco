@@ -18,7 +18,7 @@ import pytest
 
 from ufactory_mujoco import (
     AI1500Reader,
-    SafetyGateError,
+    SafetyError,
     SimRobot,
     apply_ft_sensor_wrench,
     is_hardware_ft_sensor_enabled,
@@ -521,7 +521,7 @@ def test_calibrated_noise_and_hardware_ft_helpers():
     assert hw.err_calls == 0
 
     hw.error_code = 11
-    with pytest.raises(SafetyGateError, match="controller error"):
+    with pytest.raises(SafetyError, match="controller error"):
         read_hardware_ft_sensor(hw)
 
 

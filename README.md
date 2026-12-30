@@ -49,7 +49,7 @@ Supports Lite6, xArm5, xArm6, xArm7, and UF850. See [supported models and access
 - [Dynamics and torque validation](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/dynamics/README.md)
 - [Contributing and tests](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/CONTRIBUTING.md) · [Security](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) · [Changelog](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/CHANGELOG.md)
 
-Real-robot interfaces are read-only by default; real motion requires per-unit calibration, trajectory checks, and explicit `--confirm-real` (task-specific safety gates are detailed in [SECURITY.md](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) and [real-robot safety gates](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#real-robot-modes-and-safety-gates)).
+Real-robot interfaces are read-only by default; real motion requires per-unit calibration, trajectory checks, and explicit `--confirm-real` (task-specific safety checks are detailed in [SECURITY.md](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/SECURITY.md) and [real-robot safety checks](https://github.com/DanielWang123321/ufactory_mujoco/blob/master/ufactory_mujoco/README.md#real-robot-modes-and-safety-checks)).
 
 ## License
 

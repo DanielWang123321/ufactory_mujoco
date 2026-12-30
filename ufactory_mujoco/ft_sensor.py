@@ -339,14 +339,14 @@ def is_hardware_ft_sensor_enabled(arm: Any) -> bool:
 
 def read_hardware_ft_sensor_config(arm: Any) -> dict[str, Any]:
     """Read controller F/T sensor configuration non-intrusively via ``get_ft_sensor_config``."""
-    from .safety import SafetyGateError
+    from .safety import SafetyError
 
     getter = getattr(arm, "get_ft_sensor_config", None)
     if not callable(getter):
-        raise SafetyGateError("Controller handle does not implement get_ft_sensor_config()")
+        raise SafetyError("Controller handle does not implement get_ft_sensor_config()")
     code, cfg = getter()
     if int(code) not in (0, 2) or not isinstance(cfg, (list, tuple)) or len(cfg) < 9:
-        raise SafetyGateError(f"get_ft_sensor_config() failed (code={code}, cfg={cfg!r})")
+        raise SafetyError(f"get_ft_sensor_config() failed (code={code}, cfg={cfg!r})")
     return {
         "ft_app_status": int(cfg[0]),
         "ft_is_started": bool(int(cfg[1])),
@@ -363,23 +363,23 @@ def read_hardware_ft_sensor_config(arm: Any) -> dict[str, Any]:
 def read_hardware_ft_sensor(arm: Any) -> SensorReading:
     """Read raw and compensated external 6-axis wrench from real hardware safely.
 
-    Checks ``get_err_warn_code()`` first (raising ``SafetyGateError`` on active
+    Checks ``get_err_warn_code()`` first (raising ``SafetyError`` on active
     controller error) and avoids ``get_ft_sensor_error()`` so controller state
     remains intact.
     """
-    from .safety import SafetyGateError
+    from .safety import SafetyError
 
     err_getter = getattr(arm, "get_err_warn_code", None)
     if callable(err_getter):
         err_code, err_warn = err_getter()
         if int(err_code) not in (0, 2) or int(err_warn[0]) != 0:
-            raise SafetyGateError(
+            raise SafetyError(
                 f"Hardware F/T read blocked by controller error (code={err_code}, err_warn={err_warn})"
             )
 
     data_getter = getattr(arm, "get_ft_sensor_data", None)
     if not callable(data_getter):
-        raise SafetyGateError("Controller handle does not implement get_ft_sensor_data()")
+        raise SafetyError("Controller handle does not implement get_ft_sensor_data()")
 
     code_raw, raw_vals = data_getter(is_raw=True)
     code_ext, ext_vals = data_getter(is_raw=False)
@@ -391,7 +391,7 @@ def read_hardware_ft_sensor(arm: Any) -> SensorReading:
         or len(raw_vals) < 6
         or len(ext_vals) < 6
     ):
-        raise SafetyGateError(
+        raise SafetyError(
             f"Hardware get_ft_sensor_data() failed (code_raw={code_raw}, code_ext={code_ext})"
         )
 

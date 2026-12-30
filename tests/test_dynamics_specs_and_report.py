@@ -346,7 +346,7 @@ def test_strict_static_summary_and_aliases():
 
 
 
-def test_pd_hold_gate_tracking_saturation_bypass():
+def test_pd_hold_check_tracking_saturation_bypass():
     runtime = get_robot_dynamics_spec("xarm5")
     target_q = np.deg2rad([90.0, -90.0, -60.0, 160.0, -90.0])
     q_actual = np.deg2rad([90.0, -90.216, -59.898, 155.574, -90.005])
@@ -365,12 +365,12 @@ def test_pd_hold_gate_tracking_saturation_bypass():
     reference = create_autospec(MujocoRneaReference, instance=True)
     reference.gravity.return_value = np.array([0.0, 11.317, -3.548, -0.897, 0.0], dtype=np.float64)
 
-    gate = check_pd_hold_saturation(sample, target_q, robot_spec=runtime, reference=reference)
-    assert gate.block_hardware is False
-    assert gate.reason == "pd_tracking_saturation"
-    assert gate.tracking_limited_joints == (3,)
+    hold_check = check_pd_hold_saturation(sample, target_q, robot_spec=runtime, reference=reference)
+    assert hold_check.block_hardware is False
+    assert hold_check.reason == "pd_tracking_saturation"
+    assert hold_check.tracking_limited_joints == (3,)
 
-    compare_sample = sim_sample_for_torque_compare(sample, gate)
+    compare_sample = sim_sample_for_torque_compare(sample, hold_check)
     assert compare_sample.settled is True
     assert compare_sample.saturated is False
     assert compare_sample.pd_hold_tau[3] == pytest.approx(-0.897, abs=0.05)
@@ -971,7 +971,7 @@ def test_compare_report_records_rejects_mismatched_joint_counts(tmp_path: Path):
 
 
 def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path):
-    """P2-7..P2-14: FAIL_BIAS selection, profile L2 defaults, unsettled consistency, PD gate, CLI & session."""
+    """P2-7..P2-14: FAIL_BIAS selection, profile L2 defaults, unsettled consistency, PD check, CLI & connection."""
     # P2-7: status_reason reports failing small-limit wrist joint (J4), not passing large-limit J2
     lite6 = get_robot_dynamics_spec("lite6")
     lite_sim = _sim_sample(6)

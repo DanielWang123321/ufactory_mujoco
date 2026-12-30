@@ -224,7 +224,7 @@ class SimGripperProtocol(Protocol):
 
 
 class _MotionInterlockMixin:
-    """Optional safety-gate callback shared by writable simulation gripper backends."""
+    """Optional safety-interlock callback shared by writable simulation gripper backends."""
 
     _motion_interlock: Callable[[str], None] | None
 

@@ -1,4 +1,4 @@
-"""AI1500 six-axis F/T sensor control on a real xArm / UF850 controller, with fail-closed gates.
+"""AI1500 six-axis F/T sensor control on a real xArm / UF850 controller, with fail-closed safety checks.
 
 Covers enabling, zeroing, load identification, admittance and force control, and F/T collision
 detection through the xArm Python SDK (bounds of SDK 1.18.20). Every call that can move the arm
@@ -39,7 +39,7 @@ from ._sdk import (
 from .ft_sensor import read_hardware_ft_sensor, read_hardware_ft_sensor_config
 from .safety import (
     REPORT_READY_STATES,
-    SafetyGateError,
+    SafetyError,
     _reported_positive_int,
     assert_controller_healthy,
     prepare_arm_for_motion as _prepare_arm_for_motion,
@@ -134,14 +134,14 @@ def _is_explicit_reject_sdk_code(code: int | None, *, allowed_reject_codes: froz
 def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
     """Raise unless the SDK ``code`` is 0 (or 2 when ``allow_warning``); return the value part."""
     if isinstance(result, (tuple, list)) and not result:
-        raise SafetyGateError(f"{label} returned empty SDK response {result!r}")
+        raise SafetyError(f"{label} returned empty SDK response {result!r}")
     code, reply_data = _extract_sdk_code(result)
     if code is None:
         raw_code = result[0] if isinstance(result, (tuple, list)) else result
-        raise SafetyGateError(f"{label} returned invalid SDK code {raw_code!r}")
+        raise SafetyError(f"{label} returned invalid SDK code {raw_code!r}")
     allowed = (0, 2) if allow_warning else (0,)
     if code not in allowed:
-        raise SafetyGateError(f"{label} failed with SDK code {code}")
+        raise SafetyError(f"{label} failed with SDK code {code}")
     return reply_data
 
 
@@ -259,14 +259,14 @@ class XArmFTSensor:
             raise ValueError(f"{robot} does not support the AI1500 F/T sensor (use {', '.join(FT_SENSOR_ARMS)})")
         self.arm = arm
         self.robot = robot
-        self._sdk_write_gate_verified = False
+        self._sdk_writable_verified = False
 
-    def _ensure_sdk_write_gate(self) -> None:
+    def _verify_sdk_writable(self) -> None:
         """Enforce minimum SDK version and controller model parity before writing to a real SDK handle."""
-        if self._sdk_write_gate_verified:
+        if self._sdk_writable_verified:
             return
         if is_xarm_sdk_instance(self.arm):
-            ensure_xarm_sdk_version(error_cls=SafetyGateError)
+            ensure_xarm_sdk_version(error_cls=SafetyError)
             if self.robot is not None:
                 verify_controller_robot(self.arm, self.robot)
             else:
@@ -274,17 +274,17 @@ class XArmFTSensor:
                 device_type = _reported_positive_int(getattr(self.arm, "device_type", None))
                 reported = robot_name_for_controller(axis, device_type)
                 if reported is None:
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"controller model is unknown or unreadable (axis={axis}, device_type={device_type}); "
                         "refusing F/T sensor command"
                     )
                 if reported not in FT_SENSOR_ARMS:
-                    raise SafetyGateError(
+                    raise SafetyError(
                         f"connected controller {reported} does not support the AI1500 F/T sensor "
                         f"(expected one of {', '.join(FT_SENSOR_ARMS)})"
                     )
                 verify_controller_robot(self.arm, reported)
-        self._sdk_write_gate_verified = True
+        self._sdk_writable_verified = True
 
     # -- read-only (no get_ft_sensor_error) --
     def read_config(self) -> dict[str, Any]:
@@ -305,7 +305,7 @@ class XArmFTSensor:
         config = self.read_config()
         return {"mode": self.read_mode(), "enabled": config["ft_is_started"], "config": config}
 
-    # -- gates --
+    # -- fault & mode checks --
     def read_error(self) -> tuple[int, str]:
         """F/T error code and description; on firmware v2.8.0 this drops controller state 2 to 5."""
         code = int(_sdk_code("get_ft_sensor_error", self.arm.get_ft_sensor_error()))
@@ -315,13 +315,13 @@ class XArmFTSensor:
         assert_controller_healthy(self.arm)
         code, message = self.read_error()
         if code != 0:
-            raise SafetyGateError(f"F/T sensor has active error {code}: {message}; recover it manually")
+            raise SafetyError(f"F/T sensor has active error {code}: {message}; recover it manually")
 
     # -- configuration --
     def set_enable(self, enabled: bool) -> None:
         if not isinstance(enabled, bool):
             raise ValueError(f"enabled must be a boolean, got {enabled!r}")
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         _sdk_code(f"set_ft_sensor_enable({enabled})", self.arm.set_ft_sensor_enable(enabled))
 
     def zero(self, *, settle_s: float = 0.2) -> None:
@@ -329,7 +329,7 @@ class XArmFTSensor:
         settle = _finite(settle_s, "settle_s")
         if settle < 0.0:
             raise ValueError("settle_s must be non-negative")
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         assert_controller_healthy(self.arm)
         _sdk_code("set_ft_sensor_zero", self.arm.set_ft_sensor_zero())
         time.sleep(settle)
@@ -337,8 +337,8 @@ class XArmFTSensor:
     def identify_load_offset(self, *, confirm_real: bool = False) -> FTLoadOffset:
         """Run the controller's load identification; the wrist moves, so ``confirm_real`` is required."""
         if not confirm_real:
-            raise SafetyGateError("identify_load_offset moves the arm; pass confirm_real=True (--confirm-real)")
-        self._ensure_sdk_write_gate()
+            raise SafetyError("identify_load_offset moves the arm; pass confirm_real=True (--confirm-real)")
+        self._verify_sdk_writable()
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
         explicit_reject = False
@@ -349,14 +349,14 @@ class XArmFTSensor:
                 if _is_explicit_reject_sdk_code(code, allowed_reject_codes=_EXPLICIT_REJECT_CODES):
                     explicit_reject = True
                     if code == 10:
-                        raise SafetyGateError(
+                        raise SafetyError(
                             "iden_ft_sensor_load_offset returned SDK code 10 (the controller marked the result "
                             "invalid): leave the wrist room to move (xArm 7, firmware v2.8.2: J6 +-90 deg, "
                             "J7 0-180 deg at J = [0, 0, 0, 90, 0, -, -] deg) and keep cables from pulling "
                             "on the sensor"
                         )
-                    raise SafetyGateError(f"iden_ft_sensor_load_offset failed with SDK code {code}")
-                raise SafetyGateError(
+                    raise SafetyError(f"iden_ft_sensor_load_offset failed with SDK code {code}")
+                raise SafetyError(
                     f"iden_ft_sensor_load_offset outcome unknown (response={raw!r}, code={code!r})"
                 )
             return FTLoadOffset.from_sdk_list(_sdk_code("iden_ft_sensor_load_offset", raw))
@@ -369,21 +369,21 @@ class XArmFTSensor:
         """Write an identified load/zero offset. Keep ``update_tcp_load=False`` for the AI1500:
         SDK >= 1.18.20 then writes legacy-sensor defaults (0.270 kg, [-17, 9, 11.8] mm,
         +32 mm Z offset) into the TCP load."""
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         _sdk_code("set_ft_sensor_load_offset", self.arm.set_ft_sensor_load_offset(
             offset.to_sdk_list(), association_setting_tcp_load=bool(update_tcp_load)))
 
     def configure_admittance(self, params: FTAdmittanceParams, *,
                              reaction_threshold: Sequence[float] | None = None) -> None:
         threshold = validate_admittance_threshold(reaction_threshold) if reaction_threshold is not None else None
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         _sdk_code("set_ft_sensor_admittance_parameters", self.arm.set_ft_sensor_admittance_parameters(
             coord=params.coord, c_axis=list(params.c_axis), M=list(params.M), K=list(params.K), B=list(params.B)))
         if threshold is not None:
             _sdk_code("set_ft_admittance_ctrl_threshold", self.arm.set_ft_admittance_ctrl_threshold(list(threshold)))
 
     def configure_force_control(self, params: FTForceControlParams) -> None:
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         _sdk_code("set_ft_sensor_force_parameters", self.arm.set_ft_sensor_force_parameters(
             coord=params.coord, c_axis=list(params.c_axis), f_ref=list(params.f_ref), limits=list(params.limits),
             kp=list(params.kp), ki=list(params.ki), kd=list(params.kd), xe_limit=list(params.xe_limit)))
@@ -396,7 +396,7 @@ class XArmFTSensor:
         checked_distance = (validate_collision_rebound_distance(rebound_distance, is_radian=is_radian)
                             if rebound_distance is not None else None)
         if any(v is not None for v in (checked_thresholds, checked_distance, rebound, enabled)):
-            self._ensure_sdk_write_gate()
+            self._verify_sdk_writable()
         if checked_thresholds is not None:
             _sdk_code("set_ft_collision_threshold", self.arm.set_ft_collision_threshold(list(checked_thresholds)))
         if checked_distance is not None:
@@ -412,12 +412,12 @@ class XArmFTSensor:
         """Switch the F/T mode; modes 1 and 2 let the arm move and need ``confirm_real``."""
         target = _choice(mode, FT_MODES, "mode")
         if target == FT_MODE_OFF:
-            self._ensure_sdk_write_gate()
+            self._verify_sdk_writable()
             _sdk_code(f"set_ft_sensor_mode({target})", self.arm.set_ft_sensor_mode(target))
             return
         if not confirm_real:
-            raise SafetyGateError(f"F/T mode {target} lets the arm move; pass confirm_real=True (--confirm-real)")
-        self._ensure_sdk_write_gate()
+            raise SafetyError(f"F/T mode {target} lets the arm move; pass confirm_real=True (--confirm-real)")
+        self._verify_sdk_writable()
         self._assert_healthy_for_active_ft()
         prepare_arm_for_motion(self.arm)
         explicit_reject = False
@@ -428,7 +428,7 @@ class XArmFTSensor:
                 explicit_reject = _is_explicit_reject_sdk_code(
                     mode_code, allowed_reject_codes=_EXPLICIT_REJECT_CODES
                 )
-                raise SafetyGateError(
+                raise SafetyError(
                     f"set_ft_sensor_mode({target}) failed with SDK code {raw_mode!r}"
                 )
             # Entering admittance/force mode leaves the controller in state 5 until set_state(0).
@@ -449,7 +449,7 @@ class XArmFTSensor:
 
     def stop_force_mode(self, *, disable_sensor: bool = False) -> None:
         """Return to mode 0 (and optionally disable the sensor); always attempts both calls."""
-        self._ensure_sdk_write_gate()
+        self._verify_sdk_writable()
         errors: list[Exception] = []
         try:
             mode_code = self.arm.set_ft_sensor_mode(FT_MODE_OFF)
@@ -472,8 +472,8 @@ class XArmFTSensor:
     def _session(self, configure, mode: int, *, confirm_real: bool, zero_on_enter: bool,
                  disable_on_exit: bool) -> Iterator[XArmFTSensor]:
         if not confirm_real:
-            raise SafetyGateError("F/T control runs let the arm move; pass confirm_real=True (--confirm-real)")
-        self._ensure_sdk_write_gate()
+            raise SafetyError("F/T control runs let the arm move; pass confirm_real=True (--confirm-real)")
+        self._verify_sdk_writable()
         self._assert_healthy_for_active_ft()
         self.set_enable(True)
         time.sleep(0.2)
@@ -535,8 +535,8 @@ def _connect(ip: str) -> Any:
         retry_connect=False,
         pre_check_sleep_s=0.5,
         sleep_fn=time.sleep,
-        import_error_cls=SafetyGateError,
-        connect_error_cls=SafetyGateError,
+        import_error_cls=SafetyError,
+        connect_error_cls=SafetyError,
         import_error_msg=f"xarm-python-sdk>={MIN_XARM_SDK_VERSION_STR} ('xarm') is required to connect to a real robot",
         connect_error_msg=f"cannot connect to xArm controller at {ip}",
     )
@@ -613,7 +613,7 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
     parser.add_argument("--robot", required=True, choices=FT_SENSOR_ARMS)
     parser.add_argument("--ip", default=None, help="controller IPv4 address (or XARM_IP)")
     parser.add_argument("--confirm-real", action="store_true",
-                        help="authorize arm motion (required by identify-load, admittance-test, force-test)")
+                        help="confirm real arm motion (required by identify-load, admittance-test, force-test)")
     parser.add_argument("--duration", type=float, default=None,
                         help="sampling time in s (status: 0 = one reading; admittance-test 5; force-test 2)")
     parser.add_argument("--rate-hz", type=float, default=20.0, help="sampling rate (default 20 Hz)")
@@ -633,7 +633,7 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
         args.duration = {"admittance-test": 5.0, "force-test": 2.0}.get(args.command, 0.0)
     try:
         if args.command in _MOTION_COMMANDS and not args.confirm_real:
-            raise SafetyGateError(f"{args.command} moves the arm; pass --confirm-real")
+            raise SafetyError(f"{args.command} moves the arm; pass --confirm-real")
         if not (math.isfinite(args.duration) and args.duration >= 0.0
                 and math.isfinite(args.rate_hz) and args.rate_hz > 0.0):
             raise ValueError("--duration must be >= 0 and --rate-hz > 0")
@@ -642,7 +642,7 @@ def main(argv: Sequence[str] | None = None, *, connect=_connect) -> int:
         ip = resolve_xarm_ip(args.ip)
         if not ip:
             raise ValueError("--ip or XARM_IP is required")
-    except (SafetyGateError, ValueError) as exc:
+    except (SafetyError, ValueError) as exc:
         print(f"[Refused] {exc}", file=sys.stderr)
         return 2
     try:

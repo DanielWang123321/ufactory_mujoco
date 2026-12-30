@@ -1,4 +1,4 @@
-"""Cross-environment Python quality gate entry point for ufactory_mujoco.
+"""Cross-environment Python quality check entry point for ufactory_mujoco.
 
 Runs Ruff (E/F/W/B/I), core-domain mypy, pure-AST architecture/layering checks,
 Markdown link checks, CLI/doc consistency checks, optional pytest (with optional
@@ -324,7 +324,7 @@ def _prepare_out_dir(out_dir: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Cross-environment quality gate for ufactory_mujoco.")
+    parser = argparse.ArgumentParser(description="Cross-environment quality check for ufactory_mujoco.")
     parser.add_argument(
         "--mode",
         choices=("static", "fast", "full", "release"),

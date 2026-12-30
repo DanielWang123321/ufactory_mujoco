@@ -1,4 +1,4 @@
-"""Offline XArmRobot, calibration SHA-256, controller identity, stream, and safety gate tests."""
+"""Offline XArmRobot, calibration SHA-256, controller identity, stream, and safety check tests."""
 
 from __future__ import annotations
 
@@ -28,9 +28,9 @@ from ufactory_mujoco import (
     CollisionChecker,
     JointTrajectory,
     KinematicsCalibration,
-    MotionApproval,
     RobotInterface,
-    SafetyGateError,
+    SafetyError,
+    VerifiedMotion,
     XArmRobot,
     fk_pose,
     load_kinematics_calibration,
@@ -48,11 +48,8 @@ from ufactory_mujoco.robotiq import get_robotiq_spec
 from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.safety import (
     REPORT_STATE_DECEL_STOP,
-    ControllerSimApproval,
     SdkSimResult,
-    authorize_controller_sim,
-    authorize_dynamics_hardware_check,
-    authorize_real_motion,
+    VerifiedControllerSim,
     check_controller_tcp_offset,
     expected_tool_tcp_offset,
     robot_name_for_controller,
@@ -60,8 +57,11 @@ from ufactory_mujoco.safety import (
     tcp_offset_difference,
     tool_stack_for_gripper_key,
     verify_controller_robot,
+    verify_controller_sim,
+    verify_dynamics_hardware_check,
     verify_hardware_identity_and_calibration,
     verify_ready_state,
+    verify_real_motion,
 )
 from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks._common import TASK_START
@@ -188,7 +188,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                 fake.get_state = fake_get_st
                 fake.state, fake.mode = fake_st, fake_mode
 
-            # Every write/motion method must raise SafetyGateError and emit zero motion SDK calls
+            # Every write/motion method must raise SafetyError and emit zero motion SDK calls
             for call in (
                 lambda: robot.set_joint_positions(np.zeros(6)),
                 lambda: robot.move_joints(np.zeros(6), duration=1.0),
@@ -201,14 +201,14 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                 lambda: robot.open_gripper(),
                 lambda: robot.close_gripper(),
             ):
-                with self.assertRaises(SafetyGateError):
+                with self.assertRaises(SafetyError):
                     call()
             self.assertEqual(fake.motion_calls, [])
 
-    def test_motion_approval_cannot_be_forged_and_enforces_all_gates(self):
+    def test_verified_motion_cannot_be_forged_and_enforces_all_checks(self):
         fake = FakeXArmAPI()
-        with self.assertRaises(SafetyGateError):
-            MotionApproval(
+        with self.assertRaises(SafetyError):
+            VerifiedMotion(
                 robot="xarm6",
                 serial_number=SN,
                 calibration_sha256="abc",
@@ -217,47 +217,47 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             )
 
         # Missing calibration rejected
-        with self.assertRaisesRegex(SafetyGateError, "calibration"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "calibration"):
+            verify_real_motion(
                 fake, robot="xarm6", calibration=None, trajectory_ok=True, confirm_real=True, cycles=1
             )
         # Missing confirm_real rejected
-        with self.assertRaisesRegex(SafetyGateError, "--confirm-real"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "--confirm-real"):
+            verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=False, cycles=1
             )
         # Failed trajectory check rejected
-        with self.assertRaisesRegex(SafetyGateError, "trajectory check"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "trajectory check"):
+            verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=False, confirm_real=True, cycles=1
             )
         # Multi-cycle cap rejected
-        with self.assertRaisesRegex(SafetyGateError, "single-cycle"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "single-cycle"):
+            verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=2
             )
 
         # Active controller error rejected without auto-clearing; initial stop states (4/5) are switchable
         fake.error_code = 19
-        with self.assertRaisesRegex(SafetyGateError, "error_code=19"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "error_code=19"):
+            verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
         fake.error_code = 0
         for init_state in (4, 5):
             fake.state = init_state
-            token = authorize_real_motion(
+            motion = verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
-            self.assertEqual(token.serial_number, SN)
+            self.assertEqual(motion.serial_number, SN)
         self.assertEqual(fake.motion_calls, [])
 
-        with self.assertRaises(SafetyGateError):
-            ControllerSimApproval(robot="xarm6", serial_number=SN, issued_at_unix_s=0.0)
+        with self.assertRaises(SafetyError):
+            VerifiedControllerSim(robot="xarm6", serial_number=SN, issued_at_unix_s=0.0)
 
         # require_sim_result=True enforces presence and exact identity/trajectory binding
-        with self.assertRaisesRegex(SafetyGateError, "required before real motion"):
-            authorize_real_motion(
+        with self.assertRaisesRegex(SafetyError, "required before real motion"):
+            verify_real_motion(
                 fake,
                 robot="xarm6",
                 calibration=CALIB_PATH,
@@ -289,8 +289,8 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             ("calibration_sha256", "bad_cal", "calibration_sha256"),
         ):
             bad_res = SdkSimResult(**{**valid_res.__dict__, field_name: bad_val})
-            with self.assertRaisesRegex(SafetyGateError, err_pat):
-                authorize_real_motion(
+            with self.assertRaisesRegex(SafetyError, err_pat):
+                verify_real_motion(
                     fake,
                     robot="xarm6",
                     calibration=CALIB_PATH,
@@ -301,12 +301,12 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
                     require_sim_result=True,
                 )
 
-        # Scope isolation: dynamics-hardware-check token & ControllerSimApproval cannot unlock XArmRobot
-        dyn_approval = authorize_dynamics_hardware_check(
+        # Scope isolation: dynamics-hardware-check VerifiedMotion & VerifiedControllerSim cannot unlock XArmRobot
+        dyn_motion = verify_dynamics_hardware_check(
             fake, robot="xarm6", confirm_real=True, calibration=CALIB_PATH
         )
-        self.assertEqual(dyn_approval.scope, "dynamics-hardware-check")
-        sim_approval, _ = authorize_controller_sim(
+        self.assertEqual(dyn_motion.scope, "dynamics-hardware-check")
+        verified_sim, _ = verify_controller_sim(
             fake, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0
         )
         with XArmRobot(
@@ -316,13 +316,13 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             read_only=True,
             arm_api=fake,
         ) as ro_scope_test:
-            with self.assertRaisesRegex(SafetyGateError, "scope"):
-                ro_scope_test.unlock_motion(dyn_approval)
-            with self.assertRaisesRegex(SafetyGateError, "MotionApproval"):
-                ro_scope_test.unlock_motion(sim_approval)  # type: ignore[arg-type]
+            with self.assertRaisesRegex(SafetyError, "scope"):
+                ro_scope_test.unlock_motion(dyn_motion)
+            with self.assertRaisesRegex(SafetyError, "VerifiedMotion"):
+                ro_scope_test.unlock_motion(verified_sim)  # type: ignore[arg-type]
 
-        # Verified sdk-sim approval records planned_trajectory_rad as read-only and unlocks single-use motion
-        sdk_approval = authorize_real_motion(
+        # Verified sdk-sim motion records planned_trajectory_rad as read-only and unlocks single-use motion
+        sdk_motion = verify_real_motion(
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
@@ -332,12 +332,12 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             sim_result=valid_res,
             require_sim_result=True,
         )
-        self.assertTrue(sdk_approval.sdk_verified)
-        self.assertIsNotNone(sdk_approval._planned_trajectory_rad)
-        self.assertFalse(sdk_approval._planned_trajectory_rad.flags.writeable)
+        self.assertTrue(sdk_motion.sdk_verified)
+        self.assertIsNotNone(sdk_motion._planned_trajectory_rad)
+        self.assertFalse(sdk_motion._planned_trajectory_rad.flags.writeable)
 
-        # Direct non-sdk-sim approval unlocks primitive robot motion and verifies get_state() after set_state(0)
-        approval = authorize_real_motion(
+        # Direct non-sdk-sim motion unlocks primitive robot motion and verifies get_state() after set_state(0)
+        motion = verify_real_motion(
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
@@ -350,7 +350,7 @@ class XArmRobotAndSafetyGateTests(unittest.TestCase):
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
+            verified_motion=motion,
             arm_api=fake,
         ) as robot:
             self.assertTrue(robot.motion_unlocked)
@@ -395,23 +395,23 @@ class ControllerIdentityTests(unittest.TestCase):
         fake = FakeXArmAPI()
         self.assertEqual(verify_controller_robot(fake, "xarm6_1305"), "xarm6")
         fake.device_type = 9
-        with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
+        with self.assertRaisesRegex(SafetyError, "controller reports lite6"):
             verify_controller_robot(fake, "xarm6")
-        with self.assertRaisesRegex(SafetyGateError, "controller reports lite6"):
+        with self.assertRaisesRegex(SafetyError, "controller reports lite6"):
             verify_hardware_identity_and_calibration(fake, robot="xarm6", calibration_path=CALIB_PATH)
         # Always refuses unreadable or unmapped device types outside CONTROLLER_DEVICE_TYPES.
         for unmapped in (None, 0, 8, 11, 13, 99):
             fake.device_type = unmapped
-            with self.assertRaisesRegex(SafetyGateError, "unknown or unreadable"):
+            with self.assertRaisesRegex(SafetyError, "unknown or unreadable"):
                 verify_controller_robot(fake, "xarm6")
         fake.device_type, fake.axis = 7, 7
-        with self.assertRaisesRegex(SafetyGateError, "DOF"):
+        with self.assertRaisesRegex(SafetyError, "DOF"):
             verify_controller_robot(fake, "xarm6")
 
     def test_read_only_session_without_calibration_checks_the_model(self):
         fake = FakeXArmAPI()
         fake.device_type = 12
-        with self.assertRaisesRegex(SafetyGateError, "controller reports uf850"):
+        with self.assertRaisesRegex(SafetyError, "controller reports uf850"):
             XArmRobot(robot="xarm6", read_only=True, arm_api=fake)
 
 
@@ -443,7 +443,7 @@ class ToolTcpOffsetTests(unittest.TestCase):
         for offset in ([0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 188.7, 0.0, 0.0, 0.0],
                        [0.0, 0.0, 178.6, float(np.radians(3.0)), 0.0, 0.0]):
             fake.tcp_offset = offset
-            with self.assertRaisesRegex(SafetyGateError, "real motion refused"):
+            with self.assertRaisesRegex(SafetyError, "real motion refused"):
                 check_controller_tcp_offset(fake, tool="vacuum_gripper" if offset[2] == 172.0 else "gripper_g2",
                                             mode="real")
         fake.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
@@ -601,7 +601,7 @@ class HardwareStreamTests(unittest.TestCase):
             config, robot = self._read_only(fake, "xarm6", "robotiq_2f_85", str(cfg_file))
             report = check_pick_place_trajectory(robot, config)
             self.assertTrue(report.ok)
-            with self.assertRaisesRegex(SafetyGateError, "closed fingers|collide where the arm stops"):
+            with self.assertRaisesRegex(SafetyError, "closed fingers|collide where the arm stops"):
                 hardware.compile_hardware_program(robot, report, config.pick_place, make_checker(config.scene_spec()))
 
     def test_real_run_replays_the_program_in_sdk_sim_then_streams_the_same_samples(self):
@@ -734,13 +734,13 @@ class HardwareStreamTests(unittest.TestCase):
             with self.subTest(label), patch("time.sleep"):
                 fake = FakeXArmAPI()
                 fake.servo_j_hook = hook
-                approval = authorize_real_motion(fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True,
+                motion = verify_real_motion(fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True,
                                                  confirm_real=True, cycles=1)
                 with XArmRobot(robot="xarm6", gripper="gripper_g2", calibration=CALIB_PATH, read_only=False,
-                               approval=approval, arm_api=fake) as robot:
+                               verified_motion=motion, arm_api=fake) as robot:
                     q0 = robot.get_joint_positions() + (0.01 if label == "start" else 0.0)
                     q = q0 + np.outer(np.linspace(0.0, 0.05, 11), [1.0, 0, 0, 0, 0, 0])
-                    with self.assertRaisesRegex(SafetyGateError, message):
+                    with self.assertRaisesRegex(SafetyError, message):
                         robot.stream_joint_positions(q, dt, clock=Clock(oversleep))
                     if label != "start":
                         self.assertIn(("set_state", (4,)), fake.calls)
@@ -811,7 +811,7 @@ def test_verify_ready_state_rejects_non_integer_and_boolean_states():
         fake.state = 2
         fake.get_state = lambda _r=bad_res, _f=fake: (_f.calls.append(("get_state", ())) or _r)  # type: ignore[method-assign]
         with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-            with pytest.raises(SafetyGateError, match="invalid response"):
+            with pytest.raises(SafetyError, match="invalid response"):
                 verify_ready_state(fake, label="strict-int-check")
         assert fake.calls[-1] == ("set_state", (4,))
 
@@ -828,7 +828,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
     for init_state in (4, 5):
         fake = FakeXArmAPI()
         fake.state = init_state
-        approval = authorize_real_motion(
+        motion = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
@@ -836,7 +836,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
+            verified_motion=motion,
             arm_api=fake,
         ) as robot:
             q0 = robot.get_joint_positions()
@@ -847,7 +847,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
     # Mid-session STOP (state=4) between segments aborts and refuses to resume
     fake = FakeXArmAPI()
     fake.state = 5
-    approval = authorize_real_motion(
+    motion = verify_real_motion(
         fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
@@ -855,7 +855,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
         gripper="gripper_g2",
         calibration=CALIB_PATH,
         read_only=False,
-        approval=approval,
+        verified_motion=motion,
         arm_api=fake,
     ) as robot:
         q0 = robot.get_joint_positions()
@@ -872,14 +872,14 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
                 ),
                 lambda: robot.set_gripper(0.5),
             ):
-                with pytest.raises(SafetyGateError, match="STOP"):
+                with pytest.raises(SafetyError, match="STOP"):
                     action()
             assert [c for c in fake.calls if c[0] in ("set_state", "set_servo_angle", "set_servo_angle_j",
                                                         "set_gripper_position", "motion_enable")] == []
 
     # Calling robot.stop() mid-session also prevents subsequent moves
     fake_stop = FakeXArmAPI()
-    approval_stop = authorize_real_motion(
+    motion_stop = verify_real_motion(
         fake_stop, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
@@ -887,7 +887,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
         gripper="gripper_g2",
         calibration=CALIB_PATH,
         read_only=False,
-        approval=approval_stop,
+        verified_motion=motion_stop,
         arm_api=fake_stop,
     ) as robot:
         q0 = robot.get_joint_positions()
@@ -896,13 +896,13 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
             robot.stop()
             fake_stop.state = 2
             fake_stop.calls.clear()
-            with pytest.raises(SafetyGateError, match="STOP"):
+            with pytest.raises(SafetyError, match="STOP"):
                 robot.move_joints(q0, duration=0.5)
             assert [c for c in fake_stop.calls if c[0] in ("set_state", "set_servo_angle")] == []
 
     # Mid-session state 5 (firmware mode/param transition) can still re-ready when error_code == 0
     fake5 = FakeXArmAPI()
-    approval5 = authorize_real_motion(
+    motion5 = verify_real_motion(
         fake5, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
@@ -910,7 +910,7 @@ def test_xarm_robot_allows_initial_stop_but_blocks_mid_session_stop():
         gripper="gripper_g2",
         calibration=CALIB_PATH,
         read_only=False,
-        approval=approval5,
+        verified_motion=motion5,
         arm_api=fake5,
     ) as robot:
         q0 = robot.get_joint_positions()
@@ -931,7 +931,7 @@ def test_p0_assert_controller_healthy_ready_interrupt_and_sdk_sim_external_stop(
         fake_ew.error_code = 0
         fake_ew.warn_code = 0
         fake_ew.get_err_warn_code = lambda _r=bad_res: _r  # type: ignore[method-assign]
-        with pytest.raises(SafetyGateError, match="get_err_warn_code"):
+        with pytest.raises(SafetyError, match="get_err_warn_code"):
             assert_controller_healthy(fake_ew)
 
     # 2) verify_ready_state calls set_state(4) on KeyboardInterrupt during wait sleep
@@ -959,7 +959,7 @@ def test_p0_assert_controller_healthy_ready_interrupt_and_sdk_sim_external_stop(
 
     fake_stop.set_servo_angle_j = stop_on_last  # type: ignore[method-assign]
     with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
-        with pytest.raises(SafetyGateError, match="STOP state"):
+        with pytest.raises(SafetyError, match="STOP state"):
             run_sdk_simulation(
                 fake_stop,
                 robot="xarm6",
@@ -993,44 +993,44 @@ def test_p0_assert_controller_healthy_ready_interrupt_and_sdk_sim_external_stop(
 
 def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     """P2-2..P2-6: mode timeout, stop latching, measured stream start, check_baud, fail-closed close & hash."""
-    # P2-2: _prepare_mode timeout triggers stop() + SafetyGateError without caching mode
+    # P2-2: _prepare_mode timeout triggers stop() + SafetyError without caching mode
     fake_mode_fail = FakeXArmAPI()
-    approval_mode = authorize_real_motion(
+    motion_mode = verify_real_motion(
         fake_mode_fail, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     fake_mode_fail.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
     with XArmRobot(
-        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=approval_mode, arm_api=fake_mode_fail
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=motion_mode, arm_api=fake_mode_fail
     ) as r_mode:
         with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
             with patch(
                 "ufactory_mujoco.xarm_robot.time.monotonic",
                 side_effect=[0.0, 0.0, 0.6],
             ):
-                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                with pytest.raises(SafetyError, match="did not switch to 1"):
                     r_mode.set_joint_positions(r_mode.get_joint_positions() + 0.01)
         assert r_mode._motion_prepared_mode is None
         assert r_mode._stopped_mid_session is True
-        with pytest.raises(SafetyGateError, match="entered STOP"):
+        with pytest.raises(SafetyError, match="entered STOP"):
             r_mode.move_joints(np.zeros(6), duration=1.0)
 
     # P2-3: non-zero return in set_joint_positions / move_joints routes via self.stop() and latches STOP
     for action_name in ("set_joint_positions", "move_joints"):
         fake_stop = FakeXArmAPI()
-        appr_stop = authorize_real_motion(
+        appr_stop = verify_real_motion(
             fake_stop, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
-            robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_stop, arm_api=fake_stop
+            robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr_stop, arm_api=fake_stop
         ) as r_stop:
             q0 = r_stop.get_joint_positions()
             if action_name == "set_joint_positions":
                 fake_stop.set_servo_angle_j = lambda *a, **kw: 9  # type: ignore[method-assign]
-                with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+                with pytest.raises(SafetyError, match="set_servo_angle_j failed"):
                     r_stop.set_joint_positions(q0 + 0.01)
             else:
                 fake_stop.set_servo_angle = lambda *a, **kw: 9  # type: ignore[method-assign]
-                with pytest.raises(SafetyGateError, match="set_servo_angle failed"):
+                with pytest.raises(SafetyError, match="set_servo_angle failed"):
                     r_stop.move_joints(q0 + 0.01, duration=1.0)
             assert r_stop._stopped_mid_session is True
             assert r_stop._motion_prepared_mode is None
@@ -1038,11 +1038,11 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 
     # P2-4: move_tcp syncs qpos, stream checks measured joints, execute_trajectory hits endpoint & mode 0
     fake_exec = FakeXArmAPI()
-    appr_exec = authorize_real_motion(
+    appr_exec = verify_real_motion(
         fake_exec, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
-        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_exec, arm_api=fake_exec
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr_exec, arm_api=fake_exec
     ) as r_exec:
         # Stale target vs different encoder angle (is_real=True) must trigger stream start error
         q_target = np.zeros(6)
@@ -1054,7 +1054,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 
         orig_get_angle = fake_exec.get_servo_angle
         fake_exec.get_servo_angle = _split_servo_angle  # type: ignore[method-assign]
-        with pytest.raises(SafetyGateError, match="start error"):
+        with pytest.raises(SafetyError, match="start error"):
             r_exec.stream_joint_positions(np.vstack([q_target, q_target]), dt=0.02)
         fake_exec.get_servo_angle = orig_get_angle  # type: ignore[method-assign]
 
@@ -1126,7 +1126,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 
     # _prepare_mode stays fail-closed when arm.mode drops to None during polling
     fake_mode_none = FakeXArmAPI()
-    approval_mode_none = authorize_real_motion(
+    motion_mode_none = verify_real_motion(
         fake_mode_none, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
 
@@ -1137,25 +1137,25 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
 
     fake_mode_none.set_mode = _drop_mode_to_none  # type: ignore[method-assign]
     with XArmRobot(
-        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=approval_mode_none, arm_api=fake_mode_none
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=motion_mode_none, arm_api=fake_mode_none
     ) as r_mode_none:
         with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
             with patch(
                 "ufactory_mujoco.xarm_robot.time.monotonic",
                 side_effect=[0.0, 0.0, 0.6],
             ):
-                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                with pytest.raises(SafetyError, match="did not switch to 1"):
                     r_mode_none.set_joint_positions(r_mode_none.get_joint_positions() + 0.01)
         assert r_mode_none._motion_prepared_mode is None
         assert r_mode_none._stopped_mid_session is True
         assert fake_mode_none.state == 4
 
     fake_close = FakeXArmAPI()
-    appr_close = authorize_real_motion(
+    appr_close = verify_real_motion(
         fake_close, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     r_close = XArmRobot(
-        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_close, arm_api=fake_close
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr_close, arm_api=fake_close
     )
     fake_close.state = 2
     fake_close.get_state = lambda: (_ for _ in ()).throw(RuntimeError("state lost"))  # type: ignore[method-assign]
@@ -1163,7 +1163,7 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     assert ("set_state", (4,)) in fake_close.calls
     assert fake_close.state == 4
 
-    # P2-6: authorize_real_motion rejects invalid planned_trajectory_rad or mismatched hardware_program
+    # P2-6: verify_real_motion rejects invalid planned_trajectory_rad or mismatched hardware_program
     fake_auth = FakeXArmAPI()
     calib_obj = load_kinematics_calibration(CALIB_PATH, robot="xarm6", serial_number=SN)
     valid_traj = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0], dtype=np.float64), (2, 1))
@@ -1183,8 +1183,8 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
     )
     for bad_traj in (None, np.zeros((2, 5)), np.full((2, 6), np.nan)):
         bad_res = SdkSimResult(**{**valid_res.__dict__, "planned_trajectory_rad": bad_traj})
-        with pytest.raises(SafetyGateError, match="planned_trajectory_rad"):
-            authorize_real_motion(
+        with pytest.raises(SafetyError, match="planned_trajectory_rad"):
+            verify_real_motion(
                 fake_auth,
                 robot="xarm6",
                 calibration=CALIB_PATH,
@@ -1200,8 +1200,8 @@ def test_p2_batch1_xarm_robot_and_safety_hardening() -> None:
         (SimpleNamespace(dt=0.02, preposition=valid_traj[:1], stream=valid_traj + 0.01, actions=()), "stream"),
         (SimpleNamespace(dt=0.01, preposition=valid_traj[:1], stream=valid_traj, actions=()), "step_dt_s"),
     ):
-        with pytest.raises(SafetyGateError, match=err_pat):
-            authorize_real_motion(
+        with pytest.raises(SafetyError, match=err_pat):
+            verify_real_motion(
                 fake_auth,
                 robot="xarm6",
                 calibration=CALIB_PATH,
@@ -1227,13 +1227,13 @@ def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_p
             return 0, self.physical_q.tolist()
 
     legacy = LegacyNoIsRealAPI()
-    with pytest.raises(SafetyGateError, match="is_real=True"):
+    with pytest.raises(SafetyError, match="is_real=True"):
         read_measured_arm_joint_positions(legacy, 6)
-    with pytest.raises(SafetyGateError, match="is_real=True"):
+    with pytest.raises(SafetyError, match="is_real=True"):
         assert_arm_still(legacy, 6, window_s=0.0)
-    with pytest.raises(SafetyGateError, match="is_real=True"):
+    with pytest.raises(SafetyError, match="is_real=True"):
         validate_fk_ik_with_controller(legacy, robot="xarm6", calibration=CALIB_PATH)
-    with pytest.raises(SafetyGateError, match="is_real=True"):
+    with pytest.raises(SafetyError, match="is_real=True"):
         XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=legacy)
 
     # 2) Target (is_real=False) != Encoder (is_real=True) routing across XArmRobot & safety checks
@@ -1253,10 +1253,12 @@ def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_p
             return 0, (self.physical_q if is_real else self.target_q).tolist()
 
     split = SplitFeedbackAPI()
-    appr = authorize_real_motion(
+    appr = verify_real_motion(
         split, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
-    with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=split) as robot:
+    with XArmRobot(
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr, arm_api=split
+    ) as robot:
         np.testing.assert_allclose(robot.get_joint_positions(), split.physical_q[:6])
         np.testing.assert_allclose(robot.get_joint_positions(measured=False), split.target_q[:6])
         assert split.servo_calls[-2:] == [True, False]
@@ -1277,7 +1279,7 @@ def test_h3_measured_vs_target_feedback_split_and_fail_closed(monkeypatch, tmp_p
         np.testing.assert_allclose(seen_q_init[0], split.physical_q[:6], atol=1e-9)
 
         # set_joint_positions step limit uses encoder q (target is 0, encoder is 0.25)
-        with pytest.raises(SafetyGateError, match="servo step cap"):
+        with pytest.raises(SafetyError, match="servo step cap"):
             robot.set_joint_positions(np.zeros(6))
 
     # run_sdk_simulation reads target angles inside sim replay, and encoder angles for stationary/drift
@@ -1383,11 +1385,11 @@ def test_h3_execute_trajectory_frequency_cap_and_clock():
     ]
     for label, times, exp_dt, exp_sent, exp_dur in cases:
         fake = FakeXArmAPI()
-        appr = authorize_real_motion(
+        appr = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
-            robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake
+            robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr, arm_api=fake
         ) as robot:
             q0 = robot.get_joint_positions()
             delta = np.array([0.0005, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -1423,20 +1425,22 @@ def test_adjacent_gaps_strict_int_and_initial_mode_none():
     for bad_code in (False, True, 0.5, None, "0"):
         bad_arm = FakeXArmAPI()
         bad_arm.get_servo_angle = lambda is_radian=True, is_real=False, _bc=bad_code: (_bc, [0.0] * 6)  # type: ignore[method-assign]
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             read_arm_joint_positions(bad_arm, 6)
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             read_measured_arm_joint_positions(bad_arm, 6)
 
     for bad_code in (False, 0.5, None):
         fake = FakeXArmAPI()
-        appr = authorize_real_motion(
+        appr = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
-        with XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr, arm_api=fake) as robot:
+        with XArmRobot(
+            robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr, arm_api=fake
+        ) as robot:
             q0 = robot.get_joint_positions()
             fake.set_servo_angle_j = lambda *a, _bc=bad_code, **kw: _bc  # type: ignore[method-assign]
-            with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+            with pytest.raises(SafetyError, match="set_servo_angle_j failed"):
                 robot.stream_joint_positions(np.vstack([q0, q0]), dt=0.02)
             assert fake.state == 4
 
@@ -1444,15 +1448,15 @@ def test_adjacent_gaps_strict_int_and_initial_mode_none():
     fake_init_none = FakeXArmAPI()
     fake_init_none.mode = None  # type: ignore[assignment]
     fake_init_none.set_mode = lambda mode=0: 0  # type: ignore[method-assign]
-    appr_none = authorize_real_motion(
+    appr_none = verify_real_motion(
         fake_init_none, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
-        robot="xarm6", calibration=CALIB_PATH, read_only=False, approval=appr_none, arm_api=fake_init_none
+        robot="xarm6", calibration=CALIB_PATH, read_only=False, verified_motion=appr_none, arm_api=fake_init_none
     ) as robot_none:
         with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
             with patch("ufactory_mujoco.xarm_robot.time.monotonic", side_effect=[0.0, 0.0, 0.6]):
-                with pytest.raises(SafetyGateError, match="did not switch to 1"):
+                with pytest.raises(SafetyError, match="did not switch to 1"):
                     robot_none.set_joint_positions(robot_none.get_joint_positions() + 0.01)
         assert fake_init_none.state == 4
 
@@ -1478,7 +1482,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
         fake = FakeXArmAPI()
         fake.state = 2
         fake.physical_q[:6] = q_base
-        approval = authorize_real_motion(
+        motion = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
@@ -1486,7 +1490,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
+            verified_motion=motion,
             arm_api=fake,
         ) as robot:
             if when == "before_wait":
@@ -1502,7 +1506,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
                 patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
                 patch("ufactory_mujoco.xarm_robot._wait_for_servo_ready", side_effect=hook_wait),
             ):
-                with pytest.raises(SafetyGateError, match="start error"):
+                with pytest.raises(SafetyError, match="start error"):
                     robot.stream_joint_positions(q_stream, dt=0.02, clock=_FakeClock())
 
         servo_cmds = [c for c in fake.calls if c[0] == "set_servo_angle_j"]
@@ -1514,7 +1518,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
     fake_single = FakeXArmAPI()
     fake_single.state = 2
     fake_single.physical_q[:6] = q_base
-    approval_single = authorize_real_motion(
+    motion_single = verify_real_motion(
         fake_single, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
@@ -1522,7 +1526,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
         gripper="gripper_g2",
         calibration=CALIB_PATH,
         read_only=False,
-        approval=approval_single,
+        verified_motion=motion_single,
         arm_api=fake_single,
     ) as robot_single:
         def hook_prepare(arm, *, mode=0, **_kw):
@@ -1536,7 +1540,7 @@ def test_stream_and_set_joint_positions_recheck_measured_joints_after_servo_read
             patch("ufactory_mujoco.xarm_robot.prepare_arm_for_motion", side_effect=hook_prepare),
             patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
         ):
-            with pytest.raises(SafetyGateError, match="after servo ready"):
+            with pytest.raises(SafetyError, match="after servo ready"):
                 robot_single.set_joint_positions(q_base + np.array([0.01, 0, 0, 0, 0, 0]))
         assert [c for c in fake_single.calls if c[0] == "set_servo_angle_j"] == []
         assert fake_single.state == 4
@@ -1547,7 +1551,7 @@ def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
     """H04: initial _prepare_mode STOP/timeout failure latches _stopped_mid_session and blocks retry."""
     fake = FakeXArmAPI()
     fake.state = 4
-    approval = authorize_real_motion(
+    motion = verify_real_motion(
         fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     fake.set_state = lambda state=0: (  # type: ignore[method-assign]
@@ -1559,23 +1563,23 @@ def test_h04_xarm_robot_latches_stop_on_initial_prepare_mode_failure() -> None:
         gripper="gripper_g2",
         calibration=CALIB_PATH,
         read_only=False,
-        approval=approval,
+        verified_motion=motion,
         arm_api=fake,
     ) as robot:
         assert not robot._has_prepared_motion
         with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-            with pytest.raises(SafetyGateError, match="did not enter ready state"):
+            with pytest.raises(SafetyError, match="did not enter ready state"):
                 robot.enter_position_mode()
         assert robot._stopped_mid_session is True
         assert robot._motion_prepared_mode is None
         fake.calls.clear()
-        with pytest.raises(SafetyGateError, match="entered STOP"):
+        with pytest.raises(SafetyError, match="entered STOP"):
             robot.enter_position_mode()
         assert not any(c == ("set_state", (0,)) for c in fake.calls)
 
 
 
-def test_m04_get_robot_sn_validation_and_xarm_sdk_min_version_gate(monkeypatch) -> None:
+def test_m04_get_robot_sn_validation_and_xarm_sdk_min_version_check(monkeypatch) -> None:
     """M04: get_robot_sn rejects malformed/non-int responses; XArmRobot rejects SDK < 1.18.20."""
     from ufactory_mujoco.calibration import CalibrationError, get_robot_sn
 
@@ -1592,13 +1596,13 @@ def test_m04_get_robot_sn_validation_and_xarm_sdk_min_version_gate(monkeypatch) 
         with pytest.raises(CalibrationError):
             get_robot_sn(arm)
 
-    # Externally constructed xarm.* handle is also gated by xarm-python-sdk >= 1.18.20.
+    # Externally constructed xarm.* handle also checks xarm-python-sdk >= 1.18.20.
     class _FakeRealSdkHandle(FakeXArmAPI):
         pass
 
     _FakeRealSdkHandle.__module__ = "xarm.wrapper"
     monkeypatch.setattr("ufactory_mujoco._sdk.installed_xarm_sdk_version", lambda: "1.18.19")
-    with pytest.raises(SafetyGateError, match="1.18.20"):
+    with pytest.raises(SafetyError, match="1.18.20"):
         XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=_FakeRealSdkHandle())
 
 
@@ -1619,7 +1623,7 @@ def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt(
     ):
         arm.get_joint_states = lambda is_radian=True, num=3, _r=bad_states: _r  # type: ignore[method-assign]
         arm.get_joints_torque = lambda _r=bad_torque: _r  # type: ignore[method-assign]
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             robot.get_joint_states()
         np.testing.assert_array_equal(robot.data.qpos, saved_qpos)
 
@@ -1627,7 +1631,7 @@ def test_l04_xarm_robot_joint_state_validation_stream_health_and_init_interrupt(
         arm_h = FakeXArmAPI()
         bot_h = XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=arm_h)
         setattr(arm_h, attr, bad_val)
-        with pytest.raises(SafetyGateError, match="unreadable"):
+        with pytest.raises(SafetyError, match="unreadable"):
             bot_h._check_stream_health(1)
 
     ki_arm = FakeXArmAPI()
@@ -1714,7 +1718,7 @@ def test_prepare_arm_for_motion_preserves_mid_sequence_external_stop_and_allows_
         return 0
 
     arm_stop.set_mode = _mode_external_stop  # type: ignore[method-assign]
-    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+    with pytest.raises(SafetyError, match="STOP state \\(4\\)"):
         prepare_arm_for_motion(arm_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
     assert ("set_state", (0,)) not in arm_stop.calls
     assert arm_stop.state == 4
@@ -1736,7 +1740,7 @@ def test_prepare_arm_for_motion_preserves_mid_sequence_external_stop_and_allows_
 
     arm_re.motion_enable = _enable_to_5  # type: ignore[method-assign]
     arm_re.set_mode = _mode_new_stop  # type: ignore[method-assign]
-    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+    with pytest.raises(SafetyError, match="STOP state \\(4\\)"):
         prepare_arm_for_motion(arm_re, mode=0, settle_s=0.0, allow_initial_stop=True)
     assert ("set_state", (0,)) not in arm_re.calls
     assert arm_re.state == 4
@@ -1753,7 +1757,7 @@ def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
     arm_init_stop.motor_enable_states = [1] * 6
     arm_init_stop.motor_brake_states = [1] * 6
     write_cmds = ("motion_enable", "set_mode", "set_state")
-    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+    with pytest.raises(SafetyError, match="STOP state \\(4\\)"):
         prepare_arm_for_motion(arm_init_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
     assert [c[0] for c in arm_init_stop.calls if c[0] in write_cmds] == []
 
@@ -1779,9 +1783,9 @@ def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
     sess._stopped = False
     sess._ready_established = True
     sess._sim_collision_active = False
-    sess._motion_approval = object()
-    sess._sim_approval = None
-    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+    sess._verified_motion = object()
+    sess._verified_sim = None
+    with pytest.raises(SafetyError, match="STOP state \\(4\\)"):
         sess._ensure_ready(mode=0, allow_stop=False)
     assert [c[0] for c in arm_between.calls if c[0] in write_cmds] == []
     assert sess._stopped is True
@@ -1806,13 +1810,13 @@ def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
 
     arm_mode_stop.get_state = _mode_state_seq  # type: ignore[method-assign]
     arm_mode_stop.set_mode = _mode_to_5_stop  # type: ignore[method-assign]
-    with pytest.raises(SafetyGateError, match="STOP state \\(4\\)"):
+    with pytest.raises(SafetyError, match="STOP state \\(4\\)"):
         prepare_arm_for_motion(arm_mode_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
     assert ("set_state", (0,)) not in arm_mode_stop.calls
     assert arm_mode_stop.state == 4
 
 
-def test_user_subclass_of_xarm_sdk_enforces_version_gate_in_robot_and_fk_export(tmp_path: Path):
+def test_user_subclass_of_xarm_sdk_enforces_version_check_in_robot_and_fk_export(tmp_path: Path):
     """08: User-module subclasses of an xarm SDK class still trigger minimum SDK version checks."""
     from ufactory_mujoco import _sdk
     from ufactory_mujoco.controller_fk import export_controller_fk_calibration
@@ -1827,16 +1831,16 @@ def test_user_subclass_of_xarm_sdk_enforces_version_gate_in_robot_and_fk_export(
 
     sub_arm = UserSdkSubclass()
     with patch.object(_sdk, "installed_xarm_sdk_version", return_value="1.18.19"):
-        with pytest.raises(SafetyGateError, match="1.18.19 is unsupported"):
+        with pytest.raises(SafetyError, match="1.18.19 is unsupported"):
             XArmRobot("192.0.2.1", robot="xarm6", read_only=True, arm_api=sub_arm)
         rc = export_controller_fk_calibration(None, tmp_path, arm=sub_arm)
         assert rc == 1
 
 
-def test_motion_approval_binds_trajectory_program_session_and_single_use():
-    """Verified MotionApproval binds read-only trajectory/program, connection, and one-time use."""
+def test_verified_motion_binds_trajectory_program_connection_and_single_use():
+    """Verified VerifiedMotion binds read-only trajectory/program, connection, and one-time use."""
     from ufactory_mujoco.safety import (
-        is_motion_approval_consumed,
+        is_verified_motion_used,
         prepare_verified_real_motion,
     )
     from ufactory_mujoco.tasks import hardware
@@ -1897,7 +1901,7 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
     with pytest.raises(ValueError, match="read-only"):
         res_ro.planned_trajectory_rad[0, 0] = 0.5
 
-    # 2) Single-stream verified approval: enforces binding, blocks free primitives, relocks after 1 run
+    # 2) Single-stream verified motion: enforces binding, blocks free primitives, relocks after 1 run
     fake1 = FakeXArmAPI()
     fake1.physical_q[:6] = q0
     fake1.virtual_q = fake1.physical_q.copy()
@@ -1944,20 +1948,20 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
         )
 
         # Same robot/SN/calibration on another connection or another XArmRobot connection refused
-        with pytest.raises(SafetyGateError, match="different controller connection"):
+        with pytest.raises(SafetyError, match="different controller connection"):
             robot_other_conn.unlock_motion(appr_stream)
-        with pytest.raises(SafetyGateError, match="different robot connection"):
+        with pytest.raises(SafetyError, match="different robot connection"):
             robot_other_shell.unlock_motion(appr_stream)
-        assert not is_motion_approval_consumed(appr_stream)
+        assert not is_verified_motion_used(appr_stream)
         assert fake1.motion_calls == []
 
-        # Valid unlock consumes token immediately
+        # Valid unlock marks VerifiedMotion used immediately
         robot1.unlock_motion(appr_stream)
-        assert is_motion_approval_consumed(appr_stream)
+        assert is_verified_motion_used(appr_stream)
         assert robot1.motion_unlocked is True
 
-        # Reusing the consumed token on the same or any connection fails immediately
-        with pytest.raises(SafetyGateError, match="already been used"):
+        # Reusing the used VerifiedMotion on the same or any connection fails immediately
+        with pytest.raises(SafetyError, match="already been used"):
             robot1.unlock_motion(appr_stream)
 
         # Free primitives, swapped stream, modified dt, and unbound HardwareProgram are all refused with 0 commands
@@ -1977,7 +1981,7 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
             lambda: robot1.stream_joint_positions(stream_a, dt=0.01),
             lambda: hardware.execute_hardware_program(robot1, prog_ro, grasp_gap_m=0.022),
         ):
-            with pytest.raises(SafetyGateError):
+            with pytest.raises(SafetyError):
                 illegal()
         assert fake1.motion_calls == []
 
@@ -1992,13 +1996,13 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
         assert robot1.motion_unlocked is False
         assert robot1.read_only is True
 
-        # Second execution on the now-relocked session is refused, and old token cannot re-unlock
-        with pytest.raises(SafetyGateError, match="read-only|MotionApproval"):
+        # Second execution on the now-relocked session is refused, and old VerifiedMotion cannot re-unlock
+        with pytest.raises(SafetyError, match="read-only|VerifiedMotion"):
             robot1.stream_joint_positions(stream_a, dt=0.02)
-        with pytest.raises(SafetyGateError, match="already been used"):
+        with pytest.raises(SafetyError, match="already been used"):
             robot1.unlock_motion(appr_stream)
 
-    # 3) Multi-step HardwareProgram verified approval: blocks swapped program & free calls, relocks after 1 run
+    # 3) Multi-step HardwareProgram verified motion: blocks swapped program & free calls, relocks after 1 run
     fake_prog = FakeXArmAPI()
     q_pre = q0 - np.array([0.02, 0.0, 0.0, 0.0, 0.0, 0.0])
     fake_prog.physical_q[:6] = q_pre
@@ -2040,15 +2044,15 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
         robot_prog.unlock_motion(appr_prog)
 
         # Direct stream_joint_positions (bypassing preposition/actions) and swapped programs are refused
-        with pytest.raises(SafetyGateError, match="use execute_hardware_program"):
+        with pytest.raises(SafetyError, match="use execute_hardware_program"):
             robot_prog.stream_joint_positions(prog_a.stream, dt=prog_a.dt)
-        with pytest.raises(SafetyGateError, match="stream does not match"):
+        with pytest.raises(SafetyError, match="stream does not match"):
             hardware.execute_hardware_program(robot_prog, prog_b_stream, grasp_gap_m=0.022)
-        with pytest.raises(SafetyGateError, match="preposition does not match"):
+        with pytest.raises(SafetyError, match="preposition does not match"):
             hardware.execute_hardware_program(robot_prog, prog_b_pre, grasp_gap_m=0.022)
-        with pytest.raises(SafetyGateError, match="actions do not match"):
+        with pytest.raises(SafetyError, match="actions do not match"):
             hardware.execute_hardware_program(robot_prog, prog_b_actions, grasp_gap_m=0.022)
-        with pytest.raises(SafetyGateError, match="dt="):
+        with pytest.raises(SafetyError, match="dt="):
             hardware.execute_hardware_program(robot_prog, prog_b_dt, grasp_gap_m=0.022)
         assert fake_prog.motion_calls == []
 
@@ -2066,7 +2070,7 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
         assert robot_prog.read_only is True
 
         # Re-running the same program a second time is refused
-        with pytest.raises(SafetyGateError, match="read-only|MotionApproval"):
+        with pytest.raises(SafetyError, match="read-only|VerifiedMotion"):
             hardware.execute_hardware_program(robot_prog, prog_a, grasp_gap_m=0.022)
 
     # 4) Execution failure mid-program stops arm and relocks session
@@ -2100,7 +2104,7 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
             patch("ufactory_mujoco.safety.time.sleep", return_value=None),
             patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None),
         ):
-            with pytest.raises(SafetyGateError, match="set_servo_angle_j failed"):
+            with pytest.raises(SafetyError, match="set_servo_angle_j failed"):
                 hardware.execute_hardware_program(robot_err, prog_a, grasp_gap_m=0.022)
         assert robot_err.motion_unlocked is False
         assert robot_err.read_only is True
@@ -2137,18 +2141,18 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
             stream=prog_a.stream,
             actions=tuple((a.index, a.action) for a in prog_a.actions),
         ):
-            with pytest.raises(SafetyGateError, match="does not match verified preposition"):
+            with pytest.raises(SafetyError, match="does not match verified preposition"):
                 robot_step.move_joints(q_mid, duration=0.5)
-            with pytest.raises(SafetyGateError, match="preposition waypoints have not completed"):
+            with pytest.raises(SafetyError, match="preposition waypoints have not completed"):
                 robot_step.stream_joint_positions(prog_a.stream[:2], dt=prog_a.dt)
         assert robot_step.motion_unlocked is False
         assert robot_step.read_only is True
         assert fake_step.motion_calls == []
 
-    # 5) Non-sdk-sim token is still single-use, connection-bound, and relocked on close()
+    # 5) Non-sdk-sim VerifiedMotion is still single-use, connection-bound, and relocked on close()
     fake_ns1 = FakeXArmAPI()
     fake_ns2 = FakeXArmAPI()
-    tok_ns = authorize_real_motion(
+    tok_ns = verify_real_motion(
         fake_ns1,
         robot="xarm6",
         calibration=CALIB_PATH,
@@ -2161,11 +2165,11 @@ def test_motion_approval_binds_trajectory_program_session_and_single_use():
         XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=fake_ns2) as r_ns2,
         XArmRobot(robot="xarm6", calibration=CALIB_PATH, read_only=True, arm_api=fake_ns1) as r_ns1_dup,
     ):
-        with pytest.raises(SafetyGateError, match="different controller connection"):
+        with pytest.raises(SafetyError, match="different controller connection"):
             r_ns2.unlock_motion(tok_ns)
         r_ns1.unlock_motion(tok_ns)
-        assert is_motion_approval_consumed(tok_ns)
-        with pytest.raises(SafetyGateError, match="already been used"):
+        assert is_verified_motion_used(tok_ns)
+        with pytest.raises(SafetyError, match="already been used"):
             r_ns1_dup.unlock_motion(tok_ns)
         r_ns1.close()
         assert r_ns1.motion_unlocked is False

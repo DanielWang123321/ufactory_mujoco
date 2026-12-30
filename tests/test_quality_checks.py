@@ -371,7 +371,7 @@ def test_accept_installed_verify_release_meta(tmp_path: Path):
 
 
 def test_workflow_publish_and_ci_release_gates():
-    """Verify publish delegates metadata gate to accept_installed and CI release job dependencies."""
+    """Verify publish delegates metadata check to accept_installed and CI release job dependencies."""
     import yaml
 
     pub = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8"))

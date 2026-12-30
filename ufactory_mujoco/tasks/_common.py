@@ -28,7 +28,7 @@ from ..config import (
 from ..joint_dynamics import PROFILE_COMPENSATED, PROFILES, selection_from_args
 from ..robots import ARMS, MODELS_ROOT
 from ..safety import (
-    SafetyGateError,
+    SafetyError,
     check_controller_tcp_offset,
     enforce_single_cycle,
     prepare_verified_real_motion,
@@ -547,7 +547,7 @@ def track_sim_task_report(
 
 
 def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
-    """Run sdk-sim or real mode with fail-closed calibration, trajectory check, and cycle gates.
+    """Run sdk-sim or real mode with fail-closed calibration, trajectory check, and cycle checks.
 
     Both modes compile the planned motions into TCP straight lines streamed as joint positions
     (``tasks.hardware``) and replay that stream in controller simulation. A real run then sends the
@@ -557,11 +557,11 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
     enforce_single_cycle(args.cycles, mode)
     ip = resolve_xarm_ip(args.ip)
     if not ip:
-        raise SafetyGateError(f"mode={mode!r} requires --ip or XARM_IP")
+        raise SafetyError(f"mode={mode!r} requires --ip or XARM_IP")
     if not args.calibration:
-        raise SafetyGateError(f"mode={mode!r} requires --calibration YAML")
+        raise SafetyError(f"mode={mode!r} requires --calibration YAML")
     if mode == "real" and not args.confirm_real:
-        raise SafetyGateError("real motion requires explicit confirmation (--confirm-real); refusing to move")
+        raise SafetyError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
     with XArmRobot(
         ip,
@@ -626,7 +626,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             print(report_data["error"], file=sys.stderr)
             report_data.update(ok=False, success=False, completed=False)
             return 1, report_data
-        approval = prepare_verified_real_motion(
+        verified_motion = prepare_verified_real_motion(
             robot._arm,
             robot=config.robot,
             calibration=robot.calibration,
@@ -639,7 +639,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             hardware_program=program,
             bound_connection=robot,
         )
-        robot.unlock_motion(approval)
+        robot.unlock_motion(verified_motion)
         grasp_gap_m = float(task_cfg.grasp_gap_m)
         vacuum = robot.gripper_kind == "vacuum"
         error = None
@@ -707,7 +707,7 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--collision-rebound", action="store_true",
                         help="sim: execute post-collision joint rebound when C31 triggers")
     parser.add_argument("--confirm-real", action="store_true",
-                        help="explicitly authorize single-cycle real robot motion")
+                        help="explicitly confirm single-cycle real robot motion")
     parser.add_argument("--headless", action="store_true", help="run without a viewer")
     parser.add_argument("--dry-run", action="store_true", help="check trajectory without physics steps")
     parser.add_argument("--report", help="write JSON relative to the current directory")

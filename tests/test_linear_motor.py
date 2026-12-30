@@ -498,7 +498,7 @@ def test_viewer_upload_is_outside_lock_and_close_joins(monkeypatch) -> None:
 
 
 @pytest.mark.slow
-def test_sim_robot_rejects_linear_motor_and_examples_gate_cleanly() -> None:
+def test_sim_robot_rejects_linear_motor_and_examples_check_cleanly() -> None:
     for model_name in ("al0700", "xarm6_with_al0700"):
         with pytest.raises(ValueError, match="AL0700"):
             SimRobot(model_name, viewer=False)

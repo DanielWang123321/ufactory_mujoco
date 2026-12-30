@@ -274,7 +274,7 @@ class GripperControlTest(unittest.TestCase):
             np.testing.assert_allclose(robot.get_joint_positions(), q_before, atol=1e-3)
             np.testing.assert_allclose(robot.data.ctrl[:6], ctrl_before[:6], atol=1e-12)
 
-    def test_p2_27_bodies_in_contact_force_gate_and_speed_zero_ctrl(self):
+    def test_p2_27_bodies_in_contact_force_check_and_speed_zero_ctrl(self):
         import mujoco
 
         from ufactory_mujoco.grippers import bodies_in_contact
@@ -288,7 +288,7 @@ class GripperControlTest(unittest.TestCase):
         m = mujoco.MjModel.from_xml_string(xml)
         d = mujoco.MjData(m)
         mujoco.mj_forward(m, d)
-        # Near-touching (dist > 0) with zero normal force must be False under strict default gate.
+        # Near-touching (dist > 0) with zero normal force must be False under strict default check.
         self.assertFalse(bodies_in_contact(m, d, "a", "b"))
 
         # Resting gravity contact on floor produces penetration <= 0 and positive normal force.

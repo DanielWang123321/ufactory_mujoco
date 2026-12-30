@@ -119,7 +119,7 @@ if TYPE_CHECKING:
         ModelResourceError as ModelResourceError,
         model_dir as model_dir,
     )
-    from .safety import MotionApproval as MotionApproval, SafetyGateError as SafetyGateError
+    from .safety import SafetyError as SafetyError, VerifiedMotion as VerifiedMotion
     from .servo_lag import (
         SERVO_LAG_PRESETS as SERVO_LAG_PRESETS,
         ServoLagConfig as ServoLagConfig,
@@ -199,7 +199,7 @@ _EXPORTS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "get_gripper_spec", "list_grippers", "identify_gripper", "GraspError",
     ),
     ".gripper_protocol": ("SimGripperProtocol", "create_sim_gripper"),
-    ".safety": ("MotionApproval", "SafetyGateError"),
+    ".safety": ("VerifiedMotion", "SafetyError"),
     ".calibration": ("KinematicsCalibration", "load_kinematics_calibration", "CalibrationError"),
     ".linear_motor": (
         "AL0700_STROKE_MM", "DragChain", "RailConfig", "RailController",

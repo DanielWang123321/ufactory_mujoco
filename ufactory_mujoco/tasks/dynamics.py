@@ -40,7 +40,7 @@ from ufactory_mujoco.joint_dynamics import (
 from ufactory_mujoco.planning import CollisionChecker
 from ufactory_mujoco.robots import ARMS, model_dir
 from ufactory_mujoco.safety import (
-    SafetyGateError,
+    SafetyError,
     check_controller_tcp_offset,
     prepare_verified_real_motion,
     resolve_xarm_ip,
@@ -666,7 +666,7 @@ def run_hardware_dynamics_validation(
     confirm_real: bool = False,
     gripper: str | None = None,
 ) -> dict:
-    """Validate dynamics on a real xArm controller with fail-closed confirmation gates."""
+    """Validate dynamics on a real xArm controller with fail-closed confirmation checks."""
     resolved_ip = resolve_xarm_ip(ip)
     report = {
         "validation_version": VALIDATION_VERSION,
@@ -679,25 +679,25 @@ def run_hardware_dynamics_validation(
     }
     try:
         if robot == "all" or robot not in ARMS:
-            raise SafetyGateError(f"hardware dynamics mode={mode!r} requires a single robot key, got {robot!r}")
+            raise SafetyError(f"hardware dynamics mode={mode!r} requires a single robot key, got {robot!r}")
         if not resolved_ip:
-            raise SafetyGateError(f"dynamics mode={mode!r} requires --ip or XARM_IP")
+            raise SafetyError(f"dynamics mode={mode!r} requires --ip or XARM_IP")
         if calibration and no_calibration:
-            raise SafetyGateError("--calibration and --no-calibration/--nominal-model are mutually exclusive")
+            raise SafetyError("--calibration and --no-calibration/--nominal-model are mutually exclusive")
         if no_calibration and mode != "real-read-only":
-            raise SafetyGateError(
+            raise SafetyError(
                 f"dynamics mode={mode!r} requires --calibration YAML "
                 "(--no-calibration is only allowed in real-read-only mode)"
             )
         if not calibration and not no_calibration:
             if mode == "real-read-only":
-                raise SafetyGateError(
+                raise SafetyError(
                     "dynamics mode='real-read-only' requires --calibration YAML "
                     "(or pass --no-calibration to use the standard default model)"
                 )
-            raise SafetyGateError(f"dynamics mode={mode!r} requires --calibration YAML")
+            raise SafetyError(f"dynamics mode={mode!r} requires --calibration YAML")
         if mode == "real" and not confirm_real:
-            raise SafetyGateError("real motion requires explicit confirmation (--confirm-real); refusing to move")
+            raise SafetyError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
         def scene_spec():
             return arm_scene_spec(robot, gripper, "scene")
@@ -727,7 +727,7 @@ def run_hardware_dynamics_validation(
             load_raw = state.get("tcp_load") if isinstance(state, dict) else None
             parsed_load = parse_tcp_load(load_raw, require_non_negative=True)
             if parsed_load is None:
-                raise SafetyGateError(f"controller tcp_load is unreadable or invalid: {load_raw!r}")
+                raise SafetyError(f"controller tcp_load is unreadable or invalid: {load_raw!r}")
             mass_kg, com_mm_list = parsed_load
             com_m = (np.asarray(com_mm_list, dtype=float) / 1000.0).tolist()
             offset_xyz_norm_mm = float(np.linalg.norm(np.asarray(settled_tcp_offset[:3], dtype=float)))
@@ -735,14 +735,14 @@ def run_hardware_dynamics_validation(
             model_has_ft = has_ft_sensor(hw_robot.model)
 
             if mode in ("sdk-sim", "real") and ft_enabled and not model_has_ft:
-                raise SafetyGateError(
+                raise SafetyError(
                     "controller reports an enabled F/T sensor while the selected MuJoCo model "
                     "has no F/T sensor; pass --gripper ft_sensor (or ft_sensor_and_gripper / "
                     "ft_sensor_and_vacuum_gripper) so trajectory collision check and dynamics include the sensor"
                 )
 
             if mode in ("sdk-sim", "real") and gripper is None and (mass_kg > 0.05 or offset_xyz_norm_mm > 1.0):
-                raise SafetyGateError(
+                raise SafetyError(
                     f"controller reports attached tool (tcp_load={mass_kg:.3f} kg, "
                     f"|tcp_offset_xyz|={offset_xyz_norm_mm:.1f} mm) while --gripper is omitted; "
                     "pass --gripper (e.g. --gripper gripper_g2) so trajectory collision check includes the end effector"
@@ -853,7 +853,7 @@ def run_hardware_dynamics_validation(
                 report["failures"].extend(f"sdk_sim: {f}" for f in sim_result.failures)
                 report["failures"].append("sdk-sim replay failed; real motion refused")
                 return report
-            approval = prepare_verified_real_motion(
+            verified_motion = prepare_verified_real_motion(
                 hw_robot._arm,
                 robot=robot,
                 calibration=calib,
@@ -865,7 +865,7 @@ def run_hardware_dynamics_validation(
                 live_q=lambda: hw_robot.get_joint_positions(),
                 bound_connection=hw_robot,
             )
-            hw_robot.unlock_motion(approval)
+            hw_robot.unlock_motion(verified_motion)
             stream_stats = hw_robot.stream_joint_positions(planned_q, dt=0.02)
             q_end = hw_robot.get_joint_positions()
             arrival_err = float(np.max(np.abs(q_end - ready)))
@@ -909,7 +909,7 @@ def main(argv=None) -> None:
         help="skip per-unit calibration YAML in --mode real-read-only (use standard uncalibrated MJCF model)",
     )
     parser.add_argument("--confirm-real", action="store_true",
-                        help="explicitly authorize single-cycle real robot motion")
+                        help="explicitly confirm single-cycle real robot motion")
     parser.add_argument("--dynamics-profile", choices=PROFILES, default=None,
                         help="sim: arm joint dynamics profile: compensated (default) or raw (Coulomb friction)")
     parser.add_argument("--dynamics-calibration", default=None,

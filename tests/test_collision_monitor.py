@@ -20,7 +20,7 @@ from ufactory_mujoco import (
     CollisionMonitorError,
     CollisionWarning,
     RailSimulation,
-    SafetyGateError,
+    SafetyError,
     SimRobot,
     TorqueOverloadWarning,
     XArmRobot,
@@ -36,7 +36,7 @@ from ufactory_mujoco.joint_dynamics import (
     PROFILE_RAW,
     JointDynamicsSelection,
 )
-from ufactory_mujoco.safety import authorize_real_motion
+from ufactory_mujoco.safety import verify_real_motion
 from ufactory_mujoco.tasks import _common as tasks_common, dynamics as dynamics_task
 from ufactory_mujoco.tasks._common import TASK_START
 from ufactory_mujoco.tasks.pick_place import run_pick_place
@@ -293,7 +293,7 @@ def test_latch_gates_reset_rebound_lock_hook_isolation_and_modes() -> None:
         assert robot.collision_monitor.is_latched
         assert robot.collision_monitor.latched_rebounded is True
 
-        # Subsequent motion commands are gated by the latch.
+        # Subsequent motion commands are blocked by the latch.
         for fn in (
             lambda: robot.step(),
             lambda: robot.set_joint_positions(q_start),
@@ -517,18 +517,20 @@ def test_xarm_robot_collision_sensitivity_and_rebound_gates() -> None:
     # Read-only session refuses collision setting writes.
     rpc_arm = _MinimalArm(use_rpc=True)
     with XArmRobot(robot="xarm6", calibration=calib_path, read_only=True, arm_api=rpc_arm) as ro:
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             ro.set_collision_sensitivity(4)
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             ro.set_collision_rebound(True)
         assert rpc_arm.writes == []
 
     # Unlocked session validates inputs and forwards writes.
     rw_arm = _MinimalArm(use_rpc=True)
-    approval = authorize_real_motion(
+    motion = verify_real_motion(
         rw_arm, robot="xarm6", calibration=calib_path, trajectory_ok=True, confirm_real=True, cycles=1
     )
-    with XArmRobot(robot="xarm6", calibration=calib_path, read_only=False, approval=approval, arm_api=rw_arm) as rw:
+    with XArmRobot(
+        robot="xarm6", calibration=calib_path, read_only=False, verified_motion=motion, arm_api=rw_arm
+    ) as rw:
         with pytest.raises(TypeError):
             rw.set_collision_sensitivity(True)  # type: ignore[arg-type]
         with pytest.raises(ValueError):

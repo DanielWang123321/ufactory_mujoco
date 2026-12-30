@@ -1,4 +1,4 @@
-"""Offline hardware CLI gates, task gripper hardware adapters, and program safety tests."""
+"""Offline hardware CLI checks, task gripper hardware adapters, and program safety tests."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from _helpers import (
 )
 
 from ufactory_mujoco import (
-    SafetyGateError,
+    SafetyError,
     XArmRobot,
 )
 from ufactory_mujoco.cli import main as cli_main
@@ -33,7 +33,7 @@ from ufactory_mujoco.kinematics_validation import validate_fk_ik_with_controller
 from ufactory_mujoco.robots import model_dir
 from ufactory_mujoco.safety import (
     REPORT_STATE_DECEL_STOP,
-    authorize_real_motion,
+    verify_real_motion,
 )
 from ufactory_mujoco.tasks import hardware
 from ufactory_mujoco.tasks.pick_place import _load as load_pick_place
@@ -130,7 +130,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
         from ufactory_mujoco.grippers import gap_to_position, position_to_gap
 
         fake = FakeXArmAPI()
-        approval = authorize_real_motion(
+        motion = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
@@ -138,7 +138,7 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
+            verified_motion=motion,
             arm_api=fake,
         ) as robot:
             spec = robot._gripper_spec
@@ -298,11 +298,11 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             with XArmRobot(
                 "192.168.1.60", robot="xarm6", gripper=None, calibration=CALIB_PATH, read_only=True
             ) as bare_ro:
-                approval = authorize_real_motion(
+                motion = verify_real_motion(
                     fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
                 )
-                with self.assertRaisesRegex(SafetyGateError, "ft_sensor"):
-                    bare_ro.unlock_motion(approval)
+                with self.assertRaisesRegex(SafetyError, "ft_sensor"):
+                    bare_ro.unlock_motion(motion)
             for blocked_mode in ("sdk-sim", "real"):
                 rep_blocked = run_hardware_dynamics_validation(
                     "xarm6",
@@ -365,7 +365,7 @@ class TaskGripperHardwareTests(unittest.TestCase):
             payload = json.loads(report_path.read_text(encoding="utf-8"))
         return rc, payload
 
-    def test_mode_gate_refuses_unsupported_runs_before_connecting(self):
+    def test_mode_check_refuses_unsupported_runs_before_connecting(self):
         with patch("ufactory_mujoco.xarm_robot._connect_xarm_sdk", side_effect=AssertionError("connected")):
             for args in (
                 ["pick-place", "--robot", "xarm6", "--gripper", "vacuum_gripper", "--headless"],  # no suction sim
@@ -408,11 +408,11 @@ class TaskGripperHardwareTests(unittest.TestCase):
                 return [0]
 
         fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
-        approval = authorize_real_motion(
+        motion = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
         with XArmRobot(robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True,
                        arm_api=fake) as robot:
-            robot.unlock_motion(approval)
+            robot.unlock_motion(motion)
             robot.set_suction(True)
             robot.set_suction(True)  # repeated edge is not resent
             self.assertEqual(len([c for c in fake.calls if c[0] == "set_vacuum_gripper"]), 1)
@@ -444,30 +444,30 @@ class TaskGripperHardwareTests(unittest.TestCase):
         self.assertAlmostEqual(payload["measured_grasp_gap_m"], 0.022, places=3)
 
     def test_robotiq_faults_are_refused_and_inactive_grippers_activated(self):
-        approval_fake = FakeXArmAPI()
+        activate_fake = FakeXArmAPI()
         for faults, reads, message in (([0x09] * 4, 4, "0x09"), ([0x05], 1, "0x05")):
             fake = FakeXArmAPI()
             fake.robotiq_faults = list(faults)
-            approval = authorize_real_motion(
+            motion = verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
             with XArmRobot(robot="xarm6", gripper="robotiq_2f_85", calibration=CALIB_PATH, read_only=True,
                            arm_api=fake) as robot:
-                robot.unlock_motion(approval)
+                robot.unlock_motion(motion)
                 with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
-                    with self.assertRaisesRegex(SafetyGateError, message):
+                    with self.assertRaisesRegex(SafetyError, message):
                         robot.open_gripper()
             self.assertEqual(len([c for c in fake.calls if c[0] == "robotiq_get_status"]), reads)
             self.assertEqual([c for c in fake.calls if c[0] in ("robotiq_reset", "robotiq_set_position")], [])
-        approval_fake.robotiq_is_activated = False
-        approval = authorize_real_motion(
-            approval_fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
+        activate_fake.robotiq_is_activated = False
+        motion = verify_real_motion(
+            activate_fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1)
         with XArmRobot(robot="xarm6", gripper="robotiq_2f_140", calibration=CALIB_PATH, read_only=True,
-                       arm_api=approval_fake) as robot:
-            robot.unlock_motion(approval)
+                       arm_api=activate_fake) as robot:
+            robot.unlock_motion(motion)
             with patch("ufactory_mujoco.xarm_robot.time.sleep", return_value=None):
                 robot.close_gripper()
                 robot.close_gripper()
-        names = [c[0] for c in approval_fake.calls]
+        names = [c[0] for c in activate_fake.calls]
         self.assertEqual(names.count("robotiq_set_activate"), 1)
         self.assertNotIn("robotiq_reset", names)
 
@@ -522,7 +522,7 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
 
     bad_limit_report = copy.deepcopy(report)
     bad_limit_report.segments["approach_deploy"].waypoints[0, 0] = checker.q_lo[0] + 0.005
-    with pytest.raises(SafetyGateError, match="preposition comes within"):
+    with pytest.raises(SafetyError, match="preposition comes within"):
         hardware.compile_hardware_program(robot, bad_limit_report, config.pick_place, checker)
 
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -541,13 +541,13 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
         low_rep = check_pick_place_trajectory(low_robot, low_cfg)
         assert low_rep.ok
         low_rep.segments["approach_deploy"].waypoints[0, :6] = low_rep.segments["approach_grasp"].waypoints[-1, :6]
-        with pytest.raises(SafetyGateError, match="preposition start collides while opening fingers"):
+        with pytest.raises(SafetyError, match="preposition start collides while opening fingers"):
             hardware.compile_hardware_program(
                 low_robot, low_rep, low_cfg.pick_place, make_checker(low_cfg.scene_spec())
             )
 
     # 3) execute_hardware_program preserves primary exception & partial record when shutdown_suction raises
-    with pytest.raises(SafetyGateError, match="primary suction failure") as exc_info:
+    with pytest.raises(SafetyError, match="primary suction failure") as exc_info:
         hardware.execute_hardware_program(
             _FakeVacuumProgramRobot(
                 primary_error="primary suction failure",
@@ -569,11 +569,11 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
 
     # 1) Bio G2: validate before dedup; same gap with new speed/force is sent; identical params deduped
     fake_bio = FakeXArmAPI()
-    appr_bio = authorize_real_motion(
+    appr_bio = verify_real_motion(
         fake_bio, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
-        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=False, approval=appr_bio,
+        robot="xarm6", gripper="bio_gripper_g2", calibration=CALIB_PATH, read_only=False, verified_motion=appr_bio,
         arm_api=fake_bio,
     ) as bio_robot:
         bio_robot.set_gripper(0.0, speed_percent=50.0, force_percent=50.0)
@@ -603,11 +603,11 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     # 2) All hardware jaw backends reject speed_percent=0 with 0 SDK commands sent
     for gripper_name in ("gripper_g2", "bio_gripper_g2", "robotiq_2f_85", "robotiq_2f_140"):
         fake_hw = FakeXArmAPI()
-        appr_hw = authorize_real_motion(
+        appr_hw = verify_real_motion(
             fake_hw, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
-            robot="xarm6", gripper=gripper_name, calibration=CALIB_PATH, read_only=False, approval=appr_hw,
+            robot="xarm6", gripper=gripper_name, calibration=CALIB_PATH, read_only=False, verified_motion=appr_hw,
             arm_api=fake_hw,
         ) as hw_robot:
             before_n = len(fake_hw.calls)
@@ -624,11 +624,11 @@ def test_h4_z13_hardware_gripper_zero_speed_and_bio_dedup():
     fake_l6.device_type = 9
     fake_l6.get_robot_sn = lambda: (0, SYNTHETIC_LITE6_SN)  # type: ignore[method-assign]
     l6_calib = synthetic_calibration_path("lite6", serial_number=SYNTHETIC_LITE6_SN)
-    appr_l6 = authorize_real_motion(
+    appr_l6 = verify_real_motion(
         fake_l6, robot="lite6", calibration=l6_calib, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
-        robot="lite6", gripper="lite6_gripper", calibration=l6_calib, read_only=False, approval=appr_l6,
+        robot="lite6", gripper="lite6_gripper", calibration=l6_calib, read_only=False, verified_motion=appr_l6,
         arm_api=fake_l6,
     ) as l6_robot:
         before_n = len(fake_l6.calls)
@@ -668,7 +668,7 @@ class _FakeVacuumProgramRobot:
 
     def set_suction(self, _on):
         if self._primary_error is not None:
-            raise SafetyGateError(self._primary_error)
+            raise SafetyError(self._primary_error)
 
     def get_joint_positions(self):
         return np.zeros(6)
@@ -705,13 +705,13 @@ def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
 
     fake._arm = type("Inner", (), {"arm_cmd": _Cmd()})()
     fake.get_state = lambda: (0, live_state["val"])  # type: ignore[method-assign]
-    approval = authorize_real_motion(
+    motion = verify_real_motion(
         fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
     )
     with XArmRobot(
         robot="xarm6", gripper="vacuum_gripper", calibration=CALIB_PATH, read_only=True, arm_api=fake
     ) as robot:
-        robot.unlock_motion(approval)
+        robot.unlock_motion(motion)
         robot.set_suction(True)
 
         # Cached fake.state stays 2 while live get_state() reports PAUSED(3) -> uses direct TGPIO
@@ -758,11 +758,11 @@ def test_h03_shutdown_suction_live_state_list_codes_and_program_check() -> None:
 
     # execute_hardware_program rejects non-zero shutdown_suction() when no primary exception occurred
     prog = _empty_hardware_program()
-    with pytest.raises(SafetyGateError, match="shutdown_suction\\(\\) failed"):
+    with pytest.raises(SafetyError, match="shutdown_suction\\(\\) failed"):
         hardware.execute_hardware_program(_FakeVacuumProgramRobot(shutdown_result=-1), prog, grasp_gap_m=0.0)
 
     bot_primary = _FakeVacuumProgramRobot(primary_error="primary failure", shutdown_result=-1)
-    with pytest.raises(SafetyGateError, match="primary failure") as exc_info:
+    with pytest.raises(SafetyError, match="primary failure") as exc_info:
         hardware.execute_hardware_program(bot_primary, prog, grasp_gap_m=0.0)
     assert "shutdown_suction() failed" in exc_info.value.hardware_record["suction_shutdown_error"]
 
@@ -907,7 +907,7 @@ def test_no_calibration_readonly_checks_and_cli_gates(monkeypatch, tmp_path, cap
 
 def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fails_closed():
     """compile_hardware_program falls back from spline to stop when spline violates margin or collides,
-    and still fails closed when stop cannot satisfy the safety gates."""
+    and still fails closed when stop cannot satisfy the safety checks."""
     from ufactory_mujoco.trajectory import plan_joint_waypoints
 
     fake = FakeXArmAPI()
@@ -974,7 +974,7 @@ def test_hardware_detour_falls_back_to_stop_on_spline_margin_or_collision_and_fa
     bad_way = margin_way.copy()
     bad_way[1, 5] = float(hi[5]) + 0.005
     bad_report.segments["运送"].waypoints = bad_way
-    with pytest.raises(SafetyGateError, match="comes within"):
+    with pytest.raises(SafetyError, match="comes within"):
         hardware.compile_hardware_program(
             robot, bad_report, config.pick_place, make_checker(config.scene_spec())
         )
@@ -1034,7 +1034,7 @@ def test_hardware_program_checks_held_cube_against_transport_obstacles():
         read_only=True,
         arm_api=fake,
     )
-    with pytest.raises(SafetyGateError, match="collides"):
+    with pytest.raises(SafetyError, match="collides"):
         hardware.compile_hardware_program(bar_robot, clean_report, config.pick_place, make_checker(bar_spec))
 
     detour_report = check_pick_place_trajectory(bar_robot, config, checker=make_checker(bar_spec))

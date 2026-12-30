@@ -742,13 +742,13 @@ def init_manual_real_session(
         robot_key=f"xarm{dof}" if dof in (5, 6, 7) else "xarm6",
     )
     if unlock_dynamics:
-        from ufactory_mujoco.safety import authorize_dynamics_hardware_check
+        from ufactory_mujoco.safety import verify_dynamics_hardware_check
 
-        s.unlock_motion(authorize_dynamics_hardware_check(arm, robot=s._robot_key, confirm_real=True))
+        s.unlock_motion(verify_dynamics_hardware_check(arm, robot=s._robot_key, confirm_real=True))
     if unlock_sim:
-        from ufactory_mujoco.safety import authorize_controller_sim
+        from ufactory_mujoco.safety import verify_controller_sim
 
-        sim_app, _ = authorize_controller_sim(
+        sim_app, _ = verify_controller_sim(
             arm, robot=s._robot_key, confirm_controller_sim=True, stillness_window_s=0.0
         )
         s.unlock_controller_sim(sim_app)

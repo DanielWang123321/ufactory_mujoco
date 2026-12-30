@@ -23,7 +23,7 @@ from _helpers import (
 from ufactory_mujoco import (
     CollisionChecker,
     JointTrajectory,
-    SafetyGateError,
+    SafetyError,
     XArmRobot,
     fk_pose,
 )
@@ -37,11 +37,11 @@ from ufactory_mujoco.safety import (
     READY_SETTLE_S,
     REPORT_STATE_DECEL_STOP,
     are_motors_enabled,
-    authorize_controller_sim,
-    authorize_real_motion,
     prepare_arm_for_motion,
     run_sdk_simulation,
+    verify_controller_sim,
     verify_ready_state,
+    verify_real_motion,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -129,7 +129,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         fake.set_servo_angle_j = fail_servo_j
         checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
         planned = np.zeros((4, 6))
-        with self.assertRaisesRegex(SafetyGateError, "set_servo_angle_j failed"):
+        with self.assertRaisesRegex(SafetyError, "set_servo_angle_j failed"):
             run_sdk_simulation(
                 fake,
                 robot="xarm6",
@@ -145,7 +145,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
 
     def test_servo_step_trajectory_guards_and_exception_stop(self):
         fake = FakeXArmAPI()
-        approval = authorize_real_motion(
+        motion = verify_real_motion(
             fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
@@ -163,13 +163,13 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval,
+            verified_motion=motion,
             arm_api=fake,
             max_joint_speed_rad_s=1.0,
         ) as robot:
             q_now = robot.get_joint_positions()
             # Large servo jump rejected
-            with self.assertRaisesRegex(SafetyGateError, "step delta"):
+            with self.assertRaisesRegex(SafetyError, "step delta"):
                 robot.set_joint_positions(q_now + np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]))
             # Out-of-range joint rejected
             with self.assertRaisesRegex(ValueError, "joint limits"):
@@ -185,7 +185,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 np.zeros((2, 6)),
                 np.zeros((2, 6)),
             )
-            with self.assertRaisesRegex(SafetyGateError, "start error"):
+            with self.assertRaisesRegex(SafetyError, "start error"):
                 robot.execute_trajectory(far_traj)
 
             # Discontinuous / overspeed trajectory rejected before servo_j
@@ -195,12 +195,12 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 np.zeros((2, 6)),
                 np.zeros((2, 6)),
             )
-            with self.assertRaisesRegex(SafetyGateError, "peak joint speed"):
+            with self.assertRaisesRegex(SafetyError, "peak joint speed"):
                 robot.execute_trajectory(jump_traj)
 
         # Unhandled exception inside context manager sends STOP (state=4) before disconnect
         fake2 = FakeXArmAPI()
-        approval2 = authorize_real_motion(
+        motion2 = verify_real_motion(
             fake2, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with self.assertRaisesRegex(RuntimeError, "boom"):
@@ -208,7 +208,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 robot="xarm6",
                 calibration=CALIB_PATH,
                 read_only=False,
-                approval=approval2,
+                verified_motion=motion2,
                 arm_api=fake2,
             ):
                 raise RuntimeError("boom")
@@ -218,7 +218,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         # Pre-check accepts initial state=4/5; post-enable staying in state=4 or 5 fails closed and latches STOP
         for bad_post_state in (4, REPORT_STATE_DECEL_STOP):
             fake = FakeXArmAPI()
-            approval = authorize_real_motion(
+            motion = verify_real_motion(
                 fake, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
             )
             with XArmRobot(
@@ -226,7 +226,7 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                 gripper="gripper_g2",
                 calibration=CALIB_PATH,
                 read_only=False,
-                approval=approval,
+                verified_motion=motion,
                 arm_api=fake,
             ) as robot:
                 fake.calls.clear()
@@ -236,14 +236,14 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
                     setattr(_f, "state", _bs),
                 ) and 0
                 with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-                    with self.assertRaisesRegex(SafetyGateError, "did not enter ready state"):
+                    with self.assertRaisesRegex(SafetyError, "did not enter ready state"):
                         robot.enter_position_mode()
                 self.assertEqual(fake.calls[-1], ("set_state", (4,)))
                 self.assertTrue(robot._stopped_mid_session)
 
         # state=5 is also treated as NOT ready by _check_stream_health and _prepare_mode cache hit
         fake5 = FakeXArmAPI()
-        approval5 = authorize_real_motion(
+        motion5 = verify_real_motion(
             fake5, robot="xarm6", calibration=CALIB_PATH, trajectory_ok=True, confirm_real=True, cycles=1
         )
         with XArmRobot(
@@ -251,13 +251,13 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
             gripper="gripper_g2",
             calibration=CALIB_PATH,
             read_only=False,
-            approval=approval5,
+            verified_motion=motion5,
             arm_api=fake5,
         ) as robot5:
             with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
                 robot5.enter_position_mode()
             fake5.state = REPORT_STATE_DECEL_STOP
-            with self.assertRaisesRegex(SafetyGateError, "entered state 5"):
+            with self.assertRaisesRegex(SafetyError, "entered state 5"):
                 robot5._check_stream_health(1)
             fake5.calls.clear()
             with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
@@ -329,7 +329,7 @@ class SdkSimResultTests(unittest.TestCase):
         moving = FakeXArmAPI()
         moving.physical_q[:6] = planned[0]
         moving.state = 1  # another program is executing a move
-        with self.assertRaisesRegex(SafetyGateError, "in motion"):
+        with self.assertRaisesRegex(SafetyError, "in motion"):
             self._run(moving, planned)
         jogged = FakeXArmAPI()
         jogged.physical_q[:6] = planned[0]
@@ -340,7 +340,7 @@ class SdkSimResultTests(unittest.TestCase):
             return read(is_radian=is_radian, is_real=is_real)
 
         jogged.get_servo_angle = slow_jog
-        with self.assertRaisesRegex(SafetyGateError, "joints moved"):
+        with self.assertRaisesRegex(SafetyError, "joints moved"):
             self._run(jogged, planned)
         for fake in (moving, jogged):
             names = [call[0] for call in fake.calls]
@@ -431,9 +431,9 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
     for bad_flag in (True, None, "true"):
         fake = FakeXArmAPI()
         fake.is_simulation_robot = bad_flag  # type: ignore[assignment]
-        with pytest.raises(SafetyGateError, match="already in simulation|unreadable"):
-            authorize_controller_sim(fake, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
-        with pytest.raises(SafetyGateError, match="already in simulation|unreadable"):
+        with pytest.raises(SafetyError, match="already in simulation|unreadable"):
+            verify_controller_sim(fake, robot="xarm6", confirm_controller_sim=True, stillness_window_s=0.0)
+        with pytest.raises(SafetyError, match="already in simulation|unreadable"):
             run_sdk_simulation(
                 fake,
                 robot="xarm6",
@@ -460,7 +460,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
 
         fake.set_state = drop_sim_on_preposition_ready  # type: ignore[method-assign]
         with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
-            with pytest.raises(SafetyGateError, match="simulation mode|cleanup failed"):
+            with pytest.raises(SafetyError, match="simulation mode|cleanup failed"):
                 run_sdk_simulation(
                     fake,
                     robot="xarm6",
@@ -487,7 +487,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
 
     fake_mid.set_servo_angle_j = drop_mid_stream  # type: ignore[method-assign]
     with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
-        with pytest.raises(SafetyGateError, match="not in confirmed simulation mode"):
+        with pytest.raises(SafetyError, match="not in confirmed simulation mode"):
             run_sdk_simulation(
                 fake_mid,
                 robot="xarm6",
@@ -507,7 +507,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
         setattr(fake_err, "is_simulation_robot", True) or 0 if on_off else 12
     )
     with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0), patch("ufactory_mujoco.safety.time.sleep"):
-        with pytest.raises(SafetyGateError, match=r"11.*12"):
+        with pytest.raises(SafetyError, match=r"11.*12"):
             run_sdk_simulation(
                 fake_err,
                 robot="xarm6",
@@ -551,11 +551,11 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         def disconnect(self):
             disconnected_calls.append("disconnect")
 
-    with pytest.raises(SafetyGateError, match="cannot connect"):
+    with pytest.raises(SafetyError, match="cannot connect"):
         connect_xarm_sdk(
             "192.0.2.9",
             arm_factory=_DisconnectedArm,
-            connect_error_cls=SafetyGateError,
+            connect_error_cls=SafetyError,
             sleep_fn=lambda _s: None,
         )
     assert disconnected_calls == ["connect", "disconnect"]
@@ -602,11 +602,11 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         return orig_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _no_xarm)
-    with pytest.raises(SafetyGateError, match="missing sdk"):
-        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError, import_error_msg="missing sdk")
+    with pytest.raises(SafetyError, match="missing sdk"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyError, import_error_msg="missing sdk")
     monkeypatch.undo()
 
-    # Minimum xarm-python-sdk >= 1.18.20 runtime gate (fail-closed before constructing XArmAPI)
+    # Minimum xarm-python-sdk >= 1.18.20 runtime check (fail-closed before constructing XArmAPI)
     import sys
     import types
 
@@ -622,8 +622,8 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     for bad_ver in ("1.18.4", "1.18.15", "1.18.19", "1.17.99", "1.18", "1.18.20rc1", "1.18.20.dev0", "1.18.20a1", ""):
         with pytest.raises(RuntimeError, match="1.18.20"):
             ensure_xarm_sdk_version(sdk_version=bad_ver)
-    with pytest.raises(SafetyGateError, match="1.18.20"):
-        ensure_xarm_sdk_version(error_cls=SafetyGateError, sdk_version="not-a-version")
+    with pytest.raises(SafetyError, match="1.18.20"):
+        ensure_xarm_sdk_version(error_cls=SafetyError, sdk_version="not-a-version")
 
     constructed = []
     wrapper_mod = types.ModuleType("xarm.wrapper")
@@ -639,21 +639,21 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     monkeypatch.setitem(sys.modules, "xarm.wrapper", wrapper_mod)
 
     # Unreadable version (no __version__ on stub) fails closed before constructing XArmAPI
-    with pytest.raises(SafetyGateError, match="unable to determine"):
-        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    with pytest.raises(SafetyError, match="unable to determine"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyError)
     assert constructed == []
 
-    # Old version fails closed with SafetyGateError / RuntimeError (never ImportError) before constructing XArmAPI
+    # Old version fails closed with SafetyError / RuntimeError (never ImportError) before constructing XArmAPI
     xarm_mod.__version__ = "1.18.19"  # type: ignore[attr-defined]
-    with pytest.raises(SafetyGateError, match="1.18.19"):
-        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    with pytest.raises(SafetyError, match="1.18.19"):
+        connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyError)
     with pytest.raises(RuntimeError, match="1.18.19"):
         connect_xarm_sdk("192.0.2.1", import_error_cls=ImportError)
     assert constructed == []
 
     # Supported version (>= 1.18.20) proceeds to connect
     xarm_mod.__version__ = "1.18.20"  # type: ignore[attr-defined]
-    connected = connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyGateError)
+    connected = connect_xarm_sdk("192.0.2.1", import_error_cls=SafetyError)
     assert connected.connected is True and constructed == [("192.0.2.1", True)]
     monkeypatch.undo()
 
@@ -699,7 +699,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     # 3. prepare_verified_real_motion enforces sim flag, live drift, and program stream match
     fake_arm = FakeXArmAPI()
     fake_arm.is_simulation_robot = None
-    with pytest.raises(SafetyGateError, match="unreadable or still active"):
+    with pytest.raises(SafetyError, match="unreadable or still active"):
         prepare_verified_real_motion(
             fake_arm,
             robot="xarm6",
@@ -713,7 +713,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         )
 
     fake_arm.is_simulation_robot = False
-    with pytest.raises(SafetyGateError, match="drifted"):
+    with pytest.raises(SafetyError, match="drifted"):
         prepare_verified_real_motion(
             fake_arm,
             robot="xarm6",
@@ -731,7 +731,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     mismatched_prog = SimpleNamespace(
         dt=0.02, preposition=safe_q[None, :], stream=stream + 0.01, actions=()
     )
-    with pytest.raises(SafetyGateError, match="does not match sdk-sim planned_trajectory_rad"):
+    with pytest.raises(SafetyError, match="does not match sdk-sim planned_trajectory_rad"):
         prepare_verified_real_motion(
             fake_arm,
             robot="xarm6",
@@ -745,7 +745,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             hardware_program=mismatched_prog,
         )
 
-    token = prepare_verified_real_motion(
+    motion = prepare_verified_real_motion(
         fake_arm,
         robot="xarm6",
         calibration=calib,
@@ -756,10 +756,10 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         expected_start_q=safe_q,
         live_q=safe_q,
     )
-    assert token.robot == "xarm6"
+    assert motion.robot == "xarm6"
 
     for bad_live in (np.full(6, np.nan), np.zeros(3)):
-        with pytest.raises(SafetyGateError):
+        with pytest.raises(SafetyError):
             prepare_verified_real_motion(
                 fake_arm,
                 robot="xarm6",
@@ -821,7 +821,7 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
             patch("ufactory_mujoco.safety.time.sleep", return_value=None),
             patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
         ):
-            with pytest.raises(SafetyGateError, match="STOP state"):
+            with pytest.raises(SafetyError, match="STOP state"):
                 run_sdk_simulation(
                     fake,
                     robot="xarm6",
@@ -874,13 +874,13 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
 
         def hook_run_sdk(*a, **kw):
             ev = orig_run_sdk(*a, **kw)
-            if inject_point == "before_handoff_approval" and not injected_flag["done"]:
+            if inject_point == "before_handoff_verification" and not injected_flag["done"]:
                 fake_hw.state = 4
                 injected_flag["done"] = True
             return ev
 
-        def hook_unlock(self_robot, approval, **kwargs):
-            orig_unlock(self_robot, approval, **kwargs)
+        def hook_unlock(self_robot, motion, **kwargs):
+            orig_unlock(self_robot, motion, **kwargs)
             if inject_point == "after_unlock_before_stream" and not injected_flag["done"]:
                 fake_hw.state = 4
                 injected_flag["done"] = True
@@ -917,7 +917,7 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
     for pt in (
         "after_enter_sim",
         "after_preposition",
-        "before_handoff_approval",
+        "before_handoff_verification",
         "after_unlock_before_stream",
     ):
         rep_bad, n_bad = _run_validation_case(pt)
@@ -959,7 +959,7 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
         patch("ufactory_mujoco.safety.time.sleep", return_value=None),
         patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
     ):
-        with pytest.raises(SafetyGateError, match="simulated get_state transport failure") as exc_info:
+        with pytest.raises(SafetyError, match="simulated get_state transport failure") as exc_info:
             run_sdk_simulation(
                 fake,
                 robot="xarm6",
@@ -1013,7 +1013,7 @@ def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
             patch("ufactory_mujoco.safety.time.sleep", return_value=None),
             patch("ufactory_mujoco.safety.read_tcp_offset_settled", side_effect=_instant_tcp_offset_settled),
         ):
-            with pytest.raises(SafetyGateError, match="unrestored simulation_robot"):
+            with pytest.raises(SafetyError, match="unrestored simulation_robot"):
                 run_sdk_simulation(
                     fake,
                     robot="xarm6",

@@ -21,13 +21,13 @@ Dependencies are declared only in `pyproject.toml`. Core runtime dependencies ex
 
 ```bash
 python scripts/quality_check.py --mode static               # Ruff E/F/W/B/I, core mypy, AST layering, links, CLI docs
-python scripts/quality_check.py --mode fast --workers 2     # static gates + pytest -m "not slow" -n 2 --dist=loadfile
-python scripts/quality_check.py --mode release              # full pre-release gate + build/twine + clean-venv wheel check
+python scripts/quality_check.py --mode fast --workers 2     # static checks + pytest -m "not slow" -n 2 --dist=loadfile
+python scripts/quality_check.py --mode release              # full pre-release check + build/twine + clean-venv wheel check
 python -m pytest tests -m "not slow" -n 2 --dist=loadfile   # day to day (parallel via pytest-xdist)
 python -m pytest tests                                      # full suite (CI runs this serially on py3.14 and on v* tags)
 ```
 
-- Individual static gates can also be invoked directly: `ruff check .`, `python scripts/check_architecture.py`, `python scripts/check_links.py`, and `python scripts/check_cli_docs.py`.
+- Individual static checks can also be invoked directly: `ruff check .`, `python scripts/check_architecture.py`, `python scripts/check_links.py`, and `python scripts/check_cli_docs.py`.
 - Tests that need an optional package are skipped when it is missing.
 - Tests that take 5 s or more (all parametrized cases together) carry `@pytest.mark.slow`: model and combination sweeps, full task simulations and example subprocesses. Mark a new test the same way when it takes that long.
 - `tests/conftest.py` scales MuJoCo's asset cache budget automatically when `pytest-xdist` runs multiple workers (`PYTEST_XDIST_WORKER_COUNT`), and `scripts/quality_check.py` defaults `MALLOC_ARENA_MAX=2`. Always pair `-n` with `--dist=loadfile` so module-level `gc.collect()` / `malloc_trim(0)` boundaries stay intact and heavy asset modules (such as `test_linear_motor.py`) are not duplicated across workers. Run one `pytest` invocation at a time.
@@ -40,8 +40,8 @@ CI runs these jobs on every pull request (`.github/workflows/ci.yml`):
 | :--- | :--- |
 | `lint` | `python scripts/quality_check.py --mode static` (Ruff `E/F/W/B/I`, core-domain `mypy`, `mypy --strict` public re-exports, pure-AST forbidden-import/layering/cycle check, Markdown link check, and live CLI/doc consistency check) |
 | `test` | serial full `pytest` on Python 3.14 and on `v*` tags / manual full-matrix runs (avoids 16 GiB runner OOM on heavy asset suites), and `-m "not slow" -n 2 --dist=loadfile` on Python 3.12 / 3.13 for PRs/pushes, plus headless example smoke checks via `scripts/smoke_examples.sh` |
-| `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility gate covering C31 collision monitoring, servo lag, and version guards |
-| `sdk-contract` | Python 3.13 + `xarm-python-sdk==1.18.20` offline packet, signature, and gate tests |
+| `compat-mujoco-401` | Python 3.12 + MuJoCo 4.0.1 compatibility check covering C31 collision monitoring, servo lag, and version guards |
+| `sdk-contract` | Python 3.13 + `xarm-python-sdk==1.18.20` offline packet, signature, and safety tests |
 | `build` | sdist and wheel, `twine check --strict`, `scripts/accept_installed.py --check-dist` |
 | `installed` | the wheel installed into a clean environment on Python 3.12, 3.13 and 3.14, checked by `scripts/accept_installed.py` |
 | `release` | `v*` tag pushes only: after all checks pass, verifies tag parity with `pyproject.toml`, writes `SHA256SUMS.txt`, and creates/updates a Draft GitHub Release with wheel, sdist, checksums, and extracted changelog notes |
@@ -50,13 +50,13 @@ PyPI / TestPyPI publishing is handled separately by `.github/workflows/publish.y
 
 ### Release Acceptance
 
-Before tagging a release, maintainers run `python scripts/quality_check.py --mode release` (requires `build` and `twine`; runs static gates, full `pytest`, `scripts/smoke_examples.sh`, clean-worktree sdist/wheel build, `twine check --strict`, archive verification, and clean-venv wheel acceptance via `scripts/accept_installed.py`). Pass `--python <interpreter>` to validate additional Python 3.12–3.14 environments, `--tools-python <interpreter>` when `build`/`twine` live in a separate tooling environment, and `--out-dir <dir>` to retain built distributions and acceptance reports. Local commits that are not pushed and ordinary branch pushes do not need full release acceptance.
+Before tagging a release, maintainers run `python scripts/quality_check.py --mode release` (requires `build` and `twine`; runs static checks, full `pytest`, `scripts/smoke_examples.sh`, clean-worktree sdist/wheel build, `twine check --strict`, archive verification, and clean-venv wheel acceptance via `scripts/accept_installed.py`). Pass `--python <interpreter>` to validate additional Python 3.12–3.14 environments, `--tools-python <interpreter>` when `build`/`twine` live in a separate tooling environment, and `--out-dir <dir>` to retain built distributions and acceptance reports. Local commits that are not pushed and ordinary branch pushes do not need full release acceptance.
 
 ## Changes That Need Extra Care
 
 **Models and meshes.** The atomic MJCF parts (grouped under `ufactory_mujoco/models/` into `robots/`, `end_effectors/`, `cameras/`, `mounts/`, and `accessories/`) and meshes are generated by the maintainers' internal asset tools, which are not part of this repository. Combinations and the pick-place / box-pack scenes are assembled at runtime by `ufactory_mujoco/compose.py` from these parts and the data in `ufactory_mujoco/robots.py`; task props come from the presets in `ufactory_mujoco/configs/default.yaml`. Do not edit generated files by hand; report model or mesh problems in an issue. Visual meshes keep the full upstream tessellation. `robots/xarm6/scene_obstacles.xml` is maintained by hand and may be changed in a pull request.
 
-**Real robot.** Tests and CI never connect to a robot. A change to `ufactory_mujoco/xarm_robot.py`, `ufactory_mujoco/safety.py` or a hardware mode must keep the read-only default and the `--confirm-real` gate. Say in the pull request how you tested it (`sdk-sim` or a real arm). Do not add the controller address, serial number or calibration file of your own robot.
+**Real robot.** Tests and CI never connect to a robot. A change to `ufactory_mujoco/xarm_robot.py`, `ufactory_mujoco/safety.py` or a hardware mode must keep the read-only default and the `--confirm-real` check. Say in the pull request how you tested it (`sdk-sim` or a real arm). Do not add the controller address, serial number or calibration file of your own robot.
 
 **Third-party assets.** A new asset keeps its upstream license. Record its source in `NOTICE` and add the license text to `licenses/`.
 
@@ -71,7 +71,7 @@ ufactory_mujoco/           Core Python package (see ufactory_mujoco/README.md fo
   dynamics/                Rigid-body dynamics, 20-pose torque validation CLIs (`dynamics-*`), and validation docs
   tasks/                   Scripted `pick-place`, `box-pack`, and `dynamics` task runners
 examples/simulation/       Headless/interactive examples 01–12
-scripts/                   Static quality gates, architecture/link/CLI checkers, wheel acceptance, and example smoke checks
+scripts/                   Static quality checks, architecture/link/CLI checkers, wheel acceptance, and example smoke checks
 tests/                     Pytest suite
 ```
 

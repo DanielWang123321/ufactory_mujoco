@@ -46,7 +46,7 @@ from ufactory_mujoco.robotiq import (
     robotiq_speed_mm_s,
 )
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
-from ufactory_mujoco.safety import SafetyGateError, authorize_real_motion
+from ufactory_mujoco.safety import SafetyError, verify_real_motion
 
 gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
 
@@ -453,7 +453,7 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
             stub._robotiq_pos = 0
             assert robot.get_gripper_position() == pytest.approx(0.0)
             assert robot.get_gripper_gap() == pytest.approx(get_robotiq_spec(variant).register_to_gap_m(0))
-            with pytest.raises(SafetyGateError, match="read-only"):
+            with pytest.raises(SafetyError, match="read-only"):
                 robot.set_gripper(0.5)
             assert stub.robotiq_commands == []
             rw_stub = FakeXArmAPI(sn=SN)
@@ -465,14 +465,14 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
                 arm_api=rw_stub,
             )
             try:
-                approval = authorize_real_motion(
+                motion = verify_real_motion(
                     robot_rw._arm,
                     robot="xarm6",
                     calibration=CALIB_PATH,
                     trajectory_ok=True,
                     confirm_real=True,
                 )
-                robot_rw.unlock_motion(approval)
+                robot_rw.unlock_motion(motion)
                 robot_rw.set_gripper(1.0)
                 robot_rw.set_gripper(0.0)
                 assert [cmd[0] for cmd in rw_stub.robotiq_commands] == [255, 0]

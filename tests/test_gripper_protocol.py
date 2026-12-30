@@ -190,7 +190,7 @@ def test_create_sim_gripper_fallback_and_anonymous_actuator():
 
 
 def test_n01_sim_gripper_enforces_c31_collision_latch_across_backends() -> None:
-    """N01: robot.sim_gripper.set_gap / set_position obey the same C31 latch gate as SimRobot."""
+    """N01: robot.sim_gripper.set_gap / set_position obey the same C31 latch interlock as SimRobot."""
     import numpy as np
 
     from ufactory_mujoco import CollisionMonitorError

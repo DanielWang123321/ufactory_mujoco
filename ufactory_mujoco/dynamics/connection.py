@@ -30,23 +30,23 @@ from ..calibration import (
 )
 from ..safety import (
     REPORT_STATE_STOPPING,
-    ControllerSimApproval,
     ControllerStoppedError,
-    MotionApproval,
-    SafetyGateError,
+    SafetyError,
+    VerifiedControllerSim,
+    VerifiedMotion,
     _strict_int,
     assert_controller_healthy,
     assert_controller_in_simulation_mode,
     confirm_controller_stopped,
-    consume_motion_approval,
     exit_controller_simulation,
+    mark_verified_motion_used,
     parse_get_state_response,
     prepare_arm_for_motion,
     read_arm_joint_positions,
     read_err_warn_code,
     read_simulation_robot_flag,
     verify_controller_robot,
-    verify_motion_approval_binding,
+    verify_motion_connection,
 )
 from ._connection_helpers import (
     MOVE_STRATEGY_DIRECT,
@@ -78,7 +78,7 @@ def _assert_self_collision_enabled(arm: Any, *, action: str) -> None:
     current_sc = read_self_collision_detection_flag(arm)
     if current_sc is not True:
         raw_sc = getattr(arm, "self_collision_params", None)
-        raise SafetyGateError(
+        raise SafetyError(
             f"{action} refused: self_collision_detection is not confirmed True "
             f"(readback={current_sc!r}, self_collision_params={raw_sc!r})"
         )
@@ -117,7 +117,7 @@ def format_arm_status(arm: Any) -> str:
                     parts.append(f"get_state()={state}")
                 else:
                     parts.append(f"get_state()=err({code})")
-            except SafetyGateError:
+            except SafetyError:
                 parts.append(f"get_state()=invalid({res!r})")
         except Exception as exc:
             parts.append(f"get_state()=err({type(exc).__name__}: {exc})")
@@ -240,8 +240,8 @@ class XArmConnection:
         self._motion_mode = MODE_POSITION
         self._robot_key = normalize_robot_key(robot_key) if robot_key is not None else None
         self.read_only = True
-        self._motion_approval: MotionApproval | None = None
-        self._sim_approval: ControllerSimApproval | None = None
+        self._verified_motion: VerifiedMotion | None = None
+        self._verified_sim: VerifiedControllerSim | None = None
         self._stopped = False
         self._stop_requested_by_connection = False
         self._motion_outcome_uncertain = False
@@ -279,89 +279,89 @@ class XArmConnection:
 
     @property
     def motion_unlocked(self) -> bool:
-        """True only when hardware motion is unlocked with a ``dynamics-hardware-check`` MotionApproval."""
-        return (not self.read_only) and (self._motion_approval is not None)
+        """True only when hardware motion is unlocked with a ``dynamics-hardware-check`` VerifiedMotion."""
+        return (not self.read_only) and (self._verified_motion is not None)
 
     @property
     def simulation_unlocked(self) -> bool:
-        """True when controller internal simulation is authorized with a ``ControllerSimApproval``."""
-        return self._sim_approval is not None
+        """True when controller internal simulation is unlocked with a ``VerifiedControllerSim``."""
+        return self._verified_sim is not None
 
-    def unlock_motion(self, approval: MotionApproval) -> None:
-        """Unlock physical motion with an unforgeable, single-use ``dynamics-hardware-check`` token."""
-        if not isinstance(approval, MotionApproval):
-            raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
-        if approval.scope != "dynamics-hardware-check":
-            raise SafetyGateError(
-                f"approval scope {approval.scope!r} cannot unlock XArmConnection "
+    def unlock_motion(self, motion: VerifiedMotion) -> None:
+        """Unlock physical motion with a single-use ``dynamics-hardware-check`` VerifiedMotion."""
+        if not isinstance(motion, VerifiedMotion):
+            raise SafetyError("unlock_motion requires a valid VerifiedMotion")
+        if motion.scope != "dynamics-hardware-check":
+            raise SafetyError(
+                f"verified motion scope {motion.scope!r} cannot unlock XArmConnection "
                 "(expected 'dynamics-hardware-check')"
             )
         robot_key = getattr(self, "_robot_key", None)
-        if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
-            raise SafetyGateError(f"approval robot {approval.robot!r} does not match connection {robot_key!r}")
+        if robot_key is not None and normalize_robot_key(robot_key) != motion.robot:
+            raise SafetyError(f"verified motion robot {motion.robot!r} does not match connection {robot_key!r}")
         assert_controller_healthy(self.arm)
-        verify_controller_robot(self.arm, approval.robot)
-        expected_sn = (approval.serial_number or "").strip()
+        verify_controller_robot(self.arm, motion.robot)
+        expected_sn = (motion.serial_number or "").strip()
         if not expected_sn:
-            raise SafetyGateError("MotionApproval is missing serial_number; refusing to unlock motion")
+            raise SafetyError("VerifiedMotion is missing serial_number; refusing to unlock motion")
         try:
             actual_sn = get_robot_sn(self.arm)
         except CalibrationError as exc:
-            raise SafetyGateError(f"cannot verify controller serial number for unlock_motion: {exc}") from exc
+            raise SafetyError(f"cannot verify controller serial number for unlock_motion: {exc}") from exc
         if actual_sn != expected_sn:
-            raise SafetyGateError(
-                f"approval serial_number {expected_sn!r} != connected controller {actual_sn!r}; "
+            raise SafetyError(
+                f"verified motion serial_number {expected_sn!r} != connected controller {actual_sn!r}; "
                 "refusing to unlock motion"
             )
-        verify_motion_approval_binding(
-            approval,
+        verify_motion_connection(
+            motion,
             arm=self.arm,
             connection=self,
         )
-        consume_motion_approval(approval)
+        mark_verified_motion_used(motion)
         if robot_key is None:
-            self._robot_key = normalize_robot_key(approval.robot)
-        self._motion_approval = approval
+            self._robot_key = normalize_robot_key(motion.robot)
+        self._verified_motion = motion
         self.read_only = False
 
-    def unlock_controller_sim(self, approval: ControllerSimApproval) -> None:
-        """Authorize controller simulation mode without unlocking physical motion."""
-        if not isinstance(approval, ControllerSimApproval):
-            raise SafetyGateError("unlock_controller_sim requires a valid ControllerSimApproval token")
+    def unlock_controller_sim(self, sim: VerifiedControllerSim) -> None:
+        """Unlock controller simulation mode without unlocking physical motion."""
+        if not isinstance(sim, VerifiedControllerSim):
+            raise SafetyError("unlock_controller_sim requires a valid VerifiedControllerSim")
         robot_key = getattr(self, "_robot_key", None)
-        if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
-            raise SafetyGateError(f"approval robot {approval.robot!r} does not match connection {robot_key!r}")
+        if robot_key is not None and normalize_robot_key(robot_key) != sim.robot:
+            raise SafetyError(f"verified sim robot {sim.robot!r} does not match connection {robot_key!r}")
         assert_controller_healthy(self.arm)
-        verify_controller_robot(self.arm, approval.robot)
-        bound_arm = getattr(approval, "_bound_arm", None)
+        verify_controller_robot(self.arm, sim.robot)
+        bound_arm = getattr(sim, "_bound_arm", None)
         if bound_arm is not None and bound_arm is not self.arm:
-            raise SafetyGateError(
-                "ControllerSimApproval is bound to a different controller connection; "
-                "issue approval on this connection's arm"
+            raise SafetyError(
+                "VerifiedControllerSim is bound to a different controller connection; "
+                "re-verify on this connection's arm"
             )
         try:
             actual_sn: str | None = get_robot_sn(self.arm)
         except CalibrationError:
             actual_sn = None
-        if approval.serial_number is not None:
+        if sim.serial_number is not None:
             if actual_sn is None:
-                raise SafetyGateError(
-                    f"approval requires serial_number {approval.serial_number!r}, "
+                raise SafetyError(
+                    f"verified sim requires serial_number {sim.serial_number!r}, "
                     "but connected controller serial number is unreadable"
                 )
-            if actual_sn != approval.serial_number:
-                raise SafetyGateError(
-                    f"approval serial_number {approval.serial_number!r} != connected controller {actual_sn!r}; "
+            if actual_sn != sim.serial_number:
+                raise SafetyError(
+                    f"verified sim serial_number {sim.serial_number!r} != connected controller {actual_sn!r}; "
                     "refusing controller-sim unlock"
                 )
         elif actual_sn is not None:
-            raise SafetyGateError(
-                f"approval was issued without a serial number, "
+            raise SafetyError(
+                f"verified sim was created without a serial number, "
                 f"but connected controller reports {actual_sn!r}; refusing controller-sim unlock"
             )
         if robot_key is None:
-            self._robot_key = normalize_robot_key(approval.robot)
-        self._sim_approval = approval
+            self._robot_key = normalize_robot_key(sim.robot)
+        self._verified_sim = sim
 
     def _require_config_write(self, action: str, *, allow_sim: bool = False) -> None:
         if self.motion_unlocked:
@@ -369,9 +369,9 @@ class XArmConnection:
         if allow_sim and self.simulation_unlocked:
             return
         flag = "--confirm-controller-sim or --confirm-real" if allow_sim else "--confirm-real"
-        raise SafetyGateError(f"{action} refused: session is read-only ({flag} approval required)")
+        raise SafetyError(f"{action} refused: session is read-only ({flag} verification required)")
 
-    def _require_motion_authorized(self, action: str) -> None:
+    def _require_motion_verified(self, action: str) -> None:
         if self.motion_unlocked:
             if self._sim_collision_active:
                 assert_controller_in_simulation_mode(self.arm, action=action)
@@ -382,7 +382,7 @@ class XArmConnection:
             if self._sim_collision_active:
                 _assert_self_collision_enabled(self.arm, action=action)
             return
-        raise SafetyGateError(
+        raise SafetyError(
             f"{action} refused: session is read-only; "
             "unlock_motion() or unlock_controller_sim() required"
         )
@@ -402,7 +402,7 @@ class XArmConnection:
         elif self.simulation_unlocked:
             effective_require_sim = bool(require_simulation or (not allow_sim_transition))
         else:
-            raise SafetyGateError(
+            raise SafetyError(
                 "ensure_ready refused: session is read-only; "
                 "unlock_motion() or unlock_controller_sim() required"
             )
@@ -410,13 +410,13 @@ class XArmConnection:
         if allow_stop is None:
             allow_stop = not (self._ready_established or self._stopped)
         if not allow_stop and self._stopped:
-            raise SafetyGateError("session is in STOP state; refusing to re-enable automatically")
+            raise SafetyError("session is in STOP state; refusing to re-enable automatically")
         try:
             assert_controller_healthy(arm, reject_stop=not allow_stop)
-        except SafetyGateError as exc:
+        except SafetyError as exc:
             if not allow_stop and isinstance(exc, ControllerStoppedError):
                 self._stopped = True
-            raise SafetyGateError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
+            raise SafetyError(f"controller is not healthy ({exc}; {format_arm_status(arm)})") from exc
         selected_mode = mode if mode is not None else self._motion_mode
         try:
             prepare_arm_for_motion(
@@ -461,8 +461,8 @@ class XArmConnection:
         """Enable controller simulation mode and self-collision detection without modifying tool/dynamics config."""
         self._require_config_write("configure_for_simulation_collision_check", allow_sim=True)
         if not self.simulation_unlocked:
-            raise SafetyGateError(
-                "configure_for_simulation_collision_check refused: ControllerSimApproval required"
+            raise SafetyError(
+                "configure_for_simulation_collision_check refused: VerifiedControllerSim required"
             )
         self._motion_mode = MODE_POSITION
         self._sim_collision_active = False
@@ -472,11 +472,11 @@ class XArmConnection:
 
         before = read_controller_settings(self.arm)
         if before.simulation_robot is None:
-            raise SafetyGateError(
+            raise SafetyError(
                 "cannot read initial is_simulation_robot state; refusing to configure simulation collision check"
             )
         if before.self_collision_detection is None:
-            raise SafetyGateError(
+            raise SafetyError(
                 "cannot read initial self_collision_detection state (self_collision_params missing or invalid); "
                 "refusing to modify self-collision switch"
             )
@@ -585,8 +585,8 @@ class XArmConnection:
         """Leave simulation mode (if entered by this session), restore self-collision, and verify readback."""
         self._require_config_write("finish_simulation_collision_check", allow_sim=True)
         if not self.simulation_unlocked:
-            raise SafetyGateError(
-                "finish_simulation_collision_check refused: ControllerSimApproval required"
+            raise SafetyError(
+                "finish_simulation_collision_check refused: VerifiedControllerSim required"
             )
         arm = self.arm
         started = bool(
@@ -862,7 +862,7 @@ class XArmConnection:
         current = read_self_collision_detection_flag(self.arm)
         while current is not expected:
             if time.monotonic() >= deadline:
-                raise SafetyGateError(
+                raise SafetyError(
                     f"self_collision_detection did not confirm {expected} within {timeout_s:.1f} s "
                     f"(readback={current!r}); refusing motion"
                 )
@@ -1051,7 +1051,7 @@ class XArmConnection:
         max_start_drift_rad: float = DEFAULT_MAX_START_DRIFT_RAD,
     ) -> int:
         checked_speed = validate_dynamics_move_speed(speed_rad_s)
-        self._require_motion_authorized("move_to")
+        self._require_motion_verified("move_to")
         limit = float(max_start_drift_rad)
         if not (math.isfinite(limit) and limit >= 0.0):
             raise ValueError("max_start_drift_rad must be finite and >= 0")
@@ -1083,14 +1083,14 @@ class XArmConnection:
                 )
         waypoints = build_motion_waypoints(q_start, target, strategy=move_strategy)
         if not waypoints:
-            self._require_motion_authorized("move_to no-op")
+            self._require_motion_verified("move_to no-op")
             return 0
 
         sim_only = (not self.motion_unlocked) and self.simulation_unlocked
         for i, waypoint in enumerate(waypoints, start=1):
-            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)}")
+            self._require_motion_verified(f"move_to waypoint {i}/{len(waypoints)}")
             self.ensure_ready(MODE_POSITION, require_simulation=sim_only)
-            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-ready")
+            self._require_motion_verified(f"move_to waypoint {i}/{len(waypoints)} post-ready")
             try:
                 q_live = self._read_motion_q(
                     use_virtual=use_virtual,
@@ -1119,7 +1119,7 @@ class XArmConnection:
                         f"({drift:.4f} rad) exceeds limit {math.degrees(limit):.2f} deg ({limit:.4f} rad)",
                         step_index=i,
                     )
-            self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} pre-send")
+            self._require_motion_verified(f"move_to waypoint {i}/{len(waypoints)} pre-send")
             print(
                 f"    waypoint {i}/{len(waypoints)} [{move_strategy}] "
                 f"speed={checked_speed:.4f} rad/s "
@@ -1176,7 +1176,7 @@ class XArmConnection:
                     actual_q=q_now,
                 )
             try:
-                self._require_motion_authorized(f"move_to waypoint {i}/{len(waypoints)} post-move")
+                self._require_motion_verified(f"move_to waypoint {i}/{len(waypoints)} post-move")
             except BaseException:
                 self.stop()
                 raise
@@ -1208,7 +1208,7 @@ class XArmConnection:
                     )
                 if state_reason != "controller is in STOP state (4)":
                     self.stop()
-                raise SafetyGateError(
+                raise SafetyError(
                     f"move_to waypoint {i}/{len(waypoints)} post-move check failed: "
                     f"{state_reason} ({format_arm_status(self.arm)})"
                 )
@@ -1269,6 +1269,6 @@ class XArmConnection:
         time.sleep(1.0)
 
     def disconnect(self) -> None:
-        self._motion_approval = None
+        self._verified_motion = None
         self.read_only = True
         self.arm.disconnect()

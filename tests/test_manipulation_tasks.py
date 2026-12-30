@@ -129,7 +129,7 @@ class IkJointLimitTest(unittest.TestCase):
 
 class PickPlaceEndToEndTest(unittest.TestCase):
     def test_open_gripper_refuses_lift(self):
-        """Fingers start open and clear of the cube, so the lift gate must refuse."""
+        """Fingers start open and clear of the cube, so the lift check must refuse."""
         from ufactory_mujoco import SimRobot
         from ufactory_mujoco.grippers import GraspError
 
@@ -1300,7 +1300,7 @@ class P2TaskAndTrajectoryCheckHardeningTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from ufactory_mujoco.safety import SafetyGateError
+        from ufactory_mujoco.safety import SafetyError
         from ufactory_mujoco.tasks import _common
         from ufactory_mujoco.trajectory_check import check_pick_place_trajectory
 
@@ -1366,7 +1366,7 @@ class P2TaskAndTrajectoryCheckHardeningTests(unittest.TestCase):
             patch("ufactory_mujoco.tasks._common.run_sdk_simulation", return_value=fake_sim_result),
             patch("ufactory_mujoco.tasks._common.make_checker", return_value=None),
         ):
-            with self.assertRaisesRegex(SafetyGateError, "refusing real motion"):
+            with self.assertRaisesRegex(SafetyError, "refusing real motion"):
                 _common._run_hardware_manipulation("pick-place", fake_args, config)
 
     def test_z14_trajectory_check_reuses_q_home_full_without_pose_or_phase_drift(self):
