@@ -21,7 +21,7 @@
 
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
-| `dynamics-sim-check` | MuJoCo 与解析 RNEA（`mujoco-rnea` / `pinocchio`）对账 | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真；支持 `--no-calibration`（`--nominal-model`） |
+| `dynamics-sim-check` | MuJoCo 与解析 RNEA（`mujoco-rnea`）对账 | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真；支持 `--no-calibration`（`--nominal-model`） |
 | `dynamics-sim-collision-check` | 控制器内部仿真自碰撞检查（不动实体关节） | 不接收 | 须传 `--confirm-controller-sim`；不写工具/动力学配置（不改 `tcp_offset`、`tcp_load`、`gravity_direction`、`report_tau_or_i`，传 `--clear-tcp-offset` 返回退出码 `2`）；按需切换仿真模式、自碰撞与就绪/停机；退出回读发现设置被改写或报错即失败 |
 | `dynamics-hardware-check` | 真机 20 姿态力矩验证（关节速度硬限制 `<= 40 °/s`） | `--dynamics-profile`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 只读预检正装裸臂配置（`is_simulation_robot=False`、F/T 未启用、`tcp_load` 质量与质心为 `0`、`tcp_offset=0`、`world_offset=0`、`gravity_direction=[0, 0, -1]`，`estimated` 模式要求 `report_tau_or_i=0`、`current` 模式检查 `arm.currents` 可读；全程不改写工具/动力学配置，传已废弃的 `--clear-tcp-offset` / `--clear-tcp-load` 返回退出码 `2`，退出回读发现设置被外部改动即判失败）；首点预检失败立即中止；拒绝不安全 `return_home()`；`--dry-run` 仍算 MuJoCo PD 持位力矩但不连真机；真机运动须 `--confirm-real` |
 | `dynamics-report-compare` | 对比两份 JSONL / CSV 验证报告 | 不接收 | 拒绝比较 `--torque-source` 不同的报告 |

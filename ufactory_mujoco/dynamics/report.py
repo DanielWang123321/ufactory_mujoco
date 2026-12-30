@@ -63,7 +63,7 @@ class SafePose:
 
 @dataclass
 class ModelDynamicsIssue:
-    """Static MJCF/URDF inertial or joint-dynamics validation issue."""
+    """Static MJCF inertial or joint-dynamics validation issue."""
 
     severity: str
     item: str

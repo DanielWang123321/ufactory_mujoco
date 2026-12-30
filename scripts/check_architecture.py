@@ -25,6 +25,7 @@ FORBIDDEN_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
         "jax",
         "flax",
         "omni",
+        "pinocchio",
         "rsl_rl",
         "sb3_contrib",
         "scipy",

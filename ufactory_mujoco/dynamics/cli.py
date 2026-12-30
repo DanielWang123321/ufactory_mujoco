@@ -1211,7 +1211,6 @@ def _prepare_hardware_check_scene(
         runtime.model.robot_name,
         backend=args.reference_backend,
         model_path=runtime.model.model_path,
-        urdf_path=args.urdf_path,
         calibration=calibration,
         required=args.require_reference,
     )
@@ -1486,6 +1485,8 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         parser.error(
             "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
         )
+    if args.require_reference and args.reference_backend == "none":
+        parser.error("--require-reference cannot be combined with --reference-backend none")
 
     runtime = get_robot_runtime_profile(args.robot)
     strict_layers = _resolve_strict_static_layers(parser, args)
@@ -1526,7 +1527,6 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         runtime.model.robot_name,
         backend=args.reference_backend,
         model_path=runtime.model.model_path,
-        urdf_path=args.urdf_path,
         calibration=calibration,
         required=args.require_reference,
     )

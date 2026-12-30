@@ -1,9 +1,7 @@
-"""Independent rigid-body dynamics reference backends (MuJoCo RNEA & Pinocchio)."""
+"""Independent rigid-body dynamics reference backend (MuJoCo RNEA) and simulation probes."""
 
 from __future__ import annotations
 
-import os
-import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -68,151 +66,31 @@ class MujocoRneaReference:
         return np.asarray(self.dyn.inverse_dynamics(q, qd, qdd), dtype=np.float64)
 
 
-class PinocchioReference:
-    """Optional independent Pinocchio CRBA/RNEA reference backend from URDF."""
-
-    backend_name = "pinocchio"
-
-    def __init__(
-        self,
-        urdf_path: str | Path,
-        *,
-        calibration: KinematicsCalibration | None = None,
-        gravity_vector: Sequence[float] | None = None,
-    ) -> None:
-        try:
-            import pinocchio as pin
-        except ImportError as exc:
-            raise ImportError(
-                "Pinocchio reference backend is unavailable in this environment."
-            ) from exc
-
-        self.pin = pin
-        resolved = Path(urdf_path).expanduser().resolve()
-        if calibration is not None:
-            xml_text = _patch_urdf_xml_with_calibration(resolved, calibration)
-            self.model = pin.buildModelFromXML(xml_text)
-        else:
-            self.model = pin.buildModelFromUrdf(str(resolved))
-        self.data = self.model.createData()
-        g = np.asarray(
-            gravity_vector if gravity_vector is not None else DEFAULT_GRAVITY_VECTOR,
-            dtype=np.float64,
-        )
-        self.model.gravity.linear = g
-
-    def mass_matrix(self, q: Sequence[float]) -> np.ndarray:
-        q_np = np.asarray(q, dtype=np.float64)
-        mat = self.pin.crba(self.model, self.data, q_np)
-        return np.asarray((mat + mat.T) * 0.5, dtype=np.float64)
-
-    def gravity(self, q: Sequence[float]) -> np.ndarray:
-        q_np = np.asarray(q, dtype=np.float64)
-        return np.asarray(self.pin.computeGeneralizedGravity(self.model, self.data, q_np), dtype=np.float64)
-
-    def rnea(self, q: Sequence[float], qd: Sequence[float], qdd: Sequence[float]) -> np.ndarray:
-        return np.asarray(
-            self.pin.rnea(
-                self.model,
-                self.data,
-                np.asarray(q, dtype=np.float64),
-                np.asarray(qd, dtype=np.float64),
-                np.asarray(qdd, dtype=np.float64),
-            ),
-            dtype=np.float64,
-        )
-
-
-def _patch_urdf_xml_with_calibration(urdf_path: Path, calibration: KinematicsCalibration) -> str:
-    tree = ET.parse(str(urdf_path))
-    root = tree.getroot()
-    joints = {joint.get("name"): joint for joint in root.findall("joint")}
-    for jname, cfg in calibration.joints.items():
-        target = joints.get(jname)
-        if target is None:
-            raise ValueError(f"{urdf_path}: missing calibrated joint {jname}")
-        origin = target.find("origin")
-        if origin is None:
-            origin = ET.Element("origin")
-            target.insert(0, origin)
-        origin.set("xyz", f"{cfg['x']} {cfg['y']} {cfg['z']}")
-        origin.set("rpy", f"{cfg['roll']} {cfg['pitch']} {cfg['yaw']}")
-    return ET.tostring(root, encoding="unicode")
-
-
-def genesis_urdf_root() -> Path:
-    """Return ``assets/urdf`` of the UFACTORY_GENESIS_ROOT or sibling ``ufactory_genesis`` checkout."""
-    env_root = (os.environ.get("UFACTORY_GENESIS_ROOT") or "").strip()
-    genesis_root = (
-        Path(env_root).expanduser()
-        if env_root
-        else Path(__file__).resolve().parents[3] / "ufactory_genesis"
-    )
-    return genesis_root / "assets" / "urdf"
-
-
-def default_urdf_for_robot(robot_key: str) -> Path | None:
-    """Locate the robot URDF in a ufactory_genesis checkout if one is available on this machine.
-
-    ufactory_genesis 0.3.11 moved arms to ``assets/urdf/robots/<name>/``; older checkouts keep
-    ``assets/urdf/<name>/``. Both layouts are searched, newest first.
-    """
-    name = canonical_robot_name(robot_key)
-    urdf_name = f"{name}_1305.urdf" if name in {"xarm5", "xarm6", "xarm7"} else f"{name}.urdf"
-    root = genesis_urdf_root()
-    for candidate in (root / "robots" / name / urdf_name, root / name / urdf_name):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def load_reference_backend(
     robot_key: str,
     *,
     backend: str = "auto",
     model_path: str | Path | None = None,
-    urdf_path: str | Path | None = None,
     calibration: KinematicsCalibration | None = None,
     required: bool = False,
     gravity_vector: Sequence[float] | None = None,
-) -> MujocoRneaReference | PinocchioReference | None:
+) -> MujocoRneaReference | None:
     """Load the requested independent reference dynamics backend."""
     choice = (backend or "auto").strip().lower()
     if choice == "none":
+        if required:
+            raise ValueError("Reference backend is required but disabled ('none').")
         return None
 
     name = canonical_robot_name(robot_key)
     resolved_model = Path(model_path) if model_path is not None else model_dir(name) / f"{name}.xml"
 
-    if choice == "auto":
-        if urdf_path is not None:
-            choice = "pinocchio"
-        else:
-            choice = "mujoco-rnea"
-
-    if choice == "mujoco-rnea":
+    if choice in {"auto", "mujoco-rnea"}:
         return MujocoRneaReference(
             resolved_model,
             calibration=calibration,
             gravity_vector=gravity_vector,
         )
-
-    if choice == "pinocchio":
-        resolved_urdf = Path(urdf_path) if urdf_path is not None else default_urdf_for_robot(name)
-        if resolved_urdf is None or not resolved_urdf.is_file():
-            if required:
-                raise FileNotFoundError(f"URDF not found for Pinocchio reference backend ({name})")
-            return None
-        try:
-            return PinocchioReference(
-                resolved_urdf,
-                calibration=calibration,
-                gravity_vector=gravity_vector,
-            )
-        except ImportError:
-            if required:
-                raise
-            return None
 
     raise ValueError(f"Unknown reference backend: {backend!r}")
 
@@ -431,7 +309,7 @@ def mujoco_pd_hold_torque_at_q(
     )
 
 
-def mujoco_ee_z_mm_at_q(ctx: MujocoProbeContext, q: Sequence[float]) -> float:
+def mujoco_ee_z_mm_at_q(ctx: MujocoProbeContext, q: Sequence[float] | np.ndarray) -> float:
     """Return flange ``attachment_site`` world Z in mm at ``q``."""
     ctx.fk_data.qpos[: ctx.dof] = np.asarray(q, dtype=np.float64).reshape(ctx.dof)
     ctx.fk_data.qvel[:] = 0.0

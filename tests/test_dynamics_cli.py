@@ -1119,6 +1119,19 @@ def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp
         dyn_cli.cli_sim_check(["--robot", "xarm6", "--nominal-urdf", "--random-count", "0"])
     assert exc_removed.value.code == 2
 
+    # Removed Pinocchio CLI flags and conflicting --require-reference + --reference-backend none fail with exit 2.
+    for bad_args in (
+        ["--robot", "xarm6", "--reference-backend", "pinocchio"],
+        ["--robot", "xarm6", "--urdf-path", "xarm6.urdf"],
+        ["--robot", "xarm6", "--reference-backend", "none", "--require-reference"],
+    ):
+        with pytest.raises(SystemExit) as exc_sim_ref:
+            dyn_cli.cli_sim_check([*bad_args, "--random-count", "0"])
+        assert exc_sim_ref.value.code == 2
+        with pytest.raises(SystemExit) as exc_hw_ref:
+            dyn_cli.cli_hardware_check([*bad_args, "--dry-run", "--poses", "0"])
+        assert exc_hw_ref.value.code == 2
+
     # F2 / Z04: legacy report aliases removed from dynamics package and report module.
     import ufactory_mujoco.dynamics as dyn_pkg
     from ufactory_mujoco.dynamics import report as dyn_report

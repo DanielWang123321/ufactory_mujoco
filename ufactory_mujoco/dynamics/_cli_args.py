@@ -65,11 +65,10 @@ def _shared_model_parser() -> argparse.ArgumentParser:
     parser.add_argument("--z-min-mm", type=float, default=None, help="Minimum EE z (mm)")
     parser.add_argument(
         "--reference-backend",
-        choices=("auto", "mujoco-rnea", "pinocchio", "none"),
+        choices=("auto", "mujoco-rnea", "none"),
         default="auto",
-        help="Analytical reference backend (default: auto -> mujoco-rnea; optional pinocchio)",
+        help="Analytical reference backend (default: auto -> mujoco-rnea; use 'none' to disable)",
     )
-    parser.add_argument("--urdf-path", type=str, default=None, help="Optional URDF path for Pinocchio backend")
     parser.add_argument("--require-reference", action="store_true", help="Fail if reference backend is unavailable")
     parser.add_argument(
         "--zero-joint-frictionloss",
@@ -186,6 +185,8 @@ def _parse_hardware_check_args(
         parser.error(
             "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
         )
+    if args.require_reference and args.reference_backend == "none":
+        parser.error("--require-reference cannot be combined with --reference-backend none")
 
     if args.clear_tcp_offset or args.clear_tcp_load:
         rejected = ", ".join(

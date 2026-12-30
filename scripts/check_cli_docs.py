@@ -30,6 +30,8 @@ CONTROLLED_CLI_DOCS = (
 RETIRED_CLI_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("--nominal-urdf", "removed in 0.3.0; use --no-calibration or --nominal-model"),
     ("--source register8", "removed in 0.3.0; online export uses --source fk"),
+    ("--urdf-path", "removed after dropping Pinocchio backend"),
+    ("--reference-backend pinocchio", "removed after dropping Pinocchio backend"),
 )
 
 

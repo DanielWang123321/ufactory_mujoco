@@ -8,6 +8,7 @@ import math
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
@@ -55,8 +56,6 @@ from ufactory_mujoco.dynamics.analysis import (
 )
 from ufactory_mujoco.dynamics.backends import (
     MujocoRneaReference,
-    default_urdf_for_robot,
-    genesis_urdf_root,
     load_reference_backend,
 )
 from ufactory_mujoco.dynamics.cli import cli_sim_check, print_compare_table
@@ -503,64 +502,265 @@ def test_dynamics_sim_regression_all_robots(tmp_path: Path, robot_key: str):
 
 
 
-def _sync_urdf_link_inertials(urdf_path: Path, mj_model, dof: int, out_path: Path) -> Path:
-    """Copy a URDF into ``out_path`` with ``link1..link{dof}`` inertials synced from ``mj_model``."""
+def _quat_wxyz_to_rot(quat: Sequence[float]) -> np.ndarray:
+    w, x, y, z = (float(v) for v in quat)
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _rpy_xyz_to_rot(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ ry @ rx
+
+
+def _rodrigues_rot(axis: np.ndarray, angle: float) -> np.ndarray:
+    k = axis / np.linalg.norm(axis)
+    kx, ky, kz = float(k[0]), float(k[1]), float(k[2])
+    skew = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + math.sin(angle) * skew + (1.0 - math.cos(angle)) * (skew @ skew)
+
+
+def _parse_mjcf_serial_chain(xml_path: Path, calibration=None) -> list[dict[str, object]]:
+    """Parse link1..linkN kinematics and inertials directly from MJCF XML (independent of MuJoCo)."""
     import xml.etree.ElementTree as ET
 
-    import mujoco
+    root = ET.parse(str(xml_path)).getroot()
+    default_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    for j_el in root.findall("./default//joint"):
+        if j_el.get("axis"):
+            default_axis = np.fromstring(j_el.get("axis", ""), sep=" ", dtype=np.float64)
+            break
 
-    tree = ET.parse(str(urdf_path))
-    links = {el.get("name"): el for el in tree.getroot().findall("link")}
-    for i in range(1, dof + 1):
-        lname = f"link{i}"
-        bid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, lname)
-        tensor = body_inertia_tensor(mj_model, bid)
-        inert = links[lname].find("inertial")
-        assert inert is not None
-        origin = inert.find("origin")
-        assert origin is not None
-        origin.set("xyz", " ".join(f"{float(v):.16g}" for v in mj_model.body_ipos[bid]))
-        origin.set("rpy", "0 0 0")
-        mass_el = inert.find("mass")
-        assert mass_el is not None
-        mass_el.set("value", f"{float(mj_model.body_mass[bid]):.16g}")
-        iel = inert.find("inertia")
-        assert iel is not None
-        iel.set("ixx", f"{float(tensor[0, 0]):.16g}")
-        iel.set("ixy", f"{float(tensor[0, 1]):.16g}")
-        iel.set("ixz", f"{float(tensor[0, 2]):.16g}")
-        iel.set("iyy", f"{float(tensor[1, 1]):.16g}")
-        iel.set("iyz", f"{float(tensor[1, 2]):.16g}")
-        iel.set("izz", f"{float(tensor[2, 2]):.16g}")
-    tree.write(out_path, encoding="utf-8")
-    return out_path
+    worldbody = root.find("worldbody")
+    assert worldbody is not None
+    chain: list[dict[str, object]] = []
 
+    def _walk(parent_el, base_pos: np.ndarray, base_rot: np.ndarray, started: bool) -> None:
+        for body in parent_el.findall("body"):
+            pos = np.fromstring(body.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+            rot = _quat_wxyz_to_rot(np.fromstring(body.get("quat", "1 0 0 0"), sep=" ", dtype=np.float64))
+            joint = body.find("joint")
+            if joint is None:
+                assert not started, f"{xml_path}: unexpected fixed child body {body.get('name')!r}"
+                _walk(body, base_pos + base_rot @ pos, base_rot @ rot, False)
+                continue
+
+            jname = joint.get("name", "")
+            if calibration is not None and jname in calibration.joints:
+                cfg = calibration.joints[jname]
+                pos = np.array([cfg["x"], cfg["y"], cfg["z"]], dtype=np.float64)
+                rot = _rpy_xyz_to_rot(cfg["roll"], cfg["pitch"], cfg["yaw"])
+            if not started:
+                pos = base_pos + base_rot @ pos
+                rot = base_rot @ rot
+
+            axis_str = joint.get("axis")
+            axis = np.fromstring(axis_str, sep=" ", dtype=np.float64) if axis_str else default_axis.copy()
+            axis = axis / np.linalg.norm(axis)
+
+            inert = body.find("inertial")
+            assert inert is not None
+            mass = float(inert.get("mass", "0"))
+            com = np.fromstring(inert.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+            if inert.get("fullinertia"):
+                ixx, iyy, izz, ixy, ixz, iyz = np.fromstring(inert.get("fullinertia", ""), sep=" ", dtype=np.float64)
+                inertia = np.array(
+                    [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]],
+                    dtype=np.float64,
+                )
+            else:
+                diag = np.fromstring(inert.get("diaginertia", "0 0 0"), sep=" ", dtype=np.float64)
+                r_inert = _quat_wxyz_to_rot(np.fromstring(inert.get("quat", "1 0 0 0"), sep=" ", dtype=np.float64))
+                inertia = r_inert @ np.diag(diag) @ r_inert.T
+
+            chain.append(
+                {
+                    "pos": pos,
+                    "rot": rot,
+                    "axis": axis,
+                    "mass": mass,
+                    "com": com,
+                    "inertia": inertia,
+                }
+            )
+            _walk(body, np.zeros(3, dtype=np.float64), np.eye(3, dtype=np.float64), True)
+
+    _walk(worldbody, np.zeros(3, dtype=np.float64), np.eye(3, dtype=np.float64), False)
+    return chain
+
+
+def _numpy_rnea(
+    chain: list[dict[str, object]],
+    q: np.ndarray,
+    qd: np.ndarray,
+    qdd: np.ndarray,
+    gravity_world: np.ndarray,
+) -> np.ndarray:
+    """Independent pure-NumPy Featherstone recursive Newton-Euler inverse dynamics."""
+    n = len(chain)
+    rot_parent_to_i: list[np.ndarray] = []
+    f_body: list[np.ndarray] = []
+    n_body: list[np.ndarray] = []
+
+    omega_prev = np.zeros(3, dtype=np.float64)
+    alpha_prev = np.zeros(3, dtype=np.float64)
+    accel_prev = -np.asarray(gravity_world, dtype=np.float64)
+
+    for i in range(n):
+        link = chain[i]
+        p_i = np.asarray(link["pos"], dtype=np.float64)
+        r_static = np.asarray(link["rot"], dtype=np.float64)
+        a_i = np.asarray(link["axis"], dtype=np.float64)
+        r_p_i = r_static @ _rodrigues_rot(a_i, float(q[i]))
+        r_i_p = r_p_i.T
+        rot_parent_to_i.append(r_p_i)
+
+        omega_p_in_i = r_i_p @ omega_prev
+        omega_i = omega_p_in_i + a_i * float(qd[i])
+        alpha_i = r_i_p @ alpha_prev + np.cross(omega_p_in_i, a_i * float(qd[i])) + a_i * float(qdd[i])
+        accel_i = r_i_p @ (
+            accel_prev + np.cross(alpha_prev, p_i) + np.cross(omega_prev, np.cross(omega_prev, p_i))
+        )
+
+        com_i = np.asarray(link["com"], dtype=np.float64)
+        mass_i = float(link["mass"])
+        inert_i = np.asarray(link["inertia"], dtype=np.float64)
+        accel_c = accel_i + np.cross(alpha_i, com_i) + np.cross(omega_i, np.cross(omega_i, com_i))
+        f_i = mass_i * accel_c
+        n_i = inert_i @ alpha_i + np.cross(omega_i, inert_i @ omega_i)
+        f_body.append(f_i)
+        n_body.append(n_i)
+        omega_prev, alpha_prev, accel_prev = omega_i, alpha_i, accel_i
+
+    tau = np.zeros(n, dtype=np.float64)
+    f_next = np.zeros(3, dtype=np.float64)
+    n_next = np.zeros(3, dtype=np.float64)
+    for i in range(n - 1, -1, -1):
+        link = chain[i]
+        com_i = np.asarray(link["com"], dtype=np.float64)
+        a_i = np.asarray(link["axis"], dtype=np.float64)
+        if i + 1 < n:
+            r_i_next = rot_parent_to_i[i + 1]
+            p_next = np.asarray(chain[i + 1]["pos"], dtype=np.float64)
+            f_child = r_i_next @ f_next
+            n_child = r_i_next @ n_next + np.cross(p_next, f_child)
+        else:
+            f_child = np.zeros(3, dtype=np.float64)
+            n_child = np.zeros(3, dtype=np.float64)
+        f_total = f_body[i] + f_child
+        n_total = n_body[i] + np.cross(com_i, f_body[i]) + n_child
+        tau[i] = float(np.dot(a_i, n_total))
+        f_next, n_next = f_total, n_total
+    return tau
+
+
+def _numpy_mass_matrix(chain: list[dict[str, object]], q: np.ndarray) -> np.ndarray:
+    """Independent pure-NumPy composite rigid-body mass matrix via geometric Jacobians."""
+    n = len(chain)
+    rot_w: list[np.ndarray] = []
+    pos_w: list[np.ndarray] = []
+    axis_w: list[np.ndarray] = []
+    r_cur = np.eye(3, dtype=np.float64)
+    p_cur = np.zeros(3, dtype=np.float64)
+    for i in range(n):
+        link = chain[i]
+        p_cur = p_cur + r_cur @ np.asarray(link["pos"], dtype=np.float64)
+        a_i = np.asarray(link["axis"], dtype=np.float64)
+        r_cur = r_cur @ np.asarray(link["rot"], dtype=np.float64) @ _rodrigues_rot(a_i, float(q[i]))
+        rot_w.append(r_cur)
+        pos_w.append(p_cur)
+        axis_w.append(r_cur @ a_i)
+
+    mass_mat = np.zeros((n, n), dtype=np.float64)
+    for k in range(n):
+        link = chain[k]
+        p_com = pos_w[k] + rot_w[k] @ np.asarray(link["com"], dtype=np.float64)
+        jv = np.zeros((3, n), dtype=np.float64)
+        jw = np.zeros((3, n), dtype=np.float64)
+        for j in range(k + 1):
+            jv[:, j] = np.cross(axis_w[j], p_com - pos_w[j])
+            jw[:, j] = axis_w[j]
+        inert_w = rot_w[k] @ np.asarray(link["inertia"], dtype=np.float64) @ rot_w[k].T
+        mass_mat += float(link["mass"]) * (jv.T @ jv) + jw.T @ inert_w @ jw
+    return mass_mat
 
 
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
-def test_mujoco_rnea_matches_pinocchio_urdf_reference(robot_key: str, tmp_path: Path):
-    pytest.importorskip("pinocchio")
-    urdf = default_urdf_for_robot(robot_key)
-    if urdf is None:
-        if genesis_urdf_root().is_dir():
-            pytest.fail(f"ufactory_genesis checkout at {genesis_urdf_root()} has no {robot_key} URDF (layout changed?)")
-        pytest.skip(f"Sibling URDF not found for {robot_key}")
-
+def test_mujoco_rnea_matches_independent_numpy_rnea_and_crba(robot_key: str):
+    """Cross-check MuJoCo RNEA/CRBA against an independent pure-NumPy MJCF-XML solver (0 external deps)."""
+    runtime = get_robot_runtime_profile(robot_key)
+    chain = _parse_mjcf_serial_chain(runtime.model.model_path)
+    assert len(chain) == runtime.model.dof
     mj_ref = load_reference_backend(robot_key, backend="mujoco-rnea", required=True)
     assert mj_ref is not None
-    # Sibling ufactory_genesis URDFs still ship legacy HT_BR2 inertials; sync xArm links in a temp copy.
-    if robot_key in {"xarm5", "xarm6", "xarm7"}:
-        dof = get_robot_runtime_profile(robot_key).model.dof
-        urdf = _sync_urdf_link_inertials(urdf, mj_ref.dyn.model, dof, tmp_path / f"{robot_key}.urdf")
-    pin_ref = load_reference_backend(robot_key, backend="pinocchio", urdf_path=urdf, required=True)
-    assert pin_ref is not None
 
+    gravity_world = np.array([0.0, 0.0, -9.81], dtype=np.float64)
+    rng = np.random.default_rng(100 + runtime.model.dof)
+    zeros = np.zeros(runtime.model.dof, dtype=np.float64)
     for _pose_name, q in dynamics_default_configs(robot_key)[:6]:
-        np.testing.assert_allclose(mj_ref.gravity(q), pin_ref.gravity(q), atol=1e-3)
-        m_mj = mj_ref.mass_matrix(q)
-        m_pin = pin_ref.mass_matrix(q)
-        rel_fro = float(np.linalg.norm(m_mj - m_pin) / np.linalg.norm(m_pin))
-        assert rel_fro < 1e-4
+        q_arr = np.asarray(q, dtype=np.float64)
+        g_ref = _numpy_rnea(chain, q_arr, zeros, zeros, gravity_world)
+        np.testing.assert_allclose(mj_ref.gravity(q_arr), g_ref, atol=1e-10, rtol=1e-10)
+
+        m_mj = mj_ref.mass_matrix(q_arr)
+        m_ref = _numpy_mass_matrix(chain, q_arr)
+        rel_fro = float(np.linalg.norm(m_mj - m_ref) / np.linalg.norm(m_ref))
+        assert rel_fro < 1e-11
+
+        qd = rng.uniform(-1.2, 1.2, size=runtime.model.dof)
+        qdd = rng.uniform(-2.0, 2.0, size=runtime.model.dof)
+        tau_ref = _numpy_rnea(chain, q_arr, qd, qdd, gravity_world)
+        np.testing.assert_allclose(mj_ref.rnea(q_arr, qd, qdd), tau_ref, atol=1e-10, rtol=1e-10)
+
+
+def test_mujoco_rnea_calibrated_matches_independent_numpy_rnea(tmp_path: Path):
+    """Calibrated KinematicsCalibration origin shifts match independent pure-NumPy RNEA/CRBA."""
+    from _helpers import write_synthetic_calibration_yaml
+
+    from ufactory_mujoco.calibration import load_kinematics_calibration
+
+    calib_path = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number="XI130500TEST06")
+    calib = load_kinematics_calibration(calib_path, robot="xarm6")
+    runtime = get_robot_runtime_profile("xarm6")
+    chain = _parse_mjcf_serial_chain(runtime.model.model_path, calibration=calib)
+    mj_ref = load_reference_backend("xarm6", backend="auto", calibration=calib, required=True)
+    assert mj_ref is not None
+
+    q = np.array([0.3, -0.7, -1.1, 0.5, 0.4, -0.6], dtype=np.float64)
+    qd = np.array([0.2, -0.3, 0.4, -0.5, 0.6, -0.2], dtype=np.float64)
+    qdd = np.array([-0.5, 0.8, -0.6, 0.4, -0.3, 0.7], dtype=np.float64)
+    g_world = np.array([0.0, 0.0, -9.81], dtype=np.float64)
+    np.testing.assert_allclose(mj_ref.gravity(q), _numpy_rnea(chain, q, np.zeros(6), np.zeros(6), g_world), atol=1e-10)
+    np.testing.assert_allclose(mj_ref.rnea(q, qd, qdd), _numpy_rnea(chain, q, qd, qdd, g_world), atol=1e-10)
+    m_mj = mj_ref.mass_matrix(q)
+    m_ref = _numpy_mass_matrix(chain, q)
+    assert float(np.linalg.norm(m_mj - m_ref) / np.linalg.norm(m_ref)) < 1e-11
+
+
+def test_reference_backend_rejects_pinocchio_and_removed_symbols():
+    """Pinocchio backend and URDF lookup helpers are completely removed from dynamics.backends."""
+    from ufactory_mujoco.dynamics import backends
+
+    for removed in ("PinocchioReference", "default_urdf_for_robot", "genesis_urdf_root"):
+        assert not hasattr(backends, removed)
+    assert load_reference_backend("xarm6", backend="none") is None
+    with pytest.raises(ValueError, match="Unknown reference backend"):
+        load_reference_backend("xarm6", backend="pinocchio")
+    with pytest.raises(ValueError, match="required"):
+        load_reference_backend("xarm6", backend="none", required=True)
 
 
 

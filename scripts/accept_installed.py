@@ -233,7 +233,7 @@ def accept(args, summary):
     assert not any(p.is_symlink() for p in package.parent.rglob("*")), "Symlink in installed package"
     assert not os.environ.get("PYTHONPATH"), "Acceptance requires an unset PYTHONPATH"
     assert "UFACTORY_MUJOCO_MODELS" not in os.environ, "Acceptance must use bundled models"
-    optional = ("trimesh", "coacd", "xarm", "scipy")
+    optional = ("trimesh", "coacd", "xarm", "scipy", "pinocchio")
     assert all(importlib.util.find_spec(name) is None for name in optional), "Optional dependency in core env"
     summary.update(python=sys.version, package=str(package), models_root=str(MODELS_ROOT))
     compare_resources(strict_json(args.reference), resource_reference())

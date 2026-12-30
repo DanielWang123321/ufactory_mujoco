@@ -100,6 +100,7 @@ files = [
     "ufactory_mujoco/collision_monitor.py",
     "ufactory_mujoco/compose.py",
     "ufactory_mujoco/config.py",
+    "ufactory_mujoco/dynamics/backends.py",
     "ufactory_mujoco/dynamics/motion.py",
     "ufactory_mujoco/dynamics/plotting.py",
     "ufactory_mujoco/dynamics/profiles.py",

@@ -42,8 +42,12 @@ def test_architecture_ast_detects_forbidden_import(tmp_path: Path):
     pkg = tmp_path / "ufactory_mujoco"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "robots.py").write_text("import torch\nfrom scipy.signal import butter\n", encoding="utf-8")
+    (pkg / "robots.py").write_text(
+        "import pinocchio\nimport torch\nfrom scipy.signal import butter\n",
+        encoding="utf-8",
+    )
     problems = arch.check_architecture(pkg)
+    assert any("forbidden import 'pinocchio'" in msg for msg in problems)
     assert any("forbidden import 'torch'" in msg for msg in problems)
     assert any("forbidden import from 'scipy.signal'" in msg for msg in problems)
 

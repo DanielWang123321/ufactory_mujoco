@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Optional Pinocchio reference backend (`dynamics.backends.PinocchioReference`, `default_urdf_for_robot`, `genesis_urdf_root`), `--reference-backend pinocchio`, and `--urdf-path` on `dynamics-sim-check` / `dynamics-hardware-check` (replaced cross-check tests with an independent pure-NumPy MJCF RNEA/CRBA verifier; `--reference-backend none --require-reference` now exits with code `2`).
+
 ## [0.3.0] - 2026-12-29
 
 Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo lag layer, converged gripper registry and `SimGripperProtocol` with Bio Gripper G2 grasp closed-loop simulation, explicit dynamics calibration references, upgraded quality gates and PyPI OIDC publishing, required `xarm-python-sdk>=1.18.20`, aligned MuJoCo 4.2.0 compatibility, and removed the `scipy` dependency.
