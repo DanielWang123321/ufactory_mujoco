@@ -79,11 +79,9 @@ from .safety import (
     _wait_for_servo_ready,
     assert_controller_healthy,
     consume_motion_approval,
-    hardware_program_sha256,
     prepare_arm_for_motion,
     read_arm_joint_positions,
     read_measured_arm_joint_positions,
-    stream_sha256,
     tool_load_in_flange,
     verify_controller_identity,
     verify_hardware_identity_and_calibration,
@@ -361,8 +359,6 @@ class XArmRobot(RobotInterface):
         calibration: KinematicsCalibration | str | Path | None = None,
         read_only: bool = True,
         approval: MotionApproval | None = None,
-        config_sha256: str | None = None,
-        program_sha256: str | None = None,
         arm_api: Any | None = None,
         max_joint_speed_rad_s: float = 1.0,
         vacuum_hardware_version: int = 1,
@@ -379,14 +375,11 @@ class XArmRobot(RobotInterface):
             raise ValueError(
                 f"max_joint_speed_rad_s must be finite and > 0 rad/s, got {max_joint_speed_rad_s!r}"
             )
-        if config_sha256 is not None and (not isinstance(config_sha256, str) or not config_sha256.strip()):
-            raise ValueError("config_sha256 must be a non-empty string when provided")
         self.ip = str(ip)
         self.robot_key = normalize_robot_key(robot)
         self.gripper_name = gripper
         self.read_only = bool(read_only)
         self._max_joint_speed_rad_s = max_speed
-        self._session_config_sha256: str | None = config_sha256
         self._approval: MotionApproval | None = None
         self._verified_execution: _VerifiedProgramCursor | None = None
         self._ever_unlocked: bool = False
@@ -454,11 +447,7 @@ class XArmRobot(RobotInterface):
             mujoco.mj_forward(self.model, self.eval_data)
 
             if approval is not None:
-                self.unlock_motion(
-                    approval,
-                    config_sha256=config_sha256,
-                    program_sha256=program_sha256,
-                )
+                self.unlock_motion(approval)
             elif not self.read_only:
                 raise SafetyGateError(
                     "non-read-only XArmRobot connection requires a valid MotionApproval token"
@@ -537,13 +526,7 @@ class XArmRobot(RobotInterface):
         self._approval = None
         self.read_only = True
 
-    def unlock_motion(
-        self,
-        approval: MotionApproval,
-        *,
-        config_sha256: str | None = None,
-        program_sha256: str | None = None,
-    ) -> None:
+    def unlock_motion(self, approval: MotionApproval) -> None:
         """Unlock motion on this connection after verifying and consuming the MotionApproval token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
@@ -567,22 +550,10 @@ class XArmRobot(RobotInterface):
             raise SafetyGateError("approval calibration_sha256 does not match loaded calibration")
         if approval.cycles != 1:
             raise SafetyGateError(f"approval cycles must be 1, got {approval.cycles}")
-        if self._session_config_sha256 is not None:
-            if config_sha256 is not None and config_sha256 != self._session_config_sha256:
-                raise SafetyGateError(
-                    "config_sha256 does not match the configuration bound to this XArmRobot connection"
-                )
-            if approval.config_sha256 != self._session_config_sha256:
-                raise SafetyGateError(
-                    "approval config_sha256 does not match the configuration bound to this XArmRobot connection"
-                )
         verify_motion_approval_binding(
             approval,
             arm=self._arm,
             connection=self,
-            config_sha256=config_sha256,
-            program_sha256=program_sha256,
-            require_digests=bool(approval.sdk_verified),
         )
         if self._stopped_mid_session:
             raise SafetyGateError(
@@ -629,15 +600,34 @@ class XArmRobot(RobotInterface):
         stream_ro = np.array(stream, dtype=np.float64, copy=True)
         stream_ro.setflags(write=False)
         action_pairs = tuple((int(index), str(action)) for index, action in actions)
-        actual_prog_sha = hardware_program_sha256(dt_f, pre_ro, stream_ro, action_pairs)
-        if actual_prog_sha != self._approval.program_sha256:
+        vp = getattr(self._approval, "_verified_program", None)
+        if vp is None:
             raise SafetyGateError(
-                "execute_hardware_program refused: hardware program digest does not match MotionApproval program_sha256"
+                "execute_hardware_program refused: motion approval is not bound to a verified HardwareProgram"
             )
-        expected_shadow = getattr(self._approval, "_shadow_stream_sha256", "")
-        if expected_shadow and stream_sha256(stream_ro) != expected_shadow:
+        if not math.isclose(dt_f, vp.dt, rel_tol=0.0, abs_tol=1e-9):
             raise SafetyGateError(
-                "execute_hardware_program refused: hardware program stream does not match sdk-sim shadow stream"
+                f"execute_hardware_program refused: dt={dt_f!r} does not match verified program dt={vp.dt!r}"
+            )
+        if pre_ro.shape != vp.preposition.shape or not np.array_equal(pre_ro, vp.preposition):
+            raise SafetyGateError(
+                "execute_hardware_program refused: preposition does not match verified HardwareProgram"
+            )
+        if stream_ro.shape != vp.stream.shape or not np.array_equal(stream_ro, vp.stream):
+            raise SafetyGateError(
+                "execute_hardware_program refused: stream does not match verified HardwareProgram"
+            )
+        if action_pairs != vp.actions:
+            raise SafetyGateError(
+                "execute_hardware_program refused: actions do not match verified HardwareProgram"
+            )
+        expected_traj = getattr(self._approval, "_planned_trajectory_rad", None)
+        if expected_traj is not None and (
+            stream_ro.shape != expected_traj.shape or not np.array_equal(stream_ro, expected_traj)
+        ):
+            raise SafetyGateError(
+                "execute_hardware_program refused: hardware program stream does not match "
+                "sdk-sim planned_trajectory_rad"
             )
         expected_dt = getattr(self._approval, "_step_dt_s", None)
         if expected_dt is not None and not math.isclose(dt_f, expected_dt, rel_tol=0.0, abs_tol=1e-9):
@@ -1091,15 +1081,20 @@ class XArmRobot(RobotInterface):
             raise ValueError(f"dt must lie in [{STREAM_MIN_DT_S}, {STREAM_MAX_DT_S}] s, got {dt!r}")
         if single_stream_verified:
             assert self._approval is not None
-            actual_sha = stream_sha256(q)
-            if actual_sha != self._approval.program_sha256:
+            if getattr(self._approval, "_verified_program", None) is not None:
                 raise SafetyGateError(
-                    "stream_joint_positions refused: joint stream digest does not match MotionApproval program_sha256"
+                    "stream_joint_positions refused: motion approval is bound to a verified "
+                    "HardwareProgram; use execute_hardware_program"
                 )
-            expected_shadow = getattr(self._approval, "_shadow_stream_sha256", "")
-            if expected_shadow and actual_sha != expected_shadow:
+            expected_traj = getattr(self._approval, "_planned_trajectory_rad", None)
+            if (
+                expected_traj is None
+                or q.shape != expected_traj.shape
+                or not np.array_equal(q, expected_traj)
+            ):
                 raise SafetyGateError(
-                    "stream_joint_positions refused: joint stream does not match sdk-sim shadow stream"
+                    "stream_joint_positions refused: joint trajectory does not match "
+                    "sdk-sim planned_trajectory_rad"
                 )
             expected_dt = getattr(self._approval, "_step_dt_s", None)
             if expected_dt is not None and not math.isclose(dt, expected_dt, rel_tol=0.0, abs_tol=1e-9):

@@ -1348,10 +1348,10 @@ class P2TaskAndTrajectoryCheckHardeningTests(unittest.TestCase):
             cycles=1, mode="real", ip="192.0.2.1", calibration="cal.yaml",
             confirm_real=True, vacuum_hardware_version=1,
         )
-        fake_evidence = SimpleNamespace(passed=True, as_dict=lambda: {})
+        fake_sim_result = SimpleNamespace(passed=True, as_dict=lambda: {})
         fake_program = SimpleNamespace(
             stream=np.zeros((2, 6)), dt=0.02, preposition=np.zeros((1, 6)),
-            sha256="p" * 64, as_dict=lambda: {},
+            actions=(), as_dict=lambda: {},
         )
         with (
             patch("ufactory_mujoco.tasks._common.XArmRobot", return_value=nullcontext(fake_hw_robot)),
@@ -1363,7 +1363,7 @@ class P2TaskAndTrajectoryCheckHardeningTests(unittest.TestCase):
                   )),
             patch("ufactory_mujoco.tasks._common.compile_hardware_program", return_value=fake_program),
             patch("ufactory_mujoco.tasks._common.check_controller_tcp_offset", return_value={"ok": True}),
-            patch("ufactory_mujoco.tasks._common.run_sdk_simulation", return_value=fake_evidence),
+            patch("ufactory_mujoco.tasks._common.run_sdk_simulation", return_value=fake_sim_result),
             patch("ufactory_mujoco.tasks._common.make_checker", return_value=None),
         ):
             with self.assertRaisesRegex(SafetyGateError, "refusing real motion"):

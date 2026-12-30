@@ -165,13 +165,13 @@ class SegmentPlan:
 
 @dataclass
 class TrajectoryCheckReport:
-    """Overall trajectory check verdict, per-phase results and the planned arm segments."""
+    """Overall trajectory check result, per-phase results and the planned arm segments."""
     ok: bool
     phases: list[PhaseResult]
     segments: dict[str, SegmentPlan] = field(default_factory=dict)
 
     def as_dict(self, mode: str) -> dict:
-        """JSON-ready summary of the verdict and phases for report ``mode``."""
+        """JSON-ready summary of the check result and phases for report ``mode``."""
         return {
             "mode": mode,
             "ok": self.ok,

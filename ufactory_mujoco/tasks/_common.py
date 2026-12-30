@@ -571,7 +571,6 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         model_path=config.scene_spec(),
         calibration=args.calibration,
         read_only=True,
-        config_sha256=config.sha256,
         vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1),
     ) as robot:
         table_z = scene_table_z(robot.model)
@@ -598,7 +597,6 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             serial_number=robot.serial_number,
             calibration_sha256=robot.calibration.sha256,
             config_sha256=config.sha256,
-            program_sha256=program.sha256,
             base_plate=config.base_plate,
             table_z_mm=_mm(table_z),
             trajectory_ok=report.ok,
@@ -606,26 +604,24 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             tcp_offset_check=tcp_check,
             hardware_program=program.as_dict(),
         )
-        evidence = run_sdk_simulation(
+        sim_result = run_sdk_simulation(
             robot._arm,
             robot=config.robot,
             calibration=robot.calibration,
-            shadow_joint_stream_rad=program.stream,
+            planned_trajectory_rad=program.stream,
             checker=task_checker,
             trajectory_ok=report.ok,
             cycles=args.cycles,
-            config_sha256=config.sha256,
-            program_sha256=program.sha256,
             step_dt_s=program.dt,
         )
-        report_data["sdk_sim"] = evidence.as_dict()
+        report_data["sdk_sim"] = sim_result.as_dict()
         if mode == "sdk-sim":
-            ok = bool(report.ok and evidence.passed)
+            ok = bool(report.ok and sim_result.passed)
             report_data.update(ok=ok, success=ok, completed=True)
             return (0 if ok else 1), report_data
 
         report_data["confirm_real"] = True
-        if not evidence.passed:
+        if not sim_result.passed:
             report_data["error"] = "sdk-sim replay of the program failed; real motion refused"
             print(report_data["error"], file=sys.stderr)
             report_data.update(ok=False, success=False, completed=False)
@@ -637,18 +633,13 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             trajectory_ok=report.ok,
             confirm_real=bool(args.confirm_real),
             cycles=args.cycles,
-            config_sha256=config.sha256,
-            program_sha256=program.sha256,
-            sdk_evidence=evidence,
+            sim_result=sim_result,
             expected_start_q=program.preposition[0],
             live_q=lambda: robot.get_joint_positions(),
+            hardware_program=program,
             bound_connection=robot,
         )
-        robot.unlock_motion(
-            approval,
-            config_sha256=config.sha256,
-            program_sha256=program.sha256,
-        )
+        robot.unlock_motion(approval)
         grasp_gap_m = float(task_cfg.grasp_gap_m)
         vacuum = robot.gripper_kind == "vacuum"
         error = None

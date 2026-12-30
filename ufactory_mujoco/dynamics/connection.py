@@ -287,13 +287,7 @@ class XArmConnection:
         """True when controller internal simulation is authorized with a ``ControllerSimApproval``."""
         return self._sim_approval is not None
 
-    def unlock_motion(
-        self,
-        approval: MotionApproval,
-        *,
-        config_sha256: str | None = None,
-        program_sha256: str | None = None,
-    ) -> None:
+    def unlock_motion(self, approval: MotionApproval) -> None:
         """Unlock physical motion with an unforgeable, single-use ``dynamics-hardware-check`` token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
@@ -323,9 +317,6 @@ class XArmConnection:
             approval,
             arm=self.arm,
             connection=self,
-            config_sha256=config_sha256,
-            program_sha256=program_sha256,
-            require_digests=False,
         )
         consume_motion_approval(approval)
         if robot_key is None:

@@ -605,7 +605,7 @@ def build_dynamics_sample(
     friction_band: np.ndarray | None = None,
     real_settled: bool | None = None,
 ) -> DynamicsSample:
-    """Assemble ``DynamicsSample`` with L1 verdict and L2/L3 diagnostics.
+    """Assemble ``DynamicsSample`` with L1 check result and L2/L3 diagnostics.
 
     L1 keeps the raw signed PD residual. In current mode L1 and L3b count excess
     outside bands centered on the PD hold and G(q_real), respectively. Hardware

@@ -10,8 +10,6 @@ The xArm6 additionally retains the historical 3 kg payload checks.
 """
 
 import argparse
-import hashlib
-import json
 import platform
 import sys
 from contextlib import nullcontext
@@ -47,7 +45,6 @@ from ufactory_mujoco.safety import (
     prepare_verified_real_motion,
     resolve_xarm_ip,
     run_sdk_simulation,
-    stream_sha256,
     tool_stack_for_gripper_key,
 )
 from ufactory_mujoco.sim_robot import SimRobot, _quintic
@@ -818,7 +815,7 @@ def run_hardware_dynamics_validation(
                 report["success"] = not report["failures"]
                 return report
 
-            # Build velocity- and acceleration-bounded shadow stream starting from measured q_now
+            # Build velocity- and acceleration-bounded planned trajectory starting from measured q_now
             def _seg(a: np.ndarray, b: np.ndarray) -> np.ndarray:
                 disp = float(np.max(np.abs(b - a)))
                 t_v = disp * 1.875 / MAX_DYNAMICS_MOVE_SPEED_RAD_S
@@ -826,47 +823,34 @@ def run_hardware_dynamics_validation(
                 dur = max(0.6, t_v, t_a)
                 return plan_ptp_quintic(a, b, duration=dur, dt=0.02).q
 
-            shadow_chunks = [
+            planned_chunks = [
                 _seg(start_q, ready),
                 _seg(ready, target)[1:],
                 _seg(target, ready)[1:],
             ]
-            shadow_q = np.vstack(shadow_chunks)
-            cfg_hash = hashlib.sha256(
-                json.dumps(
-                    {
-                        "robot": robot,
-                        "gripper": gripper,
-                        "calibration_sha256": calib.sha256,
-                    },
-                    sort_keys=True,
-                ).encode("utf-8")
-            ).hexdigest()
-            prog_hash = stream_sha256(shadow_q)
+            planned_q = np.vstack(planned_chunks)
 
-            evidence = run_sdk_simulation(
+            sim_result = run_sdk_simulation(
                 hw_robot._arm,
                 robot=robot,
                 calibration=calib,
-                shadow_joint_stream_rad=shadow_q,
+                planned_trajectory_rad=planned_q,
                 checker=checker,
                 trajectory_ok=traj_check["success"],
                 cycles=1,
-                config_sha256=cfg_hash,
-                program_sha256=prog_hash,
                 step_dt_s=0.02,
             )
-            report["sdk_sim"] = evidence.as_dict()
+            report["sdk_sim"] = sim_result.as_dict()
             if mode == "sdk-sim":
-                if not evidence.passed:
-                    report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
+                if not sim_result.passed:
+                    report["failures"].extend(f"sdk_sim: {f}" for f in sim_result.failures)
                 report["completed"] = True
-                report["success"] = bool(evidence.passed and not report["failures"])
+                report["success"] = bool(sim_result.passed and not report["failures"])
                 return report
 
             # mode == "real"
-            if not evidence.passed:
-                report["failures"].extend(f"sdk_sim: {f}" for f in evidence.failures)
+            if not sim_result.passed:
+                report["failures"].extend(f"sdk_sim: {f}" for f in sim_result.failures)
                 report["failures"].append("sdk-sim replay failed; real motion refused")
                 return report
             approval = prepare_verified_real_motion(
@@ -876,23 +860,16 @@ def run_hardware_dynamics_validation(
                 trajectory_ok=traj_check["success"],
                 confirm_real=confirm_real,
                 cycles=1,
-                config_sha256=cfg_hash,
-                program_sha256=prog_hash,
-                sdk_evidence=evidence,
+                sim_result=sim_result,
                 expected_start_q=start_q,
                 live_q=lambda: hw_robot.get_joint_positions(),
                 bound_connection=hw_robot,
             )
-            hw_robot.unlock_motion(
-                approval,
-                config_sha256=cfg_hash,
-                program_sha256=prog_hash,
-            )
-            stream_stats = hw_robot.stream_joint_positions(shadow_q, dt=0.02)
+            hw_robot.unlock_motion(approval)
+            stream_stats = hw_robot.stream_joint_positions(planned_q, dt=0.02)
             q_end = hw_robot.get_joint_positions()
             arrival_err = float(np.max(np.abs(q_end - ready)))
             report["real_motion"] = {
-                "program_sha256": prog_hash,
                 "arrival_error_rad": arrival_err,
                 "passed": arrival_err < 0.02,
                 "stream": stream_stats.as_dict(),

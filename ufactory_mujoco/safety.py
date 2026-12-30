@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import os
 import sys
@@ -66,6 +64,89 @@ class ControllerStoppedError(SafetyGateError):
     """Raised when the controller is confirmed in STOP state (4)."""
 
 
+@dataclass(frozen=True)
+class _VerifiedProgramSpec:
+    """Read-only snapshot of a multi-step hardware program verified by sdk-sim."""
+
+    dt: float
+    preposition: np.ndarray
+    stream: np.ndarray
+    actions: tuple[tuple[int, str], ...]
+
+
+def _snapshot_hardware_program(
+    program: Any,
+    *,
+    dof: int,
+    planned_trajectory_rad: np.ndarray | None,
+    step_dt_s: float | None,
+) -> _VerifiedProgramSpec:
+    try:
+        dt_f = float(program.dt)
+        raw_pre = program.preposition
+        raw_stream = program.stream
+        raw_actions = program.actions
+    except AttributeError as exc:
+        raise SafetyGateError(
+            f"hardware_program is missing required attribute: {exc}; real motion is forbidden"
+        ) from exc
+    if not math.isfinite(dt_f) or dt_f <= 0.0:
+        raise SafetyGateError(f"hardware_program.dt must be finite and > 0, got {dt_f!r}")
+    if step_dt_s is not None and not math.isclose(dt_f, step_dt_s, rel_tol=0.0, abs_tol=1e-9):
+        raise SafetyGateError(
+            f"hardware_program.dt={dt_f!r} does not match sdk-sim step_dt_s={step_dt_s!r}; "
+            "real motion is forbidden"
+        )
+    try:
+        pre_ro = np.array(raw_pre, dtype=np.float64, copy=True)
+        stream_ro = np.array(raw_stream, dtype=np.float64, copy=True)
+    except (TypeError, ValueError) as exc:
+        raise SafetyGateError(
+            f"hardware_program arrays must convert to float64: {exc}; real motion is forbidden"
+        ) from exc
+    if pre_ro.ndim != 2 or pre_ro.shape[1] != dof or len(pre_ro) < 1 or not np.all(np.isfinite(pre_ro)):
+        raise SafetyGateError(
+            f"hardware_program.preposition must be a finite (M >= 1, {dof}) array; real motion is forbidden"
+        )
+    if (
+        stream_ro.ndim != 2
+        or stream_ro.shape[1] != dof
+        or len(stream_ro) < 1
+        or not np.all(np.isfinite(stream_ro))
+    ):
+        raise SafetyGateError(
+            f"hardware_program.stream must be a finite (N >= 1, {dof}) array; real motion is forbidden"
+        )
+    if planned_trajectory_rad is not None and (
+        stream_ro.shape != planned_trajectory_rad.shape
+        or not np.array_equal(stream_ro, planned_trajectory_rad)
+    ):
+        raise SafetyGateError(
+            "hardware_program.stream does not match sdk-sim planned_trajectory_rad; "
+            "real motion is forbidden"
+        )
+    pre_ro.setflags(write=False)
+    stream_ro.setflags(write=False)
+    action_pairs: list[tuple[int, str]] = []
+    try:
+        for item in raw_actions:
+            if isinstance(item, tuple) and len(item) == 2:
+                idx, action = item
+            else:
+                idx, action = item.index, item.action
+            action_pairs.append((int(idx), str(action)))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise SafetyGateError(
+            f"hardware_program.actions contains invalid entry: {exc}; real motion is forbidden"
+        ) from exc
+    return _VerifiedProgramSpec(
+        dt=dt_f,
+        preposition=pre_ro,
+        stream=stream_ro,
+        actions=tuple(action_pairs),
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class MotionApproval:
     """Unforgeable, single-use token authorizing real-robot motion."""
@@ -73,15 +154,14 @@ class MotionApproval:
     robot: str
     serial_number: str
     calibration_sha256: str
-    config_sha256: str
-    program_sha256: str
     cycles: int
     issued_at_unix_s: float
     scope: str = "task"
     sdk_verified: bool = False
     _bound_arm: Any = field(default=None, repr=False, compare=False)
     _bound_connection_ref: Any = field(default=None, repr=False, compare=False)
-    _shadow_stream_sha256: str = field(default="", repr=False, compare=False)
+    _planned_trajectory_rad: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _verified_program: _VerifiedProgramSpec | None = field(default=None, repr=False, compare=False)
     _step_dt_s: float | None = field(default=None, repr=False, compare=False)
     _consumed: bool = field(default=False, init=False, repr=False, compare=False)
     _issuer: InitVar[object] = None
@@ -93,7 +173,10 @@ class MotionApproval:
         object.__setattr__(self, "issued_at_unix_s", float(self.issued_at_unix_s))
         object.__setattr__(self, "scope", str(self.scope))
         object.__setattr__(self, "sdk_verified", bool(self.sdk_verified))
-        object.__setattr__(self, "_shadow_stream_sha256", str(self._shadow_stream_sha256))
+        if self._planned_trajectory_rad is not None:
+            traj = np.array(self._planned_trajectory_rad, dtype=np.float64, copy=True)
+            traj.setflags(write=False)
+            object.__setattr__(self, "_planned_trajectory_rad", traj)
         if self._step_dt_s is not None:
             dt_val = float(self._step_dt_s)
             object.__setattr__(self, "_step_dt_s", dt_val if (math.isfinite(dt_val) and dt_val > 0.0) else None)
@@ -130,11 +213,8 @@ def verify_motion_approval_binding(
     *,
     arm: Any,
     connection: Any = None,
-    config_sha256: str | None = None,
-    program_sha256: str | None = None,
-    require_digests: bool = False,
 ) -> None:
-    """Verify connection binding, config/program digests, and single-use availability."""
+    """Verify connection binding and single-use availability."""
     if is_motion_approval_consumed(approval):
         raise SafetyGateError(
             "MotionApproval token has already been used; re-authorize before unlocking motion again"
@@ -151,24 +231,6 @@ def verify_motion_approval_binding(
         if connection is None or bound_conn is None or bound_conn is not connection:
             raise SafetyGateError(
                 "MotionApproval is bound to a different robot connection; re-authorize on this connection"
-            )
-    if require_digests or config_sha256 is not None:
-        if not isinstance(config_sha256, str) or not config_sha256.strip():
-            raise SafetyGateError(
-                "unlock_motion requires non-empty config_sha256 matching MotionApproval"
-            )
-        if config_sha256 != approval.config_sha256:
-            raise SafetyGateError(
-                "approval config_sha256 does not match the configuration being unlocked"
-            )
-    if require_digests or program_sha256 is not None:
-        if not isinstance(program_sha256, str) or not program_sha256.strip():
-            raise SafetyGateError(
-                "unlock_motion requires non-empty program_sha256 matching MotionApproval"
-            )
-        if program_sha256 != approval.program_sha256:
-            raise SafetyGateError(
-                "approval program_sha256 does not match the program being unlocked"
             )
 
 
@@ -189,17 +251,13 @@ class ControllerSimApproval:
 
 
 @dataclass(frozen=True)
-class SdkSimEvidence:
-    """Validation evidence from controller internal simulation (sdk-sim)."""
+class SdkSimResult:
+    """Validation result from controller internal simulation (sdk-sim)."""
 
     passed: bool
     robot: str
     serial_number: str
     calibration_sha256: str
-    config_sha256: str
-    program_sha256: str
-    shadow_stream_sha256: str
-    firmware_stream_sha256: str
     samples: int
     max_joint_error_rad: float
     max_ee_error_m: float
@@ -211,9 +269,16 @@ class SdkSimEvidence:
     self_motion_allowed: bool = False
     joint_limit_margin_rad: float = 0.0
     step_dt_s: float | None = None
+    planned_trajectory_rad: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.planned_trajectory_rad is not None:
+            traj = np.array(self.planned_trajectory_rad, dtype=np.float64, copy=True)
+            traj.setflags(write=False)
+            object.__setattr__(self, "planned_trajectory_rad", traj)
 
     def as_dict(self) -> dict[str, Any]:
-        """JSON-ready copy of the evidence; a non-finite value is ``None``.
+        """JSON-ready copy of the result; a non-finite value is ``None``.
 
         ``min_distance_m`` is ``None`` when no geometry pair came within the checker's query margin.
         """
@@ -226,10 +291,6 @@ class SdkSimEvidence:
             "robot": self.robot,
             "serial_number": self.serial_number,
             "calibration_sha256": self.calibration_sha256,
-            "config_sha256": self.config_sha256,
-            "program_sha256": self.program_sha256,
-            "shadow_stream_sha256": self.shadow_stream_sha256,
-            "firmware_stream_sha256": self.firmware_stream_sha256,
             "samples": self.samples,
             "max_joint_error_rad": finite(self.max_joint_error_rad),
             "max_ee_error_m": finite(self.max_ee_error_m),
@@ -246,32 +307,6 @@ class SdkSimEvidence:
 def resolve_xarm_ip(ip: str | None) -> str | None:
     """Controller address from ``ip`` or ``$XARM_IP``, stripped; ``None`` when neither is set."""
     return (ip or os.environ.get("XARM_IP") or "").strip() or None
-
-
-def stream_sha256(stream: np.ndarray) -> str:
-    """Compute deterministic SHA-256 of a float64 trajectory array."""
-    values = np.asarray(stream, dtype="<f8")
-    digest = hashlib.sha256()
-    digest.update(json.dumps(list(values.shape)).encode("utf-8"))
-    digest.update(np.ascontiguousarray(values).tobytes())
-    return digest.hexdigest()
-
-
-def hardware_program_sha256(
-    dt: float,
-    preposition: np.ndarray,
-    stream: np.ndarray,
-    actions: Sequence[tuple[int, str]],
-) -> str:
-    """SHA-256 binding deploy waypoints, joint stream, stream dt, and gripper actions."""
-    program_data = {
-        "dt": float(dt),
-        "preposition": stream_sha256(preposition),
-        "stream": stream_sha256(stream),
-        "actions": [[int(index), str(action)] for index, action in actions],
-    }
-    encoded = json.dumps(program_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def enforce_single_cycle(cycles: int, mode: str) -> None:
@@ -925,10 +960,9 @@ def authorize_real_motion(
     trajectory_ok: bool,
     confirm_real: bool,
     cycles: int = 1,
-    config_sha256: str = "",
-    program_sha256: str = "",
-    sdk_evidence: SdkSimEvidence | None = None,
-    require_sdk_evidence: bool = False,
+    sim_result: SdkSimResult | None = None,
+    require_sim_result: bool = False,
+    hardware_program: Any = None,
     bound_connection: Any = None,
 ) -> MotionApproval:
     """Issue a task-scoped MotionApproval token only when every safety gate condition passes."""
@@ -938,62 +972,67 @@ def authorize_real_motion(
     )
     if not trajectory_ok:
         raise SafetyGateError("trajectory check failed; real motion is forbidden")
-    if require_sdk_evidence and sdk_evidence is None:
-        raise SafetyGateError("sdk-sim validation evidence is required before real motion")
-    if sdk_evidence is not None:
-        if not isinstance(sdk_evidence, SdkSimEvidence):
-            raise SafetyGateError("sdk_evidence must be an SdkSimEvidence instance")
-        if not sdk_evidence.passed:
+    if require_sim_result and sim_result is None:
+        raise SafetyGateError("sdk-sim validation result is required before real motion")
+    dof = ARMS[calib.robot_key].dof
+    verified_traj: np.ndarray | None = None
+    step_dt_s: float | None = None
+    if sim_result is not None:
+        if not isinstance(sim_result, SdkSimResult):
+            raise SafetyGateError("sim_result must be an SdkSimResult instance")
+        if not sim_result.passed:
             raise SafetyGateError("sdk-sim validation failed; real motion is forbidden")
-        if sdk_evidence.robot != calib.robot_key:
+        if sim_result.robot != calib.robot_key:
             raise SafetyGateError(
-                f"sdk-sim evidence robot {sdk_evidence.robot!r} != {calib.robot_key!r}; real motion is forbidden"
+                f"sdk-sim result robot {sim_result.robot!r} != {calib.robot_key!r}; real motion is forbidden"
             )
-        if sdk_evidence.serial_number != sn:
+        if sim_result.serial_number != sn:
             raise SafetyGateError(
-                f"sdk-sim evidence serial_number {sdk_evidence.serial_number!r} != {sn!r}; real motion is forbidden"
+                f"sdk-sim result serial_number {sim_result.serial_number!r} != {sn!r}; real motion is forbidden"
             )
-        if sdk_evidence.calibration_sha256 != calib.sha256:
-            raise SafetyGateError("sdk-sim evidence calibration_sha256 mismatch; real motion is forbidden")
-        if not isinstance(config_sha256, str) or not config_sha256.strip():
+        if sim_result.calibration_sha256 != calib.sha256:
+            raise SafetyGateError("sdk-sim result calibration_sha256 mismatch; real motion is forbidden")
+        traj = sim_result.planned_trajectory_rad
+        if (
+            not isinstance(traj, np.ndarray)
+            or traj.ndim != 2
+            or traj.shape[1] != dof
+            or len(traj) == 0
+            or not np.all(np.isfinite(traj))
+        ):
             raise SafetyGateError(
-                "sdk-sim evidence requires non-empty config_sha256; real motion is forbidden"
+                f"sdk-sim result planned_trajectory_rad must be a finite (N >= 1, {dof}) array; "
+                "real motion is forbidden"
             )
-        if not isinstance(program_sha256, str) or not program_sha256.strip():
-            raise SafetyGateError(
-                "sdk-sim evidence requires non-empty program_sha256; real motion is forbidden"
-            )
-        if sdk_evidence.config_sha256 != config_sha256:
-            raise SafetyGateError("sdk-sim evidence config_sha256 mismatch; real motion is forbidden")
-        if sdk_evidence.program_sha256 != program_sha256:
-            raise SafetyGateError("sdk-sim evidence program_sha256 mismatch; real motion is forbidden")
-        if not isinstance(sdk_evidence.shadow_stream_sha256, str) or not sdk_evidence.shadow_stream_sha256.strip():
-            raise SafetyGateError(
-                "sdk-sim evidence is missing shadow_stream_sha256; real motion is forbidden"
-            )
+        verified_traj = np.array(traj, dtype=np.float64, copy=True)
+        verified_traj.setflags(write=False)
+        step_dt_s = sim_result.step_dt_s
         assert_controller_healthy(arm, reject_stop=True)
+    verified_program: _VerifiedProgramSpec | None = None
+    if hardware_program is not None:
+        verified_program = _snapshot_hardware_program(
+            hardware_program,
+            dof=dof,
+            planned_trajectory_rad=verified_traj,
+            step_dt_s=step_dt_s,
+        )
     if not confirm_real:
         raise SafetyGateError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
         )
-    if not config_sha256:
-        config_sha256 = hashlib.sha256(f"default:{calib.robot_key}".encode("utf-8")).hexdigest()
-    if not program_sha256:
-        program_sha256 = hashlib.sha256(f"program:{calib.sha256}".encode("utf-8")).hexdigest()
     return MotionApproval(
         robot=calib.robot_key,
         serial_number=sn,
         calibration_sha256=calib.sha256,
-        config_sha256=config_sha256,
-        program_sha256=program_sha256,
         cycles=cycles,
         issued_at_unix_s=time.time(),
         scope="task",
-        sdk_verified=(sdk_evidence is not None),
+        sdk_verified=(sim_result is not None),
         _bound_arm=arm,
         _bound_connection_ref=_make_connection_ref(bound_connection),
-        _shadow_stream_sha256=("" if sdk_evidence is None else sdk_evidence.shadow_stream_sha256),
-        _step_dt_s=(None if sdk_evidence is None else sdk_evidence.step_dt_s),
+        _planned_trajectory_rad=verified_traj,
+        _verified_program=verified_program,
+        _step_dt_s=step_dt_s,
         _issuer=_ISSUER,
     )
 
@@ -1006,8 +1045,6 @@ def authorize_dynamics_hardware_check(
     calibration: KinematicsCalibration | str | Any | None = None,
     trajectory_ok: bool = True,
     cycles: int = 1,
-    config_sha256: str = "",
-    program_sha256: str = "",
     bound_connection: Any = None,
 ) -> MotionApproval:
     """Issue a ``dynamics-hardware-check`` scoped MotionApproval after read-only prechecks."""
@@ -1029,16 +1066,10 @@ def authorize_dynamics_hardware_check(
         raise SafetyGateError(
             "real motion requires explicit confirmation (--confirm-real); refusing to move"
         )
-    if not config_sha256:
-        config_sha256 = hashlib.sha256(f"dynamics-hw:{robot_key}:{calib_sha}".encode("utf-8")).hexdigest()
-    if not program_sha256:
-        program_sha256 = hashlib.sha256(f"dynamics-poses:{calib_sha}".encode("utf-8")).hexdigest()
     return MotionApproval(
         robot=robot_key,
         serial_number=sn,
         calibration_sha256=calib_sha,
-        config_sha256=config_sha256,
-        program_sha256=program_sha256,
         cycles=cycles,
         issued_at_unix_s=time.time(),
         scope="dynamics-hardware-check",
@@ -1161,22 +1192,20 @@ def run_sdk_simulation(
     *,
     robot: str,
     calibration: KinematicsCalibration | str | Any,
-    shadow_joint_stream_rad: np.ndarray,
+    planned_trajectory_rad: np.ndarray,
     checker: CollisionChecker,
     trajectory_ok: bool = True,
     cycles: int = 1,
-    config_sha256: str = "",
-    program_sha256: str = "",
     step_dt_s: float = 0.01,
     max_joint_error_tol_rad: float = 0.05,
     max_ee_error_tol_m: float = 0.005,
     max_ee_rotation_error_tol_rad: float = 0.05,
     joint_limit_margin_rad: float = 0.02,
     physical_drift_tol_rad: float = 1e-3,
-) -> SdkSimEvidence:
+) -> SdkSimResult:
     """Replay a joint trajectory in controller internal simulation (physical joints stationary).
 
-    The firmware stream must match the shadow end-effector pose (position and rotation) and stay
+    The firmware stream must match the planned end-effector pose (position and rotation) and stay
     ``joint_limit_margin_rad`` inside the joint limits. Joint-by-joint agreement is enforced for
     arms with at most six joints; a redundant arm (xArm 7) may resolve its elbow differently, so
     only its end-effector pose is compared.
@@ -1189,11 +1218,11 @@ def run_sdk_simulation(
         raise SafetyGateError("trajectory check failed; sdk-sim replay is forbidden")
 
     dof = ARMS[calib.robot_key].dof
-    shadow = np.asarray(shadow_joint_stream_rad, dtype=np.float64)
-    if shadow.ndim != 2 or shadow.shape[1] != dof or len(shadow) == 0:
-        raise SafetyGateError(f"shadow_joint_stream_rad must have shape (N, {dof}) with N >= 1")
-    if not np.all(np.isfinite(shadow)):
-        raise SafetyGateError("shadow_joint_stream_rad contains non-finite values")
+    planned = np.asarray(planned_trajectory_rad, dtype=np.float64)
+    if planned.ndim != 2 or planned.shape[1] != dof or len(planned) == 0:
+        raise SafetyGateError(f"planned_trajectory_rad must have shape (N, {dof}) with N >= 1")
+    if not np.all(np.isfinite(planned)):
+        raise SafetyGateError("planned_trajectory_rad contains non-finite values")
 
     # Apply calibration to checker's model and an FK evaluation model
     apply_calibration_to_model(checker.model, calib, checker.data)
@@ -1219,7 +1248,7 @@ def run_sdk_simulation(
         window_s=STILLNESS_WINDOW_S if step_dt_s > 0.0 else 0.0,
         context="sdk-sim",
     )
-    start_q = shadow[0].copy()
+    start_q = planned[0].copy()
 
     def _require_ok(label: str, code: Any) -> None:
         parsed = _strict_int(code)
@@ -1278,7 +1307,7 @@ def run_sdk_simulation(
         _wait_for_servo_ready(arm, require_simulation=True)
 
         firmware_rows.append(virtual_start)
-        for step_idx, q_cmd in enumerate(shadow[1:], start=1):
+        for step_idx, q_cmd in enumerate(planned[1:], start=1):
             assert_controller_in_simulation_mode(
                 arm,
                 action=f"sdk-sim set_servo_angle_j sample {step_idx}",
@@ -1375,7 +1404,7 @@ def run_sdk_simulation(
 
     firmware = np.stack(firmware_rows, axis=0)
     return evaluate_sdk_sim_replay(
-        shadow=shadow,
+        planned_trajectory_rad=planned,
         firmware=firmware,
         checker=checker,
         fk_model=fk_model,
@@ -1390,15 +1419,13 @@ def run_sdk_simulation(
         max_ee_rotation_error_tol_rad=max_ee_rotation_error_tol_rad,
         joint_limit_margin_rad=joint_limit_margin_rad,
         physical_drift_tol_rad=physical_drift_tol_rad,
-        config_sha256=config_sha256,
-        program_sha256=program_sha256,
         step_dt_s=(float(step_dt_s) if step_dt_s > 0.0 else None),
     )
 
 
 def evaluate_sdk_sim_replay(
     *,
-    shadow: np.ndarray,
+    planned_trajectory_rad: np.ndarray,
     firmware: np.ndarray,
     checker: CollisionChecker,
     fk_model: mujoco.MjModel,
@@ -1413,17 +1440,16 @@ def evaluate_sdk_sim_replay(
     max_ee_rotation_error_tol_rad: float = 0.05,
     joint_limit_margin_rad: float = 0.02,
     physical_drift_tol_rad: float = 1e-3,
-    config_sha256: str = "",
-    program_sha256: str = "",
     step_dt_s: float | None = None,
-) -> SdkSimEvidence:
-    """Pure verdict builder evaluating recorded firmware vs shadow stream against replay tolerances."""
+) -> SdkSimResult:
+    """Pure result builder evaluating recorded firmware vs planned trajectory against replay tolerances."""
+    planned = np.asarray(planned_trajectory_rad, dtype=np.float64)
     failures: list[str] = []
-    if firmware.shape != shadow.shape:
-        failures.append(f"firmware shape {firmware.shape} != shadow shape {shadow.shape}")
+    if firmware.shape != planned.shape:
+        failures.append(f"firmware shape {firmware.shape} != planned shape {planned.shape}")
 
     self_motion_allowed = dof > 6
-    max_joint_err = float(np.max(np.abs(firmware - shadow))) if firmware.shape == shadow.shape else math.inf
+    max_joint_err = float(np.max(np.abs(firmware - planned))) if firmware.shape == planned.shape else math.inf
     if (not math.isfinite(max_joint_err) or max_joint_err > max_joint_error_tol_rad) and not self_motion_allowed:
         failures.append(
             f"max joint error {max_joint_err:.6g} rad exceeds {max_joint_error_tol_rad:.6g} rad"
@@ -1443,14 +1469,14 @@ def evaluate_sdk_sim_replay(
     ee_errors: list[float] = []
     rot_errors: list[float] = []
     distances: list[float] = []
-    if firmware.shape == shadow.shape:
-        for idx, (q_sh, q_fw) in enumerate(zip(shadow, firmware, strict=True)):
-            fk_data.qpos[:dof] = q_sh
-            pos_sh, quat_sh = fk_pose(fk_model, fk_data, site_name)
+    if firmware.shape == planned.shape:
+        for idx, (q_plan, q_fw) in enumerate(zip(planned, firmware, strict=True)):
+            fk_data.qpos[:dof] = q_plan
+            pos_plan, quat_plan = fk_pose(fk_model, fk_data, site_name)
             fk_data.qpos[:dof] = q_fw
             pos_fw, quat_fw = fk_pose(fk_model, fk_data, site_name)
-            ee_errors.append(float(np.linalg.norm(pos_sh - pos_fw)))
-            rot_errors.append(quat_angle(quat_sh, quat_fw))
+            ee_errors.append(float(np.linalg.norm(pos_plan - pos_fw)))
+            rot_errors.append(quat_angle(quat_plan, quat_fw))
             colliding, dist = checker.collision_and_distance(q_fw)
             distances.append(dist)
             if colliding:
@@ -1473,20 +1499,11 @@ def evaluate_sdk_sim_replay(
             f"physical joint drift {physical_drift:.6g} rad exceeds {physical_drift_tol_rad:.6g} rad"
         )
 
-    sh_hash = stream_sha256(shadow)
-    fw_hash = stream_sha256(firmware) if firmware.ndim == 2 and len(firmware) > 0 else hashlib.sha256(b"").hexdigest()
-    cfg_hash = config_sha256 or hashlib.sha256(f"default:{calib.robot_key}".encode("utf-8")).hexdigest()
-    prog_hash = program_sha256 or sh_hash
-
-    return SdkSimEvidence(
+    return SdkSimResult(
         passed=not failures,
         robot=calib.robot_key,
         serial_number=serial_number,
         calibration_sha256=calib.sha256,
-        config_sha256=cfg_hash,
-        program_sha256=prog_hash,
-        shadow_stream_sha256=sh_hash,
-        firmware_stream_sha256=fw_hash,
         samples=int(len(firmware)),
         max_joint_error_rad=max_joint_err,
         max_ee_error_m=max_ee_err,
@@ -1502,6 +1519,7 @@ def evaluate_sdk_sim_replay(
             if (step_dt_s is not None and math.isfinite(float(step_dt_s)) and float(step_dt_s) > 0.0)
             else None
         ),
+        planned_trajectory_rad=planned,
     )
 
 
@@ -1513,12 +1531,11 @@ def prepare_verified_real_motion(
     trajectory_ok: bool,
     confirm_real: bool,
     cycles: int,
-    config_sha256: str,
-    program_sha256: str,
-    sdk_evidence: SdkSimEvidence,
+    sim_result: SdkSimResult,
     expected_start_q: np.ndarray,
     live_q: np.ndarray | Callable[[], np.ndarray],
     max_drift_rad: float = 0.02,
+    hardware_program: Any = None,
     bound_connection: Any = None,
 ) -> MotionApproval:
     """Verify simulation mode is off and live arm did not drift, then issue ``MotionApproval``."""
@@ -1552,9 +1569,8 @@ def prepare_verified_real_motion(
         trajectory_ok=trajectory_ok,
         confirm_real=confirm_real,
         cycles=cycles,
-        config_sha256=config_sha256,
-        program_sha256=program_sha256,
-        sdk_evidence=sdk_evidence,
-        require_sdk_evidence=True,
+        sim_result=sim_result,
+        require_sim_result=True,
+        hardware_program=hardware_program,
         bound_connection=bound_connection,
     )

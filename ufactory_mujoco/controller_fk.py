@@ -108,7 +108,7 @@ class ScrewAxis:
 
 @dataclass(frozen=True)
 class ControllerFkIdentification:
-    """Joint origins plus the evidence that they reproduce the controller."""
+    """Joint origins plus verification residuals against the controller FK."""
 
     origins: np.ndarray
     identification_samples: int

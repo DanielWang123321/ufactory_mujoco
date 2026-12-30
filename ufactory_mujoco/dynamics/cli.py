@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
-import json
 import os
 import sys
 from collections.abc import Sequence
@@ -906,7 +904,7 @@ def _sample_hardware_poses(
                     )
                     continue
                 # Motor current includes Coulomb friction, which at standstill can be anywhere in
-                # +-frictionloss: the verdict counts only the part outside that band around the hold
+                # +-frictionloss: the check counts only the part outside that band around the hold
                 # torque, while the reports keep the measured kt_out * current.
                 kt = kt_output(runtime.model.robot_name)
                 tau_measured = kt * real.current
@@ -1312,21 +1310,6 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
             settings_before = read_controller_settings(session.arm)
-            cfg_hash = hashlib.sha256(
-                json.dumps(
-                    {
-                        "robot": runtime.model.key,
-                        "torque_source": args.torque_source,
-                        "speed": float(args.speed),
-                        "z_min_mm": float(args.z_min_mm),
-                        "move_strategy": args.move_strategy,
-                    },
-                    sort_keys=True,
-                ).encode("utf-8")
-            ).hexdigest()
-            prog_hash = hashlib.sha256(
-                json.dumps([[p.name, p.q.tolist()] for p in safe_poses], separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
             approval = authorize_dynamics_hardware_check(
                 session.arm,
                 robot=runtime.model.key,
@@ -1334,19 +1317,13 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 calibration=calibration,
                 trajectory_ok=bool(safe_poses),
                 cycles=int(args.repeats),
-                config_sha256=cfg_hash,
-                program_sha256=prog_hash,
                 bound_connection=session,
             )
             sn = approval.serial_number
             run_config.robot_sn = sn or run_config.robot_sn
             if ctx.joint_dynamics is not None and ctx.joint_dynamics.calibration is not None:
                 ctx.joint_dynamics.calibration.validate_serial(sn)
-            session.unlock_motion(
-                approval,
-                config_sha256=cfg_hash,
-                program_sha256=prog_hash,
-            )
+            session.unlock_motion(approval)
             session.ensure_ready()
             pre_motion_drift = _check_hardware_controller_settings(
                 session.arm,

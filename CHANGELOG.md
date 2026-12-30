@@ -5,6 +5,7 @@
 ### Changed
 
 - Renamed `ufactory_mujoco.preflight` to `ufactory_mujoco.trajectory_check` (`PreflightReport` -> `TrajectoryCheckReport`, `preflight_pick_place` -> `check_pick_place_trajectory`, `preflight_box_pack` -> `check_box_pack_trajectory`, `tasks.dynamics.preflight_motion` -> `check_motion_trajectory`), `safety` parameter `preflight_ok` to `trajectory_ok`, and `--report` JSON keys `"preflight"` / `"preflight_ok"` to `"trajectory_check"` / `"trajectory_ok"`.
+- Renamed `SdkSimEvidence` to `SdkSimResult` (`sdk_evidence` / `require_sdk_evidence` -> `sim_result` / `require_sim_result`) and `run_sdk_simulation` / `evaluate_sdk_sim_replay` trajectory parameter `shadow_joint_stream_rad` / `shadow` to `planned_trajectory_rad`. Real-motion verification now binds the read-only trajectory array (and optional `hardware_program` snapshot) directly and compares arrays/dt/actions with `np.array_equal` instead of in-process SHA-256 digests (`calibration_sha256` file provenance metadata is retained).
 
 ### Fixed
 
@@ -15,6 +16,7 @@
 
 - Optional Pinocchio reference backend (`dynamics.backends.PinocchioReference`, `default_urdf_for_robot`, `genesis_urdf_root`), `--reference-backend pinocchio`, and `--urdf-path` on `dynamics-sim-check` / `dynamics-hardware-check`. Tests cross-check the same MJCF with NumPy RNEA and a Jacobian-based mass matrix. `--reference-backend none --require-reference` now exits with code `2`.
 - `REPORT_SCHEMA_VERSION`, `TaskConfig.schema_version`, `KinematicsCalibration.schema_version`, `SdkSimEvidence.schema_version`, `DynamicsRunConfig.version`, and `schema_version` fields/columns from packaged configs, validation JSON/CSV/JSONL reports, and newly exported calibration YAMLs (report comparison and calibration loaders remain compatible with existing files).
+- In-process trajectory/program/config SHA-256 helpers, parameters, and report fields: `safety.stream_sha256`, `safety.hardware_program_sha256`, `tasks.hardware.program_sha256`, `HardwareProgram.sha256` / `verify_digest()`, `SdkSimResult.{config_sha256,program_sha256,shadow_stream_sha256,firmware_stream_sha256}`, `MotionApproval.{config_sha256,program_sha256}`, `config_sha256` / `program_sha256` parameters on `run_sdk_simulation`, `evaluate_sdk_sim_replay`, `authorize_real_motion`, `authorize_dynamics_hardware_check`, `prepare_verified_real_motion`, `XArmRobot`, and `unlock_motion()`, and `"program_sha256"` in task hardware / dynamics real-motion JSON reports.
 
 ## [0.3.0] - 2026-12-29
 

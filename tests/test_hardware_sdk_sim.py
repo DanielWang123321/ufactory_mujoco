@@ -1,4 +1,4 @@
-"""Offline FK/IK validation, sdk-sim replay evidence v2, and simulation cleanup safety tests."""
+"""Offline FK/IK validation, sdk-sim replay results, and simulation cleanup safety tests."""
 
 from __future__ import annotations
 
@@ -98,25 +98,25 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
         fake = FakeXArmAPI()
         physical_before = fake.physical_q[:6].copy()
         checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
-        shadow = np.linspace(
+        planned = np.linspace(
             np.zeros(6),
             np.array([0.0, -0.8, -1.2, 1.0, 0.3, 0.0]),
             8,
         )
-        evidence = run_sdk_simulation(
+        sim_result = run_sdk_simulation(
             fake,
             robot="xarm6",
             calibration=CALIB_PATH,
-            shadow_joint_stream_rad=shadow,
+            planned_trajectory_rad=planned,
             checker=checker,
             trajectory_ok=True,
             cycles=1,
             step_dt_s=0.0,
         )
-        self.assertTrue(evidence.passed, evidence.failures)
+        self.assertTrue(sim_result.passed, sim_result.failures)
         self.assertFalse(fake.is_simulation_robot)
-        self.assertEqual(evidence.samples, 8)
-        self.assertEqual(evidence.physical_joint_drift_rad, 0.0)
+        self.assertEqual(sim_result.samples, 8)
+        self.assertEqual(sim_result.physical_joint_drift_rad, 0.0)
         np.testing.assert_array_equal(fake.physical_q[:6], physical_before)
 
     def test_sdk_simulation_always_cleans_up_on_midstream_error(self):
@@ -128,13 +128,13 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
 
         fake.set_servo_angle_j = fail_servo_j
         checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
-        shadow = np.zeros((4, 6))
+        planned = np.zeros((4, 6))
         with self.assertRaisesRegex(SafetyGateError, "set_servo_angle_j failed"):
             run_sdk_simulation(
                 fake,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                shadow_joint_stream_rad=shadow,
+                planned_trajectory_rad=planned,
                 checker=checker,
                 trajectory_ok=True,
                 cycles=1,
@@ -306,33 +306,33 @@ class KinematicsAndSdkSimValidationTests(unittest.TestCase):
 
 
 
-class SdkSimEvidenceV2Tests(unittest.TestCase):
-    def _run(self, fake, shadow, robot="xarm6", calibration=CALIB_PATH, **kwargs):
+class SdkSimResultTests(unittest.TestCase):
+    def _run(self, fake, planned, robot="xarm6", calibration=CALIB_PATH, **kwargs):
         checker = CollisionChecker(model_dir(robot) / "scene.xml", ignore_pairs=[("link_base", "world")])
         with patch("ufactory_mujoco.safety.READY_SETTLE_S", 0.0):
-            return run_sdk_simulation(fake, robot=robot, calibration=calibration, shadow_joint_stream_rad=shadow,
+            return run_sdk_simulation(fake, robot=robot, calibration=calibration, planned_trajectory_rad=planned,
                                       checker=checker, trajectory_ok=True, cycles=1, step_dt_s=0.0, **kwargs)
 
-    def test_sdk_sim_evidence_records_rotation_and_flags(self):
+    def test_sdk_sim_result_records_rotation_and_flags(self):
         fake = FakeXArmAPI()
-        shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
-                             np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 6)
-        evidence = self._run(fake, shadow)
-        self.assertTrue(evidence.passed, evidence.failures)
+        planned = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
+                              np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 6)
+        sim_result = self._run(fake, planned)
+        self.assertTrue(sim_result.passed, sim_result.failures)
         # 2 * acos(1 - 1 ULP) ~= 2.98e-8 rad on float64 when identical quats dot to 1 - 1.11e-16
-        self.assertLess(evidence.max_ee_rotation_error_rad, 1e-7)
-        self.assertFalse(evidence.self_motion_allowed)
-        self.assertEqual(evidence.as_dict()["joint_limit_margin_rad"], 0.02)
+        self.assertLess(sim_result.max_ee_rotation_error_rad, 1e-7)
+        self.assertFalse(sim_result.self_motion_allowed)
+        self.assertEqual(sim_result.as_dict()["joint_limit_margin_rad"], 0.02)
 
     def test_refuses_to_start_on_a_moving_arm(self):
-        shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
+        planned = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
         moving = FakeXArmAPI()
-        moving.physical_q[:6] = shadow[0]
+        moving.physical_q[:6] = planned[0]
         moving.state = 1  # another program is executing a move
         with self.assertRaisesRegex(SafetyGateError, "in motion"):
-            self._run(moving, shadow)
+            self._run(moving, planned)
         jogged = FakeXArmAPI()
-        jogged.physical_q[:6] = shadow[0]
+        jogged.physical_q[:6] = planned[0]
         read = jogged.get_servo_angle
 
         def slow_jog(is_radian=True, is_real=False):
@@ -341,7 +341,7 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
 
         jogged.get_servo_angle = slow_jog
         with self.assertRaisesRegex(SafetyGateError, "joints moved"):
-            self._run(jogged, shadow)
+            self._run(jogged, planned)
         for fake in (moving, jogged):
             names = [call[0] for call in fake.calls]
             self.assertNotIn("motion_enable", names)
@@ -350,22 +350,22 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
     def test_report_is_strict_json_when_nothing_comes_near(self):
         # A vacuum empty grasp keeps every geometry pair beyond the query margin: min_distance is inf.
         fake = FakeXArmAPI()
-        shadow = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
-                             np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 3)
+        planned = np.linspace(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]),
+                              np.array([0.2, -0.7, -0.9, 0.3, 0.8, -0.2]), 3)
         checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")],
                                    query_margin=1e-9)
-        evidence = run_sdk_simulation(fake, robot="xarm6", calibration=CALIB_PATH, shadow_joint_stream_rad=shadow,
-                                      checker=checker, trajectory_ok=True, cycles=1, step_dt_s=0.0)
-        self.assertTrue(evidence.passed, evidence.failures)
-        self.assertEqual(evidence.min_distance_m, math.inf)
-        payload = evidence.as_dict()
+        sim_result = run_sdk_simulation(fake, robot="xarm6", calibration=CALIB_PATH, planned_trajectory_rad=planned,
+                                        checker=checker, trajectory_ok=True, cycles=1, step_dt_s=0.0)
+        self.assertTrue(sim_result.passed, sim_result.failures)
+        self.assertEqual(sim_result.min_distance_m, math.inf)
+        payload = sim_result.as_dict()
         self.assertIsNone(payload["min_distance_m"])
         self.assertEqual(json.loads(json.dumps(payload, allow_nan=False))["samples"], 3)
 
     def test_rotation_and_joint_limit_margin_are_enforced(self):
         fake = FakeXArmAPI()
         base = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
-        shadow = np.linspace(base, base + np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), 5)
+        planned = np.linspace(base, base + np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), 5)
         original = fake.set_servo_angle_j
 
         def twisted(angles=None, **kwargs):
@@ -374,17 +374,17 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
             return original(angles=q.tolist(), **kwargs)
 
         fake.set_servo_angle_j = twisted
-        evidence = self._run(fake, shadow, max_ee_rotation_error_tol_rad=0.03)
-        self.assertFalse(evidence.passed)
-        self.assertTrue(any("rotation" in f for f in evidence.failures), evidence.failures)
-        self.assertFalse(any("max joint error" in f for f in evidence.failures), evidence.failures)
+        sim_result = self._run(fake, planned, max_ee_rotation_error_tol_rad=0.03)
+        self.assertFalse(sim_result.passed)
+        self.assertTrue(any("rotation" in f for f in sim_result.failures), sim_result.failures)
+        self.assertFalse(any("max joint error" in f for f in sim_result.failures), sim_result.failures)
 
         fake = FakeXArmAPI()
         fake.physical_q[:6] = [0.0, -0.5, 0.18, 0.0, 0.9, 0.0]
         near_limit = np.tile(np.array([0.0, -0.5, 0.18, 0.0, 0.9, 0.0]), (3, 1))  # J3 upper 0.19198
-        evidence = self._run(fake, near_limit)
-        self.assertFalse(evidence.passed)
-        self.assertTrue(any("joint limits less" in f for f in evidence.failures), evidence.failures)
+        sim_result = self._run(fake, near_limit)
+        self.assertFalse(sim_result.passed)
+        self.assertTrue(any("joint limits less" in f for f in sim_result.failures), sim_result.failures)
         self.assertTrue(self._run(fake, near_limit, joint_limit_margin_rad=0.0).passed)
 
     def test_redundant_xarm7_is_compared_by_end_effector_pose(self):
@@ -402,9 +402,9 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
             return q_alt
 
         ready = np.array([0.0, -0.612697406, 0.0, 0.831413847, 0.0, 1.444111253, 0.0])
-        shadow = np.linspace(ready, ready + np.array([0.15, 0.05, 0.0, -0.05, 0.0, 0.05, 0.1]), 5)
-        shifted = [elbow_shift(q) for q in shadow]
-        self.assertGreater(max(float(np.max(np.abs(a - b))) for a, b in zip(shifted, shadow, strict=True)), 0.05)
+        planned = np.linspace(ready, ready + np.array([0.15, 0.05, 0.0, -0.05, 0.0, 0.05, 0.1]), 5)
+        shifted = [elbow_shift(q) for q in planned]
+        self.assertGreater(max(float(np.max(np.abs(a - b))) for a, b in zip(shifted, planned, strict=True)), 0.05)
 
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             calib7 = _nominal_calibration_yaml("xarm7", "xarm7_1305", sn7, Path(tmp) / "xarm7.yaml")
@@ -417,15 +417,15 @@ class SdkSimEvidenceV2Tests(unittest.TestCase):
                     return _orig(angles=_alter(np.asarray(angles, dtype=float)).tolist(), **kwargs)
 
                 fake.set_servo_angle_j = firmware
-                evidence = self._run(fake, shadow, robot="xarm7", calibration=calib7)
-                self.assertTrue(evidence.self_motion_allowed)
-                self.assertEqual(evidence.passed, expect_pass, evidence.failures)
+                sim_result = self._run(fake, planned, robot="xarm7", calibration=calib7)
+                self.assertTrue(sim_result.self_motion_allowed)
+                self.assertEqual(sim_result.passed, expect_pass, sim_result.failures)
 
 
 
 def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim():
     checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
-    shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (4, 1))
+    planned = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (4, 1))
 
     # Pre-existing simulation or unreadable flag refused before any writes (#05)
     for bad_flag in (True, None, "true"):
@@ -438,7 +438,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 fake,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                shadow_joint_stream_rad=shadow,
+                planned_trajectory_rad=planned,
                 checker=checker,
                 trajectory_ok=True,
                 cycles=1,
@@ -465,7 +465,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                     fake,
                     robot="xarm6",
                     calibration=CALIB_PATH,
-                    shadow_joint_stream_rad=shadow,
+                    planned_trajectory_rad=planned,
                     checker=checker,
                     trajectory_ok=True,
                     cycles=1,
@@ -492,7 +492,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 fake_mid,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                shadow_joint_stream_rad=shadow,
+                planned_trajectory_rad=planned,
                 checker=checker,
                 trajectory_ok=True,
                 cycles=1,
@@ -512,7 +512,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
                 fake_err,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                shadow_joint_stream_rad=shadow,
+                planned_trajectory_rad=planned,
                 checker=checker,
                 trajectory_ok=True,
                 cycles=1,
@@ -522,7 +522,7 @@ def test_sdk_simulation_aborts_if_simulation_exits_and_refuses_preexisting_sim()
 
 
 def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypatch):
-    """M1: unified SDK connector cleanup, pure replay verdict, and real-motion prechecks."""
+    """M1: unified SDK connector cleanup, pure replay result, and real-motion prechecks."""
     import builtins
 
     import mujoco
@@ -533,7 +533,6 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     from ufactory_mujoco.safety import (
         evaluate_sdk_sim_replay,
         prepare_verified_real_motion,
-        stream_sha256,
     )
 
     # 1. _sdk.connect_xarm_sdk disconnects disconnected handles and raises configured error
@@ -665,11 +664,9 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
     fk_data = mujoco.MjData(checker.model)
     safe_q = np.array([0.0, -0.5, -0.4, 0.0, 0.6, 0.0], dtype=np.float64)
     stream = np.vstack([safe_q, safe_q])
-    cfg_sha = "c" * 64
-    prog_sha = stream_sha256(stream)
 
-    clean_ev = evaluate_sdk_sim_replay(
-        shadow=stream,
+    clean_res = evaluate_sdk_sim_replay(
+        planned_trajectory_rad=stream,
         firmware=stream,
         checker=checker,
         fk_model=checker.model,
@@ -679,14 +676,13 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         calib=calib,
         serial_number=SN,
         physical_drift=0.0,
-        config_sha256=cfg_sha,
-        program_sha256=prog_sha,
+        step_dt_s=0.02,
     )
-    assert clean_ev.passed is True
-    assert clean_ev.failures == ()
+    assert clean_res.passed is True
+    assert clean_res.failures == ()
 
-    nan_drift_ev = evaluate_sdk_sim_replay(
-        shadow=stream,
+    nan_drift_res = evaluate_sdk_sim_replay(
+        planned_trajectory_rad=stream,
         firmware=stream,
         checker=checker,
         fk_model=checker.model,
@@ -696,12 +692,11 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         calib=calib,
         serial_number=SN,
         physical_drift=float("nan"),
-        config_sha256=cfg_sha,
-        program_sha256=prog_sha,
+        step_dt_s=0.02,
     )
-    assert nan_drift_ev.passed is False
+    assert nan_drift_res.passed is False
 
-    # 3. prepare_verified_real_motion enforces sim flag, live drift, and hash parity
+    # 3. prepare_verified_real_motion enforces sim flag, live drift, and program stream match
     fake_arm = FakeXArmAPI()
     fake_arm.is_simulation_robot = None
     with pytest.raises(SafetyGateError, match="unreadable or still active"):
@@ -712,9 +707,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             trajectory_ok=True,
             confirm_real=True,
             cycles=1,
-            config_sha256=cfg_sha,
-            program_sha256=prog_sha,
-            sdk_evidence=clean_ev,
+            sim_result=clean_res,
             expected_start_q=safe_q,
             live_q=safe_q,
         )
@@ -728,14 +721,17 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             trajectory_ok=True,
             confirm_real=True,
             cycles=1,
-            config_sha256=cfg_sha,
-            program_sha256=prog_sha,
-            sdk_evidence=clean_ev,
+            sim_result=clean_res,
             expected_start_q=safe_q,
             live_q=safe_q + 0.05,
         )
 
-    with pytest.raises(SafetyGateError, match="config_sha256 mismatch"):
+    from types import SimpleNamespace
+
+    mismatched_prog = SimpleNamespace(
+        dt=0.02, preposition=safe_q[None, :], stream=stream + 0.01, actions=()
+    )
+    with pytest.raises(SafetyGateError, match="does not match sdk-sim planned_trajectory_rad"):
         prepare_verified_real_motion(
             fake_arm,
             robot="xarm6",
@@ -743,11 +739,10 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
             trajectory_ok=True,
             confirm_real=True,
             cycles=1,
-            config_sha256="d" * 64,
-            program_sha256=prog_sha,
-            sdk_evidence=clean_ev,
+            sim_result=clean_res,
             expected_start_q=safe_q,
             live_q=safe_q,
+            hardware_program=mismatched_prog,
         )
 
     token = prepare_verified_real_motion(
@@ -757,9 +752,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
         trajectory_ok=True,
         confirm_real=True,
         cycles=1,
-        config_sha256=cfg_sha,
-        program_sha256=prog_sha,
-        sdk_evidence=clean_ev,
+        sim_result=clean_res,
         expected_start_q=safe_q,
         live_q=safe_q,
     )
@@ -774,9 +767,7 @@ def test_m1_connect_xarm_sdk_evaluate_replay_and_real_motion_prechecks(monkeypat
                 trajectory_ok=True,
                 confirm_real=True,
                 cycles=1,
-                config_sha256=cfg_sha,
-                program_sha256=prog_sha,
-                sdk_evidence=clean_ev,
+                sim_result=clean_res,
                 expected_start_q=safe_q,
                 live_q=bad_live,
             )
@@ -789,7 +780,7 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
 
     checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
     q0 = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
-    shadow = np.vstack([q0, q0 + 0.005, q0 + 0.01])
+    planned = np.vstack([q0, q0 + 0.005, q0 + 0.01])
 
     # 1) run_sdk_simulation rejects external STOP injected after entering sim, after preposition, or mid-stream
     for inject_stage in ("after_enter_sim", "after_preposition", "mid_stream"):
@@ -835,7 +826,7 @@ def test_mid_session_external_stop_never_reenabled_in_sdk_sim_or_real_handoff():
                     fake,
                     robot="xarm6",
                     calibration=CALIB_PATH,
-                    shadow_joint_stream_rad=shadow,
+                    planned_trajectory_rad=planned,
                     checker=checker,
                     trajectory_ok=True,
                     cycles=1,
@@ -941,7 +932,7 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
     """Issue 4: get_state() OSError at cleanup entry still sends STOP and exits sim without ready restore."""
     checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
     q0 = np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
-    shadow = np.vstack([q0, q0 + np.array([0.002, 0.0, 0.0, 0.0, 0.0, 0.0])])
+    planned = np.vstack([q0, q0 + np.array([0.002, 0.0, 0.0, 0.0, 0.0, 0.0])])
 
     fake = FakeXArmAPI()
     fake.state = 2
@@ -973,7 +964,7 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
                 fake,
                 robot="xarm6",
                 calibration=CALIB_PATH,
-                shadow_joint_stream_rad=shadow,
+                planned_trajectory_rad=planned,
                 checker=checker,
                 trajectory_ok=True,
                 cycles=1,
@@ -997,7 +988,7 @@ def test_sdk_sim_cleanup_attempts_stop_and_exit_when_get_state_raises_oserror():
 
 def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
     """H01: sdk-sim keeps simulation enabled on set_state(4) non-zero, exception, or non-4 readback."""
-    shadow = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
+    planned = np.tile(np.array([0.0, -0.5, -0.4, 0.0, 0.9, 0.0]), (3, 1))
     checker = CollisionChecker(model_dir("xarm6") / "scene.xml", ignore_pairs=[("link_base", "world")])
 
     for mode in ("nonzero", "exception", "readback_2"):
@@ -1027,7 +1018,7 @@ def test_h01_sdk_sim_cleanup_refuses_exit_when_stop_unconfirmed() -> None:
                     fake,
                     robot="xarm6",
                     calibration=CALIB_PATH,
-                    shadow_joint_stream_rad=shadow,
+                    planned_trajectory_rad=planned,
                     checker=checker,
                     trajectory_ok=True,
                     cycles=1,

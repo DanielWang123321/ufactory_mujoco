@@ -215,7 +215,6 @@ class CliAndDynamicsGateTests(unittest.TestCase):
             self.assertTrue(rep_ok["success"], rep_ok["failures"])
             self.assertEqual(rep_ok["trajectory_check"]["start_q_rad"], [0.0, -0.5, -0.4, 0.0, 0.9, 0.0])
             self.assertTrue(rep_ok["sdk_sim"]["passed"])
-            self.assertEqual(rep_ok["real_motion"]["program_sha256"], rep_ok["sdk_sim"]["program_sha256"])
             self.assertGreater(rep_ok["real_motion"]["stream"]["sent_samples"], 0)
             sim_on = fake.calls.index(("set_simulation_robot", (True,)))
             sim_off = fake.calls.index(("set_simulation_robot", (False,)))
@@ -654,7 +653,6 @@ def _empty_hardware_program() -> hardware.HardwareProgram:
         min_distance_m=0.1,
         min_floor_clearance_m=0.1,
         finger_states_checked=False,
-        sha256=hardware.program_sha256(0.02, pre, stream, ()),
     )
 
 

@@ -351,9 +351,10 @@ def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(
     )
     assert rc == 130
     assert call_order == ["unlock", "ensure_ready"]
+    fake_session.unlock_motion.assert_called_once()
     unlock_args, unlock_kwargs = fake_session.unlock_motion.call_args
-    assert unlock_kwargs["config_sha256"] == unlock_args[0].config_sha256
-    assert unlock_kwargs["program_sha256"] == unlock_args[0].program_sha256
+    assert unlock_kwargs == {}
+    assert unlock_args[0].scope == "dynamics-hardware-check"
     fake_session.stop.assert_called()
     fake_session.return_home.assert_not_called()
     assert csv_path.is_file() and jsonl_path.is_file()

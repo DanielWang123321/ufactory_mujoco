@@ -24,7 +24,7 @@ from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker, _edge_free
 from ..robotiq import ROBOTIQ_GRIPPER_KEYS, robotiq_gap_m_to_sim_drive
-from ..safety import SafetyGateError, _strict_int, hardware_program_sha256
+from ..safety import SafetyGateError, _strict_int
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
 from ..trajectory_check import held_object_context
 from ..xarm_robot import XArmRobot
@@ -127,7 +127,7 @@ class ProgramAction:
 
 @dataclass(frozen=True)
 class HardwareProgram:
-    """Deploy move plus one joint stream with gripper actions, bound by ``sha256``."""
+    """Deploy move plus one joint stream with gripper actions."""
 
     dt: float
     preposition: np.ndarray   # (M, n) deploy waypoints from the measured pose; [-1] == stream[0]
@@ -137,7 +137,6 @@ class HardwareProgram:
     min_distance_m: float         # closest checker contact (the checker's own metric, as in sdk-sim)
     min_floor_clearance_m: float  # lowest tool point above the model floor, fingers as commanded
     finger_states_checked: bool
-    sha256: str
 
     def __post_init__(self) -> None:
         pre = np.array(self.preposition, dtype=np.float64, copy=True)
@@ -146,15 +145,6 @@ class HardwareProgram:
         stream.setflags(write=False)
         object.__setattr__(self, "preposition", pre)
         object.__setattr__(self, "stream", stream)
-
-    def verify_digest(self) -> str:
-        """Recompute the SHA-256 from array contents and refuse mismatches."""
-        computed = program_sha256(self.dt, self.preposition, self.stream, self.actions)
-        if computed != self.sha256:
-            raise SafetyGateError(
-                "hardware program digest mismatch: contents do not match HardwareProgram.sha256"
-            )
-        return computed
 
     def chunks(self) -> list[tuple[int, int, str | None]]:
         """``(first, last, action)`` stream ranges between gripper actions; ``last`` is inclusive."""
@@ -177,7 +167,6 @@ class HardwareProgram:
             "samples": int(len(self.stream)),
             "duration_s": round((len(self.stream) - 1) * self.dt, 4),
             "preposition_waypoints": int(len(self.preposition)),
-            "sha256": self.sha256,
             "min_distance_m": _finite_or_none(self.min_distance_m),
             "min_floor_clearance_mm": (None if not math.isfinite(self.min_floor_clearance_m)
                                        else round(self.min_floor_clearance_m * 1000.0, 2)),
@@ -185,17 +174,6 @@ class HardwareProgram:
             "segments": [seg.as_dict() for seg in self.segments],
             "actions": [{"index": act.index, "action": act.action} for act in self.actions],
         }
-
-
-def program_sha256(dt: float, preposition: np.ndarray, stream: np.ndarray,
-                   actions: tuple[ProgramAction, ...]) -> str:
-    """SHA-256 binding the deploy waypoints, the joint stream, its rate and the gripper actions."""
-    return hardware_program_sha256(
-        dt,
-        preposition,
-        stream,
-        tuple((act.index, act.action) for act in actions),
-    )
 
 
 # -- finger states for collision checks --------------------------------------------------------
@@ -649,7 +627,6 @@ def compile_hardware_program(robot: Any, report: Any, task: Any, checker: Collis
         min_distance_m=min_dist,
         min_floor_clearance_m=clearance,
         finger_states_checked=bool(states.enabled),
-        sha256=program_sha256(dt, preposition, stream, acts),
     )
 
 
@@ -665,7 +642,6 @@ def execute_hardware_program(robot: Any, program: HardwareProgram, *, grasp_gap_
     nothing was measured). On a failure the arm is stopped and the exception carries on, with the
     partial record in ``exc.hardware_record``.
     """
-    program.verify_digest()
     jaw = robot.gripper_kind == "jaw"
     vacuum = robot.gripper_kind == "vacuum"
     record: dict[str, Any] = {"streams": [], "gripper_status": {}, "gripper_actuated": False}
