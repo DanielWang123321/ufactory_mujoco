@@ -195,14 +195,14 @@ def test_n01_sim_gripper_enforces_c31_collision_latch_across_backends() -> None:
 
     from ufactory_mujoco import CollisionMonitorError
 
-    recipes = (
+    assemblies = (
         "xarm6_with_gripper",
         "xarm6_with_bio_gripper",
         "xarm6_with_robotiq_2f_85",
         "lite6_with_gripper",
     )
-    for recipe_name in recipes:
-        with SimRobot(recipe_name, collision_sensitivity=5, collision_rebound=False, viewer=False) as robot:
+    for model_name in assemblies:
+        with SimRobot(model_name, collision_sensitivity=5, collision_rebound=False, viewer=False) as robot:
             sg = robot.sim_gripper
             assert sg is not None and sg.has_actuator
             robot.open_gripper(wait=False)
@@ -245,8 +245,8 @@ def test_c31_pauses_preexisting_gripper_travel_and_resumes_on_new_command() -> N
     """Boundary 1 (Plan A): C31 pauses in-flight calibrated jaw travel while holding grip; new command resumes."""
     from ufactory_mujoco import CollisionMonitorError
 
-    for recipe_name in ("xarm6_with_gripper", "xarm6_with_bio_gripper"):
-        with SimRobot(recipe_name, collision_sensitivity=5, collision_rebound=True, viewer=False) as robot:
+    for model_name in ("xarm6_with_gripper", "xarm6_with_bio_gripper"):
+        with SimRobot(model_name, collision_sensitivity=5, collision_rebound=True, viewer=False) as robot:
             sg = robot.sim_gripper
             assert sg is not None
             robot.open_gripper(wait=True)
@@ -300,12 +300,12 @@ def test_factory_default_lite6_span_actuator_validation_and_atomic_speed_resume(
             create_sim_gripper(m, d, get_gripper_spec("lite6_gripper"), actuator_id=aid, open_ctrl=0.0089)
 
     # 10 & 11: Binding to an unrelated arm actuator fails with zero mutation; failed command preserves speed cache.
-    for recipe, spec_name in (
+    for composed_name, spec_name in (
         ("xarm6_with_gripper", "gripper_g2"),
         ("xarm6_with_bio_gripper", "bio_gripper_g2"),
         ("lite6_with_gripper", "lite6_gripper"),
     ):
-        with SimRobot(resolve_model_path(recipe), viewer=False) as robot:
+        with SimRobot(resolve_model_path(composed_name), viewer=False) as robot:
             m, d = robot.model, robot.data
             before_limited = m.actuator_ctrllimited.copy()
             before_forcerange = m.actuator_forcerange.copy()
@@ -396,8 +396,8 @@ def test_s1_create_sim_gripper_rejects_spec_conflicts_without_mutation() -> None
         ("lite6_with_gripper", "bio_gripper_g2", "finger_actuator"),
         ("xarm6_with_gripper", "vacuum_gripper", None),
     )
-    for recipe, bad_spec, act_name in conflicts:
-        with SimRobot(resolve_model_path(recipe), viewer=False) as robot:
+    for composed_name, bad_spec, act_name in conflicts:
+        with SimRobot(resolve_model_path(composed_name), viewer=False) as robot:
             m, d = robot.model, robot.data
             before_limited = m.actuator_ctrllimited.copy()
             before_forcerange = m.actuator_forcerange.copy()

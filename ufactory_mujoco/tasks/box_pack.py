@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Box-packing showcase for five arm and gripper pairs.
+"""Box-packing task for five arm and gripper pairs.
 
 Geometry, speed and grasp gap come from the box_pack presets in configs/default.yaml.
 Each cycle picks one feed cube, transports it above the box, and releases it
@@ -246,7 +246,7 @@ def _load(robot: str | None, gripper: str | None, executor: str | None, config: 
     extra: dict = {"box_pack": {"speed_scale": speed}} if speed is not None else {}
     if base_plate:
         extra["base_plate"] = True
-    return _common.load_overlay("box_pack", robot, gripper, executor, config, extra or None)
+    return _common.load_config_overrides("box_pack", robot, gripper, executor, config, extra or None)
 
 
 def main(argv=None) -> None:

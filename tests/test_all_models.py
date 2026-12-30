@@ -18,7 +18,7 @@ from ufactory_mujoco import (
     resolve_model_path,
 )
 from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model, compose_spec, initial_keyframe, is_composed_model
-from ufactory_mujoco.robots import RECIPES, TASK_GRIPPERS, needs_combo_init
+from ufactory_mujoco.robots import MODEL_ASSEMBLIES, TASK_GRIPPERS, needs_combo_init
 
 ALL_MODELS = [
     "xarm6",
@@ -485,9 +485,9 @@ class AllModelsLoadingTest(unittest.TestCase):
                 rail_act = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, "al0700_position")
                 self.assertEqual(float(m.key(home).qpos[int(m.jnt_qposadr[rail_jnt])]), 0.0)
                 self.assertEqual(float(m.key(home).ctrl[rail_act]), 0.0)
-            recipe = RECIPES.get(name)
+            assembly = MODEL_ASSEMBLIES.get(name)
             init = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "init")
-            self.assertEqual(init >= 0, needs_combo_init(recipe))
+            self.assertEqual(init >= 0, needs_combo_init(assembly))
             if init < 0:
                 self.assertEqual(initial_keyframe(m), 0)
                 return

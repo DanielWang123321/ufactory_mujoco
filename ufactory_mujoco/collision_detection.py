@@ -736,11 +736,11 @@ class BatchedCurrentCollisionDetector(_BaseCurrentCollisionDetector):
         """Serialize credit integrators as pure NumPy arrays."""
         return {"credits": self._credits.copy()}
 
-    def load_state_dict(self, payload: Mapping[str, Any]) -> None:
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore validated credit integrators and clear ``last_result``."""
-        if not isinstance(payload, Mapping) or "credits" not in payload:
+        if not isinstance(state_dict, Mapping) or "credits" not in state_dict:
             raise ValueError("collision detector state_dict must contain 'credits'")
-        credits = np.asarray(payload["credits"], dtype=np.float64)
+        credits = np.asarray(state_dict["credits"], dtype=np.float64)
         if credits.shape != (self._num_envs, self._dof):
             raise ValueError(
                 f"credits must have shape ({self._num_envs}, {self._dof}), got {credits.shape}"

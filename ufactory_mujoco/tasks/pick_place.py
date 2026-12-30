@@ -243,7 +243,7 @@ def run_pick_place(robot: SimRobot, config, cycles: int = 1, *,
 def _load(robot: str | None, gripper: str | None, executor: str | None, config: str | None, *,
           base_plate: bool = False):
     extra = {"base_plate": True} if base_plate else None
-    return _common.load_overlay("pick_place", robot, gripper, executor, config, extra)
+    return _common.load_config_overrides("pick_place", robot, gripper, executor, config, extra)
 
 
 def main(argv=None) -> None:

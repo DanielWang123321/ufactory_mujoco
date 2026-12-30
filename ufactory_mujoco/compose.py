@@ -34,18 +34,18 @@ from .joint_dynamics import (
 from .robots import (
     ARMS,
     BASE_PLATE_MOUNT,
+    MODEL_ASSEMBLIES,
     MODEL_CATEGORIES,
     PART_CATEGORY,
-    RECIPES,
     TOOLS,
     WHEEL_EXCLUDED_CAMERAS,
     ConfigError,
+    ModelAssembly,
     ModelResourceError,
-    Recipe,
     model_dir,
 )
 
-COMPOSED_MODELS: tuple[str, ...] = tuple(RECIPES)
+COMPOSED_MODELS: tuple[str, ...] = tuple(MODEL_ASSEMBLIES)
 _EMPTY_PREFIX = "Attaching a spec with an empty prefix"
 _DEFAULT_SITE_RGBA = (0.5, 0.5, 0.5, 1.0)
 _STUB = b"<mujoco><worldbody/></mujoco>"
@@ -53,7 +53,7 @@ _STUB = b"<mujoco><worldbody/></mujoco>"
 
 def is_composed_model(name: str) -> bool:
     """Return True if ``name`` is a composite built at runtime."""
-    return name in RECIPES
+    return name in MODEL_ASSEMBLIES
 
 
 def _round(values) -> list[float]:
@@ -110,25 +110,25 @@ def _missing_part_error(part_name: str, xml_path: Path) -> ModelResourceError:
     return ModelResourceError(f"Model part '{part_name}' XML does not exist: {xml_path}")
 
 
-def _recipe_required_parts(recipe: Recipe) -> tuple[str, ...]:
+def _assembly_required_parts(assembly: ModelAssembly) -> tuple[str, ...]:
     parts: list[str] = []
-    if recipe.arm is not None:
-        parts.append(recipe.arm)
-    if recipe.base_plate:
-        if recipe.arm not in BASE_PLATE_MOUNT:
-            raise ConfigError(f"{recipe.arm} has no mounting base plate")
-        parts.append(BASE_PLATE_MOUNT[recipe.arm][0])
-    if recipe.linear_motor:
+    if assembly.arm is not None:
+        parts.append(assembly.arm)
+    if assembly.base_plate:
+        if assembly.arm not in BASE_PLATE_MOUNT:
+            raise ConfigError(f"{assembly.arm} has no mounting base plate")
+        parts.append(BASE_PLATE_MOUNT[assembly.arm][0])
+    if assembly.linear_motor:
         parts.append("al0700")
-    if recipe.ft_sensor:
+    if assembly.ft_sensor:
         parts.append("ft_sensor")
-    if recipe.tool is not None:
-        adapter = TOOLS[recipe.tool].adapter
+    if assembly.tool is not None:
+        adapter = TOOLS[assembly.tool].adapter
         if adapter:
             parts.append(adapter)
-        parts.append(recipe.tool)
-    if recipe.camera is not None:
-        parts.extend(("camera_stand", recipe.camera))
+        parts.append(assembly.tool)
+    if assembly.camera is not None:
+        parts.extend(("camera_stand", assembly.camera))
     return tuple(parts)
 
 
@@ -227,19 +227,21 @@ def _mount_camera(stand: mujoco.MjSpec, camera: str, root: Path) -> None:
 KeySpec = tuple[str, list[float], list[float]]
 
 
-def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, dict[str, Any], list[KeySpec]]:
-    """Model spec of ``recipe``, the scene adjustments it needs, and deferred keyframes."""
-    scene: dict[str, Any] = {"env": recipe.arm or "camera_stand"}
-    if recipe.arm is None:
-        if recipe.camera is None:
-            raise ValueError(f"recipe {name!r} has neither arm nor camera")
+def _build_robot(
+    assembly: ModelAssembly, name: str, root: Path
+) -> tuple[mujoco.MjSpec, dict[str, Any], list[KeySpec]]:
+    """Model spec of ``assembly``, the scene adjustments it needs, and deferred keyframes."""
+    scene: dict[str, Any] = {"env": assembly.arm or "camera_stand"}
+    if assembly.arm is None:
+        if assembly.camera is None:
+            raise ValueError(f"assembly {name!r} has neither arm nor camera")
         spec = _part("camera_stand", root)
-        _mount_camera(spec, recipe.camera, root)
+        _mount_camera(spec, assembly.camera, root)
         spec.modelname = name
         return spec, scene, []
 
-    arm = recipe.arm
-    if recipe.linear_motor:
+    arm = assembly.arm
+    if assembly.linear_motor:
         spec = _part("al0700", root)
         arm_part = _part(arm, root)
         arm_keys = [(k.name, list(k.qpos), list(k.ctrl)) for k in arm_part.keys]
@@ -251,7 +253,7 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
         spec.add_exclude(bodyname1="al0700_fixed", bodyname2="link_base")
         scene["env"] = "al0700"
         scene["statistic"] = robots.AL0700_STATISTIC
-    elif recipe.base_plate:
+    elif assembly.base_plate:
         plate, pos, yaw = robots.BASE_PLATE_MOUNT[arm]
         spec = _part(plate, root)
         arm_part = _part(arm, root)
@@ -278,66 +280,66 @@ def _build_robot(recipe: Recipe, name: str, root: Path) -> tuple[mujoco.MjSpec, 
     site_style = (list(anchor.size), list(anchor.rgba), anchor.group)
     tails: list[tuple[list[float], list[float]]] = []
     tool_site = "attachment_site"
-    if recipe.ft_sensor:
+    if assembly.ft_sensor:
         if arm not in robots.COMBO_READY:
             raise ValueError(f"ft_sensor is not supported on {arm!r}")
         _mount(spec, _part("ft_sensor", root), "ft_sensor_base", site_rgba=site_style[1])
         scene["headlight_specular"] = list(_env("ft_sensor", root).visual.headlight.specular)
-    if recipe.tool is not None:
-        tool_cfg = TOOLS[recipe.tool]
+    if assembly.tool is not None:
+        tool_cfg = TOOLS[assembly.tool]
         if tool_cfg.adapter is not None:
-            adapter_pos = (0, 0, robots.STAND_FLANGE_LIFT if recipe.camera is not None else 0.0)
+            adapter_pos = (0, 0, robots.STAND_FLANGE_LIFT if assembly.camera is not None else 0.0)
             _mount(spec, _part(tool_cfg.adapter, root), tool_cfg.adapter, site=tool_site,
                    pos=adapter_pos, quat=None, site_rgba=site_style[1])
             spec.add_exclude(bodyname1=flange, bodyname2=tool_cfg.adapter)
-            if recipe.ft_sensor:
+            if assembly.ft_sensor:
                 spec.add_exclude(bodyname1="ft_sensor_base", bodyname2=tool_cfg.adapter)
-            if recipe.camera is not None:
+            if assembly.camera is not None:
                 spec.add_exclude(bodyname1="camera_stand", bodyname2=tool_cfg.adapter)
             spec.body(tool_cfg.adapter).add_site(name="_adapter_tool_mount", pos=[0, 0, robots.ROBOTIQ_MOUNTING_LIFT])
-            scene.setdefault("headlight_specular", list(_env(recipe.tool, root).visual.headlight.specular))
-            tails.append(_mount_tool(spec, recipe.tool, root, site="_adapter_tool_mount", flange=tool_cfg.adapter,
+            scene.setdefault("headlight_specular", list(_env(assembly.tool, root).visual.headlight.specular))
+            tails.append(_mount_tool(spec, assembly.tool, root, site="_adapter_tool_mount", flange=tool_cfg.adapter,
                                      prev=flange, site_style=site_style, pos=(0, 0, 0), quat=None))
         else:
             tool_pos: tuple[float, ...] = (0, 0, 0)
             tool_quat: tuple[float, ...] | None = None
-            if recipe.tool == "bio_gripper_g2":
+            if assembly.tool == "bio_gripper_g2":
                 tool_pos, tool_quat = robots.BIO_GRIPPER_MOUNT[arm]
                 scene.setdefault("headlight_specular", list(_env("bio_gripper_g2", root).visual.headlight.specular))
             else:
-                if recipe.tool == "gripper_g2":
+                if assembly.tool == "gripper_g2":
                     scene.setdefault("headlight_specular", list(_env("gripper_g2", root).visual.headlight.specular))
-                if recipe.camera is not None:
+                if assembly.camera is not None:
                     tool_pos = (0, 0, robots.STAND_FLANGE_LIFT)
-            tails.append(_mount_tool(spec, recipe.tool, root, site=tool_site, flange=flange, prev=prev,
+            tails.append(_mount_tool(spec, assembly.tool, root, site=tool_site, flange=flange, prev=prev,
                                      site_style=site_style, pos=tool_pos, quat=tool_quat))
-        if recipe.ft_sensor:
+        if assembly.ft_sensor:
             spec.add_exclude(bodyname1="ft_sensor_base", bodyname2=tool_cfg.root)
-    if recipe.camera is not None:
+    if assembly.camera is not None:
         scene.setdefault("headlight_specular", list(_env("camera_stand", root).visual.headlight.specular))
-        if recipe.tool is None:
+        if assembly.tool is None:
             spec.site("attachment_site").pos = [0, 0, robots.STAND_FLANGE_LIFT]
         stand = _part("camera_stand", root)
         stand.body("camera_stand").quat = list(robots.STAND_FLANGE_QUAT)
-        _mount_camera(stand, recipe.camera, root)
+        _mount_camera(stand, assembly.camera, root)
         # The AI1500 skirt wraps the arm flange, so with the sensor the stand sits on its output face.
-        stand_parent = "ft_sensor_output" if recipe.ft_sensor else flange
+        stand_parent = "ft_sensor_output" if assembly.ft_sensor else flange
         _attach(spec, stand, frame=spec.body(stand_parent).add_frame(), site_rgba=site_style[1])
-        if recipe.ft_sensor:
+        if assembly.ft_sensor:
             spec.add_exclude(bodyname1="ft_sensor_base", bodyname2="camera_stand")
-    if (recipe.tool is not None or recipe.camera is not None) and not recipe.linear_motor:
+    if (assembly.tool is not None or assembly.camera is not None) and not assembly.linear_motor:
         scene["statistic"] = robots.COMBO_STATISTIC[arm]
 
-    mounted = recipe.tool is not None or recipe.camera is not None or recipe.ft_sensor
+    mounted = assembly.tool is not None or assembly.camera is not None or assembly.ft_sensor
     if mounted and arm in robots.COMBO_READY:
         ready = [float(v) for v in robots.COMBO_READY[arm]]
         zero = [0.0] * len(ready)
         arm_keys = [("home", zero, zero), ("ready", ready, ready)]
-        if robots.needs_combo_init(recipe):
+        if robots.needs_combo_init(assembly):
             arm_keys.append(("init", ready, ready))
-    if mounted or recipe.linear_motor:
-        qhead = [0.0] if recipe.linear_motor else []
-        chead = [0.0] if recipe.linear_motor else []
+    if mounted or assembly.linear_motor:
+        qhead = [0.0] if assembly.linear_motor else []
+        chead = [0.0] if assembly.linear_motor else []
         qtail = [v for qpos, _ in tails for v in qpos]
         ctail = [v for _, ctrl in tails for v in ctrl]
         pending_keys = [
@@ -385,17 +387,17 @@ def _to_xml(spec: mujoco.MjSpec) -> str:
         return out.read_text(encoding="utf-8")
 
 
-def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, gripper=None, camera=None,
-                camera_stand=False, linear_motor=False) -> tuple[str, Recipe]:
+def _assembly_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, gripper=None, camera=None,
+                  camera_stand=False, linear_motor=False) -> tuple[str, ModelAssembly]:
     has_components = any((arm is not None, base_plate, ft_sensor, gripper is not None,
                           camera is not None, camera_stand, linear_motor))
     if name is not None:
         if has_components:
             raise ValueError("Specify either a model name or custom composition arguments, not both")
-        recipe = RECIPES.get(name)
-        if recipe is None:
-            raise ValueError(f"Unknown model or recipe: {name!r}")
-        return name, recipe
+        assembly = MODEL_ASSEMBLIES.get(name)
+        if assembly is None:
+            raise ValueError(f"Unknown model or assembly: {name!r}")
+        return name, assembly
     if not has_components:
         raise ValueError("Specify either a model name or at least one component")
     if linear_motor and base_plate:
@@ -425,12 +427,12 @@ def _recipe_for(name: str | None, arm=None, base_plate=False, ft_sensor=False, g
     parts = [p for p, on in (("al0700", linear_motor), ("base_plate", base_plate), ("ft_sensor", ft_sensor)) if on]
     parts += [p for p in (gripper, camera) if p]
     model_name = f"{arm or 'camera_stand'}_with_{'_and_'.join(parts)}" if parts else arm
-    return model_name, Recipe(arm, gripper, ft_sensor, camera, base_plate, linear_motor)
+    return model_name, ModelAssembly(arm, gripper, ft_sensor, camera, base_plate, linear_motor)
 
 
 @functools.lru_cache(maxsize=256)
-def _composite_xml(name: str, recipe: Recipe, scene: bool, root: Path) -> str:
-    spec, adjust, keys = _build_robot(recipe, name, root)
+def _composite_xml(name: str, assembly: ModelAssembly, scene: bool, root: Path) -> str:
+    spec, adjust, keys = _build_robot(assembly, name, root)
     if scene:
         spec.modelname = f"{name} scene"
         _add_env(spec, _scene_env(adjust, root))
@@ -452,7 +454,7 @@ def _xml(name: str | None, scene: bool, models_root: Path | None, **components) 
     has_components = any(_is_component_set(v) for v in components.values())
     if name is not None and has_components:
         raise ValueError("Specify either a model name or custom composition arguments, not both")
-    static = name if name is not None and name not in RECIPES else None
+    static = name if name is not None and name not in MODEL_ASSEMBLIES else None
     if static is None and name is None:
         arm = components.get("arm")
         if arm in ARMS and not any(_is_component_set(v) for k, v in components.items() if k != "arm"):
@@ -472,8 +474,8 @@ def _xml(name: str | None, scene: bool, models_root: Path | None, **components) 
         if static in PART_CATEGORY:
             target_file = static_dir / ("scene.xml" if scene else f"{static}.xml")
             raise _missing_part_error(static, target_file)
-    model_name, recipe = _recipe_for(name, **components)
-    return _composite_xml(model_name, recipe, scene, root)
+    model_name, assembly = _assembly_for(name, **components)
+    return _composite_xml(model_name, assembly, scene, root)
 
 
 def compose_spec(
@@ -547,10 +549,10 @@ _TASK_NOSLIP_ITERATIONS = 3
 
 def _build_task_xml(robot: str, task: str, params: Any, root: Path, gripper: str, base_plate: bool = False) -> str:
     name = robots.combo_name(robot, gripper)
-    recipe = RECIPES[name]
+    assembly = MODEL_ASSEMBLIES[name]
     if base_plate:
-        recipe = dataclasses.replace(recipe, base_plate=True)
-    spec, adjust, keys = _build_robot(recipe, name, root)
+        assembly = dataclasses.replace(assembly, base_plate=True)
+    spec, adjust, keys = _build_robot(assembly, name, root)
     spec.modelname = f"{name} {task} scene"
     env = _env(robot, root)
     env.stat.center = list(robots.TASK_STATISTIC_CENTER[(robot, task)])
@@ -651,8 +653,8 @@ def available_models(models_root: Path | None = None) -> list[str]:
     if not static:
         return []
     composed = {
-        name for name, recipe in RECIPES.items()
-        if all(part in static for part in _recipe_required_parts(recipe))
+        name for name, assembly in MODEL_ASSEMBLIES.items()
+        if all(part in static for part in _assembly_required_parts(assembly))
     }
     return sorted(static | composed)
 
@@ -793,7 +795,7 @@ def select_arm_scene(robot: str, gripper: str | None, scene: str) -> tuple[Path 
     if gripper is None:
         return _require_file(model_dir(robot, root) / "scene.xml"), None
     name = robots.combo_name(robot, gripper)
-    if name not in RECIPES:
+    if name not in MODEL_ASSEMBLIES:
         raise ConfigError(f"{robot} + {gripper} MJCF is not built yet")
     _require_parts(robot, gripper, root)
     return None, name
@@ -808,7 +810,7 @@ def _require_file(path: Path) -> Path:
 def _require_parts(robot: str, gripper: str | None, root: Path | None = None) -> None:
     resolved = _resolve_root(root)
     parts: Sequence[str] = (
-        _recipe_required_parts(RECIPES[robots.combo_name(robot, gripper)]) if gripper else (robot,)
+        _assembly_required_parts(MODEL_ASSEMBLIES[robots.combo_name(robot, gripper)]) if gripper else (robot,)
     )
     for part in parts:
         part_dir = model_dir(part, resolved)

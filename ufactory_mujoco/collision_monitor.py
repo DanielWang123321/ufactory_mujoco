@@ -111,7 +111,7 @@ def collision_result_to_event_dict(
     time_s: float | None = None,
 ) -> dict[str, Any]:
     """Convert a :class:`CollisionCheckResult` into a strict JSON-serializable dict."""
-    payload: dict[str, Any] = {
+    event_dict: dict[str, Any] = {
         "triggered": bool(result.triggered),
         "error_code": int(result.error_code) if result.triggered else 0,
         "sensitivity": int(result.sensitivity),
@@ -130,10 +130,10 @@ def collision_result_to_event_dict(
         "message": str(result.message),
     }
     if step is not None:
-        payload["step"] = int(step)
+        event_dict["step"] = int(step)
     if time_s is not None:
-        payload["time_s"] = float(time_s)
-    return payload
+        event_dict["time_s"] = float(time_s)
+    return event_dict
 
 
 @dataclass(frozen=True)
@@ -248,7 +248,7 @@ class ArmCollisionMonitor:
 
         inferred_robot = robot_key if robot_key is not None else arm_for_model_name(model_name(model))
         self._robot_key = str(inferred_robot) if inferred_robot is not None else (model_name(model) or "arm")
-        self._canonical_arm: str | None = (
+        self._standard_arm: str | None = (
             str(inferred_robot) if inferred_robot is not None else None
         )
 
@@ -264,12 +264,12 @@ class ArmCollisionMonitor:
         phys_order = resolve_actuator_physical_order(
             model,
             self._act_ids.tolist(),
-            robot_key=self._canonical_arm,
+            robot_key=self._standard_arm,
         )
 
         joint_coeffs: CollisionJointCoefficients | None = None
-        if (self._canonical_arm is not None or phys_order is not None) and self._dof > 0:
-            coeff_key = self._canonical_arm if self._canonical_arm is not None else self._robot_key
+        if (self._standard_arm is not None or phys_order is not None) and self._dof > 0:
+            coeff_key = self._standard_arm if self._standard_arm is not None else self._robot_key
             base_coeffs = resolve_joint_coefficients(coeff_key, self._dof)
             if phys_order is not None:
                 order_idx = list(phys_order)
@@ -443,10 +443,10 @@ class ArmCollisionMonitor:
         if self._include_friction:
             dyn_model.opt.disableflags &= ~int(mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS)
             if (
-                self._canonical_arm is not None
+                self._standard_arm is not None
                 and not np.any(np.abs(dyn_model.dof_frictionloss[self._dyn_dof_ids]) > 1e-6)
             ):
-                raw_fl = profile_values(self._canonical_arm, "raw").frictionloss
+                raw_fl = profile_values(self._standard_arm, "raw").frictionloss
                 if len(raw_fl) == self._dof:
                     dyn_model.dof_frictionloss[self._dyn_dof_ids] = np.asarray(raw_fl, dtype=np.float64)
         else:

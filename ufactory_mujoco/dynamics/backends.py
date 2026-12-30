@@ -15,7 +15,7 @@ from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, app
 from ..planning import CollisionChecker
 from ..robots import model_dir
 from .arm import ArmDynamics
-from .profiles import RobotRuntimeProfile, canonical_robot_name, get_robot_runtime_profile
+from .profiles import RobotRuntimeProfile, get_robot_runtime_profile, normalize_robot_name
 from .report import (
     POS_ERR_TOL,
     SATURATION_MARGIN,
@@ -86,7 +86,7 @@ def load_reference_backend(
             raise ValueError("Reference backend is required but disabled ('none').")
         return None
 
-    name = canonical_robot_name(robot_key)
+    name = normalize_robot_name(robot_key)
     resolved_model = Path(model_path) if model_path is not None else model_dir(name) / f"{name}.xml"
 
     if choice in {"auto", "mujoco-rnea"}:

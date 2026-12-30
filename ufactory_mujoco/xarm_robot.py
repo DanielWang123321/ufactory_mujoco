@@ -40,7 +40,7 @@ from .bio_g2 import (
 from .calibration import (
     KinematicsCalibration,
     apply_calibration_to_model,
-    canonical_robot_key,
+    normalize_robot_key,
     read_tcp_offset,
 )
 from .collision_detection import MAX_COLLISION_SENSITIVITY, MIN_COLLISION_SENSITIVITY
@@ -382,7 +382,7 @@ class XArmRobot(RobotInterface):
         if config_sha256 is not None and (not isinstance(config_sha256, str) or not config_sha256.strip()):
             raise ValueError("config_sha256 must be a non-empty string when provided")
         self.ip = str(ip)
-        self.robot_key = canonical_robot_key(robot)
+        self.robot_key = normalize_robot_key(robot)
         self.gripper_name = gripper
         self.read_only = bool(read_only)
         self._max_joint_speed_rad_s = max_speed
@@ -800,7 +800,7 @@ class XArmRobot(RobotInterface):
         if code is None or code != 0:
             raise SafetyGateError(f"get_joint_states failed with SDK code {raw_code!r}")
         if not isinstance(states, (tuple, list)) or len(states) < 3:
-            raise SafetyGateError(f"get_joint_states returned invalid payload: {states!r}")
+            raise SafetyGateError(f"get_joint_states returned invalid data: {states!r}")
         pos, vel, _eff = states[0], states[1], states[2]
         raw_t = self._arm.get_joints_torque()
         if not isinstance(raw_t, (tuple, list)) or len(raw_t) != 2:

@@ -527,9 +527,9 @@ def test_p0_hardware_program_preposition_detour_json_and_suction_cleanup():
         hardware.compile_hardware_program(robot, bad_limit_report, config.pick_place, checker)
 
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-        overlay = Path(tmp) / "low_pre.yaml"
-        overlay.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
-        low_cfg = load_pick_place("xarm6", "robotiq_2f_85", None, str(overlay))
+        cfg_file = Path(tmp) / "low_pre.yaml"
+        cfg_file.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
+        low_cfg = load_pick_place("xarm6", "robotiq_2f_85", None, str(cfg_file))
         low_robot = XArmRobot(
             robot="xarm6",
             gripper="robotiq_2f_85",

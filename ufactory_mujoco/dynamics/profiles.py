@@ -21,14 +21,14 @@ SEGMENTS_PER_LEG = 5
 ANCHOR_COUNT = 5
 NamedPoseTuple = tuple[tuple[str, tuple[float, ...]], ...]
 
-_ALIAS_TO_CANONICAL = {**{arm: arm for arm in ARMS}, **ROBOT_KEY_ALIASES}
+_ALIAS_TO_ROBOT_NAME = {**{arm: arm for arm in ARMS}, **ROBOT_KEY_ALIASES}
 
 
-def canonical_robot_name(robot_key: str) -> str:
-    """Resolve canonical arm key (e.g. ``xarm6_1305`` -> ``xarm6``)."""
+def normalize_robot_name(robot_key: str) -> str:
+    """Resolve normalized arm key (e.g. ``xarm6_1305`` -> ``xarm6``)."""
     resolved = resolve_robot_alias(robot_key, case_insensitive=True)
     if resolved is None:
-        raise KeyError(f"Unknown robot key: {robot_key!r}. Valid: {sorted(_ALIAS_TO_CANONICAL)}")
+        raise KeyError(f"Unknown robot key: {robot_key!r}. Valid: {sorted(_ALIAS_TO_ROBOT_NAME)}")
     return resolved
 
 
@@ -89,7 +89,7 @@ def _load_yaml(path: Path | None = None) -> dict[str, Any]:
 
 def load_dynamics_poses(robot_key: str, *, yaml_path: Path | None = None) -> list[np.ndarray]:
     """Return the validation poses in radians for ``robot_key``."""
-    name = canonical_robot_name(robot_key)
+    name = normalize_robot_name(robot_key)
     entry = _load_yaml(yaml_path).get(name)
     if entry is None:
         return []
@@ -294,7 +294,7 @@ class RobotRuntimeProfile:
 
 
 def robot_runtime_cli_choices() -> list[str]:
-    """Canonical robot names exposed on CLI ``--robot``."""
+    """Standard robot names exposed on CLI ``--robot``."""
     return ["xarm5", "xarm6", "xarm7", "lite6", "uf850"]
 
 
@@ -356,4 +356,4 @@ def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
 
 def get_robot_runtime_profile(robot_key: str) -> RobotRuntimeProfile:
     """Resolve a robot name or firmware variant key to a typed runtime profile."""
-    return _build_runtime_profile(canonical_robot_name(robot_key))
+    return _build_runtime_profile(normalize_robot_name(robot_key))

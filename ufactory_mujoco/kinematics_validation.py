@@ -17,9 +17,9 @@ from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
 from .calibration import (
     KinematicsCalibration,
     apply_calibration_to_model,
-    canonical_robot_key,
     flange_m_quat_to_tcp_mm_rpy,
     has_per_unit_kinematics_calibration,
+    normalize_robot_key,
     read_tcp_offset_settled,
     rpy_to_matrix,
     tcp_mm_rpy_to_flange_m_quat,
@@ -47,7 +47,7 @@ def default_validation_poses(
     current_q: np.ndarray | None = None,
 ) -> list[tuple[str, np.ndarray]]:
     """Standard joint configurations (rad) for FK/IK verification."""
-    key = canonical_robot_key(robot)
+    key = normalize_robot_key(robot)
     dof = ARMS[key].dof
     ready_map = {
         "lite6": np.deg2rad([0.0, 9.9, 31.8, 0.0, 21.9, 0.0]),
@@ -96,7 +96,7 @@ def validate_fk_ik_with_controller(
     settle_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Compare calibrated (or standard default) MuJoCo FK/IK against controller SDK FK/IK (read-only)."""
-    robot_key = canonical_robot_key(robot)
+    robot_key = normalize_robot_key(robot)
     calib: KinematicsCalibration | None
     if calibration is not None:
         sn, calib = verify_hardware_identity_and_calibration(

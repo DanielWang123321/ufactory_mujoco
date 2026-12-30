@@ -14,8 +14,8 @@ from ..joint_dynamics import (
     JointDynamicsSelection,
     JointDynamicsValues,
     apply_joint_dynamics,
-    canonical_arm_key,
     kt_output,
+    normalize_arm_key,
 )
 from .arm import ArmDynamics
 from .rt30000 import RT30000Recording
@@ -171,7 +171,7 @@ def unavailable_motion_analysis(robot: str, reason: str, *, frames_total: int = 
     return MotionCurrentAnalysis(
         status="unavailable",
         informational=True,
-        robot=canonical_arm_key(robot),
+        robot=normalize_arm_key(robot),
         frames_total=int(frames_total),
         notes=(str(reason),),
     )
@@ -234,7 +234,7 @@ def analyze_motion_current(
     lag_step_ms: float = DEFAULT_LAG_STEP_MS,
 ) -> MotionCurrentAnalysis:
     """Compare measured ``kt_output * current`` against rigid, +damping, and full current models."""
-    robot_key = canonical_arm_key(robot)
+    robot_key = normalize_arm_key(robot)
     selection = joint_dynamics or DEFAULT_JOINT_DYNAMICS
     if dynamics is not None:
         dyn = dynamics

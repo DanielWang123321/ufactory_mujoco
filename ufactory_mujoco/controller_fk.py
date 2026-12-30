@@ -53,10 +53,10 @@ from ._sdk import (
 )
 from .calibration import (
     CalibrationError,
-    canonical_robot_key,
     get_robot_sn,
     has_per_unit_kinematics_calibration,
     kinematics_suffix_from_sn,
+    normalize_robot_key,
     parse_sn_model_code,
     read_controller_offset_settled,
     read_tcp_offset_settled,
@@ -189,7 +189,7 @@ def pose_errors(model: Sequence[np.ndarray], reference: Sequence[np.ndarray]) ->
 
 def load_nominal_chain(robot: str, model: mujoco.MjModel | None = None) -> NominalChain:
     """Nominal ``joint1..N`` chain of the bare-arm MJCF (each joint at its body origin)."""
-    key = canonical_robot_key(robot)
+    key = normalize_robot_key(robot)
     if model is None:
         model = mujoco.MjModel.from_xml_path(str(model_dir(key) / f"{key}.xml"))
     names = tuple(f"joint{i}" for i in range(1, ARMS[key].dof + 1))
@@ -607,7 +607,7 @@ def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, veri
         print(f"[Failed] {exc}", file=sys.stderr)
         return 1
 
-    payload = {
+    calib_data = {
         "robot_key": f"{robot_name}_1305" if robot_name.startswith("xarm") else robot_name,
         "serial_number": sn,
         "units": {"position": "m", "angle": "rad"},
@@ -623,7 +623,7 @@ def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, veri
     out_file = output_dir / f"{robot_name}_kinematics_{resolved_suffix}.yaml"
     header = (f"# Identified from controller forward kinematics ({result.identification_samples} queries): "
               f"{summary}.\n")
-    out_file.write_text(header + yaml.safe_dump(payload, default_flow_style=False, sort_keys=False),
+    out_file.write_text(header + yaml.safe_dump(calib_data, default_flow_style=False, sort_keys=False),
                         encoding="utf-8")
     print(f"tcp_offset       : {np.round(tcp_offset, 6).tolist()} (removed)")
     print(f"identification   : {summary}")

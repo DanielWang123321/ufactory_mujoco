@@ -135,14 +135,14 @@ def _sdk_code(label: str, result: Any, *, allow_warning: bool = False) -> Any:
     """Raise unless the SDK ``code`` is 0 (or 2 when ``allow_warning``); return the value part."""
     if isinstance(result, (tuple, list)) and not result:
         raise SafetyGateError(f"{label} returned empty SDK response {result!r}")
-    code, payload = _extract_sdk_code(result)
+    code, reply_data = _extract_sdk_code(result)
     if code is None:
         raw_code = result[0] if isinstance(result, (tuple, list)) else result
         raise SafetyGateError(f"{label} returned invalid SDK code {raw_code!r}")
     allowed = (0, 2) if allow_warning else (0,)
     if code not in allowed:
         raise SafetyGateError(f"{label} failed with SDK code {code}")
-    return payload
+    return reply_data
 
 
 @dataclass(frozen=True)
@@ -344,7 +344,7 @@ class XArmFTSensor:
         explicit_reject = False
         try:
             raw = self.arm.iden_ft_sensor_load_offset()
-            code, _payload = _extract_sdk_code(raw)
+            code, _reply_data = _extract_sdk_code(raw)
             if code != 0:
                 if _is_explicit_reject_sdk_code(code, allowed_reject_codes=_EXPLICIT_REJECT_CODES):
                     explicit_reject = True

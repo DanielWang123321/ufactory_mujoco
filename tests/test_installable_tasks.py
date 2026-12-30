@@ -75,7 +75,7 @@ class CommandTests(unittest.TestCase):
             bp_xarm6.write_text(yaml.safe_dump(get_task_preset("box_pack", "xarm6")), encoding="utf-8")
             pp_xarm6 = Path(tmp) / "pp_xarm6.yaml"
             pp_xarm6.write_text(yaml.safe_dump(get_task_preset("pick_place", "xarm6")), encoding="utf-8")
-            # Without --robot, minimal overlay leaves scene='scene' -> ConfigError exit code 2
+            # Without --robot, minimal custom config leaves scene='scene' -> ConfigError exit code 2
             self.assertEqual(exit_code(["pick-place", "--config", str(minimal), "--dry-run"]), 2)
             # Passing box_pack config to pick-place -> scene mismatch exit code 2
             self.assertEqual(
@@ -90,7 +90,7 @@ class CommandTests(unittest.TestCase):
                 ]),
                 2,
             )
-            # Partial overlay + explicit --robot lite6 inherits lite6 preset and runs lite6 (fixes A4)
+            # Partial config + explicit --robot lite6 inherits lite6 preset and runs lite6 (fixes A4)
             rep_path = Path(tmp) / "lite6_rep.json"
             self.assertEqual(
                 exit_code([

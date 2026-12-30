@@ -32,7 +32,7 @@ from ufactory_mujoco import (
     move_to_rail_position,
     resolve_model_path,
 )
-from ufactory_mujoco.robots import RAIL_ARMS, RECIPES, needs_combo_init
+from ufactory_mujoco.robots import MODEL_ASSEMBLIES, RAIL_ARMS, needs_combo_init
 
 # Expected yaw -90 deg rotation of an arm mounted on al0700_carriage (matches AL0700_ARM_MOUNT quaternion).
 AL0700_MOUNT_ROTATION = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=float)
@@ -636,7 +636,7 @@ def test_example_12_cli_and_export_model_roundtrip() -> None:
         assert res_exp.returncode == 0, res_exp.stderr
         exported_sim = RailSimulation(export_dir / "scene.xml")
         assert exported_sim.move_to(200.0, speed_mm_s=500.0)["settled"]
-        assert needs_combo_init(RECIPES["xarm6_with_al0700"]) is False
+        assert needs_combo_init(MODEL_ASSEMBLIES["xarm6_with_al0700"]) is False
 
 
 def test_p2_23_config_injection_model_isolation_drag_chain_and_reset() -> None:

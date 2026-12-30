@@ -35,7 +35,7 @@ import mujoco
 import numpy as np
 import yaml
 
-from .robots import ARMS, CONFIGS_ROOT, RECIPES, ConfigError, is_valid_serial_number, resolve_robot_alias
+from .robots import ARMS, CONFIGS_ROOT, MODEL_ASSEMBLIES, ConfigError, is_valid_serial_number, resolve_robot_alias
 
 PROFILE_COMPENSATED = "compensated"
 PROFILE_RAW = "raw"
@@ -56,8 +56,8 @@ _FIELDS = ("armature", "damping", "frictionloss")
 _CONFIG_ROOT_KEYS = frozenset({"source", "arms"})
 _CONFIG_ARM_KEYS = frozenset({"kt_output_nm_per_a", "profiles"})
 _CALIBRATION_ROOT_KEYS = frozenset(
-    # temperatures_c_ref and legacy version key accepted as ignored optional metadata for existing calibration YAMLs.
-    {"robot_key", "serial_number", "joints", "source", "temperatures_c_ref", "schema_version"}
+    # temperatures_c_ref and optional version keys accepted as ignored metadata for existing calibration YAMLs.
+    {"robot_key", "serial_number", "joints", "source", "temperatures_c_ref", "schema_version", "format_version"}
 )
 
 
@@ -65,7 +65,7 @@ class JointDynamicsError(ConfigError):
     """A joint dynamics configuration, calibration, or injection failed strict validation."""
 
 
-def canonical_arm_key(raw_key: str) -> str:
+def normalize_arm_key(raw_key: str) -> str:
     """Map an arm key or firmware variant key (``xarm6_1305``) to an ``ARMS`` key."""
     if not isinstance(raw_key, str) or not raw_key.strip():
         raise JointDynamicsError("robot key must be a non-empty string")
@@ -182,12 +182,12 @@ def profile_values(robot: str, profile: str = PROFILE_COMPENSATED) -> JointDynam
     """Model-level values of ``profile`` for ``robot``."""
     if profile not in PROFILES:
         raise JointDynamicsError(f"unknown dynamics profile {profile!r}; expected one of {list(PROFILES)}")
-    return load_joint_dynamics_config().arms[canonical_arm_key(robot)].profiles[profile]
+    return load_joint_dynamics_config().arms[normalize_arm_key(robot)].profiles[profile]
 
 
 def kt_output(robot: str) -> np.ndarray:
     """Official output-side torque constants (N*m/A): motor kt times gear ratio."""
-    return np.asarray(load_joint_dynamics_config().arms[canonical_arm_key(robot)].kt_output_nm_per_a)
+    return np.asarray(load_joint_dynamics_config().arms[normalize_arm_key(robot)].kt_output_nm_per_a)
 
 
 @dataclass(frozen=True)
@@ -242,11 +242,11 @@ def load_dynamics_calibration(
     if unknown:
         raise JointDynamicsError(f"{resolved}: unknown top-level field(s): {unknown}")
 
-    expected = canonical_arm_key(robot)
+    expected = normalize_arm_key(robot)
     raw_robot_key = data.get("robot_key")
     if not isinstance(raw_robot_key, str) or not raw_robot_key.strip():
         raise JointDynamicsError(f"{resolved}: robot_key is required")
-    file_robot = canonical_arm_key(raw_robot_key)
+    file_robot = normalize_arm_key(raw_robot_key)
     if file_robot != expected:
         raise JointDynamicsError(f"{resolved}: robot_key mismatch (file={file_robot!r}, expected={expected!r})")
 
@@ -307,7 +307,7 @@ def resolve_joint_dynamics(
 
     The calibration overrides armature and damping in both profiles and frictionloss only under ``raw``.
     """
-    key = canonical_arm_key(robot)
+    key = normalize_arm_key(robot)
     base = profile_values(key, profile)
     armature, damping, frictionloss = list(base.armature), list(base.damping), list(base.frictionloss)
     if calibration is not None:
@@ -370,7 +370,7 @@ class JointDynamicsSelection:
             },
         }
         if robot is not None:
-            out["robot"] = canonical_arm_key(robot)
+            out["robot"] = normalize_arm_key(robot)
             out["values"] = self.values(robot).as_dict()
         return out
 
@@ -408,7 +408,7 @@ def find_dynamics_calibration_yaml(
     ``<repo>/calibrations`` for ``dynamics_calibration_<SN>.yaml``, ``<arm>_dynamics_<SN>.yaml``,
     or ``<arm>_dynamics_<SN[-6:]>.yaml``. Returns None without a valid serial number.
     """
-    key = canonical_arm_key(robot)
+    key = normalize_arm_key(robot)
     sn = (serial_number or "").strip()
     if not is_valid_serial_number(sn):
         return None
@@ -454,7 +454,7 @@ def resolve_dynamics_calibration_path(
             )
         if robot is None:
             raise JointDynamicsError("--dynamics-calibration auto needs a known robot")
-        key = canonical_arm_key(robot)
+        key = normalize_arm_key(robot)
         sn = (serial_number or "").strip()
         if not is_valid_serial_number(sn):
             hint = auto_sn_hint or (
@@ -526,21 +526,21 @@ def model_name(model: mujoco.MjModel | mujoco.MjSpec) -> str:
 def arm_for_model_name(name: str) -> str | None:
     """Arm of a package model name, or None.
 
-    Accepted: ``<arm>``, a recipe name, a custom composition ``<arm>_with_<parts>``, and task
-    scenes ``<recipe> <task>``, each optionally followed by `` scene``.
+    Accepted: ``<arm>``, a composite assembly name, a custom composition ``<arm>_with_<parts>``,
+    and task scenes ``<assembly> <task>``, each optionally followed by `` scene``.
     """
     stem = (name or "").strip().removesuffix(" scene").split(" ", 1)[0]
     if stem in ARMS:
         return stem
-    recipe = RECIPES.get(stem)
-    if recipe is not None:
-        return recipe.arm
+    assembly = MODEL_ASSEMBLIES.get(stem)
+    if assembly is not None:
+        return assembly.arm
     return next((arm for arm in ARMS if stem.startswith(f"{arm}_with_")), None)
 
 
 def apply_joint_dynamics(model: mujoco.MjModel, robot: str, values: JointDynamicsValues) -> None:
     """Write ``values`` to the arm joints ``joint1..N`` of a compiled model and refresh its constants."""
-    key = canonical_arm_key(robot)
+    key = normalize_arm_key(robot)
     dof = ARMS[key].dof
     if values.dof != dof:
         raise JointDynamicsError(f"{key} has {dof} joints, joint dynamics values have {values.dof}")
@@ -559,7 +559,7 @@ def apply_joint_dynamics(model: mujoco.MjModel, robot: str, values: JointDynamic
 
 def apply_joint_dynamics_to_spec(spec: mujoco.MjSpec, robot: str, values: JointDynamicsValues) -> None:
     """Write ``values`` to the arm joints of an ``MjSpec`` (exported XML gets per-joint attributes)."""
-    key = canonical_arm_key(robot)
+    key = normalize_arm_key(robot)
     dof = ARMS[key].dof
     if values.dof != dof:
         raise JointDynamicsError(f"{key} has {dof} joints, joint dynamics values have {values.dof}")
@@ -578,7 +578,7 @@ def apply_joint_dynamics_to_spec(spec: mujoco.MjSpec, robot: str, values: JointD
 def _target_arm(
     target: mujoco.MjModel | mujoco.MjSpec, selection: JointDynamicsSelection, robot: str | None
 ) -> str | None:
-    arm = canonical_arm_key(robot) if robot is not None else arm_for_model_name(model_name(target))
+    arm = normalize_arm_key(robot) if robot is not None else arm_for_model_name(model_name(target))
     if arm is None and not selection.is_default:
         raise JointDynamicsError(
             f"cannot identify the arm of model {model_name(target)!r}; pass robot= to apply joint dynamics"

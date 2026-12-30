@@ -1,4 +1,4 @@
-"""Shared reporting, motion, config overlay, and CLI scaffolding for simulation tasks."""
+"""Shared reporting, motion, config overrides, and CLI scaffolding for simulation tasks."""
 
 from __future__ import annotations
 
@@ -60,11 +60,11 @@ MODES = ("sim", "dry-run", "sdk-sim", "real")
 TASK_START = ((0.30, 0.0, 0.30), tuple(float(v) for v in GRIP_DOWN_QUAT))
 
 
-def write_report(path, payload):
-    """Write ``payload`` as strict JSON to ``path``; ``None`` skips writing."""
+def write_report(path, report_data):
+    """Write ``report_data`` as strict JSON to ``path``; ``None`` skips writing."""
     if path is None:
         return
-    text = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2)
+    text = json.dumps(report_data, ensure_ascii=False, allow_nan=False, indent=2)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text + "\n", encoding="utf-8")
@@ -86,7 +86,7 @@ def _is_finite_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
-def _canonical_manipulation_task(task: str) -> str:
+def _normalize_task_name(task: str) -> str:
     if not isinstance(task, str):
         raise ValueError(f"unknown manipulation task: {task!r}")
     key = task.strip().replace("_", "-")
@@ -97,7 +97,7 @@ def _canonical_manipulation_task(task: str) -> str:
 
 def cycle_succeeded(result: Mapping[str, Any], task: str) -> bool:
     """Return True when one cycle report meets the strict success criteria for ``task``."""
-    canonical = _canonical_manipulation_task(task)
+    normalized_task = _normalize_task_name(task)
     if not isinstance(result, Mapping):
         return False
     cube_lifted = result.get("cube_lifted")
@@ -112,7 +112,7 @@ def cycle_succeeded(result: Mapping[str, Any], task: str) -> bool:
         or not (float(home_drift) < 10.0)
     ):
         return False
-    if canonical == "pick-place":
+    if normalized_task == "pick-place":
         place_err = result.get("place_error_mm")
         return _is_finite_number(place_err) and float(place_err) < 50.0
     in_box = result.get("in_box")
@@ -125,12 +125,12 @@ def cycles_succeeded(
     task: str,
 ) -> bool:
     """Return True when all ``requested_cycles`` completed and passed ``task`` criteria."""
-    canonical = _canonical_manipulation_task(task)
+    normalized_task = _normalize_task_name(task)
     if type(requested_cycles) is not int or requested_cycles <= 0 or cycles is None:
         return False
     if len(cycles) != requested_cycles:
         return False
-    return all(cycle_succeeded(r, canonical) for r in cycles)
+    return all(cycle_succeeded(r, normalized_task) for r in cycles)
 
 
 def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, task: str | None = None,
@@ -147,35 +147,41 @@ def task_report(preflight, config, dry_run, requested_cycles, cycles=None, *, ta
         if task is not None
         else ("box-pack" if getattr(config, "scene", None) == "box_pack" else "pick-place")
     )
-    canonical_task = _canonical_manipulation_task(resolved_task)
-    payload = preflight.as_dict("dry-run" if dry_run else "sim")
-    payload.update(robot=config.robot, gripper=config.gripper, executor=config.executor,
-                   config_sha256=config.sha256, joint_dynamics=joint_dynamics,
-                   preflight_ok=preflight.ok, requested_cycles=requested_cycles)
+    normalized_task = _normalize_task_name(resolved_task)
+    report_data = preflight.as_dict("dry-run" if dry_run else "sim")
+    report_data.update(
+        robot=config.robot,
+        gripper=config.gripper,
+        executor=config.executor,
+        config_sha256=config.sha256,
+        joint_dynamics=joint_dynamics,
+        preflight_ok=preflight.ok,
+        requested_cycles=requested_cycles,
+    )
     if config.base_plate:
-        payload.update(base_plate=True, table_z_mm=_mm(table_z))
+        report_data.update(base_plate=True, table_z_mm=_mm(table_z))
     completed = preflight.ok if dry_run else (cycles is not None and len(cycles) == requested_cycles)
     success = preflight.ok and completed
     if not dry_run:
-        payload["cycles"] = cycles or []
-        success = success and cycles_succeeded(payload["cycles"], requested_cycles, canonical_task)
+        report_data["cycles"] = cycles or []
+        success = success and cycles_succeeded(report_data["cycles"], requested_cycles, normalized_task)
     if collision_event is not None:
-        payload["collision_event"] = collision_event
-        payload["error_code"] = (
+        report_data["collision_event"] = collision_event
+        report_data["error_code"] = (
             int(error_code) if error_code is not None else int(collision_event.get("error_code", 31))
         )
         if error is not None:
-            payload["error"] = error
+            report_data["error"] = error
         completed = False
         success = False
     elif error_code is not None:
-        payload["error_code"] = int(error_code)
+        report_data["error_code"] = int(error_code)
         if error is not None:
-            payload["error"] = error
+            report_data["error"] = error
         completed = False
         success = False
-    payload.update(ok=success, success=success, completed=completed)
-    return payload
+    report_data.update(ok=success, success=success, completed=completed)
+    return report_data
 
 
 def viewer_closed(robot) -> bool:
@@ -377,8 +383,8 @@ def print_phases(report) -> None:
         print(f"  {phase.name}: {phase.status}{reason}")
 
 
-def load_overlay(task_name: str, robot: str | None, gripper: str | None, executor: str | None,
-                 config: str | None, extra: dict[str, Any] | None = None):
+def load_config_overrides(task_name: str, robot: str | None, gripper: str | None, executor: str | None,
+                          config: str | None, extra: dict[str, Any] | None = None):
     """Load ``config`` (or built-in ``(task_name, robot)`` preset) with optional CLI overrides."""
     overrides: dict[str, Any] = {}
     if gripper:
@@ -583,8 +589,8 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             robot._arm, tool=config.gripper, mode=mode, expected_load=robot.tool_load()
         )
         program = compile_hardware_program(robot, report, task_cfg, task_checker)
-        payload = report.as_dict(mode)
-        payload.update(
+        report_data = report.as_dict(mode)
+        report_data.update(
             robot=config.robot,
             gripper=config.gripper,
             executor=HARDWARE_EXECUTOR,
@@ -612,18 +618,18 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             program_sha256=program.sha256,
             step_dt_s=program.dt,
         )
-        payload["sdk_sim"] = evidence.as_dict()
+        report_data["sdk_sim"] = evidence.as_dict()
         if mode == "sdk-sim":
             ok = bool(report.ok and evidence.passed)
-            payload.update(ok=ok, success=ok, completed=True)
-            return (0 if ok else 1), payload
+            report_data.update(ok=ok, success=ok, completed=True)
+            return (0 if ok else 1), report_data
 
-        payload["confirm_real"] = True
+        report_data["confirm_real"] = True
         if not evidence.passed:
-            payload["error"] = "sdk-sim replay of the program failed; real motion refused"
-            print(payload["error"], file=sys.stderr)
-            payload.update(ok=False, success=False, completed=False)
-            return 1, payload
+            report_data["error"] = "sdk-sim replay of the program failed; real motion refused"
+            print(report_data["error"], file=sys.stderr)
+            report_data.update(ok=False, success=False, completed=False)
+            return 1, report_data
         approval = prepare_verified_real_motion(
             robot._arm,
             robot=config.robot,
@@ -659,7 +665,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             home_err_rad = None
         measured = record.get("measured_grasp_gap_m")
         actuated = bool(record.get("gripper_actuated", False))
-        payload.update(
+        report_data.update(
             gripper_actuated=actuated,
             vacuum_hardware_version=getattr(args, "vacuum_hardware_version", 1) if vacuum else None,
             commanded_grasp_gap_m=grasp_gap_m if actuated and not vacuum else None,
@@ -672,10 +678,10 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
         )
         ok = bool(error is None and report.ok and home_err_rad is not None and home_err_rad < 0.05)
         if error is not None:
-            payload["error"] = error
+            report_data["error"] = error
             print(error, file=sys.stderr)
-        payload.update(ok=ok, success=ok, completed=error is None)
-        return (0 if ok else 1), payload
+        report_data.update(ok=ok, success=ok, completed=error is None)
+        return (0 if ok else 1), report_data
 
 
 def manipulation_main(command, argv=None):
@@ -685,10 +691,10 @@ def manipulation_main(command, argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--robot", choices=tuple(ARMS), default=None,
                         help="arm key (defaults to xarm6 when --config is omitted)")
-    parser.add_argument("--gripper", help="override the overlay gripper")
+    parser.add_argument("--gripper", help="override the preset or config gripper")
     parser.add_argument("--executor", choices=EXECUTORS,
                         help="servo_cartesian (default) tracks TCP waypoints; servo_j moves the joints through IK")
-    parser.add_argument("--config", help="overlay YAML instead of the robot default")
+    parser.add_argument("--config", help="custom config YAML overriding the robot default")
     parser.add_argument("--base-plate", action="store_true",
                         help="the arm stands on its UFACTORY base plate (xArm 8 mm, UF850 10 mm, Lite 6 5 mm): "
                              "the floor and the props sit one plate thickness lower and the task heights "
@@ -733,7 +739,7 @@ def manipulation_main(command, argv=None):
     args.dry_run = effective_mode == "dry-run"
 
     code = 1
-    payload = None
+    report_data = None
     try:
         if not MODELS_ROOT.is_dir():
             raise FileNotFoundError(f"Model resource directory not found: {MODELS_ROOT}")
@@ -798,12 +804,12 @@ def manipulation_main(command, argv=None):
             )
         )
     except ModelResourceError as exc:
-        payload = {"error": str(exc)}
+        report_data = {"error": str(exc)}
     except (ConfigError, ValueError, TypeError, KeyError) as exc:
         code = 2
-        payload = {"error": str(exc)}
+        report_data = {"error": str(exc)}
     except Exception as exc:
-        payload = {"error": f"{type(exc).__name__}: {exc}"}
+        report_data = {"error": f"{type(exc).__name__}: {exc}"}
     else:
         if effective_mode in ("sdk-sim", "real"):
             try:
@@ -814,7 +820,7 @@ def manipulation_main(command, argv=None):
                     print(f"Report failed: {exc}", file=sys.stderr)
                     code = 1
             except Exception as exc:
-                payload = {"error": f"{type(exc).__name__}: {exc}"}
+                report_data = {"error": f"{type(exc).__name__}: {exc}"}
         else:
             try:
                 with task.SimRobot(
@@ -835,19 +841,19 @@ def manipulation_main(command, argv=None):
                 if getattr(exc, "_report_written", False):
                     print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
                 else:
-                    payload = {
+                    report_data = {
                         "error": f"{type(exc).__name__}: {exc}",
                         "error_code": exc.error_code,
                         "collision_event": exc.event_dict(),
                     }
             except Exception as exc:
-                payload = {"error": f"{type(exc).__name__}: {exc}"}
-    if payload is not None:
-        print(payload["error"], file=sys.stderr)
-        payload.update(ok=False, success=False, completed=False,
-                       mode=effective_mode, exit_code=code)
+                report_data = {"error": f"{type(exc).__name__}: {exc}"}
+    if report_data is not None:
+        print(report_data["error"], file=sys.stderr)
+        report_data.update(ok=False, success=False, completed=False,
+                           mode=effective_mode, exit_code=code)
         try:
-            write_report(args.report, payload)
+            write_report(args.report, report_data)
         except (OSError, ValueError, TypeError) as exc:
             print(f"Report failed: {exc}", file=sys.stderr)
             code = 1

@@ -1,4 +1,4 @@
-"""Canonical physical arm-joint / actuator / DOF mapping helpers for MuJoCo models and specs.
+"""Standard physical arm-joint / actuator / DOF mapping helpers for MuJoCo models and specs.
 
 Ensures actuator declaration reordering in custom MJCFs cannot misassign per-joint
 servo lag presets, C31 large/small joint coefficients, ``kt_output`` gains, or velocity IK.
@@ -62,7 +62,7 @@ class ArmJointMapping:
     joint_names: tuple[str, ...]
 
 
-def _canonical_arm_dof(robot_key: str | None) -> tuple[str, int] | None:
+def _standard_arm_dof(robot_key: str | None) -> tuple[str, int] | None:
     if robot_key is None:
         return None
     cleaned = str(robot_key).strip().lower()
@@ -85,9 +85,9 @@ def _order_by_joint_name(
     robot_key: str | None,
     fallback_key: Any,
 ) -> list[Any]:
-    canon = _canonical_arm_dof(robot_key)
-    if canon is not None:
-        arm_key, expected_dof = canon
+    arm_spec = _standard_arm_dof(robot_key)
+    if arm_spec is not None:
+        arm_key, expected_dof = arm_spec
         by_name = {get_name(item): item for item in entries}
         expected_joints = [f"joint{i}" for i in range(1, expected_dof + 1)]
         missing = [j for j in expected_joints if j not in by_name]
@@ -227,8 +227,8 @@ def resolve_actuator_physical_order(
 ) -> tuple[int, ...] | None:
     """Map each joint actuator column in ``actuator_ids`` to its physical axis index ``0..dof-1``.
 
-    Returns ``None`` when ``robot_key`` is not a known canonical arm and joints are not uniquely
-    named ``joint1..jointN``; raises ``ValueError`` when a canonical arm or duplicate joints
+    Returns ``None`` when ``robot_key`` is not a known standard arm and joints are not uniquely
+    named ``joint1..jointN``; raises ``ValueError`` when a standard arm or duplicate joints
     cannot be uniquely mapped.
     """
     seen_joints: dict[int, int] = {}
@@ -252,22 +252,22 @@ def resolve_actuator_physical_order(
     if not jnames:
         return None
 
-    canon = _canonical_arm_dof(robot_key)
+    arm_spec = _standard_arm_dof(robot_key)
     parsed = [_parse_standard_joint_index(name) for name in jnames]
-    if canon is not None:
-        arm_key, expected_dof = canon
+    if arm_spec is not None:
+        arm_key, expected_dof = arm_spec
         if len(jnames) != expected_dof:
             raise ValueError(
-                f"canonical arm {arm_key!r} expects {expected_dof} joint actuators, got {len(jnames)} ({jnames})"
+                f"standard arm {arm_key!r} expects {expected_dof} joint actuators, got {len(jnames)} ({jnames})"
             )
         if any(idx is None for idx in parsed):
             raise ValueError(
-                f"canonical arm {arm_key!r} requires joints named joint1..joint{expected_dof}, got {jnames}"
+                f"standard arm {arm_key!r} requires joints named joint1..joint{expected_dof}, got {jnames}"
             )
         indices = tuple(int(idx) for idx in parsed if idx is not None)
         if sorted(indices) != list(range(expected_dof)):
             raise ValueError(
-                f"canonical arm {arm_key!r} joints must form a unique permutation of joint1..joint{expected_dof}, "
+                f"standard arm {arm_key!r} joints must form a unique permutation of joint1..joint{expected_dof}, "
                 f"got {jnames}"
             )
         return indices
@@ -352,9 +352,9 @@ def detect_arm_joint_indices(
 ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
     """Identify qpos and DOF indices of arm joints, excluding rails, grippers, and free objects."""
     single_dof = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
-    canon = _canonical_arm_dof(robot_key)
-    if canon is not None:
-        _, expected_dof = canon
+    arm_spec = _standard_arm_dof(robot_key)
+    if arm_spec is not None:
+        _, expected_dof = arm_spec
         named_jids = [
             mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"joint{i + 1}")
             for i in range(expected_dof)

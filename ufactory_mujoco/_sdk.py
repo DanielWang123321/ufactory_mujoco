@@ -128,7 +128,7 @@ def strict_bool_flag(value: Any) -> bool | None:
 
 
 def extract_sdk_code(result: Any) -> tuple[int | None, Any]:
-    """Extract strict integer SDK status code (or ``None`` if malformed) and optional payload."""
+    """Extract strict integer SDK status code (or ``None`` if malformed) and optional return data."""
     if isinstance(result, (tuple, list)):
         if not result:
             return None, None
@@ -153,7 +153,7 @@ def read_err_warn_code(
             raise error_cls(f"{label} failed with SDK code {res[0]!r}; refusing to continue")
         pair = res[1]
         if not isinstance(pair, (tuple, list)) or len(pair) < 2:
-            raise error_cls(f"{label} returned invalid payload {res!r}")
+            raise error_cls(f"{label} returned invalid data {res!r}")
         err_code = strict_int(pair[0])
         warn_code = strict_int(pair[1])
         if err_code is None or warn_code is None:
@@ -176,13 +176,13 @@ def require_sdk_reply(
     label: str = "SDK call",
     error_cls: type[Exception] = RuntimeError,
 ) -> tuple[int, Any]:
-    """Strictly parse ``code`` or ``(code, payload)`` from an SDK call; raises on malformed replies."""
+    """Strictly parse ``code`` or ``(code, reply_data)`` from an SDK call; raises on malformed replies."""
     if isinstance(reply, (tuple, list)) and len(reply) > 2:
         raise error_cls(f"{label} returned malformed reply {reply!r}")
-    code, payload = extract_sdk_code(reply)
+    code, reply_data = extract_sdk_code(reply)
     if code is None:
         raise error_cls(f"{label} returned non-integer code {reply!r}")
-    return code, payload
+    return code, reply_data
 
 
 def read_controller_state(

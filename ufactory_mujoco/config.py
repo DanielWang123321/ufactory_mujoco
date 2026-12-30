@@ -1,4 +1,4 @@
-"""Strict task configuration: defaults, built-in presets, overlay, and a stable content hash."""
+"""Strict task configuration: defaults, built-in presets, overrides, and a stable content hash."""
 
 from __future__ import annotations
 
@@ -99,21 +99,21 @@ class TaskConfig:
         return getattr(self, self.scene) if self.scene in TASK_SCENES else None
 
 
-def _canonical_json_sha256(data: Any) -> str:
+def _sorted_json_sha256(data: Any) -> str:
     """Hex SHA-256 of ``data`` as sorted-key, compact, ASCII-escaped JSON."""
     encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
-def config_sha256(payload: Mapping[str, Any]) -> str:
-    """SHA-256 of canonical JSON. Callers pass only the hashed fields.
+def config_sha256(config_data: Mapping[str, Any]) -> str:
+    """SHA-256 of sorted JSON. Callers pass only the hashed fields.
 
     ``base_plate`` counts only when true, so a config without the plate keeps its hash.
     """
-    hashed = {key: payload[key] for key in _HASH_FIELDS}
-    if payload.get("base_plate"):
+    hashed = {key: config_data[key] for key in _HASH_FIELDS}
+    if config_data.get("base_plate"):
         hashed["base_plate"] = True
-    return _canonical_json_sha256(hashed)
+    return _sorted_json_sha256(hashed)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -147,30 +147,32 @@ def _lookup_preset_entry(
 
 
 def get_task_preset(task: str, robot: str) -> dict[str, Any]:
-    """Return a copy of the built-in preset overlay for ``(task, robot)``."""
+    """Return a copy of the built-in preset overrides for ``(task, robot)``."""
     _, presets = _read_defaults_and_presets()
-    return _preset_overlay(task, robot, _lookup_preset_entry(presets, task, robot))
+    return _preset_overrides(task, robot, _lookup_preset_entry(presets, task, robot))
 
 
-def _preset_overlay(task: str, robot: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+def _preset_overrides(task: str, robot: str, entry: Mapping[str, Any]) -> dict[str, Any]:
     """A preset selects its robot (the key) and its task scene; the YAML holds the rest.
 
-    ``grippers`` holds per-gripper task overlays and is applied by ``_gripper_overlay``.
+    ``grippers`` holds per-gripper task overrides and is applied by ``_gripper_overrides``.
     """
     return {"robot": robot, "scene": task, **{key: value for key, value in entry.items() if key != "grippers"}}
 
 
-def _gripper_overlay(task: str, robot: str, entry: Mapping[str, Any], gripper: str | None) -> dict[str, Any] | None:
-    """Task geometry overlay of ``gripper`` in a preset entry (``grippers: {<gripper>: {...}}``), if any."""
+def _gripper_overrides(
+    task: str, robot: str, entry: Mapping[str, Any], gripper: str | None
+) -> dict[str, Any] | None:
+    """Task geometry overrides of ``gripper`` in a preset entry (``grippers: {<gripper>: {...}}``), if any."""
     grippers = entry.get("grippers", {})
     if not isinstance(grippers, Mapping):
         raise ConfigError(f"preset {task}/{robot} grippers must be a mapping")
-    overlay = grippers.get(gripper) if gripper is not None else None
-    if overlay is not None and not isinstance(overlay, Mapping):
+    gripper_cfg = grippers.get(gripper) if gripper is not None else None
+    if gripper_cfg is not None and not isinstance(gripper_cfg, Mapping):
         raise ConfigError(f"preset {task}/{robot}/{gripper} must be a mapping")
-    if overlay is not None and set(overlay) - {task}:
+    if gripper_cfg is not None and set(gripper_cfg) - {task}:
         raise ConfigError(f"preset {task}/{robot}/{gripper} may only set {task}")
-    return dict(overlay) if overlay is not None else None
+    return dict(gripper_cfg) if gripper_cfg is not None else None
 
 
 def task_gripper_mode_error(task: str, robot: str, gripper: str | None, mode: str) -> str | None:
@@ -194,8 +196,8 @@ def list_task_presets() -> dict[str, tuple[str, ...]]:
     }
 
 
-def _merge_strict(base: dict[str, Any], overlay: Mapping[str, Any], *, path: str = "") -> None:
-    for key, value in overlay.items():
+def _merge_strict(base: dict[str, Any], overrides: Mapping[str, Any], *, path: str = "") -> None:
+    for key, value in overrides.items():
         dotted = f"{path}.{key}" if path else str(key)
         if key not in base:
             raise ConfigError(f"unknown config field: {dotted}")
@@ -298,12 +300,12 @@ def _require_box_pack(data: Mapping[str, Any]) -> BoxPackConfig:
 
 
 def load_task_config(
-    overlay: str | Path | Sequence[str | Path] | None = None,
+    config_path: str | Path | Sequence[str | Path] | None = None,
     overrides: Mapping[str, Any] | None = None,
     *,
     preset: tuple[str, str] | str | None = None,
 ) -> TaskConfig:
-    """Load ``configs/default.yaml`` and apply an optional built-in preset and strict overlays."""
+    """Load ``configs/default.yaml`` and apply an optional built-in preset and strict overrides."""
     base, presets = _read_defaults_and_presets()
     sources = [str(DEFAULT_CONFIG_PATH)]
     layers: list[tuple[str | None, Mapping[str, Any]]] = []
@@ -317,15 +319,15 @@ def load_task_config(
             task, robot = preset
         entry = _lookup_preset_entry(presets, task, robot)
         preset_key = (task, robot, entry)
-        layers.append((f"preset:{task}/{robot}", _preset_overlay(task, robot, entry)))
+        layers.append((f"preset:{task}/{robot}", _preset_overrides(task, robot, entry)))
     later: list[tuple[str | None, Mapping[str, Any]]] = []
-    if overlay is not None:
-        overlay_paths = [Path(overlay)] if isinstance(overlay, str | Path) else [Path(p) for p in overlay]
-        later.extend((str(path), _read_yaml(path)) for path in overlay_paths)
+    if config_path is not None:
+        cfg_paths = [Path(config_path)] if isinstance(config_path, str | Path) else [Path(p) for p in config_path]
+        later.extend((str(path), _read_yaml(path)) for path in cfg_paths)
     if overrides:
         later.append((None, overrides))
     if preset_key is not None:
-        # The effective gripper (after overlays and overrides) selects the preset's gripper overlay.
+        # The effective gripper (after config files and overrides) selects the preset's gripper overrides.
         probe = copy.deepcopy(base)
         for _, layer in layers + later:
             _merge_strict(probe, layer)
@@ -333,7 +335,7 @@ def load_task_config(
         probe_gripper = probe["gripper"]
         if probe_gripper is not None and (not isinstance(probe_gripper, str) or not probe_gripper):
             raise ConfigError("gripper must be a non-empty string or null")
-        gripper_layer = _gripper_overlay(task, robot, entry, probe_gripper)
+        gripper_layer = _gripper_overrides(task, robot, entry, probe_gripper)
         if gripper_layer is not None:
             layers.append((f"preset:{task}/{robot}/{probe['gripper']}", gripper_layer))
     for source, layer in layers + later:
@@ -359,7 +361,7 @@ def load_task_config(
     box_pack = _require_box_pack(base["box_pack"])
     select_arm_scene(robot, gripper, scene)
     _require_plate_scene(scene, base_plate)
-    payload = {
+    config_data = {
         "robot": robot,
         "gripper": gripper,
         "scene": scene,
@@ -370,17 +372,17 @@ def load_task_config(
     }
     return TaskConfig(
         robot, gripper, scene, executor, pick_place, box_pack,
-        config_sha256(payload), tuple(sources), base_plate,
+        config_sha256(config_data), tuple(sources), base_plate,
     )
 
 
 @functools.lru_cache(maxsize=None)
 def _preset_task(task: str, robot: str, gripper: str | None = None) -> PickPlaceConfig | BoxPackConfig:
-    """Task geometry of the built-in preset (and its ``gripper`` overlay), the default task scene props."""
+    """Task geometry of the built-in preset (and its ``gripper`` overrides), the default task scene props."""
     base, presets = _read_defaults_and_presets()
     entry = presets[task][robot]
-    _merge_strict(base, _preset_overlay(task, robot, entry))
-    gripper_layer = _gripper_overlay(task, robot, entry, gripper)
+    _merge_strict(base, _preset_overrides(task, robot, entry))
+    gripper_layer = _gripper_overrides(task, robot, entry, gripper)
     if gripper_layer is not None:
         _merge_strict(base, gripper_layer)
     return _require_pick_place(base[task]) if task == "pick_place" else _require_box_pack(base[task])
@@ -406,7 +408,7 @@ def resolve_arm_scene(robot: str, gripper: str | None, scene: str,
         preset = _preset_task(scene, robot, gripper)
         if params is None or params == preset:
             return task_scene_path(robot, scene, preset, gripper=gripper, base_plate=base_plate)
-        tag = _canonical_json_sha256(asdict(params))[:12]
+        tag = _sorted_json_sha256(asdict(params))[:12]
         return task_scene_path(robot, scene, params, gripper=gripper, tag=tag, base_plate=base_plate)
     if name is None:
         raise ConfigError(f"no scene named {scene!r} for robot={robot!r}, gripper={gripper!r}")

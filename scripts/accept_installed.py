@@ -48,7 +48,7 @@ def resource_reference(*, licenses=False, include_excluded=False):
 
     from ufactory_mujoco.compose import COMPOSED_MODELS, compose_model
     from ufactory_mujoco.config import list_task_presets, load_task_config
-    from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODELS_ROOT, RECIPES, WHEEL_EXCLUDED_CAMERAS
+    from ufactory_mujoco.robots import ARMS, CONFIGS_ROOT, MODEL_ASSEMBLIES, MODELS_ROOT, WHEEL_EXCLUDED_CAMERAS
 
     if hasattr(mujoco, "mj_getCache") and hasattr(mujoco, "mj_setCacheCapacity"):
         override = os.environ.get("UFACTORY_MUJOCO_CACHE_MIB")
@@ -84,7 +84,7 @@ def resource_reference(*, licenses=False, include_excluded=False):
             "mass_matrix": mass.tolist(),
         }
     for name in COMPOSED_MODELS:
-        if not include_excluded and RECIPES[name].camera in WHEEL_EXCLUDED_CAMERAS:
+        if not include_excluded and MODEL_ASSEMBLIES[name].camera in WHEEL_EXCLUDED_CAMERAS:
             continue
         model = compose_model(name, scene=True)
         data = mujoco.MjData(model)
@@ -419,10 +419,10 @@ def _run_installed_command_checks(args, summary):
     run("pick-place-report-error", ["pick-place", "--headless", "--dry-run", "--report", str(out)], 1)
     for task, section, field in (("pick-place", "pick_place", "target_xy"),
                                  ("box-pack", "box_pack", "drop_xy")):
-        overlay = get_task_preset(section, "xarm6")
-        overlay.setdefault(section, {})[field] = [9.0, 9.0] if section == "pick_place" else [[9.0, 9.0]] * 3
+        preset_overrides = get_task_preset(section, "xarm6")
+        preset_overrides.setdefault(section, {})[field] = [9.0, 9.0] if section == "pick_place" else [[9.0, 9.0]] * 3
         path = out / f"{task}-unreachable.yaml"
-        path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
+        path.write_text(yaml.safe_dump(preset_overrides), encoding="utf-8")
         run(f"{task}-preflight-fail", [task, "--config", str(path), "--dry-run", "--headless",
                                        "--report", f"{task}-preflight-fail.json"], 1, no_steps=True)
         report = strict_json(out / f"{task}-preflight-fail.json")

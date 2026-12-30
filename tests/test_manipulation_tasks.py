@@ -164,7 +164,7 @@ class TaskGripperMatrixTests(unittest.TestCase):
         self.assertIn("no task scene", task_gripper_mode_error("box_pack", "xarm7", "bio_gripper_g2", "real"))
 
     @pytest.mark.slow
-    def test_gripper_overlays_keep_the_grasp_tcp_and_default_hashes(self):
+    def test_gripper_overrides_keep_the_grasp_tcp_and_default_hashes(self):
         base = load_task_config(preset=("pick_place", "xarm6"))
         self.assertEqual(load_task_config(preset=("pick_place", "xarm6"),
                                           overrides={"gripper": "gripper_g2"}).sha256, base.sha256)
@@ -257,7 +257,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
     def _config(self, robot, executor):
         return load_task_config(preset=("pick_place", robot), overrides={"executor": executor})
 
-    def test_overlays_resolve_and_lite6_gap_fits(self):
+    def test_presets_resolve_and_lite6_gap_fits(self):
         for robot in self.ARMS:
             with self.subTest(robot=robot):
                 config = self._config(robot, "servo_cartesian")
@@ -459,7 +459,7 @@ class BoxPackConfigTest(unittest.TestCase):
         self.assertEqual(task.speed_scale, 1.0)
         self.assertEqual(task.release_above_rim_m, 0.05)
 
-    def test_overlays_resolve(self):
+    def test_presets_resolve(self):
         for robot in ARMS:
             with self.subTest(robot=robot):
                 config = _config(robot)
@@ -478,10 +478,10 @@ class BoxPackConfigTest(unittest.TestCase):
         )
         for text in cases:
             with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
-                overlay = Path(tmp) / "overlay.yaml"
-                overlay.write_text(text, encoding="utf-8")
+                cfg_file = Path(tmp) / "override.yaml"
+                cfg_file.write_text(text, encoding="utf-8")
                 with self.assertRaises(ConfigError):
-                    load_task_config(overlay)
+                    load_task_config(cfg_file)
 
 class BoxPackSceneTest(unittest.TestCase):
     def test_scene_props_mirror_yaml(self):
@@ -1148,14 +1148,14 @@ class BasePlateTaskTests(unittest.TestCase):
         self.assertEqual(default.scene_path.name, "scene_pick_place.xml")
         self.assertEqual(plate.scene_path.name, "scene_pick_place_base_plate.xml")
         with tempfile.TemporaryDirectory() as tmp:
-            overlay = Path(tmp) / "plate.yaml"
-            overlay.write_text("base_plate: true\npick_place:\n  lift_z_m: 0.31\n", encoding="utf-8")
-            custom = load_task_config(overlay, preset=("pick_place", "xarm6"))
+            cfg_file = Path(tmp) / "plate.yaml"
+            cfg_file.write_text("base_plate: true\npick_place:\n  lift_z_m: 0.31\n", encoding="utf-8")
+            custom = load_task_config(cfg_file, preset=("pick_place", "xarm6"))
             self.assertTrue(custom.base_plate)
             self.assertRegex(custom.scene_path.name, r"^scene_pick_place_[0-9a-f]{12}_base_plate\.xml$")
-            overlay.write_text("base_plate: 1\n", encoding="utf-8")
+            cfg_file.write_text("base_plate: 1\n", encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, "base_plate must be true or false"):
-                load_task_config(overlay, preset=("pick_place", "xarm6"))
+                load_task_config(cfg_file, preset=("pick_place", "xarm6"))
         with self.assertRaisesRegex(ConfigError, "base_plate applies to the task scenes"):
             load_task_config(overrides={"base_plate": True})  # the default scene is the bare arm
         self.assertTrue(pick_place._load("xarm6", None, None, None, base_plate=True).base_plate)

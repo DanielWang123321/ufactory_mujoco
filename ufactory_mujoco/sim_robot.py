@@ -167,7 +167,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "link_tcp")
         self._site = site_id
 
-        # --- Detect gripper actuator and collect canonical physical-axis arm indices ---
+        # --- Detect gripper actuator and collect physical-axis arm indices ---
         arm_mapping, self._gripper_actuator_id, self._gripper_ctrl_range = resolve_model_arm_mapping(
             self.model, robot_key=arm
         )

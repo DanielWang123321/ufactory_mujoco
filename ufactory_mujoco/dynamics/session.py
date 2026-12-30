@@ -25,8 +25,8 @@ from .._sdk import (
 )
 from ..calibration import (
     CalibrationError,
-    canonical_robot_key,
     get_robot_sn,
+    normalize_robot_key,
 )
 from ..safety import (
     REPORT_STATE_STOPPING,
@@ -238,7 +238,7 @@ class RealRobotSession:
             dtype=np.float64,
         )
         self._motion_mode = MODE_POSITION
-        self._robot_key = canonical_robot_key(robot_key) if robot_key is not None else None
+        self._robot_key = normalize_robot_key(robot_key) if robot_key is not None else None
         self.read_only = True
         self._motion_approval: MotionApproval | None = None
         self._sim_approval: ControllerSimApproval | None = None
@@ -303,7 +303,7 @@ class RealRobotSession:
                 "(expected 'dynamics-hardware-check')"
             )
         robot_key = getattr(self, "_robot_key", None)
-        if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
+        if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
             raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
         assert_controller_healthy(self.arm)
         verify_controller_robot(self.arm, approval.robot)
@@ -329,7 +329,7 @@ class RealRobotSession:
         )
         consume_motion_approval(approval)
         if robot_key is None:
-            self._robot_key = canonical_robot_key(approval.robot)
+            self._robot_key = normalize_robot_key(approval.robot)
         self._motion_approval = approval
         self.read_only = False
 
@@ -338,7 +338,7 @@ class RealRobotSession:
         if not isinstance(approval, ControllerSimApproval):
             raise SafetyGateError("unlock_controller_sim requires a valid ControllerSimApproval token")
         robot_key = getattr(self, "_robot_key", None)
-        if robot_key is not None and canonical_robot_key(robot_key) != approval.robot:
+        if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
             raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
         assert_controller_healthy(self.arm)
         verify_controller_robot(self.arm, approval.robot)
@@ -369,7 +369,7 @@ class RealRobotSession:
                 f"but connected controller reports {actual_sn!r}; refusing controller-sim unlock"
             )
         if robot_key is None:
-            self._robot_key = canonical_robot_key(approval.robot)
+            self._robot_key = normalize_robot_key(approval.robot)
         self._sim_approval = approval
 
     def _require_config_write(self, action: str, *, allow_sim: bool = False) -> None:
@@ -937,7 +937,7 @@ class RealRobotSession:
         if int(code) != 0:
             raise RuntimeError(f"get_joint_states failed with code {code}")
         if not isinstance(states, (tuple, list)) or len(states) != 3:
-            raise RuntimeError(f"invalid get_joint_states payload: {type(states).__name__}")
+            raise RuntimeError(f"invalid get_joint_states data: {type(states).__name__}")
         pos = _validate_joint_vector(states[0], dof=self.dof, exact_length=False, label="joint positions")
         vel = _validate_joint_vector(states[1], dof=self.dof, exact_length=False, label="joint velocities")
         effort = _validate_joint_vector(states[2], dof=self.dof, exact_length=False, label="joint efforts")

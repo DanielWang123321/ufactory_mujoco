@@ -31,9 +31,9 @@ from .calibration import (
     CalibrationError,
     KinematicsCalibration,
     apply_calibration_to_model,
-    canonical_robot_key,
     get_robot_sn,
     load_kinematics_calibration,
+    normalize_robot_key,
     read_tcp_offset,
     read_tcp_offset_settled,
     rpy_to_matrix,
@@ -249,7 +249,7 @@ def resolve_xarm_ip(ip: str | None) -> str | None:
 
 
 def stream_sha256(stream: np.ndarray) -> str:
-    """Compute canonical SHA-256 of a float64 trajectory array."""
+    """Compute deterministic SHA-256 of a float64 trajectory array."""
     values = np.asarray(stream, dtype="<f8")
     digest = hashlib.sha256()
     digest.update(json.dumps(list(values.shape)).encode("utf-8"))
@@ -264,13 +264,13 @@ def hardware_program_sha256(
     actions: Sequence[tuple[int, str]],
 ) -> str:
     """SHA-256 binding deploy waypoints, joint stream, stream dt, and gripper actions."""
-    payload = {
+    program_data = {
         "dt": float(dt),
         "preposition": stream_sha256(preposition),
         "stream": stream_sha256(stream),
         "actions": [[int(index), str(action)] for index, action in actions],
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(program_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -361,7 +361,7 @@ def verify_controller_robot(arm: Any, robot: str) -> str:
     in ``CONTROLLER_DEVICE_TYPES`` (or with an unreadable ``axis``/``device_type``) is refused
     with ``SafetyGateError`` before any write.
     """
-    robot_key = canonical_robot_key(robot)
+    robot_key = normalize_robot_key(robot)
     expected_dof = ARMS[robot_key].dof
     axis = _reported_positive_int(getattr(arm, "axis", None))
     if axis is not None and axis != expected_dof:
@@ -383,7 +383,7 @@ def verify_controller_robot(arm: Any, robot: str) -> str:
 
 def verify_controller_identity(arm: Any, robot: str) -> str:
     """Verify controller health, device type, and return its serial number."""
-    robot_key = canonical_robot_key(robot)
+    robot_key = normalize_robot_key(robot)
     assert_controller_healthy(arm)
     try:
         sn = get_robot_sn(arm)
@@ -400,7 +400,7 @@ def verify_hardware_identity_and_calibration(
     calibration_path: str | Any,
 ) -> tuple[str, KinematicsCalibration]:
     """Verify controller health, DOF, serial number, and matching calibration file."""
-    robot_key = canonical_robot_key(robot)
+    robot_key = normalize_robot_key(robot)
     if not calibration_path:
         raise SafetyGateError(
             "missing --calibration YAML; hardware connection requires a robot-bound calibration file"
@@ -1020,7 +1020,7 @@ def authorize_dynamics_hardware_check(
         robot_key = calib.robot_key
         calib_sha = calib.sha256
     else:
-        robot_key = canonical_robot_key(robot)
+        robot_key = normalize_robot_key(robot)
         sn = verify_controller_identity(arm, robot_key)
         calib_sha = "nominal"
     if not preflight_ok:
@@ -1060,7 +1060,7 @@ def authorize_controller_sim(
         raise SafetyGateError(
             "controller simulation requires explicit confirmation (--confirm-controller-sim)"
         )
-    robot_key = canonical_robot_key(robot)
+    robot_key = normalize_robot_key(robot)
     assert_controller_healthy(arm)
     verify_controller_robot(arm, robot_key)
     sim_flag = read_simulation_robot_flag(arm)

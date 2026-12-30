@@ -1,7 +1,7 @@
 """Per-unit kinematic calibration loader, MuJoCo model patching, and TCP transforms.
 
 Per-unit YAML format:
-  robot_key: xarm6_1305   # or canonical xarm6 / lite6 / xarm5 / xarm7 / uf850
+  robot_key: xarm6_1305   # or standard xarm6 / lite6 / xarm5 / xarm7 / uf850
   serial_number: XI130505L56A01
   units:
     position: m
@@ -30,7 +30,7 @@ from ._sdk import open_xarm_sdk, parse_tcp_load, strict_int as _strict_int
 from .robots import ARMS, ConfigError, is_valid_serial_number, resolve_robot_alias
 
 _CALIBRATION_ROOT_KEYS = frozenset({"robot_key", "serial_number", "units", "joints"})
-_CALIBRATION_LEGACY_IGNORED_KEYS = frozenset({"schema_version"})
+_CALIBRATION_IGNORED_VERSION_KEYS = frozenset({"schema_version", "format_version"})
 _JOINT_AXIS_KEYS = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
 
 # SN positions 3-6 (1-based) = four-digit model code, e.g. XI130505L56A01 -> 1305
@@ -56,7 +56,7 @@ class KinematicsCalibration:
     sha256: str
 
 
-def canonical_robot_key(raw_key: str) -> str:
+def normalize_robot_key(raw_key: str) -> str:
     """Map firmware/URDF variant keys (e.g. ``xarm6_1305``) to ``ARMS`` keys."""
     if not isinstance(raw_key, str) or not raw_key.strip():
         raise CalibrationError("calibration robot_key must be a non-empty string")
@@ -76,7 +76,7 @@ def parse_sn_model_code(sn: str) -> int | None:
 
 def has_per_unit_kinematics_calibration(sn: str, robot_name: str) -> bool:
     """Whether factory firmware stores per-unit kinematic compensation for this SN."""
-    key = canonical_robot_key(robot_name)
+    key = normalize_robot_key(robot_name)
     if key == "uf850":
         return True
     code = parse_sn_model_code(sn)
@@ -367,15 +367,15 @@ def load_kinematics_calibration(
     if not isinstance(data, Mapping):
         raise CalibrationError(f"{path}: calibration YAML root must be a mapping")
     root_keys = set(map(str, data.keys()))
-    if root_keys - _CALIBRATION_LEGACY_IGNORED_KEYS != _CALIBRATION_ROOT_KEYS:
+    if root_keys - _CALIBRATION_IGNORED_VERSION_KEYS != _CALIBRATION_ROOT_KEYS:
         raise CalibrationError(
             f"{path}: root fields must be {sorted(_CALIBRATION_ROOT_KEYS)}, got {sorted(root_keys)}"
         )
 
     raw_robot_key = str(data["robot_key"]).strip()
-    robot_key = canonical_robot_key(raw_robot_key)
+    robot_key = normalize_robot_key(raw_robot_key)
     if robot is not None:
-        expected_robot = canonical_robot_key(robot)
+        expected_robot = normalize_robot_key(robot)
         if robot_key != expected_robot:
             raise CalibrationError(
                 f"{path}: calibration robot_key {robot_key!r} does not match requested {expected_robot!r}"

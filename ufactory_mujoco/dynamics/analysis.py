@@ -159,7 +159,7 @@ def format_torque_row(values: Sequence[float] | np.ndarray) -> str:
 
 
 def parse_strict_static_layers(value: str | None) -> frozenset[str]:
-    """Parse ``--strict-static-layers`` tokens into canonical layer IDs."""
+    """Parse ``--strict-static-layers`` tokens into standard layer IDs."""
     if value is None:
         return frozenset(STATIC_LAYERS)
     stripped = value.strip()

@@ -170,7 +170,7 @@ def combo_name(robot: str, gripper: str) -> str:
 
 
 # ----------------------------------------------------------------------------
-# Composite recipes
+# Composite model assemblies
 # ----------------------------------------------------------------------------
 
 CAMERAS = MODEL_CATEGORIES["cameras"]
@@ -180,7 +180,7 @@ WHEEL_EXCLUDED_CAMERAS: tuple[str, ...] = ("gemini_305", "zed_x_nano")
 
 
 @dataclass(frozen=True)
-class Recipe:
+class ModelAssembly:
     """Parts of a composite model. A camera is always carried by the camera stand."""
 
     arm: str | None
@@ -191,33 +191,35 @@ class Recipe:
     linear_motor: bool = False
 
 
-def _recipes() -> dict[str, Recipe]:
-    recipes = {f"camera_stand_with_{cam}": Recipe(None, camera=cam) for cam in CAMERAS}
-    recipes.update({f"{arm}_with_base_plate": Recipe(arm, base_plate=True) for arm in ARMS})
-    recipes.update({f"{arm}_with_al0700": Recipe(arm, linear_motor=True) for arm in RAIL_ARMS})
-    recipes["lite6_with_gripper"] = Recipe("lite6", "lite6_gripper")
-    recipes["lite6_with_vacuum_gripper"] = Recipe("lite6", "lite6_vacuum_gripper")
-    recipes["lite6_with_d435"] = Recipe("lite6", camera="d435")
-    recipes["lite6_with_gripper_and_d435"] = Recipe("lite6", "lite6_gripper", camera="d435")
+def _model_assemblies() -> dict[str, ModelAssembly]:
+    assemblies = {f"camera_stand_with_{cam}": ModelAssembly(None, camera=cam) for cam in CAMERAS}
+    assemblies.update({f"{arm}_with_base_plate": ModelAssembly(arm, base_plate=True) for arm in ARMS})
+    assemblies.update({f"{arm}_with_al0700": ModelAssembly(arm, linear_motor=True) for arm in RAIL_ARMS})
+    assemblies["lite6_with_gripper"] = ModelAssembly("lite6", "lite6_gripper")
+    assemblies["lite6_with_vacuum_gripper"] = ModelAssembly("lite6", "lite6_vacuum_gripper")
+    assemblies["lite6_with_d435"] = ModelAssembly("lite6", camera="d435")
+    assemblies["lite6_with_gripper_and_d435"] = ModelAssembly("lite6", "lite6_gripper", camera="d435")
     for arm in _XARM_SERIES:
-        recipes[f"{arm}_with_gripper"] = Recipe(arm, "gripper_g2")
-        recipes[f"{arm}_with_bio_gripper"] = Recipe(arm, "bio_gripper_g2")
-        recipes[f"{arm}_with_robotiq_2f_85"] = Recipe(arm, "robotiq_2f_85")
-        recipes[f"{arm}_with_robotiq_2f_140"] = Recipe(arm, "robotiq_2f_140")
-        recipes[f"{arm}_with_vacuum_gripper"] = Recipe(arm, "vacuum_gripper")
-        recipes[f"{arm}_with_d435"] = Recipe(arm, camera="d435")
-        recipes[f"{arm}_with_gripper_and_d435"] = Recipe(arm, "gripper_g2", camera="d435")
-        recipes[f"{arm}_with_ft_sensor"] = Recipe(arm, ft_sensor=True)
-        recipes[f"{arm}_with_ft_sensor_and_gripper"] = Recipe(arm, "gripper_g2", ft_sensor=True)
-        recipes[f"{arm}_with_ft_sensor_and_vacuum_gripper"] = Recipe(arm, "vacuum_gripper", ft_sensor=True)
-    recipes["xarm6_with_robotiq_2f_85_and_d435"] = Recipe("xarm6", "robotiq_2f_85", camera="d435")
-    recipes["xarm6_with_robotiq_2f_140_and_d435"] = Recipe("xarm6", "robotiq_2f_140", camera="d435")
+        assemblies[f"{arm}_with_gripper"] = ModelAssembly(arm, "gripper_g2")
+        assemblies[f"{arm}_with_bio_gripper"] = ModelAssembly(arm, "bio_gripper_g2")
+        assemblies[f"{arm}_with_robotiq_2f_85"] = ModelAssembly(arm, "robotiq_2f_85")
+        assemblies[f"{arm}_with_robotiq_2f_140"] = ModelAssembly(arm, "robotiq_2f_140")
+        assemblies[f"{arm}_with_vacuum_gripper"] = ModelAssembly(arm, "vacuum_gripper")
+        assemblies[f"{arm}_with_d435"] = ModelAssembly(arm, camera="d435")
+        assemblies[f"{arm}_with_gripper_and_d435"] = ModelAssembly(arm, "gripper_g2", camera="d435")
+        assemblies[f"{arm}_with_ft_sensor"] = ModelAssembly(arm, ft_sensor=True)
+        assemblies[f"{arm}_with_ft_sensor_and_gripper"] = ModelAssembly(arm, "gripper_g2", ft_sensor=True)
+        assemblies[f"{arm}_with_ft_sensor_and_vacuum_gripper"] = ModelAssembly(
+            arm, "vacuum_gripper", ft_sensor=True
+        )
+    assemblies["xarm6_with_robotiq_2f_85_and_d435"] = ModelAssembly("xarm6", "robotiq_2f_85", camera="d435")
+    assemblies["xarm6_with_robotiq_2f_140_and_d435"] = ModelAssembly("xarm6", "robotiq_2f_140", camera="d435")
     for cam in CAMERAS:
-        recipes.setdefault(f"xarm6_with_gripper_and_{cam}", Recipe("xarm6", "gripper_g2", camera=cam))
-    return dict(sorted(recipes.items()))
+        assemblies.setdefault(f"xarm6_with_gripper_and_{cam}", ModelAssembly("xarm6", "gripper_g2", camera=cam))
+    return dict(sorted(assemblies.items()))
 
 
-RECIPES: dict[str, Recipe] = _recipes()
+MODEL_ASSEMBLIES: dict[str, ModelAssembly] = _model_assemblies()
 
 
 # ----------------------------------------------------------------------------
@@ -269,15 +271,15 @@ COMBO_READY: dict[str, tuple[float, ...]] = {
 COMBO_INIT_ARMS = frozenset({"xarm5", "xarm6", "xarm7"})
 
 
-def needs_combo_init(recipe: Recipe | None) -> bool:
+def needs_combo_init(assembly: ModelAssembly | None) -> bool:
     """True when a mounted composite reaches below the floor at all-zero joints (adds ``init``)."""
-    if recipe is None:
+    if assembly is None:
         return False
-    mounted = recipe.tool is not None or recipe.camera is not None or recipe.ft_sensor
-    if not mounted or recipe.arm is None or recipe.arm not in COMBO_READY:
+    mounted = assembly.tool is not None or assembly.camera is not None or assembly.ft_sensor
+    if not mounted or assembly.arm is None or assembly.arm not in COMBO_READY:
         return False
     # UF850+robotiq_2f_140+11 mm adapter reaches 246.1 mm down vs 238 mm home flange height.
-    return recipe.arm in COMBO_INIT_ARMS or (recipe.arm == "uf850" and recipe.tool == "robotiq_2f_140")
+    return assembly.arm in COMBO_INIT_ARMS or (assembly.arm == "uf850" and assembly.tool == "robotiq_2f_140")
 
 # Scene statistic (center, extent) of arms carrying a tool or camera.
 COMBO_STATISTIC = {"lite6": ((0.25, 0, 0.25), 0.7), **{arm: ((0.3, 0, 0.3), 0.9) for arm in _XARM_SERIES}}

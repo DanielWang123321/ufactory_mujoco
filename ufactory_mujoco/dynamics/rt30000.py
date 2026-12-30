@@ -169,7 +169,7 @@ class RT30000Recording:
         """Write this recording to a compressed ``.npz`` archive and return the resolved path."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        arrays = {
             "timestamp_us": self.timestamp_us,
             "host_mono_s": self.host_mono_s,
             "state": self.state,
@@ -184,9 +184,9 @@ class RT30000Recording:
             "estimated_tau": self.estimated_tau,
         }
         if self.cmd_num is not None:
-            payload["cmd_num"] = self.cmd_num
+            arrays["cmd_num"] = self.cmd_num
         with out_path.open("wb") as fh:
-            np.savez_compressed(fh, **payload)  # type: ignore[arg-type]
+            np.savez_compressed(fh, **arrays)  # type: ignore[arg-type]
         return out_path
 
 

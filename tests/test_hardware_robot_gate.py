@@ -105,10 +105,11 @@ class CalibrationAndTransformTests(unittest.TestCase):
         raw = yaml.safe_load(CALIB_PATH.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             bad_path = Path(tmp) / "bad.yaml"
-            legacy = copy.deepcopy(raw)
-            legacy["schema_version"] = 1
-            bad_path.write_text(yaml.safe_dump(legacy), encoding="utf-8")
-            self.assertEqual(load_kinematics_calibration(bad_path, robot="xarm6").serial_number, SN)
+            for ver_key in ("schema_version", "format_version"):
+                legacy = copy.deepcopy(raw)
+                legacy[ver_key] = 1
+                bad_path.write_text(yaml.safe_dump(legacy), encoding="utf-8")
+                self.assertEqual(load_kinematics_calibration(bad_path, robot="xarm6").serial_number, SN)
 
             bad = copy.deepcopy(raw)
             bad["unknown_key"] = 1
@@ -521,8 +522,8 @@ class HardwareStreamTests(unittest.TestCase):
             ),
         }
 
-    def _read_only(self, fake, arm, gripper, overlay=None):
-        config = load_pick_place(arm, gripper, None, overlay)
+    def _read_only(self, fake, arm, gripper, config_path=None):
+        config = load_pick_place(arm, gripper, None, config_path)
         robot = XArmRobot(robot=arm, gripper=config.gripper, scene=config.scene, model_path=config.scene_spec(),
                           calibration=self.CALIBS[arm][1], read_only=True, arm_api=fake)
         return config, robot
@@ -612,10 +613,10 @@ class HardwareStreamTests(unittest.TestCase):
         # 18.9 mm lower than the preset: the open 2F-85 fingers (12.9 mm above the TCP) still clear the
         # floor, so preflight passes, but the closed fingertips (0.5 mm below the TCP) go into it.
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-            overlay = Path(tmp) / "low.yaml"
-            overlay.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
+            cfg_file = Path(tmp) / "low.yaml"
+            cfg_file.write_text("pick_place:\n  flange_grasp_z_m: 0.1680\n", encoding="utf-8")
             fake = self._robotiq_fake()
-            config, robot = self._read_only(fake, "xarm6", "robotiq_2f_85", str(overlay))
+            config, robot = self._read_only(fake, "xarm6", "robotiq_2f_85", str(cfg_file))
             report = preflight_pick_place(robot, config)
             self.assertTrue(report.ok)
             with self.assertRaisesRegex(SafetyGateError, "closed fingers|collide where the arm stops"):

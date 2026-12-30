@@ -148,7 +148,7 @@ class HardwareProgram:
         object.__setattr__(self, "stream", stream)
 
     def verify_digest(self) -> str:
-        """Recompute the canonical SHA-256 from array contents and refuse mismatches."""
+        """Recompute the SHA-256 from array contents and refuse mismatches."""
         computed = program_sha256(self.dt, self.preposition, self.stream, self.actions)
         if computed != self.sha256:
             raise SafetyGateError(

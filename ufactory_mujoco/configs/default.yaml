@@ -50,7 +50,7 @@ presets:
         flange_grasp_z_m: 0.095
     xarm5:
       gripper: gripper_g2
-      # --gripper overlays. Robotiq flange heights follow the TCP so the grasp TCP stays at the
+      # --gripper overrides. Robotiq flange heights follow the TCP so the grasp TCP stays at the
       # G2 height. Bio Gripper G2 and the vacuum gripper have no grasp physics in simulation:
       # their real-controller runs are empty grasps as in ufactory_genesis 0.3.11 (Bio G2 TCP
       # 100 mm and vacuum cup 50 mm above the floor; Bio G2 uses its offset-TCP layout).

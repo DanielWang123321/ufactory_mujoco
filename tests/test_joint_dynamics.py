@@ -168,10 +168,11 @@ def test_synthetic_unit_file_loads_with_robot_and_serial_checks():
 
 
 def test_unit_file_ignores_legacy_schema_version_key(tmp_path):
-    data = _unit_data()
-    data["schema_version"] = 1
-    calib = jd.load_dynamics_calibration(_write_yaml(tmp_path / "legacy_unit.yaml", data), robot="xarm7")
-    assert calib.robot_key == "xarm7" and calib.serial_number == SYNTHETIC_XARM7_SN
+    for key in ("schema_version", "format_version"):
+        data = _unit_data()
+        data[key] = 1
+        calib = jd.load_dynamics_calibration(_write_yaml(tmp_path / f"{key}_unit.yaml", data), robot="xarm7")
+        assert calib.robot_key == "xarm7" and calib.serial_number == SYNTHETIC_XARM7_SN
 
 
 @pytest.mark.parametrize(
