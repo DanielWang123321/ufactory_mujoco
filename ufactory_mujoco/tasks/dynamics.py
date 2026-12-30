@@ -750,10 +750,12 @@ def run_hardware_dynamics_validation(
 
             if mode in ("sdk-sim", "real") and gripper is not None:
                 tool, tool_on_ft = tool_stack_for_gripper_key(gripper)
-                # Joint-space dynamics runs only warn: earlier AI1500 runs kept the controller TCP at zero.
                 report["tcp_offset_check"] = check_controller_tcp_offset(
-                    hw_robot._arm, tool=tool, ft_sensor=tool_on_ft, mode=mode,
-                    expected_load=hw_robot.tool_load(), enforce=False,
+                    hw_robot._arm,
+                    tool=tool,
+                    ft_sensor=tool_on_ft,
+                    mode=mode,
+                    expected_load=hw_robot.tool_load(),
                 )
 
             tcp_load_info: dict[str, object] = {"mass_kg": mass_kg, "com_m": com_m}

@@ -527,7 +527,6 @@ def check_controller_tcp_offset(
     ft_sensor: bool = False,
     camera: bool = False,
     expected_load: tuple[float, Any] | None = None,
-    enforce: bool = True,
     pos_tol_mm: float = TCP_CHECK_POS_TOL_MM,
     rot_tol_deg: float = TCP_CHECK_ROT_TOL_DEG,
     settle_timeout_s: float = 2.0,
@@ -535,7 +534,7 @@ def check_controller_tcp_offset(
     """Compare the controller TCP offset with the selected tool stack before any motion.
 
     A mismatch beyond ``pos_tol_mm`` / ``rot_tol_deg`` means the mounted tool or its Studio TCP
-    does not match ``tool``: it refuses ``mode="real"`` when ``enforce`` and only warns otherwise.
+    does not match ``tool``: it refuses ``mode="real"`` and only warns otherwise.
     ``expected_load`` ``(mass_kg, com_mm)`` adds a warn-only ``tcp_load`` comparison.
     """
     expected = expected_tool_tcp_offset(tool, ft_sensor=ft_sensor, camera=camera)
@@ -561,7 +560,7 @@ def check_controller_tcp_offset(
             f"reference {expected.tolist()} [mm, deg] by {pos_mm:.1f} mm / {rot_deg:.2f} deg "
             f"(limits {pos_tol_mm:g} mm / {rot_tol_deg:g} deg)"
         )
-        if mode == "real" and enforce:
+        if mode == "real":
             raise SafetyError(
                 f"real motion refused: {detail}; check that the mounted end effector and the UFACTORY Studio "
                 "TCP offset match --gripper"

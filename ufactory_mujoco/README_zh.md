@@ -56,7 +56,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | 命令入口 | 机型校验（`device_type`） | 标定查找规则 | 控制器 TCP 偏移校验 | 运动确认门 |
 | :--- | :--- | :--- | :--- | :--- |
 | `pick-place`、`box-pack`（`--mode sdk-sim` / `real`） | 校验 | 必须显式传 `--calibration`（不读 `XARM_KINEMATICS_SUFFIX` 或自动匹配 SN） | 比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警 | `real` 须 `--confirm-real` |
-| `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 显式传 `--calibration`（`real-read-only` 也可传 `--no-calibration` / `--nominal-model`；不做环境变量/SN 自动匹配） | 传入 `--gripper` 时不符仅告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
+| `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 显式传 `--calibration`（`real-read-only` 也可传 `--no-calibration` / `--nominal-model`；不做环境变量/SN 自动匹配） | 传入 `--gripper` 时比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
 | `kinematics-check` | 校验 | 显式传 `--calibration` 或 `--no-calibration`（`--nominal-model`） | 不校验 | 无（只读） |
 | `ft-sensor` | 校验 | 无需 | 不校验 | 运动子命令须 `--confirm-real` |
 | `dynamics-*-check` | 校验 | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN 后 6 位自动匹配（或 `--no-calibration`） | `dynamics-hardware-check` 只读校验正装裸臂配置（`tcp_offset=0`、`world_offset=0`、`tcp_load=0`、`gravity_direction=[0, 0, -1]`、F/T 关闭、非仿真模式；不改写控制器设置） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |

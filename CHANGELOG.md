@@ -13,6 +13,7 @@
 
 - Hardware L3b now uses gravity at the measured joint angles (`q_real` in JSONL). In current mode, L3b applies the static friction band around this gravity torque. L1 keeps its PD hold center.
 - Documented the shared MJCF parameters in the L2b and L3a consistency checks. Regression tests now check mass, center of mass and full inertia tensors for all 30 moving links against a pinned xarm_ros2 snapshot.
+- `ufactory-mujoco dynamics --mode real --gripper ...` now refuses controller `tcp_offset` mismatches (> 10 mm / 2°) instead of warning only, matching `pick-place` and `box-pack` (removed `enforce` from `safety.check_controller_tcp_offset`).
 
 ### Removed
 

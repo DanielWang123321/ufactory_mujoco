@@ -543,7 +543,9 @@ def test_dynamics_sim_regression_all_robots(tmp_path: Path, robot_key: str):
     run_config = next(r[1] for r in records if isinstance(r, tuple) and r[0] == "run_config")
     samples = [r for r in records if not isinstance(r, tuple)]
     assert len(samples) == 20
-    assert run_config["version"] == "4"
+    assert "version" not in run_config
+    assert run_config["robot_key"] == runtime.model.key
+    assert run_config["mode"] == "sim"
     assert run_config.get("joint_frictionloss") is not None
 
     bad_poses = [s for s in samples if s["status"] in {"NOT_SETTLED", "SATURATED"}]

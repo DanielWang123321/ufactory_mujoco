@@ -201,6 +201,31 @@ class CliAndDynamicsSafetyTests(unittest.TestCase):
             self.assertFalse(rep_zero["trajectory_check"]["success"])
             self.assertEqual(fake.motion_calls, [])
 
+            # Mismatched controller tcp_offset warns in sdk-sim and refuses real motion
+            fake.calls.clear()
+            fake.physical_q[:] = [0.0, -0.5, -0.4, 0.0, 0.9, 0.0, 0.0]
+            rep_sdk_mismatch = run_hardware_dynamics_validation(
+                "xarm6",
+                mode="sdk-sim",
+                ip="192.168.1.60",
+                calibration=CALIB_PATH,
+                gripper="vacuum_gripper",
+            )
+            self.assertTrue(rep_sdk_mismatch["success"], rep_sdk_mismatch["failures"])
+            self.assertFalse(rep_sdk_mismatch["tcp_offset_check"]["passed"])
+            fake.calls.clear()
+            rep_real_mismatch = run_hardware_dynamics_validation(
+                "xarm6",
+                mode="real",
+                ip="192.168.1.60",
+                calibration=CALIB_PATH,
+                confirm_real=True,
+                gripper="vacuum_gripper",
+            )
+            self.assertFalse(rep_real_mismatch["success"])
+            self.assertTrue(any("real motion refused" in f for f in rep_real_mismatch["failures"]))
+            self.assertEqual(fake.motion_calls, [])
+
             # At a safe elevated pose with --gripper gripper_g2, real mode replays sdk-sim and streams identical q
             fake.calls.clear()
             fake.physical_q[:] = [0.0, -0.5, -0.4, 0.0, 0.9, 0.0, 0.0]

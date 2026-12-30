@@ -450,10 +450,9 @@ class ToolTcpOffsetTests(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             result = check_controller_tcp_offset(fake, tool="vacuum_gripper", mode="sdk-sim")
-            relaxed = check_controller_tcp_offset(fake, tool="vacuum_gripper", mode="real", enforce=False)
         self.assertFalse(result["passed"])
-        self.assertFalse(relaxed["passed"])
         self.assertIn("[WARN]", err.getvalue())
+        self.assertNotIn("enforce", inspect.signature(check_controller_tcp_offset).parameters)
 
     def test_tool_load_comes_from_the_mounted_model(self):
         fake = FakeXArmAPI()
