@@ -20,9 +20,9 @@ from ..joint_dynamics import (
 )
 from ..safety import resolve_xarm_ip
 from .analysis import parse_strict_static_layers
-from .profiles import (
-    get_robot_runtime_profile,
-    robot_runtime_cli_choices,
+from .specs import (
+    get_robot_dynamics_spec,
+    supported_robot_choices,
     validate_dynamics_move_speed,
 )
 
@@ -45,7 +45,7 @@ def _select_poses(
 
 def _shared_model_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--robot", default="xarm6", choices=robot_runtime_cli_choices())
+    parser.add_argument("--robot", default="xarm6", choices=supported_robot_choices())
     parser.add_argument("--ip", type=str, default=None, help="xArm IP")
     parser.add_argument("--kinematics-suffix", type=str, default=None)
     parser.add_argument("--kinematics-yaml", type=str, default=None)
@@ -215,7 +215,7 @@ def _parse_hardware_check_args(
     if args.repeats < 1:
         parser.error("--repeats must be >= 1")
 
-    runtime = get_robot_runtime_profile(args.robot)
+    runtime = get_robot_dynamics_spec(args.robot)
     strict_layers = _resolve_strict_static_layers(parser, args)
     if args.z_min_mm is None:
         args.z_min_mm = runtime.dynamics.default_z_min_mm

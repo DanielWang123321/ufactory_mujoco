@@ -881,7 +881,7 @@ def run_hardware_dynamics_validation(
                 sdk_evidence=evidence,
                 expected_start_q=start_q,
                 live_q=lambda: hw_robot.get_joint_positions(),
-                bound_session=hw_robot,
+                bound_connection=hw_robot,
             )
             hw_robot.unlock_motion(
                 approval,

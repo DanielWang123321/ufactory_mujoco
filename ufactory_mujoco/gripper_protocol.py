@@ -1,4 +1,4 @@
-"""Lightweight simulation gripper protocol and MuJoCo backend adapters.
+"""Lightweight simulation gripper protocol and MuJoCo backends.
 
 Unifies the four end-effector actuation families behind a single
 :class:`SimGripperProtocol` interface used by :class:`~ufactory_mujoco.sim_robot.SimRobot`:
@@ -27,7 +27,7 @@ from .bio_g2 import (
     MIN_GAP_MM as BIO_G2_MIN_GAP_MM,
     BioG2ControlOutput,
     BioGripperG2Controller,
-    MuJoCoBioG2Adapter,
+    MuJoCoBioG2Backend,
     _actuator_pd_gains,
     q_to_gap as bio_g2_q_to_gap,
 )
@@ -54,7 +54,7 @@ from .grippers import (
     position_to_gap,
 )
 from .robotiq import (
-    ROBOTIQ_ADAPTERS,
+    ROBOTIQ_GRIPPER_KEYS,
     ROBOTIQ_KP,
     ROBOTIQ_KV,
     RobotiqController,
@@ -223,18 +223,18 @@ class SimGripperProtocol(Protocol):
         ...
 
 
-class _MotionGateMixin:
+class _MotionInterlockMixin:
     """Optional safety-gate callback shared by writable simulation gripper backends."""
 
-    _motion_gate: Callable[[str], None] | None
+    _motion_interlock: Callable[[str], None] | None
 
-    def _check_motion_gate(self, action: str) -> None:
-        gate = self._motion_gate
-        if gate is not None:
-            gate(action)
+    def _check_motion_interlock(self, action: str) -> None:
+        interlock = self._motion_interlock
+        if interlock is not None:
+            interlock(action)
 
 
-class _CalibratedSpeedForceMixin(_MotionGateMixin):
+class _CalibratedSpeedForceMixin(_MotionInterlockMixin):
     """Shared calibrated-jaw properties, position/gap dispatch, and pause/resume memory."""
 
     _spec: GripperSpec
@@ -270,7 +270,7 @@ class _CalibratedSpeedForceMixin(_MotionGateMixin):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._check_motion_gate("sim_gripper.set_position")
+        self._check_motion_interlock("sim_gripper.set_position")
         pos_f = checked(pos, -math.inf, math.inf, "pos")
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
         gap_m = position_to_gap(self._spec, pos_clamped)
@@ -315,7 +315,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         measured_gap_mm_fn: Callable[[mujoco.MjModel, mujoco.MjData], float],
         servo_model: G2Model | RobotiqModel,
         controller: G2Controller | RobotiqController,
-        motion_gate: Callable[[str], None] | None = None,
+        motion_interlock: Callable[[str], None] | None = None,
     ) -> None:
         self._model = model
         self._data = data
@@ -328,7 +328,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         self._measured_gap_mm_fn = measured_gap_mm_fn
         self.servo_model = servo_model
         self.controller = controller
-        self._motion_gate = motion_gate
+        self._motion_interlock = motion_interlock
         self._last_output: ControlOutput | None = None
         self._last_active_speed_percent: float = 100.0
 
@@ -340,9 +340,9 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         spec: GripperSpec,
         actuator_id: int,
         *,
-        motion_gate: Callable[[str], None] | None = None,
+        motion_interlock: Callable[[str], None] | None = None,
     ) -> FourBarSimGripper | None:
-        """Create a calibrated 4-bar servo adapter, or ``None`` if the drive joint is absent."""
+        """Create a calibrated 4-bar servo backend, or ``None`` if the drive joint is absent."""
         if not spec.drive_joint_name:
             return None
         drv_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, spec.drive_joint_name)
@@ -362,7 +362,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
             controller: G2Controller | RobotiqController = G2Controller(
                 g2_model, initial_position_mm=init_gap_mm, kp=kp, kv=kv
             )
-        elif spec.name in ROBOTIQ_ADAPTERS:
+        elif spec.name in ROBOTIQ_GRIPPER_KEYS:
             variant = spec.name
             rq_spec = get_robotiq_spec(variant)
             drive_to_gap_fn = rq_spec.sim_drive_to_gap_m
@@ -396,7 +396,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
             measured_gap_mm_fn=measured_gap_mm_fn,
             servo_model=servo_model,
             controller=controller,
-            motion_gate=motion_gate,
+            motion_interlock=motion_interlock,
         )
 
     @property
@@ -415,7 +415,7 @@ class FourBarSimGripper(_CalibratedSpeedForceMixin):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._check_motion_gate("sim_gripper.set_gap")
+        self._check_motion_interlock("sim_gripper.set_gap")
         gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         gap_to_position(self._spec, gap_f)
         spd, frc = self._resolve_speed_force(
@@ -472,17 +472,17 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         spec: GripperSpec,
         actuator_id: int,
         *,
-        motion_gate: Callable[[str], None] | None = None,
+        motion_interlock: Callable[[str], None] | None = None,
     ) -> None:
         self._model = model
         self._data = data
         self._spec = spec
         self._actuator_id = int(actuator_id)
-        self._motion_gate = motion_gate
-        self.adapter = MuJoCoBioG2Adapter(model, data, self._actuator_id)
-        qr, _, ql, _ = self.adapter.state()
+        self._motion_interlock = motion_interlock
+        self.backend = MuJoCoBioG2Backend(model, data, self._actuator_id)
+        qr, _, ql, _ = self.backend.state()
         init_gap_mm = float(np.clip(bio_g2_q_to_gap(qr, ql), BIO_G2_MIN_GAP_MM, BIO_G2_MAX_GAP_MM))
-        self.controller = BioGripperG2Controller(self.adapter)
+        self.controller = BioGripperG2Controller(self.backend)
         self.controller.reset(init_gap_mm)
         self.controller.command(init_gap_mm, speed_percent=100.0, force_percent=100.0)
         self._last_output: BioG2ControlOutput | None = None
@@ -504,7 +504,7 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._check_motion_gate("sim_gripper.set_gap")
+        self._check_motion_interlock("sim_gripper.set_gap")
         gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         gap_to_position(self._spec, gap_f)
         spd, frc = self._resolve_speed_force(
@@ -541,7 +541,7 @@ class BioG2SimGripper(_CalibratedSpeedForceMixin):
         return max(0.5, travel_mm / gap_spd_mm_s + 0.12)
 
 
-class DirectActuatorSimGripper(_MotionGateMixin):
+class DirectActuatorSimGripper(_MotionInterlockMixin):
     """Direct actuator position backend (Lite 6 pneumatic jaw and uncalibrated jaw fallback)."""
 
     def __init__(
@@ -554,7 +554,7 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         open_ctrl: float,
         close_ctrl: float,
         n_arm_qpos: int = 0,
-        motion_gate: Callable[[str], None] | None = None,
+        motion_interlock: Callable[[str], None] | None = None,
     ) -> None:
         open_f = checked(open_ctrl, -math.inf, math.inf, "open_ctrl")
         close_f = checked(close_ctrl, -math.inf, math.inf, "close_ctrl")
@@ -569,7 +569,7 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         self._open_ctrl = open_f
         self._close_ctrl = close_f
         self._n_arm_qpos = int(n_arm_qpos)
-        self._motion_gate = motion_gate
+        self._motion_interlock = motion_interlock
 
     @property
     def spec(self) -> GripperSpec:
@@ -597,7 +597,7 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._check_motion_gate("sim_gripper.set_position")
+        self._check_motion_interlock("sim_gripper.set_position")
         pos_f = checked(pos, -math.inf, math.inf, "pos")
         pos_clamped = float(np.clip(pos_f, 0.0, 1.0))
         if speed_percent is not None:
@@ -635,7 +635,7 @@ class DirectActuatorSimGripper(_MotionGateMixin):
         speed_percent: float | None = None,
         force_percent: float | None = None,
     ) -> None:
-        self._check_motion_gate("sim_gripper.set_gap")
+        self._check_motion_interlock("sim_gripper.set_gap")
         gap_f = checked(gap_m, -math.inf, math.inf, "gap_m")
         norm_pos = gap_to_position(self._spec, gap_f)
         self.set_position(norm_pos, speed_percent=speed_percent, force_percent=force_percent)
@@ -717,7 +717,7 @@ def create_sim_gripper(
     open_ctrl: float | None = None,
     close_ctrl: float | None = None,
     n_arm_qpos: int = 0,
-    motion_gate: Callable[[str], None] | None = None,
+    motion_interlock: Callable[[str], None] | None = None,
 ) -> SimGripperProtocol | None:
     """Construct the matching :class:`SimGripperProtocol` backend for ``spec``."""
     if spec is None:
@@ -744,11 +744,11 @@ def create_sim_gripper(
     else:
         resolved_open, resolved_close = resolve_gripper_ctrl_endpoints(model, aid, spec)
     if spec.actuation_kind is GripperActuationKind.LINKAGE_SERVO and spec.has_calibrated_sim_servo:
-        four_bar = FourBarSimGripper.try_create(model, data, spec, aid, motion_gate=motion_gate)
+        four_bar = FourBarSimGripper.try_create(model, data, spec, aid, motion_interlock=motion_interlock)
         if four_bar is not None:
             return four_bar
     if spec.actuation_kind is GripperActuationKind.LEAD_SCREW_PARALLEL and spec.has_calibrated_sim_servo:
-        return BioG2SimGripper(model, data, spec, aid, motion_gate=motion_gate)
+        return BioG2SimGripper(model, data, spec, aid, motion_interlock=motion_interlock)
     return DirectActuatorSimGripper(
         model,
         data,
@@ -757,7 +757,7 @@ def create_sim_gripper(
         open_ctrl=resolved_open,
         close_ctrl=resolved_close,
         n_arm_qpos=n_arm_qpos,
-        motion_gate=motion_gate,
+        motion_interlock=motion_interlock,
     )
 
 

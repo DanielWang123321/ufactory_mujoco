@@ -1,4 +1,4 @@
-"""Real xArm hardware session helpers for static torque and sim-collision checks.
+"""Real xArm hardware connection helpers for static torque and sim-collision checks.
 
 Unit policy:
   - joint angles q: rad
@@ -48,7 +48,7 @@ from ..safety import (
     verify_controller_robot,
     verify_motion_approval_binding,
 )
-from ._session_helpers import (
+from ._connection_helpers import (
     MOVE_STRATEGY_DIRECT,
     ControllerSettings,
     PreMotionCheckError,
@@ -62,7 +62,7 @@ from ._session_helpers import (
     read_controller_settings,
     read_self_collision_detection_flag,
 )
-from .profiles import DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S, validate_dynamics_move_speed
+from .specs import DEFAULT_DYNAMICS_MOVE_SPEED_RAD_S, validate_dynamics_move_speed
 
 MODE_POSITION = 0
 
@@ -74,7 +74,7 @@ DEFAULT_MAX_START_DRIFT_RAD: float = math.radians(1.0)
 
 
 def _assert_self_collision_enabled(arm: Any, *, action: str) -> None:
-    """Refuse motion in a sim-collision session when self-collision detection is not confirmed True."""
+    """Refuse motion in a sim-collision connection when self-collision detection is not confirmed True."""
     current_sc = read_self_collision_detection_flag(arm)
     if current_sc is not True:
         raw_sc = getattr(arm, "self_collision_params", None)
@@ -160,7 +160,7 @@ def _sdk_fk_z_mm(arm: Any, angles: list[float]) -> tuple[float | None, str | Non
 
 
 def sdk_path_z_reasons(
-    session_or_arm: Any,
+    conn_or_arm: Any,
     start_q: Sequence[float] | npt.NDArray[Any],
     target_q: Sequence[float] | npt.NDArray[Any],
     *,
@@ -168,7 +168,7 @@ def sdk_path_z_reasons(
     steps: int = 10,
 ) -> list[str]:
     """Check interpolated joint path against controller SDK forward-kinematics EE height."""
-    arm = getattr(session_or_arm, "arm", session_or_arm)
+    arm = getattr(conn_or_arm, "arm", conn_or_arm)
     start = np.asarray(start_q, dtype=np.float64).reshape(-1)
     target = np.asarray(target_q, dtype=np.float64).reshape(-1)
     if (
@@ -197,16 +197,16 @@ def sdk_path_z_reasons(
     return reasons
 
 
-def read_session_q_for_path(
-    session: Any,
+def read_connection_q_for_path(
+    conn: Any,
     dof: int | None = None,
     *,
     label: str = "joint feedback",
 ) -> tuple[np.ndarray | None, str | None]:
     """Read joint angles for path preflight, failing closed with a reason on malformed or non-finite values."""
-    expected_dof = int(dof if dof is not None else session.dof)
+    expected_dof = int(dof if dof is not None else conn.dof)
     try:
-        raw = session.get_joint_states()
+        raw = conn.get_joint_states()
     except Exception as exc:
         return None, f"get_joint_states failed ({label}): {type(exc).__name__}: {exc}"
     if not isinstance(raw, tuple) or len(raw) != 3:
@@ -218,7 +218,7 @@ def read_session_q_for_path(
     return q, None
 
 
-class RealRobotSession:
+class XArmConnection:
     """Controlled xArm SDK session for slow position holds and torque sampling."""
 
     def __init__(
@@ -243,7 +243,7 @@ class RealRobotSession:
         self._motion_approval: MotionApproval | None = None
         self._sim_approval: ControllerSimApproval | None = None
         self._stopped = False
-        self._stop_requested_by_session = False
+        self._stop_requested_by_connection = False
         self._motion_outcome_uncertain = False
         self._ready_established = False
         self._sim_collision_active = False
@@ -299,12 +299,12 @@ class RealRobotSession:
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
         if approval.scope != "dynamics-hardware-check":
             raise SafetyGateError(
-                f"approval scope {approval.scope!r} cannot unlock RealRobotSession "
+                f"approval scope {approval.scope!r} cannot unlock XArmConnection "
                 "(expected 'dynamics-hardware-check')"
             )
         robot_key = getattr(self, "_robot_key", None)
         if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
-            raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
+            raise SafetyGateError(f"approval robot {approval.robot!r} does not match connection {robot_key!r}")
         assert_controller_healthy(self.arm)
         verify_controller_robot(self.arm, approval.robot)
         expected_sn = (approval.serial_number or "").strip()
@@ -322,7 +322,7 @@ class RealRobotSession:
         verify_motion_approval_binding(
             approval,
             arm=self.arm,
-            session=self,
+            connection=self,
             config_sha256=config_sha256,
             program_sha256=program_sha256,
             require_digests=False,
@@ -339,14 +339,14 @@ class RealRobotSession:
             raise SafetyGateError("unlock_controller_sim requires a valid ControllerSimApproval token")
         robot_key = getattr(self, "_robot_key", None)
         if robot_key is not None and normalize_robot_key(robot_key) != approval.robot:
-            raise SafetyGateError(f"approval robot {approval.robot!r} does not match session {robot_key!r}")
+            raise SafetyGateError(f"approval robot {approval.robot!r} does not match connection {robot_key!r}")
         assert_controller_healthy(self.arm)
         verify_controller_robot(self.arm, approval.robot)
         bound_arm = getattr(approval, "_bound_arm", None)
         if bound_arm is not None and bound_arm is not self.arm:
             raise SafetyGateError(
-                "ControllerSimApproval is bound to a different controller connection/session; "
-                "issue approval on this session's arm"
+                "ControllerSimApproval is bound to a different controller connection; "
+                "issue approval on this connection's arm"
             )
         try:
             actual_sn: str | None = get_robot_sn(self.arm)
@@ -526,7 +526,7 @@ class RealRobotSession:
         """
         entry_problems: list[str] = []
         session_stopped = self._stopped
-        stop_by_session = self._stop_requested_by_session
+        stop_by_conn = self._stop_requested_by_connection
         c22_stopped = self._sim_collision_c22_stopped
         sim_collision_active = self._sim_collision_active
         live_err = _read_live_error_code(arm) if (sim_collision_active and not c22_stopped) else None
@@ -547,7 +547,7 @@ class RealRobotSession:
         if live_blocked:
             if state_reason == "controller is in STOP state (4)":
                 self._stopped = True
-                if not stop_by_session and not expected_c22_stop:
+                if not stop_by_conn and not expected_c22_stop:
                     entry_problems.append(
                         "controller entered STOP state (4) before cleanup; keeping STOP and skipping ready restore"
                     )
@@ -555,7 +555,7 @@ class RealRobotSession:
                 entry_problems.append(
                     f"controller state invalid before cleanup ({state_reason}); keeping STOP and skipping ready restore"
                 )
-        elif session_stopped and not stop_by_session and not expected_c22_stop:
+        elif session_stopped and not stop_by_conn and not expected_c22_stop:
             entry_problems.append(
                 "controller entered STOP state (4) earlier in session; keeping STOP and skipping ready restore"
             )
@@ -1253,7 +1253,7 @@ class RealRobotSession:
     def stop(self) -> None:
         """Send software STOP (state=4) to immediately halt motion and flush queued commands."""
         self._stopped = True
-        self._stop_requested_by_session = True
+        self._stop_requested_by_connection = True
         try:
             self.arm.set_state(REPORT_STATE_STOPPING)
         except Exception:

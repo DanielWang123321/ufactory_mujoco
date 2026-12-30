@@ -14,7 +14,6 @@ from .analysis import STATIC_LAYERS, StaticPoseAnalysis, summarize_static_layers
 from .backends import read_joint_armature, read_joint_damping, read_joint_frictionloss
 from .motion import MotionCurrentAnalysis
 from .plotting import write_torque_plot
-from .profiles import RobotRuntimeProfile
 from .report import (
     DEFAULT_REPORT_ROOT,
     DynamicsSample,
@@ -28,6 +27,7 @@ from .report import (
     write_csv_report,
     write_jsonl_report,
 )
+from .specs import RobotDynamicsSpec
 
 
 def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | None = None) -> None:
@@ -43,7 +43,7 @@ def _record_joint_dynamics(run_config: Any, ctx: Any, *, torque_source: str | No
     if torque_source is not None:
         run_config.torque_source = torque_source
         if torque_source == TORQUE_SOURCE_CURRENT:
-            run_config.kt_output_nm_per_a = kt_output(ctx.runtime_profile.model.robot_name).tolist()
+            run_config.kt_output_nm_per_a = kt_output(ctx.robot_spec.model.robot_name).tolist()
 
 
 def print_safe_pose_table(safe_poses: Sequence[SafePose], rejected: Sequence[tuple[str, float]]) -> None:
@@ -70,7 +70,7 @@ def _display_float(value: object, width: int = 10, precision: int = 3, *, signed
 def print_compare_table(
     results: Sequence[DynamicsSample],
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
 ) -> None:
     banded = any(has_friction_band(r) for r in results)
     print("\n--- Torque validation summary ---")
@@ -88,7 +88,7 @@ def print_compare_table(
     print("-" * (110 if banded else 96))
     failures: list[tuple[DynamicsSample, dict[str, Any]]] = []
     for r in results:
-        summary = torque_summary(r, runtime_profile=runtime_profile)
+        summary = torque_summary(r, robot_spec=robot_spec)
         band_cell = ""
         if banded:
             use = summary.get("max_band_use")
@@ -117,7 +117,7 @@ def print_compare_table(
             f"{'abs_limit_nm':>13} {'rel_limit':>9}" + (f" {'band_nm':>9}" if banded else "")
         )
         print("-" * (114 if banded else 104))
-        rows = joint_torque_rows(r, runtime_profile=runtime_profile)
+        rows = joint_torque_rows(r, robot_spec=robot_spec)
         printed = False
         for row in rows:
             if row["joint_status"] == "PASS" and summary["status"] in {
@@ -259,16 +259,16 @@ def write_and_print_dynamics_reports(
         stamp=stamp,
     )
     _record_joint_dynamics(run_config, ctx, torque_source=torque_source)
-    write_csv_report(results, csv_path, runtime_profile=runtime)
+    write_csv_report(results, csv_path, robot_spec=runtime)
     write_jsonl_report(
         results,
         jsonl_path,
         run_config=run_config,
         model_issues=list(model_issues),
-        runtime_profile=runtime,
+        robot_spec=runtime,
         motion_current=motion_analysis,
     )
-    plot_written = eff_write_plot(results, plot_path, runtime_profile=runtime)
+    plot_written = eff_write_plot(results, plot_path, robot_spec=runtime)
     if summary_line is not None:
         print(summary_line)
     prefix = "\n" if leading_newline else ""
@@ -309,15 +309,15 @@ def _emit_hardware_check_reports(
                 stamp=stamp,
             )
             _record_joint_dynamics(run_config, ctx, torque_source=args.torque_source)
-            write_csv_report(results, csv_path, runtime_profile=runtime)
+            write_csv_report(results, csv_path, robot_spec=runtime)
             write_jsonl_report(
-                results, jsonl_path, run_config=run_config, model_issues=model_issues, runtime_profile=runtime
+                results, jsonl_path, run_config=run_config, model_issues=model_issues, robot_spec=runtime
             )
             print(f"Partial CSV report  : {csv_path}")
             print(f"Partial JSONL report: {jsonl_path}")
         return 130
 
-    print_compare_table(results, runtime_profile=runtime)
+    print_compare_table(results, robot_spec=runtime)
     _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
     if motion_analysis is not None:
         print_motion_current_summary(motion_analysis)

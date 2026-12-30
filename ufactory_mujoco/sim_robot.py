@@ -189,7 +189,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             )
 
         self._sim_gripper: SimGripperProtocol | None = None
-        self._step_hooks: list[Callable[[], None]] = []
+        self._step_callbacks: list[Callable[[], None]] = []
         self._collision_phase: str = ""
 
         self._arm_q_lo, self._arm_q_hi = joint_limits_for_ids(self.model, self._arm_jnt_ids)
@@ -235,7 +235,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             self._gripper_spec,
             actuator_id=self._gripper_actuator_id,
             n_arm_qpos=self._n_arm_qpos,
-            motion_gate=self._assert_no_collision_latch,
+            motion_interlock=self._assert_no_collision_latch,
         )
 
         mujoco.mj_forward(self.model, self.data)
@@ -301,7 +301,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
 
     @property
     def has_viewer(self) -> bool:
-        """Whether an interactive viewer window was opened for this session."""
+        """Whether an interactive viewer window was opened for this instance."""
         return self._viewer is not None
 
     @property
@@ -450,8 +450,8 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         )
         if self._ft_sensor is not None:
             self._update_ft_sensor(auto_reset=True)
-        for hook in tuple(self._step_hooks):
-            hook()
+        for callback in tuple(self._step_callbacks):
+            callback()
         self._sleep_realtime()
         self._sync()
 
@@ -460,14 +460,14 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
         self._step()
 
     @contextmanager
-    def step_hook(self, callback: Callable[[], None]):
+    def step_callback(self, callback: Callable[[], None]):
         """Register ``callback`` to run immediately after each ``mj_step`` inside the ``with`` block."""
-        self._step_hooks.append(callback)
+        self._step_callbacks.append(callback)
         try:
             yield
         finally:
-            if callback in self._step_hooks:
-                self._step_hooks.remove(callback)
+            if callback in self._step_callbacks:
+                self._step_callbacks.remove(callback)
 
     def settle(self, duration: float = 1.0) -> None:
         """Step physics for a while (let the arm reach current ctrl)."""

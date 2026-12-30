@@ -208,7 +208,7 @@ def check_joint_limit_path(
 
 
 # ----------------------------------------------------------------------
-# Runtime profiles
+# Robot dynamics specs
 # ----------------------------------------------------------------------
 
 FloatTuple = tuple[float, ...]
@@ -285,15 +285,15 @@ class DynamicsValidationParams:
 
 
 @dataclass(frozen=True)
-class RobotRuntimeProfile:
-    """Resolved profile combining model metadata, MJCF gains/limits, and dynamics tolerances."""
+class RobotDynamicsSpec:
+    """Resolved dynamics spec combining model metadata, MJCF gains/limits, and validation tolerances."""
 
     model: RobotModelSpec
     arm: ArmControlParams
     dynamics: DynamicsValidationParams = field(default_factory=lambda: DynamicsValidationParams(default_configs=()))
 
 
-def robot_runtime_cli_choices() -> list[str]:
+def supported_robot_choices() -> list[str]:
     """Standard robot names exposed on CLI ``--robot``."""
     return ["xarm5", "xarm6", "xarm7", "lite6", "uf850"]
 
@@ -327,7 +327,7 @@ def _extract_mjcf_arm_params(robot_name: str, model_path: Path, dof: int, ee_sit
 
 
 @lru_cache(maxsize=8)
-def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
+def _build_robot_dynamics_spec(robot_name: str) -> RobotDynamicsSpec:
     spec = ARMS[robot_name]
     arm_dir = model_dir(robot_name)
     model_path = arm_dir / f"{robot_name}.xml"
@@ -351,9 +351,9 @@ def _build_runtime_profile(robot_name: str) -> RobotRuntimeProfile:
         pd_vs_ref_abs_limits=abs_limits,
         pd_vs_ref_l2_limit=l2_limit,
     )
-    return RobotRuntimeProfile(model=model_spec, arm=arm, dynamics=dyn)
+    return RobotDynamicsSpec(model=model_spec, arm=arm, dynamics=dyn)
 
 
-def get_robot_runtime_profile(robot_key: str) -> RobotRuntimeProfile:
-    """Resolve a robot name or firmware variant key to a typed runtime profile."""
-    return _build_runtime_profile(normalize_robot_name(robot_key))
+def get_robot_dynamics_spec(robot_key: str) -> RobotDynamicsSpec:
+    """Resolve a robot name or firmware variant key to a typed dynamics spec."""
+    return _build_robot_dynamics_spec(normalize_robot_name(robot_key))

@@ -22,7 +22,7 @@ from ._gripper_math import (
 
 ROBOTIQ_2F_85_PREFIX = "robotiq_2f_85"
 ROBOTIQ_2F_140_PREFIX = "robotiq_2f_140"
-ROBOTIQ_ADAPTERS = frozenset((ROBOTIQ_2F_85_PREFIX, ROBOTIQ_2F_140_PREFIX))
+ROBOTIQ_GRIPPER_KEYS = frozenset((ROBOTIQ_2F_85_PREFIX, ROBOTIQ_2F_140_PREFIX))
 
 ROBOTIQ_JOINT_SUFFIXES = (
     "drive_joint",
@@ -93,7 +93,7 @@ ROBOTIQ_2F_140_LINKAGE = RobotiqLinkageGeometry(
 class RobotiqSpec:
     """Variant specification and conversions for one Robotiq 2F adaptive gripper."""
 
-    adapter: str
+    gripper_key: str
     prefix: str
     closed_gap_mm: float
     open_gap_mm: float
@@ -160,7 +160,7 @@ class RobotiqSpec:
 
 
 ROBOTIQ_2F_85_SPEC = RobotiqSpec(
-    adapter="robotiq_2f_85",
+    gripper_key="robotiq_2f_85",
     prefix=ROBOTIQ_2F_85_PREFIX,
     closed_gap_mm=ROBOTIQ_2F_85_CLOSED_GAP_MM,
     open_gap_mm=ROBOTIQ_2F_85_OPEN_GAP_MM,
@@ -172,7 +172,7 @@ ROBOTIQ_2F_85_SPEC = RobotiqSpec(
 )
 
 ROBOTIQ_2F_140_SPEC = RobotiqSpec(
-    adapter="robotiq_2f_140",
+    gripper_key="robotiq_2f_140",
     prefix=ROBOTIQ_2F_140_PREFIX,
     closed_gap_mm=ROBOTIQ_2F_140_CLOSED_GAP_MM,
     open_gap_mm=ROBOTIQ_2F_140_OPEN_GAP_MM,

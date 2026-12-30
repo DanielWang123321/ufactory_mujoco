@@ -12,7 +12,6 @@ import numpy as np
 
 from ..joint_dynamics import band_excess
 from .backends import armature_aligned_mass
-from .profiles import get_robot_runtime_profile
 from .report import (
     POS_ERR_TOL,
     SATURATION_MARGIN,
@@ -25,9 +24,10 @@ from .report import (
     _abs_err_limits,
     _effort_limits,
 )
+from .specs import get_robot_dynamics_spec
 
 if TYPE_CHECKING:
-    from .profiles import RobotRuntimeProfile
+    from .specs import RobotDynamicsSpec
 
 LAYER_L2A = "L2a"
 LAYER_L2B = "L2b"
@@ -40,7 +40,7 @@ PD_TRACKING_REF_GRAVITY_FRACTION = 0.25
 
 
 @dataclass(frozen=True)
-class PdHoldGateDecision:
+class PdHoldCheckResult:
     """Gate deciding whether simulation PD-hold anomalies should block hardware."""
 
     block_hardware: bool
@@ -49,33 +49,33 @@ class PdHoldGateDecision:
     ref_gravity_theory: np.ndarray | None = None
 
 
-def evaluate_pd_hold_gate(
+def check_pd_hold_saturation(
     sim_sample: SimDynamicsSample,
     target_q: np.ndarray,
     *,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
     reference: Any | None = None,
-) -> PdHoldGateDecision:
+) -> PdHoldCheckResult:
     """Return whether simulation PD-hold failure should block real-robot motion."""
     if sim_sample.settled and not sim_sample.saturated:
-        return PdHoldGateDecision(block_hardware=False, reason="ok")
+        return PdHoldCheckResult(block_hardware=False, reason="ok")
 
     target = np.asarray(target_q, dtype=np.float64).reshape(-1)
-    limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
+    limits = np.asarray(robot_spec.arm.effort_limits, dtype=np.float64)
     tau = np.asarray(sim_sample.pd_hold_tau, dtype=np.float64).reshape(-1)
     q_actual = np.asarray(sim_sample.q_actual, dtype=np.float64).reshape(-1)
     per_joint_pos_err = np.abs(q_actual - target)
     saturated_mask = np.abs(tau) >= limits * SATURATION_MARGIN
     if not saturated_mask.any() or reference is None:
         reason = "not_settled" if not sim_sample.settled else "saturated"
-        return PdHoldGateDecision(block_hardware=True, reason=reason)
+        return PdHoldCheckResult(block_hardware=True, reason=reason)
 
     try:
         ref_at_actual = np.asarray(reference.gravity(q_actual), dtype=np.float64).reshape(-1)
         ref_at_target = np.asarray(reference.gravity(target), dtype=np.float64).reshape(-1)
     except Exception:
         reason = "not_settled" if not sim_sample.settled else "saturated"
-        return PdHoldGateDecision(block_hardware=True, reason=reason)
+        return PdHoldCheckResult(block_hardware=True, reason=reason)
 
     tracking_limited: list[int] = []
     for i in range(len(limits)):
@@ -101,7 +101,7 @@ def evaluate_pd_hold_gate(
     ):
         worst_idx = int(np.argmax(per_joint_pos_err))
         if worst_idx in tracking_limited and per_joint_pos_err[worst_idx] > POS_ERR_TOL:
-            return PdHoldGateDecision(
+            return PdHoldCheckResult(
                 block_hardware=False,
                 reason="pd_tracking_saturation",
                 tracking_limited_joints=tuple(tracking_limited),
@@ -109,19 +109,19 @@ def evaluate_pd_hold_gate(
             )
 
     reason = "not_settled" if not sim_sample.settled else "saturated"
-    return PdHoldGateDecision(block_hardware=True, reason=reason)
+    return PdHoldCheckResult(block_hardware=True, reason=reason)
 
 
 def sim_sample_for_torque_compare(
     sim_sample: SimDynamicsSample,
-    gate: PdHoldGateDecision,
+    hold_check: PdHoldCheckResult,
 ) -> SimDynamicsSample:
     """Use ``ref_G(q_target)`` as theory torque when PD saturation is tracking-limited."""
-    if gate.ref_gravity_theory is None:
+    if hold_check.ref_gravity_theory is None:
         return sim_sample
     return replace(
         sim_sample,
-        pd_hold_tau=np.asarray(gate.ref_gravity_theory, dtype=np.float64).copy(),
+        pd_hold_tau=np.asarray(hold_check.ref_gravity_theory, dtype=np.float64).copy(),
         settled=True,
         saturated=False,
     )
@@ -248,11 +248,11 @@ def _layer_result(
 def analyze_sim_internal(
     sample: Any,
     *,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
 ) -> StaticLayerResult:
     """L2a: simulation actuator PD-hold torque vs total generalized DOF force."""
-    dyn = runtime_profile.dynamics
-    limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
+    dyn = robot_spec.dynamics
+    limits = np.asarray(robot_spec.arm.effort_limits, dtype=np.float64)
     signed = sample.pd_hold_tau - sample.actual_dof_force
     return _layer_result(
         LAYER_L2A,
@@ -273,11 +273,11 @@ def analyze_pd_vs_reference(
     q_actual: Sequence[float],
     *,
     reference: Any,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
 ) -> StaticLayerResult:
     """L2b compares the PD hold with same-model gravity at the simulated pose."""
-    dyn = runtime_profile.dynamics
-    limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
+    dyn = robot_spec.dynamics
+    limits = np.asarray(robot_spec.arm.effort_limits, dtype=np.float64)
     ref_gravity = np.asarray(reference.gravity(np.asarray(q_actual, dtype=np.float64)), dtype=np.float64)
     signed = np.asarray(pd_hold_tau, dtype=np.float64) - ref_gravity
     return _layer_result(
@@ -298,7 +298,7 @@ def analyze_mass_matrices(
     mass_sim: np.ndarray,
     mass_ref: np.ndarray,
     *,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
     armature: Sequence[float] | np.ndarray | None = None,
 ) -> tuple[StaticLayerResult, float]:
     """L3a compares same-model mass matrices after removing the simulated armature."""
@@ -318,7 +318,7 @@ def analyze_mass_matrices(
     diff = m_sim - m_ref
     ref_norm = float(np.linalg.norm(m_ref))
     rel_fro = float(np.linalg.norm(diff) / max(ref_norm, 1e-9))
-    dyn = runtime_profile.dynamics
+    dyn = robot_spec.dynamics
     if rel_fro <= dyn.mass_rel_fro_limit_warn:
         severity = "pass"
         passed = True
@@ -344,12 +344,12 @@ def analyze_ref_vs_real(
     ref_gravity: np.ndarray,
     tau_real: np.ndarray,
     *,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
     friction_band: np.ndarray | None = None,
 ) -> StaticLayerResult:
     """L3b compares G(q_real) with raw measured torque, allowing for static friction."""
-    dyn = runtime_profile.dynamics
-    limits = np.asarray(runtime_profile.arm.effort_limits, dtype=np.float64)
+    dyn = robot_spec.dynamics
+    limits = np.asarray(robot_spec.arm.effort_limits, dtype=np.float64)
     base_abs = np.asarray(dyn.abs_err_limits, dtype=np.float64)
     ref_abs = base_abs * dyn.ref_vs_real_abs_scale
     if friction_band is None:
@@ -392,7 +392,7 @@ def build_static_pose_analysis(
     q_target: Sequence[float],
     sim_sample: Any,
     *,
-    runtime_profile: RobotRuntimeProfile,
+    robot_spec: RobotDynamicsSpec,
     reference: Any | None = None,
     tau_real: np.ndarray | None = None,
     real_gravity_tau: np.ndarray | None = None,
@@ -404,8 +404,8 @@ def build_static_pose_analysis(
         q_target,
         sim_sample.q_actual,
         sim_sample.qvel,
-        kp=runtime_profile.arm.kp,
-        kv=runtime_profile.arm.kv,
+        kp=robot_spec.arm.kp,
+        kv=robot_spec.arm.kv,
     )
     analysis.clamp_slack_est = np.asarray(sim_sample.pd_hold_tau, dtype=np.float64) - pd_residual
     armature = getattr(sim_sample, "armature", None)
@@ -416,7 +416,7 @@ def build_static_pose_analysis(
         analysis.warnings.append("not settled: static layers may be unreliable")
         return analysis
 
-    analysis.layers.append(analyze_sim_internal(sim_sample, runtime_profile=runtime_profile))
+    analysis.layers.append(analyze_sim_internal(sim_sample, robot_spec=robot_spec))
 
     if reference is None:
         analysis.warnings.append("reference dynamics backend unavailable")
@@ -431,13 +431,13 @@ def build_static_pose_analysis(
             sim_sample.pd_hold_tau,
             sim_sample.q_actual,
             reference=reference,
-            runtime_profile=runtime_profile,
+            robot_spec=robot_spec,
         )
     )
     mass_layer, rel_fro = analyze_mass_matrices(
         sim_sample.mass_matrix,
         static_ref["mass_ref"],
-        runtime_profile=runtime_profile,
+        robot_spec=robot_spec,
         armature=analysis.armature,
     )
     analysis.layers.append(mass_layer)
@@ -446,7 +446,7 @@ def build_static_pose_analysis(
 
     if tau_real is not None:
         measured = np.asarray(tau_real, dtype=np.float64)
-        if measured.shape != (runtime_profile.model.dof,) or not np.isfinite(measured).all():
+        if measured.shape != (robot_spec.model.dof,) or not np.isfinite(measured).all():
             analysis.warnings.append("L3b skipped: invalid measured torque")
         elif (
             real_gravity_tau is None
@@ -457,7 +457,7 @@ def build_static_pose_analysis(
         else:
             analysis.layers.append(
                 analyze_ref_vs_real(
-                    real_gravity_tau, measured, runtime_profile=runtime_profile, friction_band=friction_band
+                    real_gravity_tau, measured, robot_spec=robot_spec, friction_band=friction_band
                 )
             )
 
@@ -498,7 +498,7 @@ def static_layer_l2(analysis: StaticPoseAnalysis, layer_id: str) -> float | None
 
 
 def _resolve_torque_limits(
-    runtime: RobotRuntimeProfile,
+    runtime: RobotDynamicsSpec,
     l2_limit: float | None,
     rel_limit: float | None,
 ) -> tuple[float, float]:
@@ -511,14 +511,14 @@ def compare_torques(
     tau_sim: np.ndarray,
     tau_real: np.ndarray,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     effort_limits: np.ndarray | None = None,
     abs_limits: np.ndarray | None = None,
     l2_limit: float | None = None,
     rel_limit: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """Compute per-joint absolute/relative error, L2 residual, and L1 pass status."""
-    runtime = runtime_profile or get_robot_runtime_profile("xarm6")
+    runtime = robot_spec or get_robot_dynamics_spec("xarm6")
     limits = effort_limits if effort_limits is not None else _effort_limits(runtime)
     abs_lims = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
     eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime, l2_limit, rel_limit)
@@ -540,7 +540,7 @@ def classify_torque_result(
     abs_err: np.ndarray | None = None,
     rel_err: np.ndarray | None = None,
     l2_err: float | None = None,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     abs_limits: np.ndarray | None = None,
     l2_limit: float | None = None,
     rel_limit: float | None = None,
@@ -555,7 +555,7 @@ def classify_torque_result(
     if abs_err is None or rel_err is None or l2_err is None:
         return ValidationStatus.INSUFFICIENT_DATA
 
-    runtime = runtime_profile or get_robot_runtime_profile("xarm6")
+    runtime = robot_spec or get_robot_dynamics_spec("xarm6")
     limits = abs_limits if abs_limits is not None else _abs_err_limits(runtime)
     eff_l2_limit, eff_rel_limit = _resolve_torque_limits(runtime, l2_limit, rel_limit)
     if bool((abs_err <= limits).all() and (rel_err <= eff_rel_limit).all() and l2_err <= eff_l2_limit):
@@ -589,7 +589,7 @@ def build_dynamics_sample(
     pose: SafePose,
     sim_sample: SimDynamicsSample,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     q_real: np.ndarray | None = None,
     tau_real: np.ndarray | None = None,
     tau_real_median: np.ndarray | None = None,
@@ -611,7 +611,7 @@ def build_dynamics_sample(
     outside bands centered on the PD hold and G(q_real), respectively. Hardware
     replays may supply ``reference_gravity_tau`` already evaluated at q_real.
     """
-    runtime = runtime_profile or get_robot_runtime_profile("xarm6")
+    runtime = robot_spec or get_robot_dynamics_spec("xarm6")
     abs_err = rel_err = signed_err = None
     l2_err: float | None = None
     if tau_real is not None and np.isfinite(np.asarray(tau_real, dtype=np.float64)).all():
@@ -623,7 +623,7 @@ def build_dynamics_sample(
         abs_err, rel_err, l2_err, _ = compare_torques(
             sim_sample.pd_hold_tau,
             tau_for_l1,
-            runtime_profile=runtime,
+            robot_spec=runtime,
             l2_limit=runtime.dynamics.l2_err_limit,
             rel_limit=runtime.dynamics.rel_err_limit,
         )
@@ -638,7 +638,7 @@ def build_dynamics_sample(
         abs_err=abs_err,
         rel_err=rel_err,
         l2_err=l2_err,
-        runtime_profile=runtime,
+        robot_spec=runtime,
         l2_limit=runtime.dynamics.l2_err_limit,
         rel_limit=runtime.dynamics.rel_err_limit,
     )
@@ -687,7 +687,7 @@ def build_dynamics_sample(
         pose.name,
         pose.q,
         sim_sample,
-        runtime_profile=runtime,
+        robot_spec=runtime,
         reference=reference,
         tau_real=tau_real if effective_settled else None,
         real_gravity_tau=reference_gravity_tau,

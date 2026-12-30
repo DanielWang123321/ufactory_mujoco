@@ -1,4 +1,4 @@
-"""RealRobotSession dynamics safety, sim-collision, and fail-closed state-machine tests."""
+"""XArmConnection dynamics safety, sim-collision, and fail-closed state-machine tests."""
 
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ from ufactory_mujoco.dynamics import (
     cli as dyn_cli,
     validate_dynamics_move_speed,
 )
-from ufactory_mujoco.dynamics.profiles import (
+from ufactory_mujoco.dynamics.connection import RobotMotionError, XArmConnection
+from ufactory_mujoco.dynamics.specs import (
     dynamics_default_configs,
-    get_robot_runtime_profile,
+    get_robot_dynamics_spec,
 )
-from ufactory_mujoco.dynamics.session import RealRobotSession, RobotMotionError
 from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_controller_sim,
@@ -40,11 +40,11 @@ ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
 
 
 def test_sdk_path_z_reasons_and_removed_legacy_config_writers():
-    from ufactory_mujoco.dynamics import session as session_mod
+    from ufactory_mujoco.dynamics import connection as conn_mod
 
     for removed in ("configure_for_dynamics", "restore_controller_config", "mark_preflight"):
-        assert not hasattr(RealRobotSession, removed)
-    assert not hasattr(session_mod, "controller_tool_z_issues")
+        assert not hasattr(XArmConnection, removed)
+    assert not hasattr(conn_mod, "controller_tool_z_issues")
 
     arm = make_mock_arm_api()
 
@@ -56,19 +56,19 @@ def test_sdk_path_z_reasons_and_removed_legacy_config_writers():
 
     arm.get_forward_kinematics.side_effect = fk
     session = _init_manual_session(arm)
-    reasons = session_mod.sdk_path_z_reasons(
+    reasons = conn_mod.sdk_path_z_reasons(
         session,
         np.zeros(6),
         np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
         z_min_mm=50.0,
     )
     assert reasons and "EE z 20.00 mm < z_min 50.00 mm" in reasons[0]
-    assert session_mod.sdk_path_z_reasons(session, np.zeros(6), np.full(6, 0.1), z_min_mm=50.0) == []
+    assert conn_mod.sdk_path_z_reasons(session, np.zeros(6), np.full(6, 0.1), z_min_mm=50.0) == []
 
 
 
 def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     arm = make_mock_arm_api()
     arm.motion_enable.return_value = 0
     arm.set_mode.return_value = 0
@@ -88,7 +88,7 @@ def test_real_robot_session_enforces_read_only_and_sim_isolation(monkeypatch):
     with pytest.raises(SafetyGateError, match="read-only"):
         session.move_to(np.zeros(6), speed_rad_s=0.1)
 
-    # Task-scoped MotionApproval cannot unlock RealRobotSession
+    # Task-scoped MotionApproval cannot unlock XArmConnection
     calib_path = synthetic_calibration_path("xarm6", serial_number=arm.get_robot_sn()[1])
     task_approval = authorize_real_motion(
         arm, robot="xarm6", calibration=calib_path, preflight_ok=True, confirm_real=True, cycles=1
@@ -222,7 +222,7 @@ def test_validate_dynamics_move_speed_and_runtime_defaults():
     assert validate_dynamics_move_speed(0.1) == pytest.approx(0.1)
     assert validate_dynamics_move_speed(math.radians(40.0)) <= MAX_DYNAMICS_MOVE_SPEED_RAD_S
     for robot_key in ALL_ROBOTS:
-        speed = get_robot_runtime_profile(robot_key).dynamics.default_move_speed_rad_s
+        speed = get_robot_dynamics_spec(robot_key).dynamics.default_move_speed_rad_s
         assert 0.0 < speed <= MAX_DYNAMICS_MOVE_SPEED_RAD_S
     for bad_speed in (0.0, -0.1, float("nan"), float("inf"), 0.70, math.radians(40.01)):
         with pytest.raises(ValueError):
@@ -270,10 +270,10 @@ def test_xarm_robot_caps_joint_speed_when_configured():
 
 
 def test_real_robot_session_premotion_drift_and_return_home_propagation(monkeypatch):
-    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+    from ufactory_mujoco.dynamics.connection import PreMotionCheckError
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     arm = make_mock_arm_api()
     arm.motion_enable.return_value = 0
     arm.set_mode.return_value = 0
@@ -300,7 +300,7 @@ def test_real_robot_session_premotion_drift_and_return_home_propagation(monkeypa
 
 def test_session_sim_only_aborts_if_sim_exits_during_ready_or_waypoints(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     for bad_flag in (False, None, "false"):
         arm = make_mock_arm_api()
@@ -346,10 +346,10 @@ def test_session_sim_only_aborts_if_sim_exits_during_ready_or_waypoints(monkeypa
 
 
 def test_session_blocks_post_ready_start_drift_and_invalid_feedback_for_sampling_and_home(monkeypatch):
-    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+    from ufactory_mujoco.dynamics.connection import PreMotionCheckError
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     for action_name in ("sample_at_hold", "return_home", "invalid_feedback"):
         arm = make_mock_arm_api()
@@ -410,10 +410,10 @@ def test_session_blocks_post_ready_start_drift_and_invalid_feedback_for_sampling
 
 
 def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeypatch):
-    from ufactory_mujoco.dynamics.session import controller_settings_changes, read_controller_settings
+    from ufactory_mujoco.dynamics.connection import controller_settings_changes, read_controller_settings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     _new_session = _init_manual_session
 
@@ -532,7 +532,7 @@ def test_sim_cleanup_auth_preexisting_sim_and_self_collision_readability(monkeyp
 
 def test_move_to_rechecks_simulation_after_final_joint_read(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     for bad_flag in (False, None):
         arm = make_mock_arm_api()
@@ -656,8 +656,8 @@ def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
     arm_stay_off.set_self_collision_detection.side_effect = None
     arm_stay_off.set_self_collision_detection.return_value = 0
     _wire_fake_sdk_session(monkeypatch, arm_stay_off)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
     with pytest.raises(SafetyGateError, match="self_collision_detection"):
         dyn_cli.cli_sim_collision_check(
             [
@@ -676,8 +676,8 @@ def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
         lambda _v, _a=arm_unreadable: setattr(_a, "self_collision_params", None) or 0
     )
     _wire_fake_sdk_session(monkeypatch, arm_unreadable)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
     with pytest.raises(SafetyGateError, match="self_collision_detection"):
         dyn_cli.cli_sim_collision_check(
             [
@@ -702,8 +702,8 @@ def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
     arm_clear_stay_off.set_self_collision_detection.side_effect = None
     arm_clear_stay_off.set_self_collision_detection.return_value = 0
     _wire_fake_sdk_session(monkeypatch, arm_clear_stay_off)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
     with pytest.raises(SafetyGateError, match="self_collision_detection"):
         dyn_cli.cli_sim_collision_check(
             [
@@ -726,8 +726,8 @@ def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
 
     arm_clear_recover.set_simulation_robot.side_effect = sim_switch_clears_ok
     _wire_fake_sdk_session(monkeypatch, arm_clear_recover)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
     rc = dyn_cli.cli_sim_collision_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
@@ -742,10 +742,10 @@ def test_configure_sim_collision_verifies_sc_readback(monkeypatch, tmp_path):
 
 
 def test_axis_sequential_move_to_checks_inter_segment_drift(monkeypatch):
-    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+    from ufactory_mujoco.dynamics.connection import PreMotionCheckError
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     # Synchronous axis-sequential checks J3 drift between segment 1 and segment 2
     arm_seq = make_mock_arm_api()
@@ -773,7 +773,7 @@ def test_axis_sequential_move_to_checks_inter_segment_drift(monkeypatch):
 
 
 def test_invalid_live_get_state_fails_closed_across_sim_cleanup(monkeypatch, tmp_path, capsys):
-    from ufactory_mujoco.dynamics.session import read_controller_settings
+    from ufactory_mujoco.dynamics.connection import read_controller_settings
 
     bad_responses = ((0, 4.0), None, (0, 2.9))
     # Pre-create all mock arms before _wire_fake_sdk_session patches XArmAPI
@@ -783,7 +783,7 @@ def test_invalid_live_get_state_fails_closed_across_sim_cleanup(monkeypatch, tmp
     finish_arms = {repr(br): _make_sim_session_mock_arm() for br in bad_responses}
     finish_ok_arm = _make_sim_session_mock_arm()
 
-    orig_finish = RealRobotSession.finish_simulation_collision_check
+    orig_finish = XArmConnection.finish_simulation_collision_check
 
     # (a) cli_sim_collision_check cleanup-entry injection: rc == 1, no re-enable after set_state(4)
     for idx, bad_res in enumerate(bad_responses):
@@ -803,7 +803,7 @@ def test_invalid_live_get_state_fails_closed_across_sim_cleanup(monkeypatch, tmp
             return orig_finish(self, before, *args, **kwargs)
 
         _wire_fake_sdk_session(monkeypatch, arm)
-        monkeypatch.setattr(RealRobotSession, "finish_simulation_collision_check", wrap_finish)
+        monkeypatch.setattr(XArmConnection, "finish_simulation_collision_check", wrap_finish)
         capsys.readouterr()
         rc = dyn_cli.cli_sim_collision_check(
             [
@@ -812,7 +812,7 @@ def test_invalid_live_get_state_fails_closed_across_sim_cleanup(monkeypatch, tmp
             ]
         )
         out = capsys.readouterr().out
-        monkeypatch.setattr(RealRobotSession, "finish_simulation_collision_check", orig_finish)
+        monkeypatch.setattr(XArmConnection, "finish_simulation_collision_check", orig_finish)
         assert rc == 1
         assert "[CLEANUP ERROR]" in out
         assert "get_state()" in out
@@ -866,7 +866,7 @@ def test_invalid_live_get_state_fails_closed_across_sim_cleanup(monkeypatch, tmp
     cli_ok_arm.disconnect.assert_called_once()
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     # (c) Direct finish_simulation_collision_check
     for bad_res in bad_responses:
@@ -1004,7 +1004,7 @@ def test_sim_collision_aborts_when_self_collision_drops_mid_session(monkeypatch,
 
 
 def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, tmp_path, capsys):
-    from ufactory_mujoco.dynamics.session import read_controller_settings
+    from ufactory_mujoco.dynamics.connection import read_controller_settings
 
     # Pre-create all mock arms before _wire_fake_sdk_session
     post_modes = ("stop4", "sim_false", "sim_none")
@@ -1054,7 +1054,7 @@ def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, t
         arm.disconnect.assert_called_once()
 
     # (b) External STOP / sim loss occurring between last pose and finish_simulation_collision_check
-    orig_finish = RealRobotSession.finish_simulation_collision_check
+    orig_finish = XArmConnection.finish_simulation_collision_check
     for mode in entry_modes:
         arm = cli_entry_arms[mode]
 
@@ -1068,7 +1068,7 @@ def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, t
             return orig_finish(self, before, *args, **kwargs)
 
         _wire_fake_sdk_session(monkeypatch, arm)
-        monkeypatch.setattr(RealRobotSession, "finish_simulation_collision_check", wrap_finish)
+        monkeypatch.setattr(XArmConnection, "finish_simulation_collision_check", wrap_finish)
         capsys.readouterr()
         rc = dyn_cli.cli_sim_collision_check(
             [
@@ -1077,7 +1077,7 @@ def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, t
             ]
         )
         out = capsys.readouterr().out
-        monkeypatch.setattr(RealRobotSession, "finish_simulation_collision_check", orig_finish)
+        monkeypatch.setattr(XArmConnection, "finish_simulation_collision_check", orig_finish)
         assert rc == 1
         assert "[CLEANUP ERROR]" in out
         if mode == "stop4":
@@ -1126,7 +1126,7 @@ def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, t
 
     # (d) Direct finish_simulation_collision_check and disable_simulation_robot entry checks + healthy controls
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     for mode in entry_modes:
         f_arm = direct_finish_arms[mode]
         s_f = _init_manual_session(f_arm)
@@ -1160,7 +1160,7 @@ def test_last_pose_stop_or_sim_loss_and_cleanup_entry_fail_closed(monkeypatch, t
 
 def test_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     # 1) Read-only session cannot trigger motion_enable / set_mode / set_state via ensure_ready()
     ro_arm = _make_sim_session_mock_arm()
@@ -1178,12 +1178,12 @@ def test_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
     wrong_arm.get_robot_sn.return_value = (0, "XS130502F56A0C")
     wrong_session = _init_manual_session(wrong_arm, dof=6)
     wrong_app = authorize_dynamics_hardware_check(wrong_arm, robot="xarm7", confirm_real=True)
-    with pytest.raises(SafetyGateError, match="does not match session"):
+    with pytest.raises(SafetyGateError, match="does not match connection"):
         wrong_session.unlock_motion(wrong_app)
     wrong_sim_app, _ = authorize_controller_sim(
         wrong_arm, robot="xarm7", confirm_controller_sim=True, stillness_window_s=0.0
     )
-    with pytest.raises(SafetyGateError, match="does not match session"):
+    with pytest.raises(SafetyGateError, match="does not match connection"):
         wrong_session.unlock_controller_sim(wrong_sim_app)
 
     # 3) Simulation-only session requires active simulation mode on public ensure_ready()
@@ -1203,7 +1203,7 @@ def test_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
     # Authorized sim-collision lifecycle can transition into and out of simulation mode
     before = _make_sim_session_mock_arm()
     del before
-    from ufactory_mujoco.dynamics.session import read_controller_settings
+    from ufactory_mujoco.dynamics.connection import read_controller_settings
 
     snap_before = read_controller_settings(sim_arm)
     sim_session.configure_for_simulation_collision_check(simulation_timeout_s=0.0, self_collision_timeout_s=0.0)
@@ -1233,7 +1233,7 @@ def test_ensure_ready_requires_authorization_and_sim_checks(monkeypatch):
 def test_controller_settings_reader_and_world_offset_guards():
     from types import SimpleNamespace
 
-    from ufactory_mujoco.dynamics.session import (
+    from ufactory_mujoco.dynamics.connection import (
         controller_settings_changes,
         read_controller_settings,
     )
@@ -1459,7 +1459,7 @@ def test_sim_collision_axis_sequential_and_return_to_physical_pose(monkeypatch, 
 
     # Moving virtual arm away from physical pose and then back to physical pose must NOT skip as a no-op.
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     arm2.self_collision_params = [True, 0, [0] * 6]
     live_err2 = {"err": 0}
     arm2.get_err_warn_code.side_effect = lambda: (0, [live_err2["err"], 0])
@@ -1662,7 +1662,7 @@ def test_sim_collision_sdk_c22_error_codes_delayed_attr_and_pre_homing(monkeypat
 def test_session_latches_stop_on_initial_enable_window(monkeypatch):
     """H04: initial enable-window STOP latches _stopped and refuses automatic re-enable."""
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     # A1) Initial ensure_ready() failing during 0.5s ready settle window latches _stopped=True
     arm_win = make_mock_arm_api()
@@ -1704,7 +1704,7 @@ def test_session_latches_stop_on_initial_enable_window(monkeypatch):
 
 def test_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monkeypatch):
     """M03: property errors and second KeyboardInterrupt do not skip self-collision restore or flag reset."""
-    from ufactory_mujoco.dynamics._session_helpers import ControllerSettings
+    from ufactory_mujoco.dynamics._connection_helpers import ControllerSettings
 
     class _ExplodingArm:
         axis, device_type, connected = 6, 6, True
@@ -1818,11 +1818,11 @@ def test_finish_sim_cleanup_isolates_property_errors_and_second_ctrl_c(monkeypat
 
 def test_session_sim_stop_confirmation_gate(monkeypatch):
     """H01: finish_simulation_collision_check refuses to exit sim or disable self-collision if STOP unconfirmed."""
-    from ufactory_mujoco.dynamics._session_helpers import ControllerSettings
+    from ufactory_mujoco.dynamics._connection_helpers import ControllerSettings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     before = ControllerSettings(
         tcp_offset=(0.0,) * 6,
@@ -1880,7 +1880,7 @@ def test_session_sim_stop_confirmation_gate(monkeypatch):
 
 def test_sim_cleanup_interrupt_and_sim_lost_fail_closed():
     """A01: fail-closed STOP interrupt and unexpected simulation-mode loss during sim cleanup."""
-    from ufactory_mujoco.dynamics._session_helpers import (
+    from ufactory_mujoco.dynamics._connection_helpers import (
         ControllerSettings,
         read_controller_settings,
     )
@@ -2042,11 +2042,11 @@ def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypa
     import time
     from unittest.mock import patch
 
-    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+    from ufactory_mujoco.dynamics._connection_helpers import read_controller_settings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     # 1) Ack=0 without self_collision_params change: stays in STOP(4), keeps pending flags, no _ensure_ready.
     arm_ack = _make_sim_session_mock_arm()
@@ -2102,7 +2102,7 @@ def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypa
     arm_del.motion_enable.side_effect = (
         lambda enable=True: (enable_seen_sc.append(bool(arm_del.self_collision_params[0])), 0)[-1]
     )
-    with patch("ufactory_mujoco.dynamics.session.time.sleep", side_effect=_delayed_sleep):
+    with patch("ufactory_mujoco.dynamics.connection.time.sleep", side_effect=_delayed_sleep):
         probs_del = s_del.finish_simulation_collision_check(
             before_del, simulation_timeout_s=0.0, settle_timeout_s=1.0
         )
@@ -2129,9 +2129,9 @@ def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypa
     arm_to.motion_enable.reset_mock()
     t_now = [time.monotonic()]
     with (
-        patch("ufactory_mujoco.dynamics.session.time.monotonic", side_effect=lambda: t_now[0]),
+        patch("ufactory_mujoco.dynamics.connection.time.monotonic", side_effect=lambda: t_now[0]),
         patch(
-            "ufactory_mujoco.dynamics.session.time.sleep",
+            "ufactory_mujoco.dynamics.connection.time.sleep",
             side_effect=lambda _dt: t_now.__setitem__(0, t_now[0] + 0.3),
         ),
     ):
@@ -2147,11 +2147,11 @@ def test_sim_cleanup_waits_for_sc_readback_in_stop_before_ready_restore(monkeypa
 
 def test_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
     """C4: Post-ready config drift, read failure, or STOP confirmation failure keeps arm stopped and flags pending."""
-    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+    from ufactory_mujoco.dynamics._connection_helpers import read_controller_settings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     def _setup_arm(*, drop_sc_at_ready=False, fail_post_read=False, refuse_stop=False):
         arm = _make_sim_session_mock_arm()
@@ -2220,7 +2220,7 @@ def test_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
     # 2) Post-ready read_controller_settings raises -> requests & confirms STOP(4), retains pending flags.
     arm2, s2, before2, flaky_read = _setup_arm(fail_post_read=True)
     with monkeypatch.context() as mp:
-        mp.setattr("ufactory_mujoco.dynamics.session.read_controller_settings", flaky_read)
+        mp.setattr("ufactory_mujoco.dynamics.connection.read_controller_settings", flaky_read)
         errs2 = s2.finish_simulation_collision_check(before2, simulation_timeout_s=0.0, settle_timeout_s=0.0)
     assert any("after ready restore failed" in e for e in errs2)
     assert arm2.state == 4
@@ -2231,7 +2231,7 @@ def test_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
     # 3) Post-ready STOP(4) cannot be confirmed -> records STOP failure in problems and retains pending flags.
     arm3, s3, before3, track_read = _setup_arm(drop_sc_at_ready=True, refuse_stop=True)
     with monkeypatch.context() as mp:
-        mp.setattr("ufactory_mujoco.dynamics.session.read_controller_settings", track_read)
+        mp.setattr("ufactory_mujoco.dynamics.connection.read_controller_settings", track_read)
         errs3 = s3.finish_simulation_collision_check(before3, simulation_timeout_s=0.0, settle_timeout_s=0.0)
     assert any("STOP state (4) not confirmed" in e for e in errs3)
     assert s3._stopped is True
@@ -2241,11 +2241,11 @@ def test_post_ready_change_stops_and_preserves_pending_flags(monkeypatch):
 
 def test_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
     """P1-4: Post-sim ready restore failure stops the arm even when settings read back unchanged."""
-    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+    from ufactory_mujoco.dynamics._connection_helpers import read_controller_settings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
 
     arm = _make_sim_session_mock_arm()
     arm.is_simulation_robot = False
@@ -2271,7 +2271,7 @@ def test_finish_sim_collision_ready_failure_confirms_stop(monkeypatch):
 
 
 def test_session_unlock_motion_binds_connection_digests_and_single_use():
-    """RealRobotSession.unlock_motion enforces connection/session binding, digest match, and one-time use."""
+    """XArmConnection.unlock_motion enforces connection binding, digest match, and one-time use."""
     from ufactory_mujoco.safety import is_motion_approval_consumed
 
     arm_a1 = _make_sim_session_mock_arm()
@@ -2291,12 +2291,12 @@ def test_session_unlock_motion_binds_connection_digests_and_single_use():
         confirm_real=True,
         config_sha256=cfg_sha,
         program_sha256=prog_sha,
-        bound_session=sess_a1,
+        bound_connection=sess_a1,
     )
 
     with pytest.raises(SafetyGateError, match="different controller connection"):
         sess_a2.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
-    with pytest.raises(SafetyGateError, match="different robot session"):
+    with pytest.raises(SafetyGateError, match="different robot connection"):
         sess_a1_dup.unlock_motion(tok, config_sha256=cfg_sha, program_sha256=prog_sha)
     with pytest.raises(SafetyGateError, match="config_sha256"):
         sess_a1.unlock_motion(tok, config_sha256="9" * 64, program_sha256=prog_sha)

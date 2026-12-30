@@ -379,7 +379,7 @@ def identify_from_controller_fk(
     return result
 
 
-# ---------------------------------------------------------------- SDK adapter and export
+# ---------------------------------------------------------------- SDK interface and export
 
 
 def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.ndarray], np.ndarray]:

@@ -106,27 +106,27 @@ def make_mock_arm_api() -> Any:
 def _real_robot_session_cls() -> type:
     global _REAL_ROBOT_SESSION_CLS
     if _REAL_ROBOT_SESSION_CLS is None:
-        from ufactory_mujoco.dynamics.session import RealRobotSession
+        from ufactory_mujoco.dynamics.connection import XArmConnection
 
-        assert isinstance(RealRobotSession, type)
-        _REAL_ROBOT_SESSION_CLS = RealRobotSession
+        assert isinstance(XArmConnection, type)
+        _REAL_ROBOT_SESSION_CLS = XArmConnection
     return _REAL_ROBOT_SESSION_CLS
 
 
 def make_mock_real_session() -> Any:
-    """Create a signature-enforced ``RealRobotSession`` mock with an autospec ``arm``."""
+    """Create a signature-enforced ``XArmConnection`` mock with an autospec ``arm``."""
     session = create_autospec(_real_robot_session_cls(), instance=True)
     session.arm = make_mock_arm_api()
     return session
 
 
 def fake_hardware_session(currents_for_pose, tau_for_pose=None) -> Any:
-    """Stand-in for a real xArm 6 ``RealRobotSession`` (SN XI130505L56A01, TCP at 300/0/300 mm).
+    """Stand-in for a real xArm 6 ``XArmConnection`` (SN XI130505L56A01, TCP at 300/0/300 mm).
 
     Each hold returns ``currents_for_pose(q)`` as motor current and ``tau_for_pose(q)`` as the
     controller's estimated torque (zeros when ``tau_for_pose`` is None).
     """
-    from ufactory_mujoco.dynamics.session import RealRobotSample
+    from ufactory_mujoco.dynamics.connection import RealRobotSample
 
     session = make_mock_real_session()
     session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
@@ -669,10 +669,10 @@ def load_jsonl_records(path: Path) -> list[Any]:
 
 
 def wire_fake_sdk_session(monkeypatch, arm):
-    """Patch ``XArmAPI`` and sleeps so ``RealRobotSession`` runs offline against ``arm``."""
+    """Patch ``XArmAPI`` and sleeps so ``XArmConnection`` runs offline against ``arm``."""
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     from ufactory_mujoco._sdk import MIN_XARM_SDK_VERSION_STR
 
     wrapper_mod = types.ModuleType("xarm.wrapper")
@@ -732,7 +732,7 @@ def init_manual_real_session(
     unlock_dynamics: bool = False,
     unlock_sim: bool = False,
 ):
-    """Construct a bare ``RealRobotSession`` bound to ``arm`` without connecting over TCP."""
+    """Construct a bare ``XArmConnection`` bound to ``arm`` without connecting over TCP."""
     cls = _real_robot_session_cls()
     s = cls(
         "",

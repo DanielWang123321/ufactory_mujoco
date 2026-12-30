@@ -1,4 +1,4 @@
-"""Pure configuration snapshot, validation, and waypoint helpers for dynamics sessions."""
+"""Pure configuration snapshot, validation, and waypoint helpers for dynamics connections."""
 
 from __future__ import annotations
 

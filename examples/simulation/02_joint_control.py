@@ -21,7 +21,7 @@ import mujoco
 import numpy as np
 
 from ufactory_mujoco import ModelResourceError, SimRobot, resolve_model_path
-from ufactory_mujoco.dynamics.profiles import dynamics_default_configs
+from ufactory_mujoco.dynamics.specs import dynamics_default_configs
 
 # Demo target poses per arm. Every pose stays inside joint limits and keeps all mounted tools
 # above the floor when moving from the model's `ready` keyframe (tests/test_robot_control.py).

@@ -46,10 +46,10 @@ from ufactory_mujoco.dynamics.analysis import (
     analyze_sim_internal,
     build_dynamics_sample,
     build_static_pose_analysis,
+    check_pd_hold_saturation,
     classify_torque_result,
     compare_torques,
     estimate_pd_residual,
-    evaluate_pd_hold_gate,
     parse_strict_static_layers,
     sim_sample_for_torque_compare,
     summarize_static_layers,
@@ -60,17 +60,8 @@ from ufactory_mujoco.dynamics.backends import (
     load_reference_backend,
 )
 from ufactory_mujoco.dynamics.cli import cli_sim_check, print_compare_table
+from ufactory_mujoco.dynamics.connection import RobotMotionError
 from ufactory_mujoco.dynamics.plotting import torque_plot_layout, write_torque_plot
-from ufactory_mujoco.dynamics.profiles import (
-    DYNAMICS_VALIDATION_POSES_YAML,
-    check_joint_limit_path,
-    dynamics_default_configs,
-    expand_round_trip,
-    filter_safe_configs,
-    get_robot_runtime_profile,
-    load_dynamics_poses,
-    parse_joint_limits,
-)
 from ufactory_mujoco.dynamics.report import (
     ABS_ERR_LIMITS,
     DEFAULT_REPORT_ROOT,
@@ -83,7 +74,16 @@ from ufactory_mujoco.dynamics.report import (
     write_csv_report,
     write_jsonl_report,
 )
-from ufactory_mujoco.dynamics.session import RobotMotionError
+from ufactory_mujoco.dynamics.specs import (
+    DYNAMICS_VALIDATION_POSES_YAML,
+    check_joint_limit_path,
+    dynamics_default_configs,
+    expand_round_trip,
+    filter_safe_configs,
+    get_robot_dynamics_spec,
+    load_dynamics_poses,
+    parse_joint_limits,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
@@ -150,7 +150,7 @@ def test_xarm6_second_leg_starts_after_first():
     [("xarm5", 5), ("xarm6", 6), ("xarm7", 7), ("lite6", 6), ("uf850", 6)],
 )
 def test_runtime_profile_matches_mjcf(robot_key: str, expected_dof: int):
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     assert not hasattr(runtime.dynamics, "supports_hardware_validation")
     assert runtime.model.dof == expected_dof
     assert len(runtime.dynamics.default_configs) == 20
@@ -184,7 +184,7 @@ def test_filter_safe_configs_and_joint_limit_path():
 def test_kinematics_validation_default_poses_within_joint_limits(robot_key: str):
     from ufactory_mujoco.kinematics_validation import default_validation_poses
 
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     lo, hi = parse_joint_limits(runtime.model.model_path, runtime.arm.joint_names)
     for name, q in default_validation_poses(robot_key):
         assert q.shape == (runtime.model.dof,), (robot_key, name)
@@ -194,7 +194,7 @@ def test_kinematics_validation_default_poses_within_joint_limits(robot_key: str)
 
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
 def test_mjcf_dynamics_static_checks_have_no_errors(robot_key: str):
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     issues = validate_mjcf_dynamics(runtime.model.scene_path, dof=runtime.model.dof)
     assert [issue for issue in issues if issue.severity == "ERROR"] == []
 
@@ -236,25 +236,25 @@ def test_torque_classification_distinguishes_bias_and_model_failure():
 
 
 def test_l2a_and_l3a_and_l3b_layers():
-    runtime = get_robot_runtime_profile("xarm6")
+    runtime = get_robot_dynamics_spec("xarm6")
     sample = _sim_sample()
-    assert analyze_sim_internal(sample, runtime_profile=runtime).severity == "pass"
+    assert analyze_sim_internal(sample, robot_spec=runtime).severity == "pass"
     bad_sample = _sim_sample(pd_hold=np.ones(6), dof_force=np.zeros(6))
-    assert analyze_sim_internal(bad_sample, runtime_profile=runtime).severity in {"warn", "fail"}
+    assert analyze_sim_internal(bad_sample, robot_spec=runtime).severity in {"warn", "fail"}
 
-    layer, rel = analyze_mass_matrices(np.eye(6), np.eye(6) * 1.02, runtime_profile=runtime)
+    layer, rel = analyze_mass_matrices(np.eye(6), np.eye(6) * 1.02, robot_spec=runtime)
     assert layer.layer == LAYER_L3A and rel > 0.0 and layer.passed
 
     tau_real = np.zeros(6)
     tau_real[0] = runtime.dynamics.abs_err_limits[0] * runtime.dynamics.ref_vs_real_abs_scale + 0.01
-    l3b = analyze_ref_vs_real(np.zeros(6), tau_real, runtime_profile=runtime)
+    l3b = analyze_ref_vs_real(np.zeros(6), tau_real, robot_spec=runtime)
     assert l3b.layer == LAYER_L3B and l3b.severity == "fail"
 
 
 
 def test_build_static_pose_analysis_and_l1_isolation():
     pose = SafePose("0", np.zeros(6), 108.0)
-    runtime = get_robot_runtime_profile("xarm6")
+    runtime = get_robot_dynamics_spec("xarm6")
     gravity = np.zeros(6, dtype=np.float64)
     gravity[0] = 1.0 + float(runtime.dynamics.abs_err_limits[0]) + 5.0
     reference = create_autospec(MujocoRneaReference, instance=True)
@@ -265,7 +265,7 @@ def test_build_static_pose_analysis_and_l1_isolation():
     sample = build_dynamics_sample(
         pose,
         _sim_sample(),
-        runtime_profile=runtime,
+        robot_spec=runtime,
         tau_real=np.ones(6),
         reference=reference,
     )
@@ -275,7 +275,7 @@ def test_build_static_pose_analysis_and_l1_isolation():
     assert sample.l3b_l2_err is None and sample.reference_gravity_tau is None
     assert any("L3b" in warning for warning in sample.static_warnings)
 
-    analysis = build_static_pose_analysis("0", np.zeros(6), _sim_sample(), runtime_profile=runtime, reference=None)
+    analysis = build_static_pose_analysis("0", np.zeros(6), _sim_sample(), robot_spec=runtime, reference=None)
     assert [layer.layer for layer in analysis.layers] == [LAYER_L2A]
 
 
@@ -347,7 +347,7 @@ def test_strict_static_summary_and_aliases():
 
 
 def test_pd_hold_gate_tracking_saturation_bypass():
-    runtime = get_robot_runtime_profile("xarm5")
+    runtime = get_robot_dynamics_spec("xarm5")
     target_q = np.deg2rad([90.0, -90.0, -60.0, 160.0, -90.0])
     q_actual = np.deg2rad([90.0, -90.216, -59.898, 155.574, -90.005])
     j4_effort = float(runtime.arm.effort_limits[3])
@@ -365,7 +365,7 @@ def test_pd_hold_gate_tracking_saturation_bypass():
     reference = create_autospec(MujocoRneaReference, instance=True)
     reference.gravity.return_value = np.array([0.0, 11.317, -3.548, -0.897, 0.0], dtype=np.float64)
 
-    gate = evaluate_pd_hold_gate(sample, target_q, runtime_profile=runtime, reference=reference)
+    gate = check_pd_hold_saturation(sample, target_q, robot_spec=runtime, reference=reference)
     assert gate.block_hardware is False
     assert gate.reason == "pd_tracking_saturation"
     assert gate.tracking_limited_joints == (3,)
@@ -378,15 +378,15 @@ def test_pd_hold_gate_tracking_saturation_bypass():
 
 
 def test_report_jsonl_and_csv_roundtrip(tmp_path: Path):
-    runtime = get_robot_runtime_profile("xarm6")
+    runtime = get_robot_dynamics_spec("xarm6")
     pose = SafePose("0", np.zeros(6), 108.0)
-    sample = build_dynamics_sample(pose, _sim_sample(), runtime_profile=runtime, tau_real=np.ones(6), n_real_samples=3)
+    sample = build_dynamics_sample(pose, _sim_sample(), robot_spec=runtime, tau_real=np.ones(6), n_real_samples=3)
     run_config = DynamicsRunConfig(robot_key="xarm6_1305", model_path="models/robots/xarm6/xarm6.xml", mode="unit")
 
     jsonl = tmp_path / "report.jsonl"
     csv_file = tmp_path / "report.csv"
-    write_jsonl_report([sample], jsonl, run_config=run_config, runtime_profile=runtime)
-    write_csv_report([sample], csv_file, runtime_profile=runtime)
+    write_jsonl_report([sample], jsonl, run_config=run_config, robot_spec=runtime)
+    write_csv_report([sample], csv_file, robot_spec=runtime)
 
     jsonl_recs = read_report_records(jsonl)
     assert jsonl_recs[0]["pose"] == "0"
@@ -447,7 +447,7 @@ def test_compare_report_records_and_failure_detail_print(capsys):
     assert len(stats) == 7
     assert stats[6]["bias_delta"] == 2
 
-    runtime7 = get_robot_runtime_profile("xarm7")
+    runtime7 = get_robot_dynamics_spec("xarm7")
     pose = SafePose("5", np.zeros(7), 500.0)
     sim = _sim_sample(
         7,
@@ -457,16 +457,16 @@ def test_compare_report_records_and_failure_detail_print(capsys):
     sample = build_dynamics_sample(
         pose,
         sim,
-        runtime_profile=runtime7,
+        robot_spec=runtime7,
         tau_real=np.array([0.0, 40.824854, 0.0, 0.0, 0.0, 0.0, 0.0]),
         tau_real_std=np.array([0.0, 0.298257, 0.0, 0.0, 0.0, 0.0, 0.0]),
         n_real_samples=31,
     )
-    summary = torque_summary(sample, runtime_profile=runtime7)
+    summary = torque_summary(sample, robot_spec=runtime7)
     assert summary["worst_joint"] == "J2"
-    rows = joint_torque_rows(sample, runtime_profile=runtime7)
+    rows = joint_torque_rows(sample, robot_spec=runtime7)
     assert rows[1]["mujoco_tau_nm"] == pytest.approx(20.824854, abs=1e-6)
-    print_compare_table([sample], runtime_profile=runtime7)
+    print_compare_table([sample], robot_spec=runtime7)
     out = capsys.readouterr().out
     assert "mujoco_tau_nm" in out
     match = re.search(r"^\s*J2\s+([-+]?\d+(?:\.\d+)?)", out, re.MULTILINE)
@@ -479,19 +479,19 @@ def test_torque_plot_layouts_generation_and_optional_matplotlib_skip(tmp_path: P
     assert torque_plot_layout(6) == (2, 3)
     assert torque_plot_layout(7) == (3, 3)
 
-    runtime5 = get_robot_runtime_profile("xarm5")
+    runtime5 = get_robot_dynamics_spec("xarm5")
     pose5 = SafePose("0", np.zeros(5), 112.0)
     sample5 = build_dynamics_sample(
-        pose5, _sim_sample(5), runtime_profile=runtime5, tau_real=np.ones(5), n_real_samples=3
+        pose5, _sim_sample(5), robot_spec=runtime5, tau_real=np.ones(5), n_real_samples=3
     )
 
-    runtime6 = get_robot_runtime_profile("xarm6")
+    runtime6 = get_robot_dynamics_spec("xarm6")
     pose6 = SafePose("0", np.zeros(6), 100.0)
     sim6 = _sim_sample()
-    sample6 = build_dynamics_sample(pose6, sim6, runtime_profile=runtime6, tau_real=np.ones(6), n_real_samples=3)
+    sample6 = build_dynamics_sample(pose6, sim6, robot_spec=runtime6, tau_real=np.ones(6), n_real_samples=3)
 
-    dry_sample = build_dynamics_sample(pose6, sim6, runtime_profile=runtime6, skip_reason="dry-run")
-    assert not write_torque_plot([dry_sample], tmp_path / "dry.png", runtime_profile=runtime6)
+    dry_sample = build_dynamics_sample(pose6, sim6, robot_spec=runtime6, skip_reason="dry-run")
+    assert not write_torque_plot([dry_sample], tmp_path / "dry.png", robot_spec=runtime6)
 
     orig_import = builtins.__import__
 
@@ -501,16 +501,16 @@ def test_torque_plot_layouts_generation_and_optional_matplotlib_skip(tmp_path: P
         return orig_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _block_matplotlib)
-    assert not write_torque_plot([sample6], tmp_path / "no_mpl.png", runtime_profile=runtime6)
+    assert not write_torque_plot([sample6], tmp_path / "no_mpl.png", robot_spec=runtime6)
     monkeypatch.undo()
 
     pytest.importorskip("matplotlib")
     out5 = tmp_path / "xarm5_torque.png"
-    assert write_torque_plot([sample5], out5, runtime_profile=runtime5)
+    assert write_torque_plot([sample5], out5, robot_spec=runtime5)
     assert out5.exists() and out5.stat().st_size > 0
 
     out6 = tmp_path / "xarm6_torque.png"
-    assert write_torque_plot([sample6], out6, runtime_profile=runtime6)
+    assert write_torque_plot([sample6], out6, robot_spec=runtime6)
     assert out6.exists() and out6.stat().st_size > 0
 
 
@@ -518,7 +518,7 @@ def test_torque_plot_layouts_generation_and_optional_matplotlib_skip(tmp_path: P
 @pytest.mark.slow
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
 def test_dynamics_sim_regression_all_robots(tmp_path: Path, robot_key: str):
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     n_dof = runtime.model.dof
     csv_path = tmp_path / f"sim_{robot_key}.csv"
     jsonl_path = tmp_path / f"sim_{robot_key}.jsonl"
@@ -762,7 +762,7 @@ def _numpy_mass_matrix(chain: list[dict[str, object]], q: np.ndarray) -> np.ndar
 @pytest.mark.parametrize("robot_key", ALL_ROBOTS)
 def test_mujoco_rnea_and_crba_match_numpy_dynamics(robot_key: str):
     """Cross-check MuJoCo's algorithms with NumPy using the same MJCF parameters."""
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     chain = _parse_mjcf_serial_chain(runtime.model.model_path)
     assert len(chain) == runtime.model.dof
     mj_ref = load_reference_backend(robot_key, backend="mujoco-rnea", required=True)
@@ -795,7 +795,7 @@ def test_mujoco_rnea_calibrated_matches_independent_numpy_rnea(tmp_path: Path):
 
     calib_path = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number="XI130500TEST06")
     calib = load_kinematics_calibration(calib_path, robot="xarm6")
-    runtime = get_robot_runtime_profile("xarm6")
+    runtime = get_robot_dynamics_spec("xarm6")
     chain = _parse_mjcf_serial_chain(runtime.model.model_path, calibration=calib)
     mj_ref = load_reference_backend("xarm6", backend="auto", calibration=calib, required=True)
     assert mj_ref is not None
@@ -857,7 +857,7 @@ def _assert_link_inertials(model: mujoco.MjModel, robot_key: str, links: dict) -
     [("xarm5", 8.527), ("xarm6", 9.671), ("xarm7", 11.7844), ("lite6", 5.922), ("uf850", 13.975)],
 )
 def test_arm_link_inertials(robot_key: str, expected_total_mass: float, arm_inertial_reference):
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))
     links = arm_inertial_reference[robot_key]["links"]
     assert model.nv == runtime.model.dof
@@ -870,7 +870,7 @@ def test_arm_link_inertials(robot_key: str, expected_total_mass: float, arm_iner
 
 @pytest.mark.parametrize("field", ["mass", "COM", "inertia", "inertia orientation"])
 def test_link_inertial_reference_rejects_plausible_edits(field, arm_inertial_reference):
-    runtime = get_robot_runtime_profile("xarm6")
+    runtime = get_robot_dynamics_spec("xarm6")
     model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))
     body = model.body("link3")
     if field == "mass":
@@ -922,7 +922,7 @@ def test_xarm_and_uf850_link_base_inertials(
     expected_mass, expected_com, fi, expected_principal = base_inertial
     expected_tensor = _inertia_matrix(fi)
 
-    runtime = get_robot_runtime_profile(robot_key)
+    runtime = get_robot_dynamics_spec(robot_key)
     model = mujoco.MjModel.from_xml_path(str(runtime.model.model_path))
     bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "link_base")
     assert bid >= 0
@@ -973,7 +973,7 @@ def test_compare_report_records_rejects_mismatched_joint_counts(tmp_path: Path):
 def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path):
     """P2-7..P2-14: FAIL_BIAS selection, profile L2 defaults, unsettled consistency, PD gate, CLI & session."""
     # P2-7: status_reason reports failing small-limit wrist joint (J4), not passing large-limit J2
-    lite6 = get_robot_runtime_profile("lite6")
+    lite6 = get_robot_dynamics_spec("lite6")
     lite_sim = _sim_sample(6)
     lite_sim = SimDynamicsSample(
         q_actual=lite_sim.q_actual,
@@ -990,20 +990,20 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     sample_bias = build_dynamics_sample(
         SafePose(name="p", q=np.zeros(6), ee_z_mm=200.0),
         lite_sim,
-        runtime_profile=lite6,
+        robot_spec=lite6,
         tau_real=tau_real_bias,
         n_real_samples=5,
     )
     assert sample_bias.status == ValidationStatus.FAIL_BIAS
-    summary_bias = torque_summary(sample_bias, runtime_profile=lite6)
+    summary_bias = torque_summary(sample_bias, robot_spec=lite6)
     assert summary_bias["worst_joint"] == "J2"
     assert summary_bias["status_reason"] == "J4 exceeds torque error limit"
 
-    # P2-8: compare_torques and classify_torque_result use runtime_profile L2 limit when omitted
+    # P2-8: compare_torques and classify_torque_result use robot_spec L2 limit when omitted
     vec_l2_12_3 = np.array([5.5, 5.5, 5.5, 5.5, 5.5, 0.0])  # L2 ~ 12.30 > Lite6 11.94 Nm, < xArm6 28.53 Nm
     big_abs = np.full(6, 50.0)
     _, _, l2_lite, ok_lite = compare_torques(
-        np.zeros(6), vec_l2_12_3, runtime_profile=lite6, abs_limits=big_abs, rel_limit=10.0
+        np.zeros(6), vec_l2_12_3, robot_spec=lite6, abs_limits=big_abs, rel_limit=10.0
     )
     assert l2_lite > lite6.dynamics.l2_err_limit and not ok_lite
     st_lite = classify_torque_result(
@@ -1013,7 +1013,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
         abs_err=vec_l2_12_3,
         rel_err=np.zeros(6),
         l2_err=l2_lite,
-        runtime_profile=lite6,
+        robot_spec=lite6,
         abs_limits=big_abs,
     )
     assert st_lite == ValidationStatus.FAIL_MODEL
@@ -1022,7 +1022,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     sample_unsettled = build_dynamics_sample(
         SafePose(name="p", q=np.zeros(6), ee_z_mm=200.0),
         _sim_sample(6),
-        runtime_profile=get_robot_runtime_profile("xarm6"),
+        robot_spec=get_robot_dynamics_spec("xarm6"),
         tau_real=np.zeros(6),
         n_real_samples=5,
         skip_reason="not settled",
@@ -1031,8 +1031,8 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     assert sample_unsettled.status == ValidationStatus.NOT_SETTLED
     assert sample_unsettled.settled is False
 
-    # P2-10: evaluate_pd_hold_gate blocks bypass if non-saturated joints exceed pos/vel tolerances or all saturated
-    runtime5 = get_robot_runtime_profile("xarm5")
+    # P2-10: check_pd_hold_saturation blocks bypass if non-saturated joints exceed pos/vel tolerances or all saturated
+    runtime5 = get_robot_dynamics_spec("xarm5")
     target5 = np.deg2rad([90.0, -90.0, -60.0, 160.0, -90.0])
     q_act_bad_nonsat = target5.copy()
     q_act_bad_nonsat[3] -= 0.08  # J4 saturated tracking error
@@ -1051,7 +1051,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     )
     ref5 = create_autospec(MujocoRneaReference, instance=True)
     ref5.gravity.return_value = np.array([0.0, 5.0, -2.0, -0.5, 0.0])
-    assert evaluate_pd_hold_gate(bad_pos_sample, target5, runtime_profile=runtime5, reference=ref5).block_hardware
+    assert check_pd_hold_saturation(bad_pos_sample, target5, robot_spec=runtime5, reference=ref5).block_hardware
 
     q_act_sat_ok = target5.copy()
     q_act_sat_ok[3] -= 0.08
@@ -1066,7 +1066,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
         pos_err=0.08,
         vel_mag=0.2,
     )
-    assert evaluate_pd_hold_gate(bad_vel_sample, target5, runtime_profile=runtime5, reference=ref5).block_hardware
+    assert check_pd_hold_saturation(bad_vel_sample, target5, robot_spec=runtime5, reference=ref5).block_hardware
 
     # P2-12: strict-static-layers requires --strict-static, rejects typos; NaN tcp_load fails closed;
     # PreMotionCheckError(step_index>=2) sets motion_started=True
@@ -1088,7 +1088,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     assert dyn_cli._validate_hardware_preconditions(bad_load_session, args_pre, [], np.zeros(6)) is False
 
     # P2-12 step_index >= 2 sets motion_started=True inside _sample_hardware_poses
-    from ufactory_mujoco.dynamics.session import PreMotionCheckError
+    from ufactory_mujoco.dynamics.connection import PreMotionCheckError
     sess_step2 = make_mock_real_session()
     sess_step2.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     sess_step2.sample_at_hold.side_effect = PreMotionCheckError("way2 drift", step_index=2)
@@ -1099,7 +1099,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
         ctx=SimpleNamespace(joint_dynamics=None),
         safe_poses=[pose0],
         sim_data={"0": _sim_sample(6)},
-        runtime=get_robot_runtime_profile("xarm6"),
+        runtime=get_robot_dynamics_spec("xarm6"),
         reference=None,
         args=SimpleNamespace(
             repeats=1,
@@ -1140,7 +1140,7 @@ def test_p2_batch2_dynamics_analysis_and_validation_fixes(monkeypatch, tmp_path)
     assert any("physical joint drift" in e for e in getattr(exc_drift.value, "cleanup_errors", []))
 
     # P2-14: _check_config_code rejects None
-    from ufactory_mujoco.dynamics.session import _check_config_code
+    from ufactory_mujoco.dynamics.connection import _check_config_code
     with pytest.raises(RuntimeError, match="failed with code None"):
         _check_config_code("set_tcp_offset", None)
 
@@ -1209,7 +1209,7 @@ def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(
     s0 = build_dynamics_sample(
         SafePose(name="0", q=np.zeros(6), ee_z_mm=200.0),
         _sim_sample(6),
-        runtime_profile=get_robot_runtime_profile("xarm6"),
+        robot_spec=get_robot_dynamics_spec("xarm6"),
         skip_reason="sim-only",
     )
     run_cfg = make_run_config(robot_key="xarm6", model_path="xarm6.xml", mode="sim")
@@ -1236,7 +1236,7 @@ def test_legacy_csv_headers_are_rejected_while_sim_only_v4_csv_remains_readable(
     s_meas = build_dynamics_sample(
         SafePose(name="m0", q=np.zeros(6), ee_z_mm=200.0),
         _sim_sample(6, pd_hold=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
-        runtime_profile=get_robot_runtime_profile("xarm6"),
+        robot_spec=get_robot_dynamics_spec("xarm6"),
         tau_real=np.array([0.5, 2.0, 3.5, 4.0, 4.5, 6.0]),
         n_real_samples=10,
     )

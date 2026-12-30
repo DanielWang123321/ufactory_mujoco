@@ -22,7 +22,7 @@ from ufactory_mujoco.dynamics import (
     ValidationStatus,
     cli as dyn_cli,
 )
-from ufactory_mujoco.dynamics.session import RobotMotionError
+from ufactory_mujoco.dynamics.connection import RobotMotionError
 from ufactory_mujoco.safety import (
     SafetyGateError,
     authorize_controller_sim,
@@ -52,7 +52,7 @@ def test_cli_hardware_check_rejects_retired_clear_flags_and_nonzero_tcp_offset(m
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
     fake_session.arm.get_forward_kinematics.return_value = (0, [207.0, 0.0, 300.0, 3.14, 0.0, 0.0])
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: fake_session)
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
@@ -117,7 +117,7 @@ def test_hold_current_only_is_strictly_read_only_and_prints_non_bare_notes(monke
     fake_session.arm.gravity_direction = [0.0, -1.0, 0.0]
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     fake_session.get_joints_torque.return_value = np.zeros(6)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: fake_session)
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
@@ -136,7 +136,7 @@ def test_hold_current_only_is_strictly_read_only_and_prints_non_bare_notes(monke
 
 
 def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeypatch, tmp_path, capsys):
-    from ufactory_mujoco.dynamics.session import RealRobotSample, read_controller_settings
+    from ufactory_mujoco.dynamics.connection import RealRobotSample, read_controller_settings
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
@@ -147,7 +147,7 @@ def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeyp
         sess = make_mock_real_session()
         configure_fn(sess)
         with monkeypatch.context() as mp:
-            mp.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: sess)
+            mp.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: sess)
             capsys.readouterr()
             rc = dyn_cli.cli_hardware_check(
                 [
@@ -225,7 +225,7 @@ def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeyp
         current_std=np.zeros(6),
     )
     with monkeypatch.context() as mp:
-        mp.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: cur_session)
+        mp.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: cur_session)
         mp.setattr(dyn_cli, "RT30000Client", lambda _ip: (_ for _ in ()).throw(OSError("no rt30000")))
         rc_cur = dyn_cli.cli_hardware_check(
             [
@@ -285,7 +285,7 @@ def test_cli_hardware_check_authorizes_before_enabling_motion(monkeypatch, tmp_p
     fault_session.arm.get_err_warn_code.return_value = (0, [19, 0])
 
     # Mismatched hardware SN fails before unlock_motion or ensure_ready is ever called
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: bad_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: bad_session)
     with pytest.raises(SafetyGateError, match="serial_number"):
         dyn_cli.cli_hardware_check(
             [
@@ -299,7 +299,7 @@ def test_cli_hardware_check_authorizes_before_enabling_motion(monkeypatch, tmp_p
     bad_session.disconnect.assert_called_once()
 
     # Controller fault refuses before unlock_motion or ensure_ready
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: fault_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: fault_session)
     with pytest.raises(SafetyGateError, match="error_code=19"):
         dyn_cli.cli_hardware_check(
             [
@@ -315,7 +315,7 @@ def test_cli_hardware_check_authorizes_before_enabling_motion(monkeypatch, tmp_p
 
 
 def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(monkeypatch, tmp_path):
-    from ufactory_mujoco.dynamics.session import RealRobotSample
+    from ufactory_mujoco.dynamics.connection import RealRobotSample
 
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
@@ -339,7 +339,7 @@ def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(
         return RealRobotSample(q=np.zeros(6), qvel=np.zeros(6), tau=np.zeros(6), settled=True, n_samples=5)
 
     fake_session.sample_at_hold.side_effect = sample_at_hold
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: fake_session)
 
     csv_path = tmp_path / "partial.csv"
     jsonl_path = tmp_path / "partial.jsonl"
@@ -379,7 +379,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     assert exc_clear.value.code == 2
     assert "never modifies tool or dynamics config" in capsys.readouterr().err
 
-    # Prepare mock sessions before monkeypatching RealRobotSession
+    # Prepare mock sessions before monkeypatching XArmConnection
     moving_session = make_mock_real_session()
     moving_session.arm.get_state.return_value = (0, 1)
 
@@ -397,7 +397,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     ]
 
     # Moving arm refused before configuring controller simulation mode
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: moving_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: moving_session)
     with pytest.raises(SafetyGateError, match="in motion"):
         dyn_cli.cli_sim_collision_check(
             ["--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim", "--poses", "0"]
@@ -406,9 +406,9 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     moving_session.disconnect.assert_called_once()
 
     # Happy path runs unlock_controller_sim -> zero-write configure -> finish_simulation_collision_check
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: ok_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: ok_session)
     monkeypatch.setattr("ufactory_mujoco.safety.time.sleep", lambda *_a: None)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     rc_ok = dyn_cli.cli_sim_collision_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
@@ -421,7 +421,7 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
     ok_session.disconnect.assert_called_once()
 
     # Exit readback drift fails closed with exit code 1
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: drift_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: drift_session)
     rc_drift = dyn_cli.cli_sim_collision_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-controller-sim",
@@ -480,7 +480,7 @@ def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monk
     )
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     fake_session.get_joints_torque.return_value = np.zeros(6)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *args, **kwargs: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: fake_session)
 
     # Hold-current-only succeeds strictly read-only and prints F/T telemetry
     rc_hold = dyn_cli.cli_hardware_check(
@@ -516,7 +516,7 @@ def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monk
 
 
 def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, capsys):
-    from ufactory_mujoco.dynamics.session import RealRobotSample
+    from ufactory_mujoco.dynamics.connection import RealRobotSample
 
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
@@ -529,7 +529,7 @@ def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, 
         q=np.zeros(6), qvel=np.zeros(6), tau=np.zeros(6), settled=True, n_samples=5
     )
     fake_session.return_home.side_effect = RuntimeError("home return refused")
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: fake_session)
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
@@ -599,7 +599,7 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(mon
     fake_session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     fake_session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: fake_session)
     orig_run_sim = dyn_cli._run_sim_samples
 
     for settled_val, expected_status in ((False, "NOT_SETTLED"), (True, "SATURATED")):
@@ -611,12 +611,12 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(mon
             del sim_sample, target_q
             _calls["n"] += 1
             if _calls["n"] == 1:
-                from ufactory_mujoco.dynamics.analysis import PdHoldGateDecision
+                from ufactory_mujoco.dynamics.analysis import PdHoldCheckResult
 
-                return PdHoldGateDecision(block_hardware=True, reason="not_settled" if not _sv else "saturated")
-            from ufactory_mujoco.dynamics.analysis import PdHoldGateDecision
+                return PdHoldCheckResult(block_hardware=True, reason="not_settled" if not _sv else "saturated")
+            from ufactory_mujoco.dynamics.analysis import PdHoldCheckResult
 
-            return PdHoldGateDecision(block_hardware=False, reason="ok")
+            return PdHoldCheckResult(block_hardware=False, reason="ok")
 
         from dataclasses import replace
 
@@ -627,7 +627,7 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(mon
             return data
 
         monkeypatch.setattr(dyn_cli, "_run_sim_samples", tweaked_sim)
-        monkeypatch.setattr(dyn_cli, "evaluate_pd_hold_gate", fake_pd_gate)
+        monkeypatch.setattr(dyn_cli, "check_pd_hold_saturation", fake_pd_gate)
 
         jsonl_path = tmp_path / f"pd_abort_{expected_status}.jsonl"
         capsys.readouterr()
@@ -653,8 +653,8 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(mon
         assert any("MuJoCo PD hold check failed" in n for n in samples[0]["notes"])
 
     # Pose 1 passes, Pose 2 fails PD gate -> still returns exit code 1 and Overall: FAIL
-    from ufactory_mujoco.dynamics.analysis import PdHoldGateDecision
-    from ufactory_mujoco.dynamics.session import RealRobotSample
+    from ufactory_mujoco.dynamics.analysis import PdHoldCheckResult
+    from ufactory_mujoco.dynamics.connection import RealRobotSample
 
     fake_session.sample_at_hold.reset_mock()
     fake_session.return_home.reset_mock()
@@ -667,11 +667,11 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_gate(mon
         del sim_sample, target_q
         gate_seq["n"] += 1
         if gate_seq["n"] == 1:
-            return PdHoldGateDecision(block_hardware=False, reason="ok")
-        return PdHoldGateDecision(block_hardware=True, reason="saturated")
+            return PdHoldCheckResult(block_hardware=False, reason="ok")
+        return PdHoldCheckResult(block_hardware=True, reason="saturated")
 
     monkeypatch.setattr(dyn_cli, "_run_sim_samples", orig_run_sim)
-    monkeypatch.setattr(dyn_cli, "evaluate_pd_hold_gate", second_blocked)
+    monkeypatch.setattr(dyn_cli, "check_pd_hold_saturation", second_blocked)
     capsys.readouterr()
     rc2 = dyn_cli.cli_hardware_check(
         [
@@ -714,8 +714,8 @@ def test_cli_sim_collision_check_preserves_cleanup_errors_and_ctrl_c(monkeypatch
     )
     arm.set_servo_angle.return_value = 11
     _wire_fake_sdk_session(monkeypatch, arm)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
 
     capsys.readouterr()
     with pytest.raises(RobotMotionError) as exc_info:
@@ -748,8 +748,8 @@ def test_cli_sim_collision_check_preserves_cleanup_errors_and_ctrl_c(monkeypatch
     )
     arm2.set_servo_angle.side_effect = KeyboardInterrupt
     _wire_fake_sdk_session(monkeypatch, arm2)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
 
     capsys.readouterr()
     rc = dyn_cli.cli_sim_collision_check(
@@ -866,8 +866,8 @@ def test_r05_cli_sim_collision_check_restores_self_collision_after_sim_exit(monk
     arm_fail.set_self_collision_detection.side_effect = None
     arm_fail.set_self_collision_detection.return_value = 0
     _wire_fake_sdk_session(monkeypatch, arm_fail)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.monotonic", fake_monotonic)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", fake_sleep)
     capsys.readouterr()
     rc_fail = dyn_cli.cli_sim_collision_check(
         [
@@ -1000,7 +1000,7 @@ def test_p0_sim_collision_c22_mid_chain_writes_csv_and_preserves_stop(monkeypatc
 
 
 def test_p0_read_err_warn_and_settings_drop_non_finite_fields():
-    from ufactory_mujoco.dynamics._session_helpers import read_controller_settings
+    from ufactory_mujoco.dynamics._connection_helpers import read_controller_settings
     from ufactory_mujoco.safety import read_err_warn_code
 
     # 1) read_err_warn_code fails closed on non-zero SDK return code
@@ -1039,7 +1039,7 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
 
     g_cur = ArmDynamics("xarm6").gravity(q)
     expected_l2 = float(np.linalg.norm(g_cur - torques_nm))
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc = dyn_cli.cli_hardware_check(
         ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
@@ -1068,7 +1068,7 @@ def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
     fake_session = make_mock_real_session()
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     fake_session.get_joints_torque.return_value = np.zeros(6)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc = dyn_cli.cli_hardware_check(
         ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
@@ -1086,7 +1086,7 @@ def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp
     fake_session.arm.get_report_tau_or_i.return_value = (0, 0)
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     fake_session.get_joints_torque.return_value = np.zeros(6)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc_hw = dyn_cli.cli_hardware_check(
         ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--no-calibration", "--poses", "0"]
@@ -1144,12 +1144,12 @@ def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp
 
 def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, tmp_path, capsys):
     """Waypoint-1 drift stops controller; exit config drift or readback failure turns PASS run into exit code 1."""
-    from ufactory_mujoco.dynamics.report import DynamicsSample
-    from ufactory_mujoco.dynamics.session import (
+    from ufactory_mujoco.dynamics.connection import (
         PreMotionCheckError,
         RealRobotSample,
-        RealRobotSession,
+        XArmConnection,
     )
+    from ufactory_mujoco.dynamics.report import DynamicsSample
 
     arm = make_mock_arm_api()
     arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
@@ -1170,11 +1170,11 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
     assert s._stopped is True
     assert any(c.args == (4,) for c in arm.set_state.call_args_list)
 
-    # _sample_hardware_poses + _finalize_hardware_session treat step_index=1 as stop.
+    # _sample_hardware_poses + _close_hardware_connection treat step_index=1 as stop.
     fake_session = make_mock_real_session()
     fake_session._stopped = False
     fake_session.sample_at_hold.side_effect = PreMotionCheckError("drift wp1", step_index=1)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
     monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
     monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", tmp_path / "reports")
     monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **kw: [])
@@ -1215,7 +1215,7 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
             return RealRobotSample(q=np.zeros(6), qvel=np.zeros(6), tau=np.zeros(6), settled=True, n_samples=1)
 
         ok_session.sample_at_hold.side_effect = _sample_and_mutate
-        monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, _s=ok_session, **kw: _s)
+        monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, _s=ok_session, **kw: _s)
         monkeypatch.setattr(
             dyn_cli,
             "authorize_dynamics_hardware_check",
@@ -1243,13 +1243,13 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
         assert rc_cfg == 1
         assert expected_field in out_cfg
         assert "CONTROLLER_CONFIG: FAIL" in out_cfg
-    assert isinstance(RealRobotSession, type)
+    assert isinstance(XArmConnection, type)
 
 
 
 def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypatch, tmp_path):
     """M09-1/M09-4/L04/L05: dry-run skips SN fetch; monkeypatching cli globals works; init KI & print_config."""
-    from ufactory_mujoco.dynamics.session import RealRobotSession
+    from ufactory_mujoco.dynamics.connection import XArmConnection
 
     # M09-1: --ip with --dry-run must NOT call fetch_robot_sn_from_ip.
     monkeypatch.setattr(
@@ -1269,16 +1269,16 @@ def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypa
     assert list(custom_root.rglob("*.csv"))
     assert list(custom_root.rglob("*.jsonl"))
 
-    # L04: RealRobotSession.__init__ disconnects on KeyboardInterrupt.
+    # L04: XArmConnection.__init__ disconnects on KeyboardInterrupt.
     ki_arm = make_mock_arm_api()
     ki_arm.get_robot_sn.return_value = (0, SYNTHETIC_XARM6_SN)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.connect_xarm_sdk", lambda *a, **kw: ki_arm)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.connect_xarm_sdk", lambda *a, **kw: ki_arm)
     monkeypatch.setattr(
         "ufactory_mujoco.safety.verify_controller_robot",
         lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
     )
     with pytest.raises(KeyboardInterrupt):
-        RealRobotSession("192.0.2.1", dof=6, robot_key="xarm6")
+        XArmConnection("192.0.2.1", dof=6, robot_key="xarm6")
     ki_arm.disconnect.assert_called_once()
 
     # L05: print_config safely formats None attributes without TypeError.
@@ -1343,7 +1343,7 @@ def test_bare_arm_precheck_waits_for_initial_report_and_blocks_late_changes(monk
     from types import SimpleNamespace
 
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.time.sleep", lambda *_a: None)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
 

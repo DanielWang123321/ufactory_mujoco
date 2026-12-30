@@ -22,7 +22,7 @@ from ..joint_dynamics import TORQUE_SOURCE_CURRENT, TORQUE_SOURCE_ESTIMATED, ban
 
 if TYPE_CHECKING:
     from .analysis import StaticLayerResult
-    from .profiles import RobotRuntimeProfile
+    from .specs import RobotDynamicsSpec
 
 SIM_DT = 0.002
 SETTLE_DURATION_S = 5.0
@@ -243,12 +243,12 @@ def dynamics_report_paths(
     return base.with_suffix(".csv"), base.with_suffix(".jsonl"), base.with_name(f"{base.name}_torque.png")
 
 
-def _effort_limits(runtime: RobotRuntimeProfile) -> np.ndarray:
-    return np.asarray(runtime.arm.effort_limits, dtype=np.float64)
+def _effort_limits(robot_spec: RobotDynamicsSpec) -> np.ndarray:
+    return np.asarray(robot_spec.arm.effort_limits, dtype=np.float64)
 
 
-def _abs_err_limits(runtime: RobotRuntimeProfile) -> np.ndarray:
-    return np.asarray(runtime.dynamics.abs_err_limits, dtype=np.float64)
+def _abs_err_limits(robot_spec: RobotDynamicsSpec) -> np.ndarray:
+    return np.asarray(robot_spec.dynamics.abs_err_limits, dtype=np.float64)
 
 
 def _sample_dof(sample: DynamicsSample) -> int:
@@ -274,28 +274,28 @@ def _fit_float_tuple(values: Sequence[float] | np.ndarray | None, n: int, fill: 
     return out
 
 
-def _runtime_abs_limits(runtime_profile: RobotRuntimeProfile | None, n: int) -> np.ndarray:
-    if runtime_profile is not None:
-        return _fit_float_tuple(runtime_profile.dynamics.abs_err_limits, n, fill=np.nan)
+def _spec_abs_limits(robot_spec: RobotDynamicsSpec | None, n: int) -> np.ndarray:
+    if robot_spec is not None:
+        return _fit_float_tuple(robot_spec.dynamics.abs_err_limits, n, fill=np.nan)
     return _fit_float_tuple(ABS_ERR_LIMITS, n, fill=float(ABS_ERR_LIMITS[-1]))
 
 
-def _runtime_effort_limits(runtime_profile: RobotRuntimeProfile | None, n: int) -> np.ndarray:
-    if runtime_profile is not None:
-        return _fit_float_tuple(runtime_profile.arm.effort_limits, n, fill=np.nan)
+def _spec_effort_limits(robot_spec: RobotDynamicsSpec | None, n: int) -> np.ndarray:
+    if robot_spec is not None:
+        return _fit_float_tuple(robot_spec.arm.effort_limits, n, fill=np.nan)
     fallback = ABS_ERR_LIMITS / 0.10
     return _fit_float_tuple(fallback, n, fill=float(fallback[-1]))
 
 
-def _runtime_l2_limit(runtime_profile: RobotRuntimeProfile | None) -> float:
-    if runtime_profile is not None:
-        return float(runtime_profile.dynamics.l2_err_limit)
+def _spec_l2_limit(robot_spec: RobotDynamicsSpec | None) -> float:
+    if robot_spec is not None:
+        return float(robot_spec.dynamics.l2_err_limit)
     return float(L2_ERR_LIMIT)
 
 
-def _runtime_rel_limit(runtime_profile: RobotRuntimeProfile | None) -> float:
-    if runtime_profile is not None:
-        return float(runtime_profile.dynamics.rel_err_limit)
+def _spec_rel_limit(robot_spec: RobotDynamicsSpec | None) -> float:
+    if robot_spec is not None:
+        return float(robot_spec.dynamics.rel_err_limit)
     return float(REL_ERR_LIMIT)
 
 
@@ -326,7 +326,7 @@ def has_sdk_torque(sample: DynamicsSample) -> bool:
 def status_reason(
     sample: DynamicsSample,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     _rows: list[dict[str, Any]] | None = None,
 ) -> str:
     """Return human-readable reason for non-PASS samples."""
@@ -346,7 +346,7 @@ def status_reason(
         return "; ".join(str(n) for n in notes[:2]) or skip or "hardware path rejected by safety checks"
     if status == ValidationStatus.INSUFFICIENT_DATA:
         return "insufficient SDK torque data"
-    rows = _rows if _rows is not None else joint_torque_rows(sample, runtime_profile=runtime_profile)
+    rows = _rows if _rows is not None else joint_torque_rows(sample, robot_spec=robot_spec)
     if status == ValidationStatus.FAIL_BIAS:
         finite_rows = [row for row in rows if row["abs_err_nm"] is not None]
         fail_rows = [row for row in finite_rows if row.get("joint_status") == "FAIL"]
@@ -369,7 +369,7 @@ def status_reason(
 def joint_torque_rows(
     sample: DynamicsSample,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
 ) -> list[dict[str, Any]]:
     """Expand per-joint simulation, SDK, and error metrics for CSV/JSONL/printing."""
     n = _sample_dof(sample)
@@ -392,9 +392,9 @@ def joint_torque_rows(
         with np.errstate(divide="ignore", invalid="ignore"):
             band_use = np.where(band > 0.0, np.abs(sdk_mean - sim_tau) / band, np.nan)
 
-    abs_limits = _runtime_abs_limits(runtime_profile, n)
-    effort_limits = _runtime_effort_limits(runtime_profile, n)
-    rel_limit = _runtime_rel_limit(runtime_profile)
+    abs_limits = _spec_abs_limits(robot_spec, n)
+    effort_limits = _spec_effort_limits(robot_spec, n)
+    rel_limit = _spec_rel_limit(robot_spec)
     rows: list[dict[str, Any]] = []
     for j in range(n):
         joint_ok = (
@@ -441,11 +441,11 @@ def joint_torque_rows(
 def torque_summary(
     sample: DynamicsSample,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     _rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Summarize L1 status and worst joint residual for one pose sample."""
-    rows = _rows if _rows is not None else joint_torque_rows(sample, runtime_profile=runtime_profile)
+    rows = _rows if _rows is not None else joint_torque_rows(sample, robot_spec=robot_spec)
     finite_rows = [row for row in rows if row["abs_err_nm"] is not None]
     worst = max(finite_rows, key=lambda row: row["abs_err_nm"], default=None)
     status = sample.status.value
@@ -453,7 +453,7 @@ def torque_summary(
     summary = {
         "status": status,
         "torque_l2_err_nm": l2_err,
-        "torque_l2_limit_nm": _runtime_l2_limit(runtime_profile),
+        "torque_l2_limit_nm": _spec_l2_limit(robot_spec),
         "worst_joint": worst["joint"] if worst else "",
         "worst_abs_err_nm": worst["abs_err_nm"] if worst else None,
         "worst_rel_err": worst["rel_err"] if worst else None,
@@ -462,7 +462,7 @@ def torque_summary(
         "has_sdk_torque": has_sdk_torque(sample),
     }
     summary["status_reason"] = (
-        status_reason(sample, runtime_profile=runtime_profile, _rows=rows) if status != "PASS" else ""
+        status_reason(sample, robot_spec=robot_spec, _rows=rows) if status != "PASS" else ""
     )
     if has_friction_band(sample):
         used = [row for row in rows if row.get("band_use") is not None]
@@ -475,12 +475,12 @@ def torque_summary(
 def sample_json_record(
     sample: DynamicsSample,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
 ) -> dict[str, Any]:
     """Serialize one sample to a JSONL dynamics report record dict."""
     data = _jsonable(sample)
-    rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
-    summary = torque_summary(sample, runtime_profile=runtime_profile, _rows=rows)
+    rows = joint_torque_rows(sample, robot_spec=robot_spec)
+    summary = torque_summary(sample, robot_spec=robot_spec, _rows=rows)
     data.update(summary)
     data["torque_compare"] = {
         "source_theory": "mujoco_pd_hold_tau",
@@ -523,7 +523,7 @@ def make_run_config(
     settle_steps: int = SETTLE_STEPS,
     reference_backend: str | None = None,
     mode: str,
-    session: Any | None = None,
+    connection: Any | None = None,
 ) -> DynamicsRunConfig:
     """Build ``DynamicsRunConfig`` populated with environment and controller metadata."""
     mujoco_version = package_version("mujoco")
@@ -540,8 +540,8 @@ def make_run_config(
         "tcp_load": None,
         "gravity_direction": None,
     }
-    if session is not None:
-        arm = session.arm
+    if connection is not None:
+        arm = connection.arm
         firmware = str(getattr(arm, "version", "")) or None
         robot_sn = str(getattr(arm, "sn", "")) or None
         for attr in arm_attrs:
@@ -577,7 +577,7 @@ def write_jsonl_report(
     *,
     run_config: DynamicsRunConfig,
     model_issues: Sequence[ModelDynamicsIssue] | None = None,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     motion_current: Any | None = None,
 ) -> None:
     """Write a 20-pose JSONL dynamics validation report."""
@@ -592,7 +592,7 @@ def write_jsonl_report(
                 json.dumps({"type": "model_issue", "data": _jsonable(issue)}, sort_keys=True, allow_nan=False) + "\n"
             )
         for result in results:
-            data = sample_json_record(result, runtime_profile=runtime_profile)
+            data = sample_json_record(result, robot_spec=robot_spec)
             f.write(json.dumps({"type": "sample", "data": data}, sort_keys=True, allow_nan=False) + "\n")
         if motion_current is not None:
             f.write(
@@ -614,7 +614,7 @@ def write_csv_report(
     results: Sequence[DynamicsSample],
     path: str | Path,
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
 ) -> None:
     """Write a 20-pose CSV dynamics validation report."""
     p = Path(path)
@@ -623,7 +623,7 @@ def write_csv_report(
     for item in results:
         dof = max(dof, _sample_dof(item))
     if dof == 0:
-        dof = len(runtime_profile.arm.joint_names) if runtime_profile is not None else 6
+        dof = len(robot_spec.arm.joint_names) if robot_spec is not None else 6
     with p.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         header = [
@@ -675,7 +675,7 @@ def write_csv_report(
                 header.extend([f"friction_band_J{i}_nm", f"band_use_J{i}", f"outside_band_J{i}_nm"])
         writer.writerow(header)
         for result in results:
-            summary = torque_summary(result, runtime_profile=runtime_profile)
+            summary = torque_summary(result, robot_spec=robot_spec)
             row = [
                 result.pose,
                 f"{result.ee_z_mm:.3f}",
@@ -699,7 +699,7 @@ def write_csv_report(
                 _csv_float(getattr(result, "clamp_slack_l2", None)),
                 ";".join(getattr(result, "static_warnings", []) or []),
             ]
-            joint_rows = joint_torque_rows(result, runtime_profile=runtime_profile)
+            joint_rows = joint_torque_rows(result, robot_spec=robot_spec)
             for j in range(dof):
                 joint = joint_rows[j] if j < len(joint_rows) else {}
                 row.extend(

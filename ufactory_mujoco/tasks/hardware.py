@@ -24,7 +24,7 @@ from ..grippers import GRIPPER_ACTUATOR_NAMES, GripperSpec, gap_to_position
 from ..kinematics import fk_pose
 from ..planning import CollisionChecker, _edge_free
 from ..preflight import held_object_context
-from ..robotiq import ROBOTIQ_ADAPTERS, robotiq_gap_m_to_sim_drive
+from ..robotiq import ROBOTIQ_GRIPPER_KEYS, robotiq_gap_m_to_sim_drive
 from ..safety import SafetyGateError, _strict_int, hardware_program_sha256
 from ..trajectory import plan_cartesian_line, plan_joint_waypoints
 from ..xarm_robot import XArmRobot
@@ -206,7 +206,7 @@ def _finger_drive(spec: GripperSpec | None, gap_m: float) -> float | None:
         return None
     if spec.name == "gripper_g2":
         return float(gripper_g2_gap_m_to_sim_drive(gap_m))
-    if spec.name in ROBOTIQ_ADAPTERS:
+    if spec.name in ROBOTIQ_GRIPPER_KEYS:
         return float(robotiq_gap_m_to_sim_drive(spec.name, gap_m))
     if spec.name == "bio_gripper_g2":
         return float(bio_g2_gap_to_q(gap_m * 1000.0))

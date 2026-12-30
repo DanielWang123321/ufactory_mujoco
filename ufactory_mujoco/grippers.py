@@ -38,7 +38,7 @@ from .robotiq import (
     ROBOTIQ_2F_140_OPEN_GAP_M,
     ROBOTIQ_2F_140_SIM_CLOSE_DRIVE,
     ROBOTIQ_2F_140_SIM_OPEN_DRIVE,
-    ROBOTIQ_ADAPTERS,
+    ROBOTIQ_GRIPPER_KEYS,
     get_robotiq_spec,
 )
 
@@ -302,7 +302,7 @@ def drive_to_gap(
         return gripper_g2_sim_drive_to_gap_m(float(drive_qpos))
     if spec.name == "bio_gripper_g2":
         return bio_g2_sim_drive_to_gap_m(float(drive_qpos))
-    if spec.name in ROBOTIQ_ADAPTERS:
+    if spec.name in ROBOTIQ_GRIPPER_KEYS:
         return get_robotiq_spec(spec.name).sim_drive_to_gap_m(float(drive_qpos))
     lo = spec.drive_range_rad[0] if open_ctrl is None else float(open_ctrl)
     hi = spec.drive_range_rad[1] if close_ctrl is None else float(close_ctrl)

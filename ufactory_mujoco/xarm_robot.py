@@ -1,9 +1,9 @@
 """Real xArm hardware backend implementing RobotInterface with a fail-closed safety gate.
 
-By default, XArmRobot opens a strictly read-only session:
+By default, XArmRobot opens a strictly read-only connection:
   - Observations (get_joint_positions, get_tcp_pose, get_joint_states, read_state)
     only query controller telemetry and never enable motors or change modes.
-  - Any motion or gripper command raises SafetyGateError unless the session was
+  - Any motion or gripper command raises SafetyGateError unless the connection was
     bound to a verified KinematicsCalibration AND unlocked with an unforgeable
     MotionApproval token (requiring preflight PASS + --confirm-real + cycles == 1).
 """
@@ -64,7 +64,7 @@ from .grippers import (
 )
 from .planning import arm_joint_limits
 from .robot_interface import RobotInterface
-from .robotiq import ROBOTIQ_ADAPTERS, get_robotiq_spec, robotiq_percent_to_register
+from .robotiq import ROBOTIQ_GRIPPER_KEYS, get_robotiq_spec, robotiq_percent_to_register
 from .robots import ARMS
 from .safety import (
     REPORT_READY_STATES,
@@ -348,7 +348,7 @@ class _VerifiedProgramCursor:
 
 
 class XArmRobot(RobotInterface):
-    """Real xArm hardware adapter implementing ``RobotInterface``."""
+    """Real xArm hardware backend implementing ``RobotInterface``."""
 
     def __init__(
         self,
@@ -402,7 +402,7 @@ class XArmRobot(RobotInterface):
         try:
             if not self.read_only and calibration is None:
                 raise SafetyGateError(
-                    "non-read-only XArmRobot session requires --calibration YAML"
+                    "non-read-only XArmRobot connection requires --calibration YAML"
                 )
             if calibration is not None:
                 sn, calib = verify_hardware_identity_and_calibration(
@@ -413,8 +413,8 @@ class XArmRobot(RobotInterface):
             else:
                 self.serial_number = verify_controller_identity(self._arm, self.robot_key)
 
-            # Treat an already-ready controller at connect time as active session state so
-            # a subsequent STOP (4) is rejected as a mid-session interrupt rather than initial state.
+            # Treat an already-ready controller at connect time as active connection state so
+            # a subsequent STOP (4) is rejected as a mid-run interrupt rather than initial state.
             init_state, _ = read_controller_state(self._arm, label="init get_state()")
             if init_state in REPORT_READY_STATES:
                 self._has_prepared_motion = True
@@ -461,7 +461,7 @@ class XArmRobot(RobotInterface):
                 )
             elif not self.read_only:
                 raise SafetyGateError(
-                    "non-read-only XArmRobot session requires a valid MotionApproval token"
+                    "non-read-only XArmRobot connection requires a valid MotionApproval token"
                 )
         except BaseException:
             if self._owns_connection:
@@ -478,17 +478,17 @@ class XArmRobot(RobotInterface):
 
     @property
     def calibration(self) -> KinematicsCalibration | None:
-        """Kinematic calibration bound to this session, if any."""
+        """Kinematic calibration bound to this connection, if any."""
         return self._calibration
 
     @property
     def max_joint_speed_rad_s(self) -> float:
-        """Joint speed cap of this session (rad/s) for commanded moves and streams."""
+        """Joint speed cap of this connection (rad/s) for commanded moves and streams."""
         return self._max_joint_speed_rad_s
 
     @property
     def motion_unlocked(self) -> bool:
-        """True only when the session is writable and holds a verified ``MotionApproval``."""
+        """True only when the connection is writable and holds a verified ``MotionApproval``."""
         return (not self.read_only) and (self._approval is not None)
 
     @property
@@ -532,7 +532,7 @@ class XArmRobot(RobotInterface):
         )
 
     def _relock_motion(self) -> None:
-        """Revoke active motion unlock and return this session to read-only."""
+        """Revoke active motion unlock and return this connection to read-only."""
         self._verified_execution = None
         self._approval = None
         self.read_only = True
@@ -544,7 +544,7 @@ class XArmRobot(RobotInterface):
         config_sha256: str | None = None,
         program_sha256: str | None = None,
     ) -> None:
-        """Unlock motion on this session after verifying and consuming the MotionApproval token."""
+        """Unlock motion on this connection after verifying and consuming the MotionApproval token."""
         if not isinstance(approval, MotionApproval):
             raise SafetyGateError("unlock_motion requires a valid MotionApproval token")
         if self._verified_execution is not None:
@@ -570,23 +570,23 @@ class XArmRobot(RobotInterface):
         if self._session_config_sha256 is not None:
             if config_sha256 is not None and config_sha256 != self._session_config_sha256:
                 raise SafetyGateError(
-                    "config_sha256 does not match the configuration bound to this XArmRobot session"
+                    "config_sha256 does not match the configuration bound to this XArmRobot connection"
                 )
             if approval.config_sha256 != self._session_config_sha256:
                 raise SafetyGateError(
-                    "approval config_sha256 does not match the configuration bound to this XArmRobot session"
+                    "approval config_sha256 does not match the configuration bound to this XArmRobot connection"
                 )
         verify_motion_approval_binding(
             approval,
             arm=self._arm,
-            session=self,
+            connection=self,
             config_sha256=config_sha256,
             program_sha256=program_sha256,
             require_digests=bool(approval.sdk_verified),
         )
         if self._stopped_mid_session:
             raise SafetyGateError(
-                "unlock_motion refused: session entered STOP (state=4); refusing to auto-resume motion"
+                "unlock_motion refused: connection entered STOP (state=4); refusing to auto-resume motion"
             )
         reject_stop = bool(approval.sdk_verified or self._has_prepared_motion)
         try:
@@ -680,7 +680,7 @@ class XArmRobot(RobotInterface):
                 self._stopped_mid_session = True
                 self._motion_prepared_mode = None
                 raise ControllerStoppedError(
-                    f"{action} refused: controller entered STOP state (4) mid-session; "
+                    f"{action} refused: controller entered STOP state (4) mid-run; "
                     "refusing to auto-resume motion"
                 )
         self._assert_ft_sensor_model_match()
@@ -705,7 +705,7 @@ class XArmRobot(RobotInterface):
             self._stopped_mid_session = True
             self._motion_prepared_mode = None
             raise ControllerStoppedError(
-                "controller entered STOP state (4) mid-session; refusing to auto-resume motion"
+                "controller entered STOP state (4) mid-run; refusing to auto-resume motion"
             )
         if (
             self._motion_prepared_mode == mode
@@ -1074,7 +1074,7 @@ class XArmRobot(RobotInterface):
         every sample the encoder joints must lie within 0.05 rad of one of the last
         ``STREAM_LAG_WINDOW`` samples sent, and the controller must report no error, warning,
         pause or stop. At the end the encoder joints must settle on the last sample within 1 s;
-        the session then returns to position mode. Any failure stops the arm (state 4) and raises
+        the connection then returns to position mode. Any failure stops the arm (state 4) and raises
         ``SafetyGateError``.
         """
         program_bound = self._is_program_bound()
@@ -1258,7 +1258,7 @@ class XArmRobot(RobotInterface):
     def get_gripper_position(self) -> float:
         if not self.has_gripper:
             raise NotImplementedError("This robot has no gripper")
-        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
+        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_GRIPPER_KEYS:
             getter = getattr(self._arm, "robotiq_get_status", None)
             if callable(getter):
                 code, status, _ = self._robotiq_status()
@@ -1367,7 +1367,7 @@ class XArmRobot(RobotInterface):
         # Validate speed/force parameters up front before any dedup or SDK write.
         spd_checked, frc_checked = self._validate_hardware_speed_force(speed_percent, force_percent)
 
-        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_ADAPTERS:
+        if self._gripper_spec is not None and self._gripper_spec.name in ROBOTIQ_GRIPPER_KEYS:
             spd = 50.0 if spd_checked is None else spd_checked
             frc = 50.0 if frc_checked is None else frc_checked
             self._prepare_robotiq()
@@ -1547,7 +1547,7 @@ class XArmRobot(RobotInterface):
         spec = self._gripper_spec
         if spec is None:
             return {"gripper": None}
-        if spec.name in ROBOTIQ_ADAPTERS:
+        if spec.name in ROBOTIQ_GRIPPER_KEYS:
             code, status, _, rereads = self._robotiq_status_settled()
             if code != 0:
                 raise SafetyGateError(f"robotiq_get_status failed with SDK code {code}")

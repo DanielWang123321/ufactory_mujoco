@@ -33,9 +33,9 @@ from ufactory_mujoco.grippers import (
 from ufactory_mujoco.robotiq import (
     ROBOTIQ_2F_85_JOINT_NAMES,
     ROBOTIQ_2F_140_JOINT_NAMES,
-    ROBOTIQ_ADAPTERS,
     ROBOTIQ_ARMATURE,
     ROBOTIQ_DAMPING,
+    ROBOTIQ_GRIPPER_KEYS,
     RobotiqModel,
     get_robotiq_spec,
     robotiq_gap_m_to_register,
@@ -425,7 +425,7 @@ def test_robotiq_mounted_arm_assemblies_and_guards():
                 assert d.ncon == 0
 
     # Unsupported compositions and no Hand-E support.
-    for variant in ROBOTIQ_ADAPTERS:
+    for variant in ROBOTIQ_GRIPPER_KEYS:
         with pytest.raises((ConfigError, RobotsConfigError)):
             resolve_arm_scene("lite6", variant, "scene")
         with pytest.raises(ValueError):

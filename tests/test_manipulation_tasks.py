@@ -337,7 +337,7 @@ class MultiArmPickPlaceTests(unittest.TestCase):
                             _times.append(_robot.data.time)
                             _tcp.append(_robot.get_tcp_pose()[0])
 
-                        with robot.step_hook(record), \
+                        with robot.step_callback(record), \
                                 mock.patch.object(pick_place, "close_until_contact", timed_close):
                             results = pick_place.run_pick_place(robot, config, cycles=1)
                     self.assertEqual(len(results), 1)
@@ -911,7 +911,7 @@ class PreflightTests(unittest.TestCase):
                     captured.append(traj)
                     return orig_exec(traj, wait=wait)
 
-                def _contact_hook():
+                def _contact_cb():
                     step_pen = 0.0
                     for i in range(exec_robot.data.ncon):
                         c = exec_robot.data.contact[i]
@@ -925,7 +925,7 @@ class PreflightTests(unittest.TestCase):
 
                 exec_robot.execute_trajectory = _capture  # type: ignore[method-assign]
                 try:
-                    with exec_robot.step_hook(_contact_hook):
+                    with exec_robot.step_callback(_contact_cb):
                         exec_mover.segment(segment_name, np.zeros(3), 1.0, exec_robot.data.qpos.copy(), report)
                 finally:
                     exec_robot.execute_trajectory = orig_exec  # type: ignore[method-assign]

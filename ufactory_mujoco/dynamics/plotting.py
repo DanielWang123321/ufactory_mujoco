@@ -21,7 +21,7 @@ def write_torque_plot(
     results: Sequence[DynamicsSample],
     path: str | Path,
     *,
-    runtime_profile: Any | None = None,
+    robot_spec: Any | None = None,
 ) -> bool:
     """Write per-joint MuJoCo theory vs SDK mean±std torque plot.
 
@@ -31,7 +31,7 @@ def write_torque_plot(
     if not samples:
         return False
 
-    dof = max((len(joint_torque_rows(r, runtime_profile=runtime_profile)) for r in samples), default=0)
+    dof = max((len(joint_torque_rows(r, robot_spec=robot_spec)) for r in samples), default=0)
     if dof <= 0:
         return False
 
@@ -56,7 +56,7 @@ def write_torque_plot(
         abs_err_vals: list[float] = []
         band_vals: list[float] = []
         for sample in samples:
-            joint_rows = joint_torque_rows(sample, runtime_profile=runtime_profile)
+            joint_rows = joint_torque_rows(sample, robot_spec=robot_spec)
             row = joint_rows[joint_idx] if joint_idx < len(joint_rows) else {}
             sim_vals.append(float(row["mujoco_tau_nm"]) if row.get("mujoco_tau_nm") is not None else np.nan)
             sdk_vals.append(float(row["sdk_tau_mean_nm"]) if row.get("sdk_tau_mean_nm") is not None else np.nan)

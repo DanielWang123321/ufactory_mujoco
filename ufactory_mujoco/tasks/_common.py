@@ -642,7 +642,7 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
             sdk_evidence=evidence,
             expected_start_q=program.preposition[0],
             live_q=lambda: robot.get_joint_positions(),
-            bound_session=robot,
+            bound_connection=robot,
         )
         robot.unlock_motion(
             approval,

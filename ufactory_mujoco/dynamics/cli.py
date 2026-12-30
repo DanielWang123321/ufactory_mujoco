@@ -68,7 +68,7 @@ from ._cli_format import (
     print_static_layer_summary,
     write_and_print_dynamics_reports,
 )
-from ._session_helpers import (
+from ._connection_helpers import (
     BARE_ARM_CONFIG_ATOL,
     DEFAULT_GRAVITY_DIRECTION,
     ControllerSettings,
@@ -82,7 +82,7 @@ from ._session_helpers import (
 from .analysis import (
     build_dynamics_sample,
     build_static_pose_analysis,
-    evaluate_pd_hold_gate,
+    check_pd_hold_saturation,
     format_torque_row,
     sim_sample_for_torque_compare,
     validate_mjcf_dynamics,
@@ -102,17 +102,6 @@ from .motion import (
     unavailable_motion_analysis,
 )
 from .plotting import write_torque_plot
-from .profiles import (
-    RobotRuntimeProfile,
-    check_joint_limit_path,
-    dynamics_default_configs,
-    filter_safe_configs,
-    get_robot_runtime_profile,
-    merge_test_configs,
-    parse_joint_limits,
-    robot_runtime_cli_choices,
-    validate_dynamics_move_speed,
-)
 from .report import (
     DEFAULT_REPORT_ROOT,
     DynamicsSample,
@@ -125,6 +114,17 @@ from .report import (
     torque_summary,
 )
 from .rt30000 import RT30000Client, RT30000Recording
+from .specs import (
+    RobotDynamicsSpec,
+    check_joint_limit_path,
+    dynamics_default_configs,
+    filter_safe_configs,
+    get_robot_dynamics_spec,
+    merge_test_configs,
+    parse_joint_limits,
+    supported_robot_choices,
+    validate_dynamics_move_speed,
+)
 
 DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
 # Local per-unit calibrations at the repository root (source checkouts only, gitignored).
@@ -156,7 +156,7 @@ def _find_kinematics_yaml(
 
 def _resolve_calibration(
     *,
-    runtime: RobotRuntimeProfile,
+    runtime: RobotDynamicsSpec,
     ip: str | None = None,
     kinematics_yaml: str | None = None,
     kinematics_suffix: str | None = None,
@@ -235,7 +235,7 @@ def _run_sim_samples(
     ctx,
     safe_poses: Sequence[SafePose],
     reference: Any,
-    runtime: RobotRuntimeProfile,
+    runtime: RobotDynamicsSpec,
     *,
     init_at_target: bool = False,
 ) -> dict[str, Any]:
@@ -245,7 +245,7 @@ def _run_sim_samples(
         sample = mujoco_pd_hold_torque_at_q(
             ctx,
             pose.q,
-            runtime_profile=runtime,
+            robot_spec=runtime,
             init_at_target=init_at_target,
         )
         out[pose.name] = sample
@@ -260,7 +260,7 @@ def _run_sim_samples(
                     pose.name,
                     pose.q,
                     sample,
-                    runtime_profile=runtime,
+                    robot_spec=runtime,
                     reference=reference,
                 )
                 parts = [
@@ -286,7 +286,7 @@ def _hardware_path_reasons_by_waypoint(
     z_min_mm: float,
     move_strategy: str,
 ) -> list[str]:
-    from .session import build_motion_waypoints, sdk_path_z_reasons
+    from .connection import build_motion_waypoints, sdk_path_z_reasons
 
     start_arr = np.asarray(start_q, dtype=np.float64).reshape(-1)
     target_arr = np.asarray(target_q, dtype=np.float64).reshape(-1)
@@ -460,7 +460,7 @@ def _resolve_precheck_dof(session: Any, args: argparse.Namespace, home_qpos: Seq
     if home_qpos is not None:
         return len(home_qpos)
     robot_name = getattr(args, "robot", None) or "xarm6"
-    return get_robot_runtime_profile(robot_name).model.dof
+    return get_robot_dynamics_spec(robot_name).model.dof
 
 
 def _bare_arm_instant_issue(
@@ -740,7 +740,7 @@ def _sample_hardware_poses(
     results: list[DynamicsSample],
     state_out: dict[str, bool] | None = None,
 ) -> tuple[bool, bool]:
-    from .session import PreMotionCheckError, read_session_q_for_path
+    from .connection import PreMotionCheckError, read_connection_q_for_path
 
     motion_started = False
     hardware_abort = False
@@ -758,7 +758,7 @@ def _sample_hardware_poses(
             break
         sim_sample = sim_data[pose.name]
         for repeat_i in range(args.repeats):
-            q_now, q_err = read_session_q_for_path(session, runtime.model.dof)
+            q_now, q_err = read_connection_q_for_path(session, runtime.model.dof)
             if q_now is None:
                 err_msg = q_err or "invalid joint feedback"
                 print(f"  [{pose.name}] repeat {repeat_i + 1}: UNSAFE; telemetry failed: {err_msg}")
@@ -798,7 +798,7 @@ def _sample_hardware_poses(
                     break
                 continue
 
-            gate = evaluate_pd_hold_gate(sim_sample, pose.q, runtime_profile=runtime, reference=reference)
+            gate = check_pd_hold_saturation(sim_sample, pose.q, robot_spec=runtime, reference=reference)
             if gate.block_hardware:
                 status = ValidationStatus.NOT_SETTLED if not sim_sample.settled else ValidationStatus.SATURATED
                 print(
@@ -926,7 +926,7 @@ def _sample_hardware_poses(
             sample = build_dynamics_sample(
                 pose,
                 sim_for_compare,
-                runtime_profile=runtime,
+                robot_spec=runtime,
                 q_real=real.q,
                 tau_real=tau_measured,
                 tau_real_median=tau_stats[0],
@@ -943,7 +943,7 @@ def _sample_hardware_poses(
             for key, value in current_fields.items():
                 setattr(sample, key, value)
             if current_fields:
-                summary = torque_summary(sample, runtime_profile=runtime)
+                summary = torque_summary(sample, robot_spec=runtime)
                 use = summary.get("max_band_use")
                 use_text = f"  band use {use:.0%} ({summary['max_band_use_joint']})" if use is not None else ""
                 print(
@@ -956,7 +956,7 @@ def _sample_hardware_poses(
     return motion_started, hardware_abort
 
 
-def _finalize_hardware_session(
+def _close_hardware_connection(
     *,
     session: Any,
     args: argparse.Namespace,
@@ -972,7 +972,7 @@ def _finalize_hardware_session(
     motion_uncertain: bool = False,
     settings_before: ControllerSettings | None = None,
 ) -> tuple[RT30000Recording | None, str | None, bool, bool, list[str]]:
-    from .session import PreMotionCheckError, read_session_q_for_path
+    from .connection import PreMotionCheckError, read_connection_q_for_path
 
     rt_recording: RT30000Recording | None = None
     rt_error: str | None = None
@@ -1006,7 +1006,7 @@ def _finalize_hardware_session(
                 and not hardware_abort
                 and not args.no_return_home
             ):
-                q_end_now, q_end_err = read_session_q_for_path(session, runtime.model.dof, label="return_home")
+                q_end_now, q_end_err = read_connection_q_for_path(session, runtime.model.dof, label="return_home")
                 if q_end_now is None:
                     home_return_unsafe = True
                     print(
@@ -1098,7 +1098,7 @@ def _finalize_hardware_session(
 
 def _build_probe(
     args: argparse.Namespace,
-    runtime: RobotRuntimeProfile,
+    runtime: RobotDynamicsSpec,
     calibration: KinematicsCalibration | None,
     serial_number: str | None,
     *,
@@ -1121,7 +1121,7 @@ def _build_probe(
             )
     ctx = build_mujoco_scene(
         runtime.model.robot_name,
-        runtime_profile=runtime,
+        robot_spec=runtime,
         calibration=calibration,
         zero_joint_frictionloss=args.zero_joint_frictionloss,
         joint_dynamics=selection,
@@ -1145,7 +1145,7 @@ def _build_probe(
 
 def _make_run_config(
     *,
-    runtime: RobotRuntimeProfile,
+    runtime: RobotDynamicsSpec,
     ctx: Any,
     kinematics_yaml_path: str | None,
     reference: Any,
@@ -1162,7 +1162,7 @@ def _make_run_config(
         settle_steps=settle_steps,
         reference_backend=getattr(reference, "backend_name", None),
         mode=mode,
-        session=session,
+        connection=session,
     )
     run_config.robot_sn = robot_sn or run_config.robot_sn
     return run_config
@@ -1225,8 +1225,8 @@ def _prepare_hardware_check_scene(
 
 
 def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
-    from ._session_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RobotMotionError
-    from .session import RealRobotSession
+    from ._connection_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT, RobotMotionError
+    from .connection import XArmConnection
 
     args, runtime, strict_layers = _parse_hardware_check_args(
         argv, MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
@@ -1254,7 +1254,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         return 1
     ctx, model_issues, safe_poses, reference, sim_data = prepared
 
-    session: RealRobotSession | None = None
+    session: XArmConnection | None = None
     settings_before: ControllerSettings | None = None
     rt_stream: RT30000Client | None = None
     rt_connect_error: str | None = None
@@ -1280,7 +1280,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.hold_current_only:
-            session = RealRobotSession(
+            session = XArmConnection(
                 args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
             )
             return _run_hold_current_only(
@@ -1298,7 +1298,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                     build_dynamics_sample(
                         pose,
                         sim_data[pose.name],
-                        runtime_profile=runtime,
+                        robot_spec=runtime,
                         reference_gravity_tau=ref_g,
                         reference=reference,
                         skip_reason="dry-run",
@@ -1306,7 +1306,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 )
             completed_without_interrupt = True
         else:
-            session = RealRobotSession(
+            session = XArmConnection(
                 args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
             )
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
@@ -1336,7 +1336,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 cycles=int(args.repeats),
                 config_sha256=cfg_hash,
                 program_sha256=prog_hash,
-                bound_session=session,
+                bound_connection=session,
             )
             sn = approval.serial_number
             run_config.robot_sn = sn or run_config.robot_sn
@@ -1405,7 +1405,7 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
             session.stop()
     finally:
         rt_recording, rt_runtime_error, home_return_unsafe, finalize_interrupted, config_check_errors = (
-            _finalize_hardware_session(
+            _close_hardware_connection(
                 session=session,
                 args=args,
                 ctx=ctx,
@@ -1487,7 +1487,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     if args.require_reference and args.reference_backend == "none":
         parser.error("--require-reference cannot be combined with --reference-backend none")
 
-    runtime = get_robot_runtime_profile(args.robot)
+    runtime = get_robot_dynamics_spec(args.robot)
     strict_layers = _resolve_strict_static_layers(parser, args)
     if args.z_min_mm is None:
         args.z_min_mm = runtime.dynamics.default_z_min_mm
@@ -1536,7 +1536,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
         sim_sample = mujoco_pd_hold_torque_at_q(
             ctx,
             pose.q,
-            runtime_profile=runtime,
+            robot_spec=runtime,
             init_at_target=init_at_target,
         )
         ref_g = reference.gravity(sim_sample.q_actual) if reference is not None else None
@@ -1544,14 +1544,14 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
             build_dynamics_sample(
                 pose,
                 sim_sample,
-                runtime_profile=runtime,
+                robot_spec=runtime,
                 reference_gravity_tau=ref_g,
                 reference=reference,
                 skip_reason="sim-only",
             )
         )
 
-    print_compare_table(results[:25], runtime_profile=runtime)
+    print_compare_table(results[:25], robot_spec=runtime)
     _, strict_static_fail = print_static_layer_summary(results, strict_layers=strict_layers)
 
     run_config = _make_run_config(
@@ -1605,10 +1605,10 @@ def _evaluate_sim_collision_move(
 
     Returns ``(result, c22_triggered, abort_chain)``.
     """
-    from .session import RealRobotSession, RobotMotionError
+    from .connection import RobotMotionError, XArmConnection
 
     def _latch_c22() -> None:
-        if isinstance(RealRobotSession, type) and isinstance(session, RealRobotSession):
+        if isinstance(XArmConnection, type) and isinstance(session, XArmConnection):
             session.mark_sim_collision_c22()
 
     def _fail(
@@ -1757,14 +1757,14 @@ def write_sim_collision_report(results: Sequence[SimCollisionResult], path: Path
 
 
 def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
-    from ._session_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
-    from .session import RealRobotSession
+    from ._connection_helpers import MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
+    from .connection import XArmConnection
 
     parser = argparse.ArgumentParser(
         description="xArm controller simulation-mode chained self-collision check for dynamics poses",
     )
     parser.add_argument("--ip", type=str, default=None, help="xArm IP (or XARM_IP)")
-    parser.add_argument("--robot", default="xarm6", choices=robot_runtime_cli_choices())
+    parser.add_argument("--robot", default="xarm6", choices=supported_robot_choices())
     parser.add_argument(
         "--confirm-controller-sim",
         action="store_true",
@@ -1798,7 +1798,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     if not args.ip:
         parser.error("--ip or XARM_IP is required")
 
-    runtime = get_robot_runtime_profile(args.robot)
+    runtime = get_robot_dynamics_spec(args.robot)
     if args.speed is None:
         args.speed = runtime.dynamics.default_move_speed_rad_s
     try:
@@ -1824,7 +1824,7 @@ def cli_sim_collision_check(argv: Sequence[str] | None = None) -> int:
     print(f"speed          : {args.speed:.4f} rad/s")
     print(f"move_strategy  : {args.move_strategy}")
 
-    session = RealRobotSession(
+    session = XArmConnection(
         args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
     )
     cleanup_errors: list[str] = []

@@ -114,7 +114,7 @@ def run_avoidance(robot: SimRobot, checker: CollisionChecker, *, seed: int = 0,
                 monitor["max_penetration"], -float(contact.dist)
             )
 
-    with robot.step_hook(check_contacts):
+    with robot.step_callback(check_contacts):
         robot.move_joints(q_start[: robot.n_arm], duration=1.5)
         robot.execute_trajectory(traj)
 

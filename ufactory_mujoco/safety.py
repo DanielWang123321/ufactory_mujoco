@@ -80,7 +80,7 @@ class MotionApproval:
     scope: str = "task"
     sdk_verified: bool = False
     _bound_arm: Any = field(default=None, repr=False, compare=False)
-    _bound_session_ref: Any = field(default=None, repr=False, compare=False)
+    _bound_connection_ref: Any = field(default=None, repr=False, compare=False)
     _shadow_stream_sha256: str = field(default="", repr=False, compare=False)
     _step_dt_s: float | None = field(default=None, repr=False, compare=False)
     _consumed: bool = field(default=False, init=False, repr=False, compare=False)
@@ -99,22 +99,22 @@ class MotionApproval:
             object.__setattr__(self, "_step_dt_s", dt_val if (math.isfinite(dt_val) and dt_val > 0.0) else None)
 
 
-def _make_session_ref(bound_session: Any) -> Any:
-    if bound_session is None:
+def _make_connection_ref(bound_connection: Any) -> Any:
+    if bound_connection is None:
         return None
     try:
-        return weakref.ref(bound_session)
+        return weakref.ref(bound_connection)
     except TypeError:
-        return bound_session
+        return bound_connection
 
 
 def is_motion_approval_consumed(approval: MotionApproval) -> bool:
-    """Return True once ``approval`` has been consumed to unlock a session."""
+    """Return True once ``approval`` has been consumed to unlock a connection."""
     return bool(getattr(approval, "_consumed", False))
 
 
 def consume_motion_approval(approval: MotionApproval) -> None:
-    """Atomically mark ``approval`` as spent so it cannot unlock any session again."""
+    """Atomically mark ``approval`` as spent so it cannot unlock any connection again."""
     if not isinstance(approval, MotionApproval):
         raise SafetyGateError("consume_motion_approval requires a valid MotionApproval token")
     with _APPROVAL_CONSUME_LOCK:
@@ -129,12 +129,12 @@ def verify_motion_approval_binding(
     approval: MotionApproval,
     *,
     arm: Any,
-    session: Any = None,
+    connection: Any = None,
     config_sha256: str | None = None,
     program_sha256: str | None = None,
     require_digests: bool = False,
 ) -> None:
-    """Verify connection/session binding, config/program digests, and single-use availability."""
+    """Verify connection binding, config/program digests, and single-use availability."""
     if is_motion_approval_consumed(approval):
         raise SafetyGateError(
             "MotionApproval token has already been used; re-authorize before unlocking motion again"
@@ -142,15 +142,15 @@ def verify_motion_approval_binding(
     bound_arm = getattr(approval, "_bound_arm", None)
     if bound_arm is not None and bound_arm is not arm:
         raise SafetyGateError(
-            "MotionApproval is bound to a different controller connection/session; "
-            "re-authorize on this session's controller"
+            "MotionApproval is bound to a different controller connection; "
+            "re-authorize on this connection's controller"
         )
-    bound_ref = getattr(approval, "_bound_session_ref", None)
+    bound_ref = getattr(approval, "_bound_connection_ref", None)
     if bound_ref is not None:
-        bound_sess = bound_ref() if isinstance(bound_ref, weakref.ReferenceType) else bound_ref
-        if session is None or bound_sess is None or bound_sess is not session:
+        bound_conn = bound_ref() if isinstance(bound_ref, weakref.ReferenceType) else bound_ref
+        if connection is None or bound_conn is None or bound_conn is not connection:
             raise SafetyGateError(
-                "MotionApproval is bound to a different robot session; re-authorize on this session"
+                "MotionApproval is bound to a different robot connection; re-authorize on this connection"
             )
     if require_digests or config_sha256 is not None:
         if not isinstance(config_sha256, str) or not config_sha256.strip():
@@ -929,7 +929,7 @@ def authorize_real_motion(
     program_sha256: str = "",
     sdk_evidence: SdkSimEvidence | None = None,
     require_sdk_evidence: bool = False,
-    bound_session: Any = None,
+    bound_connection: Any = None,
 ) -> MotionApproval:
     """Issue a task-scoped MotionApproval token only when every safety gate condition passes."""
     enforce_single_cycle(cycles, "real")
@@ -991,7 +991,7 @@ def authorize_real_motion(
         scope="task",
         sdk_verified=(sdk_evidence is not None),
         _bound_arm=arm,
-        _bound_session_ref=_make_session_ref(bound_session),
+        _bound_connection_ref=_make_connection_ref(bound_connection),
         _shadow_stream_sha256=("" if sdk_evidence is None else sdk_evidence.shadow_stream_sha256),
         _step_dt_s=(None if sdk_evidence is None else sdk_evidence.step_dt_s),
         _issuer=_ISSUER,
@@ -1008,7 +1008,7 @@ def authorize_dynamics_hardware_check(
     cycles: int = 1,
     config_sha256: str = "",
     program_sha256: str = "",
-    bound_session: Any = None,
+    bound_connection: Any = None,
 ) -> MotionApproval:
     """Issue a ``dynamics-hardware-check`` scoped MotionApproval after read-only prechecks."""
     if type(cycles) is not int or cycles < 1:
@@ -1043,7 +1043,7 @@ def authorize_dynamics_hardware_check(
         issued_at_unix_s=time.time(),
         scope="dynamics-hardware-check",
         _bound_arm=arm,
-        _bound_session_ref=_make_session_ref(bound_session),
+        _bound_connection_ref=_make_connection_ref(bound_connection),
         _issuer=_ISSUER,
     )
 
@@ -1519,7 +1519,7 @@ def prepare_verified_real_motion(
     expected_start_q: np.ndarray,
     live_q: np.ndarray | Callable[[], np.ndarray],
     max_drift_rad: float = 0.02,
-    bound_session: Any = None,
+    bound_connection: Any = None,
 ) -> MotionApproval:
     """Verify simulation mode is off and live arm did not drift, then issue ``MotionApproval``."""
     if read_simulation_robot_flag(arm) is not False:
@@ -1556,5 +1556,5 @@ def prepare_verified_real_motion(
         program_sha256=program_sha256,
         sdk_evidence=sdk_evidence,
         require_sdk_evidence=True,
-        bound_session=bound_session,
+        bound_connection=bound_connection,
     )

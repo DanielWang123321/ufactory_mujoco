@@ -15,7 +15,6 @@ from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, app
 from ..planning import CollisionChecker
 from ..robots import model_dir
 from .arm import ArmDynamics
-from .profiles import RobotRuntimeProfile, get_robot_runtime_profile, normalize_robot_name
 from .report import (
     POS_ERR_TOL,
     SATURATION_MARGIN,
@@ -24,6 +23,7 @@ from .report import (
     SimDynamicsSample,
     _effort_limits,
 )
+from .specs import RobotDynamicsSpec, get_robot_dynamics_spec, normalize_robot_name
 
 DEFAULT_GRAVITY_VECTOR = (0.0, 0.0, -9.81)
 
@@ -127,14 +127,14 @@ class MujocoProbeContext:
     checker: CollisionChecker
     dof: int
     ee_site_id: int
-    runtime_profile: RobotRuntimeProfile
+    robot_spec: RobotDynamicsSpec
     joint_dynamics: JointDynamicsSelection | None = None
 
 
 def build_mujoco_scene(
     robot_key: str = "xarm6",
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     scene_path: str | Path | None = None,
     calibration: KinematicsCalibration | None = None,
     zero_joint_frictionloss: bool = False,
@@ -145,7 +145,7 @@ def build_mujoco_scene(
     The arm joints get ``joint_dynamics`` (default ``compensated``; None keeps the MJCF values);
     ``zero_joint_frictionloss`` then zeroes frictionloss as a final override.
     """
-    runtime = runtime_profile or get_robot_runtime_profile(robot_key)
+    runtime = robot_spec or get_robot_dynamics_spec(robot_key)
     resolved_scene = Path(scene_path) if scene_path is not None else runtime.model.scene_path
     model = mujoco.MjModel.from_xml_path(str(resolved_scene))
     data = mujoco.MjData(model)
@@ -182,7 +182,7 @@ def build_mujoco_scene(
         checker=checker,
         dof=dof,
         ee_site_id=ee_site_id,
-        runtime_profile=runtime,
+        robot_spec=runtime,
         joint_dynamics=joint_dynamics,
     )
 
@@ -251,7 +251,7 @@ def mujoco_pd_hold_torque_at_q(
     ctx: MujocoProbeContext,
     target_q: Sequence[float],
     *,
-    runtime_profile: RobotRuntimeProfile | None = None,
+    robot_spec: RobotDynamicsSpec | None = None,
     settle_duration_s: float = SETTLE_DURATION_S,
     settle_steps: int | None = None,
     pos_tol: float = POS_ERR_TOL,
@@ -261,7 +261,7 @@ def mujoco_pd_hold_torque_at_q(
     capture_contacts: bool = False,
 ) -> SimDynamicsSample:
     """Hold ``target_q`` under closed-loop MuJoCo PD control and sample physics state."""
-    runtime = runtime_profile or ctx.runtime_profile
+    runtime = robot_spec or ctx.robot_spec
     dof = ctx.dof
     target = np.asarray(target_q, dtype=np.float64).reshape(dof)
     steps = (

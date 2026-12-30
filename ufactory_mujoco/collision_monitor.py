@@ -648,15 +648,15 @@ class ArmCollisionMonitor:
         if not result.triggered:
             return result
 
-        hook = on_trigger if on_trigger is not None else self._on_trigger
-        trigger_hook_error: Exception | None = None
-        if hook is not None:
+        callback = on_trigger if on_trigger is not None else self._on_trigger
+        trigger_callback_error: Exception | None = None
+        if callback is not None:
             try:
-                hook(result)
+                callback(result)
             except Exception as exc:
-                trigger_hook_error = exc
+                trigger_callback_error = exc
                 logger.warning(
-                    "ArmCollisionMonitor on_trigger hook failed; continuing safety handling for C31: %s",
+                    "ArmCollisionMonitor on_trigger callback failed; continuing safety handling for C31: %s",
                     exc,
                     exc_info=True,
                 )
@@ -690,7 +690,7 @@ class ArmCollisionMonitor:
             sim_time=self._latched_time,
             phase=self._latched_phase,
             rebound_enabled=self._latched_rebound_enabled,
-            on_trigger_error=trigger_hook_error,
+            on_trigger_error=trigger_callback_error,
             rebound_error=rebound_error,
         )
         if rebound_error is not None:

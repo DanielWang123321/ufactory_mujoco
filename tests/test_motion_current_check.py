@@ -490,7 +490,7 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
 
     monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr(dyn_cli, "RT30000Client", lambda ip: stream)
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: session)
 
     csv_out = tmp_path / "out.csv"
     jsonl_out = tmp_path / "out.jsonl"
@@ -525,7 +525,7 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     session = fake_hardware_session(lambda q: gravity.gravity(q) / kt, tau_for_pose=gravity.gravity)
 
     monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
-    monkeypatch.setattr("ufactory_mujoco.dynamics.session.RealRobotSession", lambda *a, **k: session)
+    monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: session)
 
     def _refuse(_ip):
         raise ConnectionRefusedError("port 30000 closed")

@@ -1758,7 +1758,7 @@ def test_prepare_arm_for_motion_preserves_mid_sequence_external_stop_and_allows_
 
 def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
     """C1: When allow_initial_stop=False, STOP(4) on initial read or _ensure_ready second read issues zero writes."""
-    from ufactory_mujoco.dynamics.session import RealRobotSession
+    from ufactory_mujoco.dynamics.connection import XArmConnection
     from ufactory_mujoco.safety import prepare_arm_for_motion
 
     # 1) Direct prepare_arm_for_motion with STOP(4) on initial read issues zero writes.
@@ -1771,7 +1771,7 @@ def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
         prepare_arm_for_motion(arm_init_stop, mode=0, settle_s=0.0, allow_initial_stop=False)
     assert [c[0] for c in arm_init_stop.calls if c[0] in write_cmds] == []
 
-    # 2) Via RealRobotSession._ensure_ready: first read=2, second read=4 -> zero writes and _stopped=True.
+    # 2) Via XArmConnection._ensure_ready: first read=2, second read=4 -> zero writes and _stopped=True.
     arm_between = FakeXArmAPI()
     arm_between.state = 2
     arm_between.motor_enable_states = [1] * 6
@@ -1785,7 +1785,7 @@ def test_prepare_arm_for_motion_rejects_disallowed_stop_before_any_write():
         return (0, arm_between.state)
 
     arm_between.get_state = _state_seq  # type: ignore[method-assign]
-    sess = RealRobotSession.__new__(RealRobotSession)
+    sess = XArmConnection.__new__(XArmConnection)
     sess.arm = arm_between
     sess.dof = 6
     sess.read_only = False
@@ -1973,7 +1973,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             sdk_evidence=ev_stream,
             expected_start_q=q0,
             live_q=q0,
-            bound_session=robot1,
+            bound_connection=robot1,
         )
 
         # Missing / blank / mismatched digests refused without consuming token
@@ -1986,10 +1986,10 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
         with pytest.raises(SafetyGateError, match="program_sha256"):
             robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256="c" * 64)
 
-        # Same robot/SN/calibration on another connection or another XArmRobot session refused
+        # Same robot/SN/calibration on another connection or another XArmRobot connection refused
         with pytest.raises(SafetyGateError, match="different controller connection"):
             robot_other_conn.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
-        with pytest.raises(SafetyGateError, match="different robot session"):
+        with pytest.raises(SafetyGateError, match="different robot connection"):
             robot_other_shell.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
         assert not is_motion_approval_consumed(appr_stream)
         assert fake1.motion_calls == []
@@ -1999,7 +1999,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
         assert is_motion_approval_consumed(appr_stream)
         assert robot1.motion_unlocked is True
 
-        # Reusing the consumed token on the same or any session fails immediately
+        # Reusing the consumed token on the same or any connection fails immediately
         with pytest.raises(SafetyGateError, match="already been used"):
             robot1.unlock_motion(appr_stream, config_sha256=cfg_a, program_sha256=prog_stream_a)
 
@@ -2075,7 +2075,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             sdk_evidence=ev_prog,
             expected_start_q=q_pre,
             live_q=q_pre,
-            bound_session=robot_prog,
+            bound_connection=robot_prog,
         )
         robot_prog.unlock_motion(appr_prog, config_sha256=cfg_a, program_sha256=prog_a.sha256)
 
@@ -2130,7 +2130,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             sdk_evidence=ev_prog,
             expected_start_q=q_pre,
             live_q=q_pre,
-            bound_session=robot_err,
+            bound_connection=robot_err,
         )
         robot_err.unlock_motion(appr_err, config_sha256=cfg_a, program_sha256=prog_a.sha256)
         with (
@@ -2168,7 +2168,7 @@ def test_motion_approval_binds_digests_program_session_and_single_use():
             sdk_evidence=ev_prog,
             expected_start_q=q_pre,
             live_q=q_pre,
-            bound_session=robot_step,
+            bound_connection=robot_step,
         )
         robot_step.unlock_motion(appr_step, config_sha256=cfg_a, program_sha256=prog_a.sha256)
         with robot_step._verified_program_execution(

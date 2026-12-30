@@ -276,11 +276,11 @@ def test_latch_gates_reset_rebound_lock_hook_isolation_and_modes() -> None:
     q_goal = q_start + np.array([1.2, 0.0, 0.0, 0.0, 0.0, 0.0])
     obs_spec = _xarm6_with_obstacle_spec()
 
-    class _HookBoom(RuntimeError):
+    class _CallbackBoom(RuntimeError):
         pass
 
     def _boom(_res) -> None:
-        raise _HookBoom("hook failure")
+        raise _CallbackBoom("callback failure")
 
     cfg = ArmCollisionMonitorConfig(
         sensitivity=3, rebound_enabled=True, rebound_angle_rad=0.05, rebound_duration_s=0.05
@@ -289,7 +289,7 @@ def test_latch_gates_reset_rebound_lock_hook_isolation_and_modes() -> None:
         robot.collision_monitor._on_trigger = _boom
         with pytest.raises(CollisionMonitorError) as exc_info:
             robot.move_joints(q_goal, duration=1.0)
-        assert isinstance(exc_info.value.on_trigger_error, _HookBoom)
+        assert isinstance(exc_info.value.on_trigger_error, _CallbackBoom)
         assert robot.collision_monitor.is_latched
         assert robot.collision_monitor.latched_rebounded is True
 
@@ -683,8 +683,8 @@ def test_rail_command_continuity_after_c31_and_replan(rebound: bool) -> None:
             prev_cmd = cur_cmd
 
 
-def test_post_step_hook_and_rebound_failures_preserve_c31_and_reports(tmp_path: Path) -> None:
-    # Trigger step hook exception cannot skip C31 latch (both raise and record modes).
+def test_post_step_callback_and_rebound_failures_preserve_c31_and_reports(tmp_path: Path) -> None:
+    # Trigger step callback exception cannot skip C31 latch (both raise and record modes).
     for mode in ("raise", "record"):
         cfg = ArmCollisionMonitorConfig(sensitivity=3, mode=mode)
         with SimRobot("xarm6", collision_monitor_config=cfg) as robot:
@@ -694,7 +694,7 @@ def test_post_step_hook_and_rebound_failures_preserve_c31_and_reports(tmp_path: 
                 if robot.data.time >= 0.15:
                     raise RuntimeError("telemetry failed")
 
-            with robot.step_hook(_fail_on_trigger):
+            with robot.step_callback(_fail_on_trigger):
                 expected_exc = CollisionMonitorError if mode == "raise" else RuntimeError
                 with pytest.raises(expected_exc):
                     robot.move_joints([-0.4, 0.0, 0.0, 0.0, 0.0, 0.0], 1.0)

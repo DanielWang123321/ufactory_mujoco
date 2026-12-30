@@ -2,7 +2,7 @@
 
 Covers enabling, zeroing, load identification, admittance and force control, and F/T collision
 detection through the xArm Python SDK (bounds of SDK 1.18.20). Every call that can move the arm
-needs ``confirm_real=True`` and a healthy controller; sessions always return the sensor to mode 0.
+needs ``confirm_real=True`` and a healthy controller; connections always return the sensor to mode 0.
 Nothing here clears controller errors or warnings.
 
 Read-only queries never call ``get_ft_sensor_error``: on firmware v2.8.0 it drops the controller
@@ -472,7 +472,7 @@ class XArmFTSensor:
     def _session(self, configure, mode: int, *, confirm_real: bool, zero_on_enter: bool,
                  disable_on_exit: bool) -> Iterator[XArmFTSensor]:
         if not confirm_real:
-            raise SafetyGateError("F/T control sessions let the arm move; pass confirm_real=True (--confirm-real)")
+            raise SafetyGateError("F/T control runs let the arm move; pass confirm_real=True (--confirm-real)")
         self._ensure_sdk_write_gate()
         self._assert_healthy_for_active_ft()
         self.set_enable(True)

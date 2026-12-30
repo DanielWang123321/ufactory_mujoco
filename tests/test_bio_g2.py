@@ -22,7 +22,7 @@ from ufactory_mujoco.bio_g2 import (
     MIN_SPEED_MM_S,
     RIGHT_JOINT as RIGHT,
     BioGripperG2Controller,
-    MuJoCoBioG2Adapter,
+    MuJoCoBioG2Backend,
     bio_g2_speed_mm_s_from_percent,
     bio_g2_speed_percent_from_mm_s,
     drive_limit_n,
@@ -211,7 +211,7 @@ URDF_FIXTURE = ROOT / "tests/fixtures/bio_gripper_g2_movable_visual.urdf"
 
 ASSETS_DIR = model_dir("bio_gripper_g2") / "assets" / "bio_gripper_g2"
 
-class FakeAdapter:
+class FakeBackend:
     def __init__(self):
         self.q = gap_to_q(150.0)
         self.v = 0.0
@@ -337,32 +337,32 @@ class BioG2ControllerTest(unittest.TestCase):
         for field in ("position_mm", "speed_mm_s", "force_percent"):
             for value in (float("nan"), float("inf"), -float("inf"), -1, 0, 10000):
                 with self.subTest(field=field, value=value):
-                    adapter = FakeAdapter()
-                    controller = BioGripperG2Controller(adapter)
+                    backend = FakeBackend()
+                    controller = BioGripperG2Controller(backend)
                     controller.command(110)
-                    before = copy.deepcopy({k: v for k, v in vars(controller).items() if k != "adapter"})
-                    calls = copy.deepcopy(adapter.calls)
+                    before = copy.deepcopy({k: v for k, v in vars(controller).items() if k != "backend"})
+                    calls = copy.deepcopy(backend.calls)
                     args = dict(position_mm=110, speed_mm_s=500 / 3, force_percent=50)
                     args[field] = value
                     with self.assertRaises(ValueError):
                         controller.command(**args)
-                    self.assertEqual({k: v for k, v in vars(controller).items() if k != "adapter"}, before)
-                    self.assertEqual(adapter.calls, calls)
+                    self.assertEqual({k: v for k, v in vars(controller).items() if k != "backend"}, before)
+                    self.assertEqual(backend.calls, calls)
 
         for dt in (0, -1, float("nan"), float("inf")):
             with self.subTest(dt=dt):
-                adapter = FakeAdapter()
-                controller = BioGripperG2Controller(adapter)
-                before = copy.deepcopy({k: v for k, v in vars(controller).items() if k != "adapter"})
-                calls = copy.deepcopy(adapter.calls)
+                backend = FakeBackend()
+                controller = BioGripperG2Controller(backend)
+                before = copy.deepcopy({k: v for k, v in vars(controller).items() if k != "backend"})
+                calls = copy.deepcopy(backend.calls)
                 with self.assertRaises(ValueError):
                     controller.apply(dt)
-                self.assertEqual({k: v for k, v in vars(controller).items() if k != "adapter"}, before)
-                self.assertEqual(adapter.calls, calls)
+                self.assertEqual({k: v for k, v in vars(controller).items() if k != "backend"}, before)
+                self.assertEqual(backend.calls, calls)
 
     def test_rate_limit_pause_force_reversal_and_reset(self):
-        adapter = FakeAdapter()
-        controller = BioGripperG2Controller(adapter)
+        backend = FakeBackend()
+        controller = BioGripperG2Controller(backend)
         controller.command(71, speed_mm_s=500 / 12, force_percent=100)
         old_q = controller.reference_q_m
         controller.apply(0.02)
@@ -374,23 +374,23 @@ class BioG2ControllerTest(unittest.TestCase):
         controller.command(150, force_percent=1)
         self.assertTrue(controller.paused)
         self.assertLessEqual(abs(controller.integral_n), 8.0)
-        self.assertEqual(adapter.calls[-2], ("limit", 8.0))
+        self.assertEqual(backend.calls[-2], ("limit", 8.0))
         for _ in range(5):
             controller.apply(0.02)
         self.assertEqual(controller.reference_q_m, reference)
-        self.assertEqual(adapter.resets, 0)
+        self.assertEqual(backend.resets, 0)
 
         controller.resume()
         self.assertEqual(controller.integral_n, 0.0)
         controller.apply(0.02)
-        self.assertEqual(adapter.resets, 0)
+        self.assertEqual(backend.resets, 0)
 
         for gap in (71, 110, 150, 110):
             controller.reset(gap)
-            self.assertAlmostEqual(q_to_gap(adapter.q), gap, places=10)
+            self.assertAlmostEqual(q_to_gap(backend.q), gap, places=10)
             self.assertEqual(controller.integral_n, 0.0)
             self.assertFalse(controller.paused)
-        self.assertEqual(adapter.resets, 4)
+        self.assertEqual(backend.resets, 4)
 
         controller.command(71, speed_percent=0, force_percent=50)
         self.assertTrue(controller.paused)
@@ -399,8 +399,8 @@ class BioG2ControllerTest(unittest.TestCase):
         self.assertAlmostEqual(controller.speed_mm_s, DEFAULT_SPEED_MM_S, places=10)
 
     def test_conditional_integral_does_not_wind_up_at_saturation(self):
-        adapter = FakeAdapter()
-        controller = BioGripperG2Controller(adapter)
+        backend = FakeBackend()
+        controller = BioGripperG2Controller(backend)
         controller.command(71, force_percent=1)
         for _ in range(200):
             controller.apply(0.02)
@@ -411,12 +411,12 @@ class BioG2ControllerTest(unittest.TestCase):
         self.assertLessEqual(abs(controller.integral_n), 8.0)
 
     def test_reversal_after_stall_rebases_reference_and_opens_immediately(self):
-        adapter = FakeAdapter()
-        controller = BioGripperG2Controller(adapter)
+        backend = FakeBackend()
+        controller = BioGripperG2Controller(backend)
         controller.reset(150.0)
         q_stall = gap_to_q(100.0)
-        adapter.q = q_stall
-        adapter.v = 0.0
+        backend.q = q_stall
+        backend.v = 0.0
         controller.command(71.0, speed_percent=100.0, force_percent=50.0)
         for _ in range(150):
             stall_out = controller.apply(0.002)
@@ -443,8 +443,8 @@ class BioG2ControllerTest(unittest.TestCase):
         )
         model = spec_xml.compile()
         data = mujoco.MjData(model)
-        adapter = MuJoCoBioG2Adapter(model, data, 0)
-        controller = BioGripperG2Controller(adapter)
+        backend = MuJoCoBioG2Backend(model, data, 0)
+        controller = BioGripperG2Controller(backend)
         gripper_spec = GripperSpec(
             "jaw",
             "bio_gripper_g2",

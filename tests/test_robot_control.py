@@ -315,11 +315,11 @@ class StartPoseTests(unittest.TestCase):
             robot.step()
             self.assertAlmostEqual(float(robot.data.qfrc_applied[cube_dof]), 0.25)
 
-        # 2) step_hook reads current step's updated ft_sensor_reading rather than 1-step stale reading
+        # 2) step_callback reads current step's updated ft_sensor_reading rather than 1-step stale reading
         with SimRobot("xarm6_with_ft_sensor") as ft_bot:
             mismatches: list[tuple[float, float]] = []
             seen_times: list[float] = []
-            with ft_bot.step_hook(
+            with ft_bot.step_callback(
                 lambda: seen_times.append(float(ft_bot.ft_sensor_reading.sample_time_s))
             ):
                 for _ in range(10):

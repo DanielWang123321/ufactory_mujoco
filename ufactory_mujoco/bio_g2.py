@@ -1,4 +1,4 @@
-"""Bio Gripper G2 SDK units, calibrated parameters, force/speed mappings, and MuJoCo adapter.
+"""Bio Gripper G2 SDK units, calibrated parameters, force/speed mappings, and MuJoCo backend.
 
 Port of ``ufactory_genesis`` ``bio_g2_model`` (profile ``bio_g2_calibrated_v1``).
 """
@@ -121,7 +121,7 @@ class BioG2ControlOutput:
     predicted_force_n: float
 
 
-class Adapter(Protocol):
+class BioG2Backend(Protocol):
     def state(self) -> tuple[float, float, float, float]: ...
     def set_force_limit(self, limit_n: float) -> None: ...
     def servo(self, position_m: float, velocity_m_s: float) -> None: ...
@@ -150,8 +150,8 @@ def _actuator_pd_gains(
     return float(fallback_kp), float(fallback_kv)
 
 
-class MuJoCoBioG2Adapter:
-    """MuJoCo adapter driving ``bio_gripper_g2_right_finger_joint`` with velocity feedforward bias."""
+class MuJoCoBioG2Backend:
+    """MuJoCo backend driving ``bio_gripper_g2_right_finger_joint`` with velocity feedforward bias."""
 
     def __init__(
         self,
@@ -224,11 +224,11 @@ class MuJoCoBioG2Adapter:
 class BioGripperG2Controller:
     """Calibrated Bio Gripper G2 servo controller."""
 
-    def __init__(self, adapter: Adapter, parameters: ServoParameters | None = None) -> None:
+    def __init__(self, backend: BioG2Backend, parameters: ServoParameters | None = None) -> None:
         if parameters is None:
-            adapter_params = getattr(adapter, "parameters", None)
-            parameters = adapter_params if isinstance(adapter_params, ServoParameters) else _DEFAULT_SERVO_PARAMETERS
-        self.adapter, self.parameters = adapter, parameters
+            backend_params = getattr(backend, "parameters", None)
+            parameters = backend_params if isinstance(backend_params, ServoParameters) else _DEFAULT_SERVO_PARAMETERS
+        self.backend, self.parameters = backend, parameters
         self.position_mm = 150.0
         self.speed_mm_s = DEFAULT_SPEED_MM_S
         self.speed_percent = 50.0
@@ -236,13 +236,13 @@ class BioGripperG2Controller:
         self.paused = False
         self._paused_by_zero_speed = False
         self._clear_integral_on_resume = False
-        self.reference_q_m = adapter.state()[0]
+        self.reference_q_m = backend.state()[0]
         self.servo_reference_q_m = self.reference_q_m
         self.reference_velocity_m_s = 0.0
         self.integral_n = 0.0
         self.force_limit_n = drive_limit_n(self.force_percent)
         self.predicted_force_n = 0.0
-        adapter.set_force_limit(self.force_limit_n)
+        backend.set_force_limit(self.force_limit_n)
 
     def command(
         self,
@@ -282,7 +282,7 @@ class BioGripperG2Controller:
             self._paused_by_zero_speed = False
             self.resume()
 
-        q_meas, _, _, _ = self.adapter.state()
+        q_meas, _, _, _ = self.backend.state()
         new_limit = drive_limit_n(force)
         old_direction = gap_to_q(self.position_mm) - self.reference_q_m
         new_direction = q - self.reference_q_m
@@ -305,7 +305,7 @@ class BioGripperG2Controller:
         self.force_percent = float(force)
         self.force_limit_n = new_limit
         self.integral_n = max(-new_limit, min(new_limit, self.integral_n))
-        self.adapter.set_force_limit(new_limit)
+        self.backend.set_force_limit(new_limit)
         # Re-issue the current servo input so lowered limits take effect while paused, too.
         self._servo()
 
@@ -313,7 +313,7 @@ class BioGripperG2Controller:
         self._paused_by_zero_speed = False
         if self.paused:
             return
-        q, v, _, _ = self.adapter.state()
+        q, v, _, _ = self.backend.state()
         preload = self.parameters.kp_n_m * (self.reference_q_m - q) + self.integral_n
         stalled = abs(v) < 0.001 and abs(preload) >= 0.9 * self.force_limit_n
         self.integral_n = max(-self.force_limit_n, min(self.force_limit_n, preload)) if stalled else 0.0
@@ -326,7 +326,7 @@ class BioGripperG2Controller:
     def resume(self) -> None:
         self._paused_by_zero_speed = False
         if self._clear_integral_on_resume:
-            q_meas, _, _, _ = self.adapter.state()
+            q_meas, _, _, _ = self.backend.state()
             self.integral_n = 0.0
             self.reference_q_m = q_meas
             self.servo_reference_q_m = q_meas
@@ -336,7 +336,7 @@ class BioGripperG2Controller:
 
     def reset(self, position_mm: float = 150.0) -> None:
         q = gap_to_q(position_mm)
-        self.adapter.initialize(q)
+        self.backend.initialize(q)
         self.position_mm = float(position_mm)
         self.speed_mm_s = DEFAULT_SPEED_MM_S
         self.speed_percent = 50.0
@@ -348,11 +348,11 @@ class BioGripperG2Controller:
         self.paused = False
         self._paused_by_zero_speed = False
         self._clear_integral_on_resume = False
-        self.adapter.set_force_limit(self.force_limit_n)
+        self.backend.set_force_limit(self.force_limit_n)
         self._servo()
 
     def _servo(self) -> None:
-        self.adapter.servo(
+        self.backend.servo(
             self.servo_reference_q_m + self.integral_n / self.parameters.kp_n_m,
             self.reference_velocity_m_s,
         )
@@ -361,7 +361,7 @@ class BioGripperG2Controller:
         dt = float(dt)
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError("dt must be finite and positive")
-        q, v, _, _ = self.adapter.state()
+        q, v, _, _ = self.backend.state()
         previous_reference = self.reference_q_m
         if not self.paused:
             delta = gap_to_q(self.position_mm) - self.reference_q_m
@@ -392,7 +392,7 @@ class BioGripperG2Controller:
         )
 
     def telemetry(self) -> dict:
-        qr, vr, ql, vl = self.adapter.state()
+        qr, vr, ql, vl = self.backend.state()
         return {
             "gap_mm": q_to_gap(qr, ql),
             "speed_mm_s": (vr - vl) * 500.0,
