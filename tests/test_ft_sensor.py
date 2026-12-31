@@ -385,8 +385,8 @@ def test_sim_robot_auto_attaches_reader_and_g2_works():
 
 
 def test_example_11_headless_and_non_sensor_rejection():
-    script = REPO_ROOT / "examples" / "simulation" / "11_force_torque_sensor.py"
-    ex11 = importlib.import_module("examples.simulation.11_force_torque_sensor")
+    script = REPO_ROOT / "examples" / "simulation" / "force_torque_sensor.py"
+    ex11 = importlib.import_module("examples.simulation.force_torque_sensor")
 
     res = subprocess.run(
         [
@@ -409,7 +409,7 @@ def test_example_11_headless_and_non_sensor_rejection():
     out_buf = io.StringIO()
     with (
         patch.object(
-            sys, "argv", ["11_force_torque_sensor.py", "--model", "ft_sensor", "--duration", "0.2", "--headless"]
+            sys, "argv", ["force_torque_sensor.py", "--model", "ft_sensor", "--duration", "0.2", "--headless"]
         ),
         redirect_stdout(out_buf),
     ):
@@ -418,7 +418,7 @@ def test_example_11_headless_and_non_sensor_rejection():
 
     err_buf = io.StringIO()
     with (
-        patch.object(sys, "argv", ["11_force_torque_sensor.py", "--model", "xarm6", "--headless"]),
+        patch.object(sys, "argv", ["force_torque_sensor.py", "--model", "xarm6", "--headless"]),
         redirect_stderr(err_buf),
         pytest.raises(SystemExit) as rejected,
     ):

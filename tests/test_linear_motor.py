@@ -506,9 +506,9 @@ def test_sim_robot_rejects_linear_motor_and_examples_check_cleanly() -> None:
             SimRobot(resolve_model_path(model_name), viewer=False)
 
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    ex01_mod = importlib.import_module("examples.simulation.01_load_and_view")
+    ex01_mod = importlib.import_module("examples.simulation.load_and_view")
     with (
-        patch.object(sys, "argv", ["01_load_and_view.py", "--model", "al0700", "--headless"]),
+        patch.object(sys, "argv", ["load_and_view.py", "--model", "al0700", "--headless"]),
         redirect_stdout(io.StringIO()),
     ):
         ex01_mod.main()
@@ -516,7 +516,7 @@ def test_sim_robot_rejects_linear_motor_and_examples_check_cleanly() -> None:
     res = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "examples" / "simulation" / "01_load_and_view.py"),
+            str(ROOT / "examples" / "simulation" / "load_and_view.py"),
             "--model",
             "xarm6_with_al0700",
             "--headless",
@@ -530,9 +530,9 @@ def test_sim_robot_rejects_linear_motor_and_examples_check_cleanly() -> None:
     assert res.returncode == 0, res.stderr
 
     for script_mod_name in (
-        "examples.simulation.02_joint_control",
-        "examples.simulation.04_gripper_control",
-        "examples.simulation.11_force_torque_sensor",
+        "examples.simulation.joint_control",
+        "examples.simulation.gripper_control",
+        "examples.simulation.force_torque_sensor",
     ):
         mod = importlib.import_module(script_mod_name)
         with (
@@ -547,8 +547,8 @@ def test_sim_robot_rejects_linear_motor_and_examples_check_cleanly() -> None:
 
 def test_example_12_cli_and_export_model_roundtrip() -> None:
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    script = str(ROOT / "examples" / "simulation" / "12_linear_motor.py")
-    ex12 = importlib.import_module("examples.simulation.12_linear_motor")
+    script = str(ROOT / "examples" / "simulation" / "linear_motor.py")
+    ex12 = importlib.import_module("examples.simulation.linear_motor")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)

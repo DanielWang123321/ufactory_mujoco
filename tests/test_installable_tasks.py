@@ -259,10 +259,9 @@ class TaskPackagingTests(unittest.TestCase):
             cycle_succeeded(good_pp, "unknown-task")
 
     def test_legacy_imports_share_implementations(self):
-        for old, new in (("05_pick_place", "pick_place"), ("08_dynamics", "dynamics"),
-                         ("10_box_pack", "box_pack")):
-            self.assertIs(importlib.import_module(f"examples.simulation.{old}"),
-                          importlib.import_module(f"ufactory_mujoco.tasks.{new}"))
+        for name in ("pick_place", "dynamics", "box_pack"):
+            self.assertIs(importlib.import_module(f"examples.simulation.{name}"),
+                          importlib.import_module(f"ufactory_mujoco.tasks.{name}"))
 
     def test_dependencies_are_declared_only_in_pyproject(self):
         """pyproject.toml is the single dependency declaration; only the CI lock file remains."""
@@ -284,10 +283,10 @@ class TaskPackagingTests(unittest.TestCase):
                 if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
                     self.fail(f"{path.name}:{node.lineno} accesses private attribute .{node.attr}")
 
-        script_06 = ROOT / "examples" / "simulation" / "06_trajectory_planning.py"
+        script_joint = ROOT / "examples" / "simulation" / "joint_control.py"
         with tempfile.TemporaryDirectory() as outside_cwd:
             res = subprocess.run(
-                [sys.executable, str(script_06), "--headless"],
+                [sys.executable, str(script_joint), "--model", "lite6", "--headless"],
                 cwd=outside_cwd,
                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
                 capture_output=True,
@@ -295,7 +294,7 @@ class TaskPackagingTests(unittest.TestCase):
                 timeout=120,
             )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        self.assertIn("PASS!", res.stdout)
+        self.assertIn("PASS", res.stdout)
 
 
 class SimRobotDefaultModelTests(unittest.TestCase):

@@ -746,10 +746,10 @@ class CameraAndBracketModelsTest(unittest.TestCase):
 
     @pytest.mark.slow
     def test_example_cli_smoke(self) -> None:
-        """Verify 01_load_and_view and 04_gripper_control exit codes on camera and combo models."""
-        ex01 = REPO_ROOT / "examples" / "simulation" / "01_load_and_view.py"
-        ex04_path = REPO_ROOT / "examples" / "simulation" / "04_gripper_control.py"
-        ex04_mod = importlib.import_module("examples.simulation.04_gripper_control")
+        """Verify load_and_view and gripper_control exit codes on camera and combo models."""
+        ex01 = REPO_ROOT / "examples" / "simulation" / "load_and_view.py"
+        ex04_path = REPO_ROOT / "examples" / "simulation" / "gripper_control.py"
+        ex04_mod = importlib.import_module("examples.simulation.gripper_control")
 
         res = subprocess.run(
             [sys.executable, str(ex01), "--headless", "--model", "xarm6_with_gripper_and_zed_x_nano"],
@@ -757,11 +757,11 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             text=True,
             timeout=30,
         )
-        self.assertEqual(res.returncode, 0, f"01_load_and_view failed: {res.stderr}")
+        self.assertEqual(res.returncode, 0, f"load_and_view failed: {res.stderr}")
 
         for passive_model in ("d405", "camera_stand_with_d405", "xarm6_with_d435", "lite6_with_d435"):
             with (
-                patch.object(sys, "argv", ["04_gripper_control.py", "--headless", "--model", passive_model]),
+                patch.object(sys, "argv", ["gripper_control.py", "--headless", "--model", passive_model]),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(io.StringIO()),
                 self.assertRaises(SystemExit) as caught,
@@ -773,7 +773,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             out_buf = io.StringIO()
             with (
                 patch.object(
-                    sys, "argv", ["04_gripper_control.py", "--headless", "--model", combo_name, "--cycles", "1"]
+                    sys, "argv", ["gripper_control.py", "--headless", "--model", combo_name, "--cycles", "1"]
                 ),
                 redirect_stdout(out_buf),
             ):
@@ -786,7 +786,7 @@ class CameraAndBracketModelsTest(unittest.TestCase):
             text=True,
             timeout=60,
         )
-        self.assertEqual(res_ex04.returncode, 0, f"04_gripper_control failed: {res_ex04.stderr}")
+        self.assertEqual(res_ex04.returncode, 0, f"gripper_control failed: {res_ex04.stderr}")
 
 
 if __name__ == "__main__":

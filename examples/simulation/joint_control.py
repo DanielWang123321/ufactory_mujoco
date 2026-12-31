@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Example 02: speed-based joint control with quintic interpolation.
+"""Speed-based joint control with quintic interpolation.
 
 xArm 6 defaults to the 20 ufactory_genesis dynamics validation poses.
 Other models retain their ready -> demo -> ready presets; a combination without
 its own preset starts from its ready keyframe and uses its arm's demo pose.
 
 Usage:
-    python examples/simulation/02_joint_control.py            # with interactive viewer
-    python examples/simulation/02_joint_control.py --speed 120
-    python examples/simulation/02_joint_control.py --headless # no rendering, prints metrics
+    python examples/simulation/joint_control.py            # with interactive viewer
+    python examples/simulation/joint_control.py --speed 120
+    python examples/simulation/joint_control.py --headless # no rendering, prints metrics
 """
 
 import argparse
@@ -111,7 +111,7 @@ def main() -> None:
         sys.exit(1)
     except ValueError as exc:
         if "AL0700" in str(exc):
-            print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)
+            print(f"{exc} Use examples/simulation/linear_motor.py instead.", file=sys.stderr)
             sys.exit(2)
         raise
 
@@ -119,7 +119,7 @@ def main() -> None:
         if robot.n_arm == 0 or robot.n_arm_actuators == 0:
             print(
                 f"Error: model {args.model!r} has no arm joints/actuators; "
-                "02_joint_control.py requires an arm model.",
+                "joint_control.py requires an arm model.",
                 file=sys.stderr,
             )
             sys.exit(2)

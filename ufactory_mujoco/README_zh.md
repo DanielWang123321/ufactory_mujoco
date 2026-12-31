@@ -10,7 +10,7 @@
 | :--- | :--- |
 | [models/](models/README_zh.md) | 原子级 MJCF 部件（`robots/`、`end_effectors/`、`cameras/`、`mounts/`、`accessories/`）、运行时 `MjSpec.attach` 装配与部件限制 |
 | [dynamics/](dynamics/README_zh.md) | 运行时关节动力学注入（`joint_dynamics.yaml`）、`dynamics-*` 验证命令与真机力矩验证记录 |
-| `tasks/` | 脚本化 `pick-place`、`box-pack` 与 `dynamics` 任务运行器（`_common.py`，与仿真示例 `05`、`08`、`10` 共用） |
+| `tasks/` | 脚本化 `pick-place`、`box-pack` 与 `dynamics` 任务运行器（`_common.py`，与 `examples/simulation/{pick_place,box_pack,dynamics}.py` 共用） |
 | `configs/` | 任务预设（`default.yaml`）、验证姿态（`dynamics_validation_pose.yaml`）与关节动力学参数（`joint_dynamics.yaml`） |
 | 核心模块 | `SimRobot`（`sim_robot.py`）、`XArmRobot`（`xarm_robot.py`）、`RobotInterface`（`robot_interface.py`）、`compose.py`、`calibration.py`、`kinematics.py`、`planning.py`、`trajectory.py`、`trajectory_check.py`、`grippers.py`、`gripper_protocol.py`、`joint_dynamics.py`、`safety.py`、`ft_sensor.py`、`ft_control.py`、`linear_motor.py`、`torque_monitor.py`、`collision_detection.py`、`collision_monitor.py`、`servo_lag.py` |
 
@@ -29,7 +29,7 @@ ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
 ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
-- **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `05`、`08`、`10` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`05`）与 `box-pack`（`10`）支持 `--dry-run`（只做轨迹检查、不步进物理）；`dynamics`（`08`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
+- **任务命令（`pick-place`、`box-pack`、`dynamics`）**：与 `examples/simulation/` 中的 `pick_place.py`、`dynamics.py`、`box_pack.py` 运行同一份代码。默认打开 3D 视窗，加 `--headless` 可无视窗运行。`--report <文件>` 路径相对当前目录并自动创建父目录。仅 `pick-place`（`pick_place.py`）与 `box-pack`（`box_pack.py`）支持 `--dry-run`（只做轨迹检查、不步进物理）；`dynamics`（`dynamics.py`）无 `--dry-run` 选项，且其仿真检查强制要求 `torque_overload_steps == 0`。
 - **关节动力学配置**：`--joint-friction {compensated,coulomb}`、`--dynamics-calibration <YAML|auto>` 与 `--dynamics-calibration-dir <目录>` 适用于 `pick-place` / `box-pack`（`sim` 与 `dry-run`）、`dynamics`（`sim`）及 `export-model`（`auto` 需已知序列号：任务须同时传 `--calibration <运动学YAML>`，或用于 `dynamics-{sim,hardware}-check`；`export-model` 仅接受显式路径或纯文件名；默认不隐式加载，可由 `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR` 显式指定，硬件模式 `sdk-sim` / `real` / `real-read-only` 拒绝传入；详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)与 [dynamics/README_zh.md](dynamics/README_zh.md#运行时关节动力学注入)）。
 - **C31 碰撞检测（仅仿真）**：`pick-place`、`box-pack` 与 `dynamics` 仅在 `--mode sim` 下接收 `--collision-sensitivity {0..5}`（`sim` 默认 `0` 关闭）与 `--collision-rebound`；在非 `sim` 模式（`dry-run`、`sdk-sim`、`real`、`real-read-only`）显式传入任一参数（含 `--collision-sensitivity 0`）直接报退出码 `2`（详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)）。触发 C31 中断时仍保留含 `error_code: 31` 与 `collision_event` 的完整 JSON 报告。
 - **`export-model`**：为命名模型或自定义组合（`--arm`、`--linear-motor`、`--base-plate`、`--ft-sensor`、`--gripper`、`--camera`、`--camera-stand`）导出独立 MJCF 与 `scene.xml`；`--list` 列出全部模型名。默认省略 `<compiler meshdir>` 并写入本机绝对网格文件路径，跨机器复制需加 `--copy-meshes`。
@@ -43,7 +43,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | 夹爪 | 支持的任务与模式 | 说明 |
 | :--- | :--- | :--- |
 | `robotiq_2f_85`、`robotiq_2f_140` | `pick-place` 与 `box-pack`，全部模式 | 支持完整夹爪驱动与抓取物理 |
-| `bio_gripper_g2`、`vacuum_gripper` | 仅 `pick-place` 的 `--mode dry-run` / `sdk-sim` / `real` | 任务中为空抓（Bio G2 最小闭合间距 71 mm > 30 mm 方块，其标定丝杠伺服已在 `SimRobot` / `04` 中支持）；吸盘可用 `--vacuum-hardware-version 1\|2` |
+| `bio_gripper_g2`、`vacuum_gripper` | 仅 `pick-place` 的 `--mode dry-run` / `sdk-sim` / `real` | 任务中为空抓（Bio G2 最小闭合间距 71 mm > 30 mm 方块，其标定丝杠伺服已在 `SimRobot` / `gripper_control.py` 中支持）；吸盘可用 `--vacuum-hardware-version 1\|2` |
 
 真机接受机械臂能装的全部任务夹爪；每次运行都须通过单机标定、控制器 TCP 校验、轨迹检查与程序检查，以及 `real` 前的 `sdk-sim` 回放。已实测的真机组合见[真机任务运行](#真机任务运行)。
 
@@ -73,7 +73,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 
 - `SimRobot.move_tcp` 执行笛卡尔直线与 SLERP 插值，而 `XArmRobot.move_tcp` 求解目标位姿 IK 后走关节空间运动（`XArmRobot.move_joints` 受 `max_joint_speed_rad_s` 限速约束，`SimRobot` 运动方法中如 `robot.move_tcp(..., wait=False)` 仅跳过末尾 `settle`）；需跨仿真与真机严格走同一空间直线时请统一调用 `plan_cartesian_trajectory` + `execute_trajectory`。
 - 仅在仿真（`SimRobot`）中，Gripper G2、Bio Gripper G2 与 Robotiq 2F-85/2F-140 传入 `speed_percent=0` 会暂停夹爪运动并维持接触预紧，后续省略 `speed_percent` 的指令自动恢复上一次正速度；真机（`XArmRobot`）及未标定仿真夹爪（`lite6_gripper`、`vacuum_gripper`）显式拒绝 `speed_percent=0`。
-- `SimRobot` 显式拒绝 AL0700 直线滑轨模型（抛出 `ValueError`），请改用 `RailSimulation` / `RailController`（`12_linear_motor.py`）。
+- `SimRobot` 显式拒绝 AL0700 直线滑轨模型（抛出 `ValueError`），请改用 `RailSimulation` / `RailController`（`linear_motor.py`）。
 
 ## 运行时监测与伺服滞后
 

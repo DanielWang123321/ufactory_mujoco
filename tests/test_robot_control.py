@@ -107,7 +107,7 @@ class CartesianControlTests(unittest.TestCase):
 # Joint control
 # ==========================================================================
 
-joint_control = importlib.import_module("examples.simulation.02_joint_control")
+joint_control = importlib.import_module("examples.simulation.joint_control")
 
 class JointControlTests(unittest.TestCase):
     def test_dynamics_pose_sequence_tracks_without_penetration(self):
@@ -412,7 +412,7 @@ class StartPoseTests(unittest.TestCase):
             self.assertEqual(empty_bot.n_arm_actuators, 0)
             self.assertEqual(empty_bot.get_joint_positions().shape, (0,))
 
-    def test_m09_02_joint_control_rejects_no_arm_model(self):
+    def test_m09_joint_control_rejects_no_arm_model(self):
         import subprocess
         import sys
         from pathlib import Path
@@ -421,7 +421,7 @@ class StartPoseTests(unittest.TestCase):
         res = subprocess.run(
             [
                 sys.executable,
-                str(root / "examples" / "simulation" / "02_joint_control.py"),
+                str(root / "examples" / "simulation" / "joint_control.py"),
                 "--model",
                 "gripper_g2",
                 "--headless",

@@ -72,8 +72,9 @@ jobs:
             python -m pytest tests -m "not slow" -n 2 --dist=loadfile -v 2>&1 | tee build/ci/pytest.log
           fi
       - name: Example smoke tests (headless)
-        # pytest already runs examples 01, 04 (camera combos), 06, 07, 09, 11, 12 and the 05/08/10 tasks;
-        # this step covers example 03 and sampled examples 02/04 across model families via scripts/smoke_examples.sh.
+        # pytest already runs load_and_view, gripper_control (camera combos), force_torque_sensor,
+        # linear_motor, and the pick_place/dynamics/box_pack tasks; this step samples joint_control
+        # and gripper_control across model families via scripts/smoke_examples.sh.
         run: |
           set -e
           exec > >(tee build/ci/examples.log) 2>&1

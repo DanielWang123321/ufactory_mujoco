@@ -25,7 +25,7 @@ from ufactory_mujoco.viewer import PassiveViewer
 
 validation = importlib.import_module("ufactory_mujoco.tasks.dynamics")
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "examples" / "simulation" / "08_dynamics.py"
+SCRIPT = ROOT / "examples" / "simulation" / "dynamics.py"
 PLANAR = ROOT / "tests" / "fixtures" / "planar_arm.xml"
 PHASES = ("deploy", "deploy_settle", "outbound", "outbound_settle", "return", "return_settle")
 BASELINE = np.array([0.0, -5.462099852974736, -21.552282045241267,

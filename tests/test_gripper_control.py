@@ -9,7 +9,7 @@ import numpy as np
 from ufactory_mujoco import model_dir, resolve_model_path
 from ufactory_mujoco.sim_robot import SimRobot
 
-gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
+gripper_demo = importlib.import_module("examples.simulation.gripper_control")
 
 
 class GripperControlTest(unittest.TestCase):

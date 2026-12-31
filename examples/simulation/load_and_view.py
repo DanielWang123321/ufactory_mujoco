@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Example 01: load the xArm 6 scene and open the interactive viewer.
+"""Load a robot scene and open the interactive MuJoCo viewer.
 
 By default the model opens at its initial keyframe: ``init`` on xArm 5/6/7 tool combinations,
 ``home`` (all-zero joints) elsewhere. ``--pose home`` on those combinations shows the zero pose,
 where the tool reaches below the floor.
 
 Usage:
-    python examples/simulation/01_load_and_view.py
-    python examples/simulation/01_load_and_view.py --pose ready
-    python examples/simulation/01_load_and_view.py --model lite6
+    python examples/simulation/load_and_view.py
+    python examples/simulation/load_and_view.py --pose ready
+    python examples/simulation/load_and_view.py --model lite6
 """
 
 import argparse

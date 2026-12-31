@@ -38,7 +38,7 @@ pip install "ufactory_mujoco[real]"   # 或：pip install "xarm-python-sdk>=1.18
 支持 Lite6、xArm5、xArm6、xArm7 和 UF850，详见[支持的模型与配件](ufactory_mujoco/models/README_zh.md)。
 
 - [模型加载与可视化](examples/simulation/README_zh.md#示例)：5 款机械臂、7 款末端工具、深度相机、AI1500 六维力矩传感器、安装底板与 AL0700 直线滑轨（`MjSpec.attach` 装配及 `export-model`）。
-- [运动学与轨迹规划](examples/simulation/README_zh.md#示例)：正逆解、碰撞检测、RRT-Connect 与轨迹规划，以及对照控制器的 [FK/IK 校验](ufactory_mujoco/README_zh.md#命令行)。
+- [运动学、轨迹规划与强化学习示例](https://github.com/DanielWang123321/ufactory_mujoco_examples)：正逆解、避障规划与轨迹演示（`examples/basics`）、接触操作与 Sim-to-Real 任务、批量 CPU RL 示例（`examples/rl`），以及对照控制器的 [FK/IK 校验](ufactory_mujoco/README_zh.md#命令行)。
 - [脚本化操作任务](ufactory_mujoco/README_zh.md#命令行)：支持多夹爪的 `ufactory-mujoco pick-place` 与 `box-pack`，带轨迹检查和 JSON 报告。
 - [动力学仿真](ufactory_mujoco/dynamics/README_zh.md#运行时关节动力学注入)：质量矩阵、正逆动力学、负载与运行时 `joint_dynamics.yaml` 参数配置。
 

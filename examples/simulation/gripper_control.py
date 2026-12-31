@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Example 04: Gripper open/close position control.
+"""Gripper open/close position control.
 
 Demonstrates controlling Gripper G2, Bio Gripper G2, Robotiq 2F-85 / 2F-140,
 and the Lite 6 gripper (mounted or standalone) using position commands
@@ -7,26 +7,26 @@ and the Lite 6 gripper (mounted or standalone) using position commands
 
 Usage:
     # xArm 6 + Gripper G2
-    python examples/simulation/04_gripper_control.py --model xarm6_with_gripper
+    python examples/simulation/gripper_control.py --model xarm6_with_gripper
 
     # xArm 6 + Bio Gripper G2
-    python examples/simulation/04_gripper_control.py --model xarm6_with_bio_gripper
+    python examples/simulation/gripper_control.py --model xarm6_with_bio_gripper
 
     # xArm 6 + Robotiq 2F-85 / 2F-140
-    python examples/simulation/04_gripper_control.py --model xarm6_with_robotiq_2f_85
-    python examples/simulation/04_gripper_control.py --model xarm6_with_robotiq_2f_140
+    python examples/simulation/gripper_control.py --model xarm6_with_robotiq_2f_85
+    python examples/simulation/gripper_control.py --model xarm6_with_robotiq_2f_140
 
     # Lite 6 + parallel gripper (Studio factory ready pose)
-    python examples/simulation/04_gripper_control.py --model lite6_with_gripper
+    python examples/simulation/gripper_control.py --model lite6_with_gripper
 
     # Standalone Grippers
-    python examples/simulation/04_gripper_control.py --model gripper_g2
-    python examples/simulation/04_gripper_control.py --model bio_gripper_g2
-    python examples/simulation/04_gripper_control.py --model robotiq_2f_85
-    python examples/simulation/04_gripper_control.py --model robotiq_2f_140
+    python examples/simulation/gripper_control.py --model gripper_g2
+    python examples/simulation/gripper_control.py --model bio_gripper_g2
+    python examples/simulation/gripper_control.py --model robotiq_2f_85
+    python examples/simulation/gripper_control.py --model robotiq_2f_140
 
     # Headless mode (metrics only)
-    python examples/simulation/04_gripper_control.py --model xarm6_with_gripper --headless
+    python examples/simulation/gripper_control.py --model xarm6_with_gripper --headless
 """
 
 import argparse
@@ -110,7 +110,7 @@ def main() -> None:
         sys.exit(1)
     except ValueError as exc:
         if "AL0700" in str(exc):
-            print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)
+            print(f"{exc} Use examples/simulation/linear_motor.py instead.", file=sys.stderr)
             sys.exit(2)
         raise
 

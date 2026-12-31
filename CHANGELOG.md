@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Migrated algorithmic demos (`03_cartesian_ik.py`, `06_trajectory_planning.py`, `07_kinematics.py`, `09_obstacle_avoidance.py`) to `ufactory_mujoco_examples/examples/basics/` (with bare-arm joint-space RRT-Connect named `joint_obstacle_avoidance.py`) and removed local `dev/rl/` after migrating it to `ufactory_mujoco_examples/examples/rl/` (benchmarks archived locally outside the public tree).
+- Removed numeric prefixes from the remaining `examples/simulation/` scripts: `load_and_view.py`, `joint_control.py`, `gripper_control.py`, `pick_place.py`, `dynamics.py`, `box_pack.py`, `force_torque_sensor.py`, and `linear_motor.py`.
+- Decoupled `tests/test_planning_and_collision.py` from `examples/simulation/` by testing `ufactory_mujoco.planning` and `plan_joint_waypoints` directly against `scene_obstacles.xml`.
+
 ## [0.3.0] - 2026-12-30
 
 Added firmware-aligned C31 current-dynamics collision detection, an opt-in servo lag layer, converged gripper registry and `SimGripperProtocol` backends integrating calibrated Bio Gripper G2 servo control, Jacobian path-clearance optimization, explicit dynamics calibration references, and upgraded quality checks with PyPI OIDC publishing; standardized robotics terminology and safety/report contracts across the package, aligned MuJoCo 4.2.0 compatibility, required `xarm-python-sdk>=1.18.20`, and removed `scipy`, the optional Pinocchio backend, `schema_version` metadata, and in-process trajectory hashing.

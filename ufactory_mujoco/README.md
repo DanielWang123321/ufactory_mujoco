@@ -10,7 +10,7 @@ Core Python package for MuJoCo simulation, kinematics, dynamics, motion planning
 | :--- | :--- |
 | [models/](models/README.md) | Atomic MJCF parts (`robots/`, `end_effectors/`, `cameras/`, `mounts/`, `accessories/`), runtime `MjSpec.attach` composition, and component limitations |
 | [dynamics/](dynamics/README.md) | Runtime joint dynamics injection (`joint_dynamics.yaml`), `dynamics-*` verification CLIs, and hardware torque validation records |
-| `tasks/` | Scripted `pick-place`, `box-pack`, and `dynamics` task runners (`_common.py`, shared with simulation examples `05`, `08`, and `10`) |
+| `tasks/` | Scripted `pick-place`, `box-pack`, and `dynamics` task runners (`_common.py`, shared with `examples/simulation/{pick_place,box_pack,dynamics}.py`) |
 | `configs/` | Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), and arm joint dynamics (`joint_dynamics.yaml`) |
 | Core modules | `SimRobot` (`sim_robot.py`), `XArmRobot` (`xarm_robot.py`), `RobotInterface` (`robot_interface.py`), `compose.py`, `calibration.py`, `kinematics.py`, `planning.py`, `trajectory.py`, `trajectory_check.py`, `grippers.py`, `gripper_protocol.py`, `joint_dynamics.py`, `safety.py`, `ft_sensor.py`, `ft_control.py`, `linear_motor.py`, `torque_monitor.py`, `collision_detection.py`, `collision_monitor.py`, `servo_lag.py` |
 
@@ -29,7 +29,7 @@ ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
 ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
-- **Tasks (`pick-place`, `box-pack`, `dynamics`)**: run the same code as `examples/simulation/` scripts `05`, `08`, and `10`. They open the 3D viewer by default (`--headless` disables it). `--report <file>` writes a JSON report relative to the current directory (creating parent directories). `--dry-run` runs only trajectory checks without stepping physics on `pick-place` (`05`) and `box-pack` (`10`); `dynamics` (`08`) has no `--dry-run` option and enforces `torque_overload_steps == 0` in simulation checks.
+- **Tasks (`pick-place`, `box-pack`, `dynamics`)**: run the same code as `examples/simulation/` scripts `pick_place.py`, `dynamics.py`, and `box_pack.py`. They open the 3D viewer by default (`--headless` disables it). `--report <file>` writes a JSON report relative to the current directory (creating parent directories). `--dry-run` runs only trajectory checks without stepping physics on `pick-place` (`pick_place.py`) and `box-pack` (`box_pack.py`); `dynamics` (`dynamics.py`) has no `--dry-run` option and enforces `torque_overload_steps == 0` in simulation checks.
 - **Joint dynamics selection**: `--joint-friction {compensated,coulomb}`, `--dynamics-calibration <YAML|auto>`, and `--dynamics-calibration-dir <dir>` select arm joint dynamics for `pick-place` / `box-pack` (`sim` and `dry-run`), `dynamics` (`sim`), and `export-model` (`auto` requires a known serial number via `--calibration <kinematics.yaml>` on tasks or on `dynamics-{sim,hardware}-check`; `export-model` accepts an explicit path or bare filename only; never auto-loaded implicitly, falls back to `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR`, and is rejected in hardware modes `sdk-sim`, `real`, and `real-read-only`; see [Runtime Monitoring and Servo Lag](#runtime-monitoring-and-servo-lag) and [dynamics/README.md](dynamics/README.md#runtime-joint-dynamics)).
 - **C31 collision detection (simulation)**: `pick-place`, `box-pack`, and `dynamics` accept `--collision-sensitivity {0..5}` (default `0` in `--mode sim`, disabled) and `--collision-rebound` only in `--mode sim`; explicitly passing either flag (including `--collision-sensitivity 0`) in non-`sim` modes (`dry-run`, `sdk-sim`, `real`, `real-read-only`) exits with code `2` (see [Runtime Monitoring and Servo Lag](#runtime-monitoring-and-servo-lag)). Triggered C31 halts preserve full JSON reports with `error_code: 31` and `collision_event`.
 - **`export-model`**: exports a standalone MJCF and `scene.xml` for named models or custom composition flags (`--arm`, `--linear-motor`, `--base-plate`, `--ft-sensor`, `--gripper`, `--camera`, `--camera-stand`). `--list` prints every model name. By default, exported XML omits `<compiler meshdir>` and references meshes by absolute local file paths; add `--copy-meshes` for self-contained portable exports.
@@ -43,7 +43,7 @@ On `xarm5`, `xarm6`, `xarm7`, and `uf850`, tasks mount `gripper_g2` by default (
 | Gripper | Supported tasks & modes | Notes |
 | :--- | :--- | :--- |
 | `robotiq_2f_85`, `robotiq_2f_140` | `pick-place` and `box-pack`, all modes | Full gripper actuation and grasp simulation |
-| `bio_gripper_g2`, `vacuum_gripper` | `pick-place` `--mode dry-run` / `sdk-sim` / `real` only | Empty task grasps (Bio G2 closes to 71 mm > 30 mm cube; its calibrated lead-screw servo runs in `SimRobot` / `04`); vacuum uses `--vacuum-hardware-version 1\|2` |
+| `bio_gripper_g2`, `vacuum_gripper` | `pick-place` `--mode dry-run` / `sdk-sim` / `real` only | Empty task grasps (Bio G2 closes to 71 mm > 30 mm cube; its calibrated lead-screw servo runs in `SimRobot` / `gripper_control.py`); vacuum uses `--vacuum-hardware-version 1\|2` |
 
 Real controllers accept every task gripper the arm carries; each run is checked against the unit's calibration, controller TCP check, trajectory check and program checks, and `sdk-sim` replay. See [Real-Robot Task Runs](#real-robot-task-runs) for verified combinations.
 
@@ -73,7 +73,7 @@ Real controllers accept every task gripper the arm carries; each run is checked 
 
 - `SimRobot.move_tcp` interpolates a straight Cartesian line with SLERP, whereas `XArmRobot.move_tcp` solves endpoint IK and moves in joint space (`XArmRobot.move_joints` is capped by `max_joint_speed_rad_s`, and `wait=False` on `SimRobot` motion methods such as `robot.move_tcp(..., wait=False)` skips only the trailing `settle`). Use `plan_cartesian_trajectory` + `execute_trajectory` when identical straight-line Cartesian paths are required across simulation and hardware.
 - In simulation (`SimRobot`), `speed_percent=0` on Gripper G2, Bio Gripper G2, and Robotiq 2F-85/2F-140 pauses jaw motion while holding contact preload, and subsequent calls omitting `speed_percent` automatically resume at the last positive speed; `XArmRobot` (hardware) and uncalibrated simulation grippers (`lite6_gripper`, `vacuum_gripper`) reject `speed_percent=0`.
-- `SimRobot` rejects AL0700 linear-motor models (`ValueError`); use `RailSimulation` / `RailController` (`12_linear_motor.py`).
+- `SimRobot` rejects AL0700 linear-motor models (`ValueError`); use `RailSimulation` / `RailController` (`linear_motor.py`).
 
 ## Runtime Monitoring and Servo Lag
 

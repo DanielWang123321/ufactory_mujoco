@@ -143,11 +143,11 @@ def test_p2_batch5_cli_examples_and_link_checker(
         "PYTHONPATH": str(ROOT),
     }
     for rel in (
-        "examples/simulation/01_load_and_view.py",
-        "examples/simulation/02_joint_control.py",
-        "examples/simulation/04_gripper_control.py",
-        "examples/simulation/11_force_torque_sensor.py",
-        "examples/simulation/12_linear_motor.py",
+        "examples/simulation/load_and_view.py",
+        "examples/simulation/joint_control.py",
+        "examples/simulation/gripper_control.py",
+        "examples/simulation/force_torque_sensor.py",
+        "examples/simulation/linear_motor.py",
     ):
         res = subprocess.run(
             [sys.executable, str(ROOT / rel), "--model", "gemini_305", "--headless"],

@@ -48,7 +48,7 @@ from ufactory_mujoco.robotiq import (
 from ufactory_mujoco.robots import ConfigError as RobotsConfigError
 from ufactory_mujoco.safety import SafetyError, verify_real_motion
 
-gripper_demo = importlib.import_module("examples.simulation.04_gripper_control")
+gripper_demo = importlib.import_module("examples.simulation.gripper_control")
 
 SN = SYNTHETIC_XARM6_SN
 CALIB_PATH = synthetic_calibration_path("xarm6", serial_number=SN)
@@ -580,7 +580,7 @@ def test_robotiq_04_example_headless_smoke():
     """Run example 04 headless on xarm6_with_robotiq_2f_85 / robotiq_2f_140 and reject robotiq_mounting."""
     for model_name in ("xarm6_with_robotiq_2f_85", "robotiq_2f_140"):
         argv = [
-            "04_gripper_control.py",
+            "gripper_control.py",
             "--model",
             model_name,
             "--headless",
@@ -596,7 +596,7 @@ def test_robotiq_04_example_headless_smoke():
             gripper_demo.main()
         assert "Gripper demonstration PASS" in buf.getvalue()
 
-    with patch.object(sys, "argv", ["04_gripper_control.py", "--model", "robotiq_mounting", "--headless"]):
+    with patch.object(sys, "argv", ["gripper_control.py", "--model", "robotiq_mounting", "--headless"]):
         with redirect_stderr(io.StringIO()), pytest.raises(SystemExit) as caught:
             gripper_demo.main()
         assert caught.value.code == 2

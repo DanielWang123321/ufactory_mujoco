@@ -1,7 +1,5 @@
 """Collision queries, RRT-Connect path planning, and obstacle-avoidance integration tests."""
 
-import importlib
-import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +7,7 @@ from unittest.mock import patch
 import mujoco
 import numpy as np
 
-from ufactory_mujoco import model_dir
+from ufactory_mujoco import model_dir, plan_joint_waypoints
 from ufactory_mujoco.planning import (
     CollisionChecker,
     PlanningError,
@@ -281,9 +279,66 @@ class TimeParameterizationHandoffTests(unittest.TestCase):
 # Obstacle avoidance
 # ==========================================================================
 
-avoidance = importlib.import_module("examples.simulation.09_obstacle_avoidance")
-
 SCENE = model_dir("xarm6") / "scene_obstacles.xml"
+_MAX_VEL = np.deg2rad(90.0)
+_MAX_ACC = 3.5
+_SAMPLES = 21
+
+
+def _key_qpos(model: mujoco.MjModel, name: str) -> np.ndarray:
+    key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, name)
+    if key_id < 0:
+        raise ValueError(f"scene has no keyframe '{name}'")
+    return model.key(key_id).qpos.copy()
+
+
+def _straight_baseline(checker: CollisionChecker, q0: np.ndarray, q1: np.ndarray):
+    states = np.linspace(0.0, 1.0, _SAMPLES)[:, None] * (q1 - q0) + q0
+    hits = sum(checker.in_collision(q) for q in states)
+    dists = [checker.min_distance(q) for q in states]
+    finite = [d for d in dists if np.isfinite(d)]
+    return hits, float(min(finite)) if finite else float("inf")
+
+
+def _timed_trajectory(checker: CollisionChecker, path: np.ndarray):
+    for method in ("spline", "stop"):
+        traj = plan_joint_waypoints(path, max_vel=_MAX_VEL, max_acc=_MAX_ACC, method=method)
+        if not any(checker.in_collision(q) for q in traj.q):
+            return traj, method
+    raise RuntimeError("timed trajectory leaves the collision-free path")
+
+
+def _run_avoidance(robot: SimRobot, checker: CollisionChecker, *, seed: int = 0) -> dict:
+    q_start = _key_qpos(robot.model, "start")
+    q_goal = _key_qpos(robot.model, "goal")
+    hits, _straight_min = _straight_baseline(checker, q_start, q_goal)
+    waypoints = plan_collision_free(q_start, q_goal, checker=checker, seed=seed, step=0.15, max_iter=2000)
+    short = shortcut_path(checker, waypoints, seed=seed)
+    traj, _method = _timed_trajectory(checker, short)
+    clearances = [checker.min_distance(q) for q in np.vstack([short, traj.q])]
+    finite = [d for d in clearances if np.isfinite(d)]
+    monitor = {"max_penetration": 0.0}
+
+    def check_contacts() -> None:
+        for contact in robot.data.contact:
+            monitor["max_penetration"] = max(monitor["max_penetration"], -float(contact.dist))
+
+    with robot.step_callback(check_contacts):
+        robot.move_joints(q_start[: robot.n_arm], duration=1.5)
+        robot.execute_trajectory(traj)
+
+    error = float(np.max(np.abs(robot.get_joint_positions() - q_goal)))
+    min_clearance = float(min(finite)) if finite else float("inf")
+    return {
+        "straight_blocked": hits > 0,
+        "min_clearance_m": min_clearance,
+        "max_penetration_m": monitor["max_penetration"],
+        "final_error_rad": error,
+        "success": bool(
+            hits > 0 and min_clearance > 0.0 and monitor["max_penetration"] <= 1e-6 and error < 0.01
+        ),
+    }
+
 
 class ObstacleSceneTests(unittest.TestCase):
     @classmethod
@@ -304,26 +359,27 @@ class ObstacleSceneTests(unittest.TestCase):
             self.assertNotEqual(int(self.model.geom_conaffinity[gid]), 0)
 
     def test_keyframes_exist_and_are_free(self):
-        q0 = avoidance.key_qpos(self.model, "start")
-        q1 = avoidance.key_qpos(self.model, "goal")
+        q0 = _key_qpos(self.model, "start")
+        q1 = _key_qpos(self.model, "goal")
         self.assertEqual(q0.shape, (6,))
         self.assertFalse(self.checker.in_collision(q0))
         self.assertFalse(self.checker.in_collision(q1))
 
     def test_straight_line_between_keyframes_is_blocked(self):
-        q0 = avoidance.key_qpos(self.model, "start")
-        q1 = avoidance.key_qpos(self.model, "goal")
-        hits, min_dist = avoidance._straight_baseline(self.checker, q0, q1)
+        q0 = _key_qpos(self.model, "start")
+        q1 = _key_qpos(self.model, "goal")
+        hits, min_dist = _straight_baseline(self.checker, q0, q1)
         self.assertGreater(hits, 0, "fixture broken: straight line no longer blocked")
         self.assertLess(min_dist, 0.0)
+
 
 class AvoidancePlanningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.model = mujoco.MjModel.from_xml_path(str(SCENE))
         cls.checker = CollisionChecker(SCENE, safety_margin=0.002)
-        cls.q0 = avoidance.key_qpos(cls.model, "start")
-        cls.q1 = avoidance.key_qpos(cls.model, "goal")
+        cls.q0 = _key_qpos(cls.model, "start")
+        cls.q1 = _key_qpos(cls.model, "goal")
 
     @classmethod
     def tearDownClass(cls):
@@ -331,8 +387,7 @@ class AvoidancePlanningTests(unittest.TestCase):
         cls.checker = None
 
     def test_detour_waypoints_are_collision_free(self):
-        path = plan_collision_free(self.q0, self.q1, checker=self.checker,
-                                   seed=0, step=0.15)
+        path = plan_collision_free(self.q0, self.q1, checker=self.checker, seed=0, step=0.15)
         path = shortcut_path(self.checker, path, seed=0)
         np.testing.assert_allclose(path[0], self.q0)
         np.testing.assert_allclose(path[-1], self.q1)
@@ -342,34 +397,19 @@ class AvoidancePlanningTests(unittest.TestCase):
                 self.assertFalse(self.checker.in_collision(qa + t * (qb - qa)))
 
     def test_timed_trajectory_stays_on_valid_states(self):
-        path = plan_collision_free(self.q0, self.q1, checker=self.checker,
-                                   seed=0, step=0.15)
+        path = plan_collision_free(self.q0, self.q1, checker=self.checker, seed=0, step=0.15)
         path = shortcut_path(self.checker, path, seed=0)
-        traj, method = avoidance._timed_trajectory(self.checker, path)
+        traj, method = _timed_trajectory(self.checker, path)
         self.assertIn(method, ("spline", "stop"))
         self.assertGreater(traj.duration, 0.0)
         self.assertFalse(any(self.checker.in_collision(q) for q in traj.q))
 
+
 class AvoidanceExecutionTests(unittest.TestCase):
-    def test_end_to_end_execution_and_headless_main_without_penetration(self):
-        captured: list[dict] = []
-        orig_run = avoidance.run_avoidance
-
-        def record_run(robot, checker, *args, **kwargs):
-            metrics = orig_run(robot, checker, *args, **kwargs)
-            captured.append(metrics)
-            return metrics
-
-        with (
-            patch.object(sys, "argv", ["09_obstacle_avoidance.py", "--headless"]),
-            patch.object(avoidance, "run_avoidance", side_effect=record_run),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                avoidance.main()
-
-        self.assertEqual(ctx.exception.code, 0, "example reported FAIL")
-        self.assertEqual(len(captured), 1)
-        metrics = captured[0]
+    def test_end_to_end_execution_without_penetration(self):
+        checker = CollisionChecker(SCENE, safety_margin=0.002)
+        with SimRobot(SCENE, viewer=False) as robot:
+            metrics = _run_avoidance(robot, checker, seed=0)
         self.assertTrue(metrics["straight_blocked"])
         self.assertGreater(metrics["min_clearance_m"], 0.0)
         self.assertLessEqual(metrics["max_penetration_m"], 1e-6)
@@ -379,7 +419,7 @@ class AvoidanceExecutionTests(unittest.TestCase):
     def test_second_seed_also_succeeds(self):
         checker = CollisionChecker(SCENE, safety_margin=0.002)
         with SimRobot(SCENE, viewer=False) as robot:
-            metrics = avoidance.run_avoidance(robot, checker, seed=1)
+            metrics = _run_avoidance(robot, checker, seed=1)
         self.assertTrue(metrics["success"], metrics)
 
 
@@ -537,7 +577,7 @@ class CollisionAndPlanningHardeningTests(unittest.TestCase):
         self.assertAlmostEqual(dist2 * 1000.0, 1.765, delta=0.01)
 
     def test_p0_body_margin_refreshed_and_pairwise_window_not_doubled(self):
-        q_start = avoidance.key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
+        q_start = _key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
         checker = CollisionChecker(SCENE, safety_margin=0.04, query_margin=0.05)
         self.assertTrue(np.any(checker.model.body_margin > 0.0))
         col, dist = checker.collision_and_distance(q_start)
@@ -583,7 +623,7 @@ class CollisionAndPlanningHardeningTests(unittest.TestCase):
 
         checker = CollisionChecker(SCENE, safety_margin=0.002)
         m = mujoco.MjModel.from_xml_path(str(SCENE))
-        q0, q1 = avoidance.key_qpos(m, "start"), avoidance.key_qpos(m, "goal")
+        q0, q1 = _key_qpos(m, "start"), _key_qpos(m, "goal")
         rrt = plan_collision_free(q0, q1, checker=checker, seed=0, step=0.15)
         seen_edges: list[tuple[bytes, bytes]] = []
         orig = pl._edge_free
@@ -600,7 +640,7 @@ class CollisionAndPlanningHardeningTests(unittest.TestCase):
 
     def test_p1_boolean_query_uses_narrow_window_without_far_candidates(self):
         checker = CollisionChecker(SCENE, safety_margin=0.002, query_margin=0.05)
-        q_start = avoidance.key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
+        q_start = _key_qpos(mujoco.MjModel.from_xml_path(str(SCENE)), "start")
         # Nearest pair at start is 38.287 mm; boolean query at 2 mm must generate 0 contacts.
         self.assertFalse(checker.in_collision(q_start))
         self.assertEqual(checker.data.ncon, 0)
@@ -610,7 +650,7 @@ class CollisionAndPlanningHardeningTests(unittest.TestCase):
     def test_p2_clearance_gradient_and_optimize_path_clearance(self):
         checker = CollisionChecker(SCENE, safety_margin=0.0, query_margin=0.05)
         m = mujoco.MjModel.from_xml_path(str(SCENE))
-        q0, q1 = avoidance.key_qpos(m, "start"), avoidance.key_qpos(m, "goal")
+        q0, q1 = _key_qpos(m, "start"), _key_qpos(m, "goal")
 
         # Finite-difference check on clearance_gradient at a single-active-pair pose.
         q_probe = np.array([0.811, -0.5835, -1.0, 0.9, 0.5, 0.0])

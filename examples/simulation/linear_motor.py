@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Example 12: AL0700 700 mm linear motor simulation with drag-chain deformation.
+"""AL0700 700 mm linear motor simulation with drag-chain deformation.
 
 Demonstrates independent AL0700 position control, optional xArm 5/6/7 mounting
 and end-effector/sensor/camera composition, drag-chain visual linkage, and
 optional JSON motion reporting.
 
 Usage:
-    python examples/simulation/12_linear_motor.py
-    python examples/simulation/12_linear_motor.py --model al0700 --position-mm 350
-    python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --round-trips 2 --joint joint1=10
-    python examples/simulation/12_linear_motor.py --arm xarm6 --gripper gripper_g2 --ft-sensor --camera d435
-    python examples/simulation/12_linear_motor.py --model xarm6_with_al0700 --headless
+    python examples/simulation/linear_motor.py
+    python examples/simulation/linear_motor.py --model al0700 --position-mm 350
+    python examples/simulation/linear_motor.py --model xarm6_with_al0700 --round-trips 2 --joint joint1=10
+    python examples/simulation/linear_motor.py --arm xarm6 --gripper gripper_g2 --ft-sensor --camera d435
+    python examples/simulation/linear_motor.py --model xarm6_with_al0700 --headless
 """
 
 from __future__ import annotations

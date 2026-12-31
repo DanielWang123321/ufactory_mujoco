@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Example 11: 6-axis force/torque sensor (AI1500) reading and wrench verification.
+"""6-axis force/torque sensor (AI1500) reading and wrench verification.
 
 Demonstrates ``SimRobot``'s calibrated 200 Hz ``AI1500Reader`` integration
 (dual ``raw`` / ``ext`` channels, ``+`` = applied external wrench onto the
@@ -8,11 +8,11 @@ standalone ``ft_sensor`` and mounted arm/gripper combinations, plus strictly
 read-only live hardware F/T sampling via ``XArmRobot(..., read_only=True)``.
 
 Usage:
-    python examples/simulation/11_force_torque_sensor.py
-    python examples/simulation/11_force_torque_sensor.py --model ft_sensor --force 0 0 -5
-    python examples/simulation/11_force_torque_sensor.py --model xarm6_with_ft_sensor_and_vacuum_gripper
-    python examples/simulation/11_force_torque_sensor.py --headless   # no viewer, prints metrics
-    python examples/simulation/11_force_torque_sensor.py --ip <ROBOT_IP> --robot xarm6 --gripper ft_sensor
+    python examples/simulation/force_torque_sensor.py
+    python examples/simulation/force_torque_sensor.py --model ft_sensor --force 0 0 -5
+    python examples/simulation/force_torque_sensor.py --model xarm6_with_ft_sensor_and_vacuum_gripper
+    python examples/simulation/force_torque_sensor.py --headless   # no viewer, prints metrics
+    python examples/simulation/force_torque_sensor.py --ip <ROBOT_IP> --robot xarm6 --gripper ft_sensor
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def _run_simulation(args: argparse.Namespace) -> int:
         return 1
     except ValueError as exc:
         if "AL0700" in str(exc):
-            print(f"{exc} Use examples/simulation/12_linear_motor.py instead.", file=sys.stderr)
+            print(f"{exc} Use examples/simulation/linear_motor.py instead.", file=sys.stderr)
             return 2
         raise
 

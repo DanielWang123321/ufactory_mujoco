@@ -70,7 +70,7 @@ ufactory_mujoco/           Core Python package (see ufactory_mujoco/README.md fo
   configs/                 Task presets (`default.yaml`), validation poses (`dynamics_validation_pose.yaml`), joint dynamics (`joint_dynamics.yaml`)
   dynamics/                Rigid-body dynamics, 20-pose torque validation CLIs (`dynamics-*`), and validation docs
   tasks/                   Scripted `pick-place`, `box-pack`, and `dynamics` task runners
-examples/simulation/       Headless/interactive examples 01–12
+examples/simulation/       Headless/interactive hardware and model simulation examples
 scripts/                   Static quality checks, architecture/link/CLI checkers, wheel acceptance, and example smoke checks
 tests/                     Pytest suite
 ```
@@ -83,7 +83,7 @@ tests/                     Pytest suite
 
 ## Commits and Pull Requests
 
-- Commit messages follow `type(scope): summary`, with the types `feat`, `fix`, `docs`, `test`, `build`, `chore`, `refactor` and `perf`. Example: `fix(examples): keep 02_joint_control demo poses off the floor`.
+- Commit messages follow `type(scope): summary`, with the types `feat`, `fix`, `docs`, `test`, `build`, `chore`, `refactor` and `perf`. Example: `fix(examples): keep joint_control demo poses off the floor`.
 - Keep one logical change per commit. A generator change and the files it regenerates belong in the same commit.
 - A pull request must pass every CI job. Describe what changed, how you tested it, and any change in simulation or benchmark results.
 
