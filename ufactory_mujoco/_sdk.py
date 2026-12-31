@@ -170,21 +170,6 @@ def read_err_warn_code(
     return err_code, warn_code
 
 
-def require_sdk_reply(
-    reply: Any,
-    *,
-    label: str = "SDK call",
-    error_cls: type[Exception] = RuntimeError,
-) -> tuple[int, Any]:
-    """Strictly parse ``code`` or ``(code, reply_data)`` from an SDK call; raises on malformed replies."""
-    if isinstance(reply, (tuple, list)) and len(reply) > 2:
-        raise error_cls(f"{label} returned malformed reply {reply!r}")
-    code, reply_data = extract_sdk_code(reply)
-    if code is None:
-        raise error_cls(f"{label} returned non-integer code {reply!r}")
-    return code, reply_data
-
-
 def read_controller_state(
     arm: Any,
     *,

@@ -1095,9 +1095,10 @@ def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp
     assert rc_hw == 0
 
     rc_sim = dyn_cli.cli_sim_check(
-        ["--robot", "xarm6", "--no-calibration", "--random-count", "0"]
+        ["--robot", "xarm6", "--no-calibration", "--random-count", "0", "--report", str(tmp_path / "sim.csv")]
     )
     assert rc_sim == 0
+    assert (tmp_path / "sim.csv").is_file()
 
     calib_yaml = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
     for bad_flag in ("--no-calibration", "--nominal-model"):
