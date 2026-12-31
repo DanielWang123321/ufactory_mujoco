@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Simplified kinematics calibration acquisition, hardware SN admission, and model loading:
+  - Enforced strict hardware SN admission (`xarm5`/`xarm6`/`xarm7`: `SN[2:6] >= 1305`, `lite6`: `SN[2:6] >= 1006`, `uf850`: all valid SNs) on hardware connection (`SafetyError`) and calibration YAML loading (`CalibrationError`, removing the `"NOMINAL"` exception).
+  - Switched all hardware entry points (`XArmRobot`, `kinematics-check`, `pick-place`/`box-pack` `sdk-sim`/`real`, `dynamics`, `dynamics-hardware-check`, `dynamics-sim-check --ip`) to auto-run read-only controller FK PoE identification (`sync_controller_calibration`), compare-and-atomically-overwrite project `calibrations/<robot>_kinematics_<SN>.yaml` (full SN, removing `world_offset` and `tcp_offset` via verified `T_sdk = T_world @ T_flange @ T_tcp`, `verification_samples=20` for auto-sync and `100` for `export-calibration`), while offline simulation defaults to nominal MJCF models.
+  - Added optional `calibration` parameter to `compose_model()`, `load_model()`, and `SimRobot.__init__`, and added model-arm / `joint1..N` hinge / no-`joint{N+1}` pre-validation inside `apply_calibration_to_model()`.
+  - Added hidden maintainer flag `kinematics-check --compare-nominal` (side-by-side calibrated vs nominal FK/IK evaluation and `"nominal_comparison"` JSON output) and compensated `world_offset` in `kinematics-check`.
+  - Removed `--no-calibration`, `--nominal-model`, `--force-kinematics`, `--kinematics-suffix`, `--kinematics-yaml-dir`, `XARM_KINEMATICS_SUFFIX`, `has_per_unit_kinematics_calibration()`, `kinematics_suffix_from_sn()`, and `export-calibration`'s `--suffix` and `--force`.
 - Migrated algorithmic demos (`03_cartesian_ik.py`, `06_trajectory_planning.py`, `07_kinematics.py`, `09_obstacle_avoidance.py`) to `ufactory_mujoco_examples/examples/basics/` (with bare-arm joint-space RRT-Connect named `joint_obstacle_avoidance.py`) and removed local `dev/rl/` after migrating it to `ufactory_mujoco_examples/examples/rl/` (benchmarks archived locally outside the public tree).
 - Removed numeric prefixes from the remaining `examples/simulation/` scripts: `load_and_view.py`, `joint_control.py`, `gripper_control.py`, `pick_place.py`, `dynamics.py`, `box_pack.py`, `force_torque_sensor.py`, and `linear_motor.py`.
 - Decoupled `tests/test_planning_and_collision.py` from `examples/simulation/` by testing `ufactory_mujoco.planning` and `plan_joint_waypoints` directly against `scene_obstacles.xml`.

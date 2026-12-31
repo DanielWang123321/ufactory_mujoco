@@ -21,12 +21,12 @@
 
 | 命令 | 用途 | 动力学参数 | 标定与安全语义 |
 | :--- | :--- | :--- | :--- |
-| `dynamics-sim-check` | MuJoCo 同模型自检（`mujoco-rnea`） | `--joint-friction`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真，支持 `--no-calibration`（`--nominal-model`） |
+| `dynamics-sim-check` | MuJoCo 同模型自检（`mujoco-rnea`） | `--joint-friction`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 纯仿真；默认使用名义 MJCF，可选传 `--calibration`（或 `--ip` 自动同步） |
 | `dynamics-sim-collision-check` | 控制器内部仿真自碰撞检查（不动实体关节） | 不接收 | 须传 `--confirm-controller-sim`；不写工具/动力学配置（不改 `tcp_offset`、`tcp_load`、`gravity_direction`、`report_tau_or_i`，传 `--clear-tcp-offset` 返回退出码 `2`）；按需切换仿真模式、自碰撞与就绪/停机；退出回读发现设置被改写或报错即失败 |
 | `dynamics-hardware-check` | 真机 20 姿态力矩验证（关节速度硬限制 `<= 40 °/s`） | `--joint-friction`、`--dynamics-calibration`、`--dynamics-calibration-dir` | 只读检查正装裸臂配置（`is_simulation_robot=False`、F/T 未启用、`tcp_load` 质量与质心为 `0`、`tcp_offset=0`、`world_offset=0`、`gravity_direction=[0, 0, -1]`，`estimated` 模式要求 `report_tau_or_i=0`、`current` 模式检查 `arm.currents` 可读；全程不改写工具/动力学配置，传已废弃的 `--clear-tcp-offset` / `--clear-tcp-load` 返回退出码 `2`，退出回读发现设置被外部改动即判失败）；首点路径检查失败立即中止；拒绝不安全 `return_home()`；`--dry-run` 仍算 MuJoCo PD 持位力矩但不连真机；真机运动须 `--confirm-real` |
 | `dynamics-report-compare` | 对比两份 JSONL / CSV 验证报告 | 不接收 | 拒绝比较 `--torque-source` 不同的报告 |
 
-- **标定查找顺序（`dynamics-*-check`）**：`--kinematics-yaml` → `--kinematics-suffix` → 环境变量 `XARM_KINEMATICS_SUFFIX` → 按所连控制器序列号后 6 位自动匹配（传入 `--ip` 时），或传 `--no-calibration`（兼容别名 `--nominal-model`）。
+- **标定查找顺序（`dynamics-*-check`）**：显式传 `--calibration`（兼容别名 `--kinematics-yaml`）时直接校验加载；否则传入 `--ip` 时自动执行只读控制器 FK 同步并比对/写入项目目录 `calibrations/<robot>_kinematics_<SN>.yaml`。纯离线仿真默认使用名义 MJCF 模型。
 - **电机电流模式（`dynamics-hardware-check --torque-source current`）**：改用电机电流 × `kt_output` 代替控制器估计力矩比对，静止时只判定 `±frictionloss` 区间之外的部分；报告保留实测力矩，并逐关节给出区间、区间占比和区间外力矩。真机运行期间还会只读录制 30000 端口 250 Hz 流（可用 `--save-rt30000` 保存原始 `.npz`），并在控制台与 JSONL 中输出只作信息展示的运动段检查（逐关节刚体 / +阻尼 / 完整模型 RMS、库仑幅值与 `frictionloss` 之比及正负向模型偏差）。
 
 ### 如何解读静态检查

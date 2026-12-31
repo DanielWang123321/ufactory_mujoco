@@ -488,7 +488,9 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
     stream.error = None
     stream.stop.return_value = rec
 
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    from _helpers import synthetic_calibration_path
+
+    calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A01", perturb=False)
     monkeypatch.setattr(dyn_cli, "RT30000Client", lambda ip: stream)
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: session)
 
@@ -496,7 +498,7 @@ def test_cli_hardware_check_current_runs_motion_check_and_is_informational(monke
     jsonl_out = tmp_path / "out.jsonl"
     npz_out = tmp_path / "stream.npz"
     rc = dyn_cli.cli_hardware_check([
-        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0,1",
+        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", str(calib_path), "--poses", "0,1",
         "--torque-source", "current", "--save-rt30000", str(npz_out),
         "--report", str(csv_out), "--jsonl-report", str(jsonl_out),
     ])
@@ -524,7 +526,9 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     kt = jd.kt_output("xarm6")
     session = fake_hardware_session(lambda q: gravity.gravity(q) / kt, tau_for_pose=gravity.gravity)
 
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    from _helpers import synthetic_calibration_path
+
+    calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A01", perturb=False)
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **k: session)
 
     def _refuse(_ip):
@@ -533,7 +537,7 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     monkeypatch.setattr(dyn_cli, "RT30000Client", _refuse)
     jsonl_cur = tmp_path / "cur.jsonl"
     rc = dyn_cli.cli_hardware_check([
-        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0",
+        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", str(calib_path), "--poses", "0",
         "--torque-source", "current", "--report", str(tmp_path / "cur.csv"), "--jsonl-report", str(jsonl_cur),
     ])
     assert rc == 0
@@ -552,7 +556,7 @@ def test_cli_hardware_check_current_warns_when_stream_unavailable_and_estimated_
     )
     jsonl_est = tmp_path / "est.jsonl"
     rc_est = dyn_cli.cli_hardware_check([
-        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0",
+        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", str(calib_path), "--poses", "0",
         "--torque-source", "estimated", "--report", str(tmp_path / "est.csv"), "--jsonl-report", str(jsonl_est),
     ])
     assert rc_est == 0

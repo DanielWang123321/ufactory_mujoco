@@ -2173,3 +2173,44 @@ def test_verified_motion_binds_trajectory_program_connection_and_single_use():
         r_ns1.close()
         assert r_ns1.motion_unlocked is False
         assert r_ns1.read_only is True
+
+
+def test_sn_admission_matrix_and_xarm_robot_auto_sync(monkeypatch, tmp_path):
+    """Verify full SN admission matrix and XArmRobot auto-sync when calibration is omitted."""
+    from ufactory_mujoco.calibration import (
+        CalibrationError,
+        is_supported_hardware_sn,
+        validate_supported_hardware_sn,
+    )
+
+    cases = [
+        ("xarm5", "XF130405TEST01", False),
+        ("xarm5", "XF130505TEST01", True),
+        ("xarm6", "XI130405TEST01", False),
+        ("xarm6", "XI130505TEST01", True),
+        ("xarm7", "XS130405TEST01", False),
+        ("xarm7", "XS130505TEST01", True),
+        ("lite6", "LI100509TEST01", False),
+        ("lite6", "LI100609TEST01", True),
+        ("uf850", "FX850001TEST50", True),
+        ("uf850", "FXABCD01TEST50", True),
+        ("xarm6", "XIABCD05TEST01", False),
+        ("xarm6", "XI1305", False),
+    ]
+    for robot, sn, expected in cases:
+        assert is_supported_hardware_sn(sn, robot) is expected, (robot, sn)
+        if expected:
+            assert validate_supported_hardware_sn(sn, robot) == sn
+        else:
+            with pytest.raises(CalibrationError):
+                validate_supported_hardware_sn(sn, robot)
+
+    calib_dir = tmp_path / "calibs"
+    monkeypatch.setattr("ufactory_mujoco.controller_fk.default_calibrations_dir", lambda: calib_dir)
+    monkeypatch.setattr("time.sleep", lambda *_a: None)
+    fake = FakeXArmAPI(sn=SN)
+    with XArmRobot(robot="xarm6", calibration=None, read_only=True, arm_api=fake) as hw:
+        assert hw.serial_number == SN
+        assert hw.calibration is not None
+        assert hw.calibration.source_path == (calib_dir / f"xarm6_kinematics_{SN}.yaml").resolve()
+        assert hw.calibration.source_path.is_file()

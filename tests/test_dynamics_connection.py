@@ -1323,13 +1323,13 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_with_zero_config_writ
 
         arm.set_servo_angle.side_effect = _fail_servo
         _wire_fake_sdk_session(monkeypatch, arm)
-        monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+        calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A01", perturb=False)
 
         cli_args = [
             "--robot", "xarm6",
             "--ip", "192.0.2.1",
             "--confirm-real",
-            "--nominal-model",
+            "--calibration", str(calib_path),
             "--poses", "0",
             "--report", str(tmp_path / f"uncertain_{mode}.csv"),
         ]
@@ -1371,13 +1371,13 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_with_zero_config_writ
 
     arm_pre.get_joint_states.side_effect = _pre_drift
     _wire_fake_sdk_session(monkeypatch, arm_pre)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
+    calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A01", perturb=False)
     rc_pre = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6",
             "--ip", "192.0.2.1",
             "--confirm-real",
-            "--nominal-model",
+            "--calibration", str(calib_path),
             "--poses", "0",
             "--report", str(tmp_path / "pre_motion_drift.csv"),
         ]
@@ -1401,13 +1401,12 @@ def test_uncertain_motion_outcome_stops_and_preserves_stop_with_zero_config_writ
 
     arm_rh.set_servo_angle.side_effect = _rh_fail
     _wire_fake_sdk_session(monkeypatch, arm_rh)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     rc_rh = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6",
             "--ip", "192.0.2.1",
             "--confirm-real",
-            "--nominal-model",
+            "--calibration", str(calib_path),
             "--sample-duration", "0.05",
             "--poses", "0",
             "--report", str(tmp_path / "return_home_uncertain.csv"),
@@ -2307,3 +2306,35 @@ def test_session_unlock_motion_binds_connection_digests_and_single_use():
     sess_a1.disconnect()
     assert sess_a1.motion_unlocked is False
     assert sess_a1.read_only is True
+
+
+def test_xarm_connection_enforces_supported_sn_admission(monkeypatch):
+    """XArmConnection rejects unsupported SN batches and disconnects cleanly."""
+    from ufactory_mujoco.dynamics.connection import XArmConnection
+
+    for robot_key, dof, dev_type, bad_sn in (
+        ("xarm6", 6, 6, "XI130405TEST01"),
+        ("lite6", 6, 9, "LI100509TEST01"),
+    ):
+        arm = make_mock_arm_api()
+        arm.axis = dof
+        arm.device_type = dev_type
+        arm.get_robot_sn.return_value = (0, bad_sn)
+        monkeypatch.setattr("ufactory_mujoco.dynamics.connection.connect_xarm_sdk", lambda *a, _arm=arm, **kw: _arm)
+        with pytest.raises(SafetyError, match="SN|serial number"):
+            XArmConnection("192.0.2.1", dof=dof, robot_key=robot_key)
+        arm.disconnect.assert_called_once()
+
+    for robot_key, dof, dev_type, ok_sn in (
+        ("xarm6", 6, 6, "XI130505TEST01"),
+        ("lite6", 6, 9, "LI100609TEST01"),
+        ("uf850", 6, 12, "FX850001TEST50"),
+    ):
+        arm = make_mock_arm_api()
+        arm.axis = dof
+        arm.device_type = dev_type
+        arm.get_robot_sn.return_value = (0, ok_sn)
+        monkeypatch.setattr("ufactory_mujoco.dynamics.connection.connect_xarm_sdk", lambda *a, _arm=arm, **kw: _arm)
+        conn = XArmConnection("192.0.2.1", dof=dof, robot_key=robot_key)
+        conn.disconnect()
+        arm.disconnect.assert_called_once()

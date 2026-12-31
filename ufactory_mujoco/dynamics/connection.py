@@ -27,6 +27,7 @@ from ..calibration import (
     CalibrationError,
     get_robot_sn,
     normalize_robot_key,
+    validate_supported_hardware_sn,
 )
 from ..safety import (
     REPORT_STATE_STOPPING,
@@ -269,6 +270,11 @@ class XArmConnection:
         if robot_key is not None:
             try:
                 _safety.verify_controller_robot(self.arm, robot_key)
+                sn = get_robot_sn(self.arm)
+                validate_supported_hardware_sn(sn, robot_key, error_cls=SafetyError)
+            except CalibrationError as exc:
+                disconnect_xarm_sdk(self.arm)
+                raise SafetyError(str(exc)) from exc
             except BaseException:
                 disconnect_xarm_sdk(self.arm)
                 raise

@@ -3,9 +3,10 @@
 By default, XArmRobot opens a strictly read-only connection:
   - Observations (get_joint_positions, get_tcp_pose, get_joint_states, read_state)
     only query controller telemetry and never enable motors or change modes.
-  - Any motion or gripper command raises SafetyError unless the connection was
-    bound to a verified KinematicsCalibration AND unlocked with a single-use
-    VerifiedMotion (requiring trajectory check PASS + --confirm-real + cycles == 1).
+  - Any motion or gripper command raises SafetyError unless the connection is
+    bound to a verified KinematicsCalibration (auto-synced from controller FK when
+    omitted) AND unlocked with a single-use VerifiedMotion (requiring trajectory
+    check PASS + --confirm-real + cycles == 1).
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from .bio_g2 import (
     speed_rpm_from_mm_s as bio_g2_speed_rpm_from_mm_s,
 )
 from .calibration import (
+    CalibrationError,
     KinematicsCalibration,
     apply_calibration_to_model,
     normalize_robot_key,
@@ -46,6 +48,7 @@ from .calibration import (
 from .collision_detection import MAX_COLLISION_SENSITIVITY, MIN_COLLISION_SENSITIVITY
 from .compose import load_model
 from .config import arm_scene_spec
+from .controller_fk import sync_controller_calibration
 from .ft_sensor import (
     SensorReading,
     has_ft_sensor as model_has_ft_sensor,
@@ -393,10 +396,6 @@ class XArmRobot(RobotInterface):
         self._stopped_mid_session: bool = False
 
         try:
-            if not self.read_only and calibration is None:
-                raise SafetyError(
-                    "non-read-only XArmRobot connection requires --calibration YAML"
-                )
             if calibration is not None:
                 sn, calib = verify_hardware_identity_and_calibration(
                     self._arm, robot=self.robot_key, calibration_path=calibration
@@ -404,7 +403,15 @@ class XArmRobot(RobotInterface):
                 self.serial_number = sn
                 self._calibration = calib
             else:
-                self.serial_number = verify_controller_identity(self._arm, self.robot_key)
+                verify_controller_identity(self._arm, self.robot_key)
+                try:
+                    sn, calib, _calib_status = sync_controller_calibration(
+                        self._arm, robot=self.robot_key
+                    )
+                except CalibrationError as exc:
+                    raise SafetyError(f"calibration sync failed: {exc}") from exc
+                self.serial_number = sn
+                self._calibration = calib
 
             # Treat an already-ready controller at connect time as active connection state so
             # a subsequent STOP (4) is rejected as a mid-run interrupt rather than initial state.
@@ -412,15 +419,19 @@ class XArmRobot(RobotInterface):
             if init_state in REPORT_READY_STATES:
                 self._has_prepared_motion = True
 
-            self.model = load_model(
-                model_path if model_path is not None else arm_scene_spec(self.robot_key, gripper, scene)
-            )
-            self.data = mujoco.MjData(self.model)
-            self.eval_data = mujoco.MjData(self.model)
-            if self._calibration is not None:
-                apply_calibration_to_model(self.model, self._calibration, self.data)
-                mujoco.mj_setConst(self.model, self.eval_data)
-                mujoco.mj_forward(self.model, self.eval_data)
+            resolved_model = model_path if model_path is not None else arm_scene_spec(self.robot_key, gripper, scene)
+            if isinstance(resolved_model, mujoco.MjModel):
+                self.model = load_model(resolved_model)
+                self.data = mujoco.MjData(self.model)
+                self.eval_data = mujoco.MjData(self.model)
+                if self._calibration is not None:
+                    apply_calibration_to_model(self.model, self._calibration, self.data)
+                    mujoco.mj_setConst(self.model, self.eval_data)
+                    mujoco.mj_forward(self.model, self.eval_data)
+            else:
+                self.model = load_model(resolved_model, calibration=self._calibration)
+                self.data = mujoco.MjData(self.model)
+                self.eval_data = mujoco.MjData(self.model)
 
             site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
             if site_id < 0:

@@ -23,7 +23,9 @@ identification itself takes ``flange_fk(q) -> 4x4`` (metres, base frame) and imp
 from __future__ import annotations
 
 import math
+import os
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -53,13 +55,15 @@ from ._sdk import (
 )
 from .calibration import (
     CalibrationError,
+    KinematicsCalibration,
+    calibration_filename,
+    default_calibrations_dir,
     get_robot_sn,
-    has_per_unit_kinematics_calibration,
-    kinematics_suffix_from_sn,
+    load_kinematics_calibration,
     normalize_robot_key,
-    parse_sn_model_code,
     read_controller_offset_settled,
     read_tcp_offset_settled,
+    validate_supported_hardware_sn,
     wait_for_report_ready,
 )
 from .robots import ARMS, model_dir
@@ -69,6 +73,7 @@ CALIBRATION_FIELDS = ("x", "y", "z", "roll", "pitch", "yaw")
 SWEEP_ANGLES_RAD = (-1.5, -1.0, -0.5, 0.5, 1.0, 1.5)
 SAMPLE_SPAN_RAD = 2.5
 VERIFICATION_SAMPLES = 100
+AUTO_SYNC_VERIFICATION_SAMPLES = 20
 VERIFICATION_SEED = 20261126
 
 # Acceptance: the FK validation limits of kinematics-check (PASS_POS_MM / PASS_RPY_DEG).
@@ -382,12 +387,18 @@ def identify_from_controller_fk(
 # ---------------------------------------------------------------- SDK interface and export
 
 
-def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.ndarray], np.ndarray]:
-    """``q -> flange pose`` (m) from ``arm.get_forward_kinematics`` with the controller TCP offset removed.
+def controller_flange_fk(
+    arm: Any,
+    tcp_offset: Sequence[float],
+    world_offset: Sequence[float] | None = None,
+) -> Callable[[np.ndarray], np.ndarray]:
+    """``q -> flange pose`` (m) from ``arm.get_forward_kinematics`` with offsets removed.
 
-    ``tcp_offset`` is ``[x, y, z, roll, pitch, yaw]`` (mm, rad) as read from the controller; the
-    SDK returns the TCP pose ``T_flange @ T_offset``.
+    ``tcp_offset`` and optional ``world_offset`` are ``[x, y, z, roll, pitch, yaw]`` (mm, rad)
+    as read from the controller; the SDK returns ``T_world @ T_flange @ T_tcp`` (extrinsic XYZ),
+    so ``T_flange = inv(T_world) @ T_sdk @ inv(T_tcp)``.
     """
+    remove_world = np.linalg.inv(pose_to_se3(world_offset)) if world_offset is not None else None
     remove_offset = np.linalg.inv(pose_to_se3(tcp_offset))
     get_fk = arm.get_forward_kinematics
 
@@ -396,7 +407,10 @@ def controller_flange_fk(arm: Any, tcp_offset: Sequence[float]) -> Callable[[np.
         values = np.asarray(pose, dtype=np.float64).reshape(-1)
         if int(code) != 0 or values.shape != (6,) or not np.all(np.isfinite(values)):
             raise RuntimeError(f"controller FK failed (SDK code={code})")
-        flange = pose_to_se3(values) @ remove_offset
+        flange = pose_to_se3(values)
+        if remove_world is not None:
+            flange = remove_world @ flange
+        flange = flange @ remove_offset
         flange[:3, 3] /= 1000.0
         return flange
 
@@ -521,20 +535,190 @@ def read_world_offset(
     return values
 
 
+def _wrapped_angle_diff_rad(a: float, b: float) -> float:
+    return abs(math.atan2(math.sin(a - b), math.cos(a - b)))
+
+
+def _joints_match(
+    existing_joints: dict[str, dict[str, float]],
+    new_joints: dict[str, dict[str, float]],
+    *,
+    pos_tol_m: float = 1e-6,
+    angle_tol_rad: float = 1e-6,
+) -> bool:
+    if set(existing_joints.keys()) != set(new_joints.keys()):
+        return False
+    for name, new_row in new_joints.items():
+        old_row = existing_joints[name]
+        for axis in ("x", "y", "z"):
+            if abs(float(old_row[axis]) - float(new_row[axis])) > pos_tol_m:
+                return False
+        for axis in ("roll", "pitch", "yaw"):
+            if _wrapped_angle_diff_rad(float(old_row[axis]), float(new_row[axis])) > angle_tol_rad:
+                return False
+    return True
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def sync_controller_calibration(
+    arm: Any,
+    *,
+    robot: str | None = None,
+    calibrations_dir: str | Path | None = None,
+    verification_samples: int = AUTO_SYNC_VERIFICATION_SAMPLES,
+    settle_timeout_s: float = 2.0,
+    pos_compare_tol_m: float = 1e-6,
+    angle_compare_tol_rad: float = 1e-6,
+    verbose: bool = False,
+) -> tuple[str, KinematicsCalibration, str]:
+    """Identify per-unit joint origins from controller FK and sync ``<robot>_kinematics_<SN>.yaml``.
+
+    Read-only with respect to the controller (queries ``get_forward_kinematics`` and never enables
+    or moves the arm). Removes both ``world_offset`` and ``tcp_offset``. Compares against any
+    existing file in ``calibrations_dir`` (default: project ``calibrations/``) and returns
+    ``(serial_number, calibration, status)`` where ``status`` is ``"created"``, ``"unchanged"``,
+    or ``"updated"``.
+    """
+    if not bool(getattr(arm, "connected", False)):
+        raise CalibrationError("controller is not connected")
+    if is_xarm_sdk_instance(arm):
+        ensure_xarm_sdk_version(error_cls=CalibrationError)
+
+    axis, device_type = getattr(arm, "axis", None), getattr(arm, "device_type", None)
+    robot_name = robot_name_for_controller(axis, device_type)
+    if robot_name is None:
+        raise CalibrationError(f"unknown controller model (axis={axis}, device_type={device_type})")
+    if robot is not None:
+        expected = normalize_robot_key(robot)
+        if robot_name != expected:
+            raise CalibrationError(
+                f"controller reports {robot_name} (axis={axis}, device_type={device_type}) "
+                f"but {expected} was selected"
+            )
+
+    sn = validate_supported_hardware_sn(get_robot_sn(arm), robot_name, error_cls=CalibrationError)
+    world_offset = read_world_offset(arm, timeout_s=settle_timeout_s)
+    tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
+    chain = load_nominal_chain(robot_name)
+    result = identify_from_controller_fk(
+        controller_flange_fk(arm, tcp_offset, world_offset=world_offset),
+        chain,
+        verification_samples=verification_samples,
+    )
+
+    new_joints = result.joints(chain.joint_names)
+    target_dir = (
+        Path(calibrations_dir) if calibrations_dir is not None else default_calibrations_dir()
+    ).expanduser().resolve()
+    out_file = target_dir / calibration_filename(robot_name, sn)
+
+    if out_file.is_file():
+        try:
+            existing = load_kinematics_calibration(out_file, robot=robot_name, serial_number=sn)
+        except CalibrationError:
+            existing = None
+        if existing is not None and _joints_match(
+            existing.joints,
+            new_joints,
+            pos_tol_m=pos_compare_tol_m,
+            angle_tol_rad=angle_compare_tol_rad,
+        ):
+            if verbose:
+                _print_sync_summary(robot_name, sn, world_offset, tcp_offset, result, out_file, "unchanged")
+            return sn, existing, "unchanged"
+        status = "updated"
+    else:
+        status = "created"
+
+    calib_data = {
+        "robot_key": f"{robot_name}_1305" if robot_name.startswith("xarm") else robot_name,
+        "serial_number": sn,
+        "units": {"position": "m", "angle": "rad"},
+        "joints": new_joints,
+    }
+    summary = (
+        f"held-out max {result.max_position_error_m * 1e3:.4f} mm / "
+        f"{math.degrees(result.max_rotation_error_rad):.4f} deg over {result.verification_samples} "
+        f"configurations; flange {result.flange_axis_offset_m * 1e6:.0f} um off the last axis"
+    )
+    header = (
+        f"# Identified from controller forward kinematics ({result.identification_samples} queries): "
+        f"{summary}.\n"
+    )
+    content = header + yaml.safe_dump(calib_data, default_flow_style=False, sort_keys=False)
+    _atomic_write_text(out_file, content)
+    calib = load_kinematics_calibration(out_file, robot=robot_name, serial_number=sn)
+    if status == "updated":
+        print(
+            f"[INFO] updated calibration {out_file} (controller FK changed or existing file invalid)",
+            file=sys.stderr,
+        )
+    if verbose:
+        _print_sync_summary(robot_name, sn, world_offset, tcp_offset, result, out_file, status)
+    return sn, calib, status
+
+
+def _print_sync_summary(
+    robot_name: str,
+    sn: str,
+    world_offset: np.ndarray,
+    tcp_offset: np.ndarray,
+    result: ControllerFkIdentification,
+    out_file: Path,
+    status: str,
+) -> None:
+    print(f"robot_name       : {robot_name}")
+    print(f"serial_number    : {sn}")
+    if np.any(np.abs(world_offset) > 1e-6):
+        print(f"world_offset     : {np.round(world_offset, 6).tolist()} (removed)")
+    print(f"tcp_offset       : {np.round(tcp_offset, 6).tolist()} (removed)")
+    summary = (
+        f"held-out max {result.max_position_error_m * 1e3:.4f} mm / "
+        f"{math.degrees(result.max_rotation_error_rad):.4f} deg over {result.verification_samples} "
+        f"configurations; flange {result.flange_axis_offset_m * 1e6:.0f} um off the last axis"
+    )
+    print(f"identification   : {summary}")
+    if status == "unchanged":
+        print(f"[Success] unchanged {out_file}")
+    else:
+        print(f"[Success] {status} {out_file}")
+
+
 def export_controller_fk_calibration(
     robot_ip: str | None,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
-    suffix: str | None = None,
-    force: bool = False,
     arm: Any | None = None,
     verification_samples: int = VERIFICATION_SAMPLES,
     settle_timeout_s: float = 2.0,
 ) -> int:
-    """Identify and write a per-unit calibration from controller FK; returns exit code 0/1/2.
+    """Identify and sync a per-unit calibration from controller FK; returns exit code 0/1.
 
-    Read-only: it queries ``get_forward_kinematics`` 31-43 times plus ``verification_samples``
-    times and never enables or moves the arm. ``arm`` injects an already connected SDK handle.
+    Read-only: queries ``get_forward_kinematics`` and never enables or moves the arm.
+    ``arm`` injects an already connected SDK handle.
     """
     owns = arm is None
     if owns:
@@ -563,91 +747,37 @@ def export_controller_fk_calibration(
             print(f"[Failed] {exc}", file=sys.stderr)
             return 1
     try:
-        return _export(arm, Path(output_dir), suffix=suffix, force=force,
-                       verification_samples=verification_samples, settle_timeout_s=settle_timeout_s)
+        sync_controller_calibration(
+            arm,
+            calibrations_dir=output_dir,
+            verification_samples=verification_samples,
+            settle_timeout_s=settle_timeout_s,
+            verbose=True,
+        )
+        return 0
+    except (CalibrationError, RuntimeError) as exc:
+        print(f"[Failed] {exc}", file=sys.stderr)
+        return 1
     finally:
         if owns:
             disconnect_xarm_sdk(arm)
 
 
-def _export(arm: Any, output_dir: Path, *, suffix: str | None, force: bool, verification_samples: int,
-            settle_timeout_s: float) -> int:
-    if not bool(getattr(arm, "connected", False)):
-        print("[Failed] controller is not connected", file=sys.stderr)
-        return 1
-    axis, device_type = getattr(arm, "axis", None), getattr(arm, "device_type", None)
-    robot_name = robot_name_for_controller(axis, device_type)
-    if robot_name is None:
-        print(f"[Failed] unknown controller model (axis={axis}, device_type={device_type})", file=sys.stderr)
-        return 1
-    try:
-        sn = get_robot_sn(arm)
-    except CalibrationError as exc:
-        print(f"[Failed] {exc}", file=sys.stderr)
-        return 1
-    resolved_suffix = suffix or kinematics_suffix_from_sn(sn)
-    print(f"robot_name       : {robot_name}")
-    print(f"serial_number    : {sn}")
-    print(f"kinematics_suffix: {resolved_suffix}")
-    if not force and not has_per_unit_kinematics_calibration(sn, robot_name):
-        print(f"[Skipped] SN model code {parse_sn_model_code(sn)} has no per-unit compensation. "
-              "Pass --force to override.", file=sys.stderr)
-        return 2
-    try:
-        world_offset = read_world_offset(arm, timeout_s=settle_timeout_s)
-        if np.any(np.abs(world_offset) > 1e-6):
-            print(f"[Failed] controller world_offset {np.round(world_offset, 6).tolist()} is not zero; set it to "
-                  "zero in UFACTORY Studio, export, then restore it", file=sys.stderr)
-            return 1
-        tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
-        chain = load_nominal_chain(robot_name)
-        result = identify_from_controller_fk(controller_flange_fk(arm, tcp_offset), chain,
-                                             verification_samples=verification_samples)
-    except (CalibrationError, RuntimeError) as exc:
-        print(f"[Failed] {exc}", file=sys.stderr)
-        return 1
-
-    calib_data = {
-        "robot_key": f"{robot_name}_1305" if robot_name.startswith("xarm") else robot_name,
-        "serial_number": sn,
-        "units": {"position": "m", "angle": "rad"},
-        "joints": result.joints(chain.joint_names),
-    }
-    summary = (
-        f"held-out max {result.max_position_error_m * 1e3:.4f} mm / "
-        f"{math.degrees(result.max_rotation_error_rad):.4f} deg over {result.verification_samples} "
-        f"configurations; flange {result.flange_axis_offset_m * 1e6:.0f} um off the last axis"
-    )
-    output_dir = output_dir.expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    out_file = output_dir / f"{robot_name}_kinematics_{resolved_suffix}.yaml"
-    header = (f"# Identified from controller forward kinematics ({result.identification_samples} queries): "
-              f"{summary}.\n")
-    out_file.write_text(header + yaml.safe_dump(calib_data, default_flow_style=False, sort_keys=False),
-                        encoding="utf-8")
-    print(f"tcp_offset       : {np.round(tcp_offset, 6).tolist()} (removed)")
-    print(f"identification   : {summary}")
-    print(f"[Success] saved to {out_file}")
-    return 0
-
-
 def export_kinematics_calibration(
     robot_ip: str,
-    output_dir: str | Path,
+    output_dir: str | Path | None = None,
     *,
-    suffix: str | None = None,
-    force: bool = False,
     timeout: float | None = None,
     source: str = "fk",
 ) -> int:
-    """Export per-robot kinematics YAML from an xArm controller; returns exit code (0/1/2).
+    """Export per-robot kinematics YAML from an xArm controller; returns exit code (0/1).
 
     ``source="fk"`` (default and only supported source) identifies joint origins from controller
     forward kinematics. ``source="register8"`` is explicitly rejected without silent fallback.
     """
     if source == "fk":
         fk_kwargs = {"settle_timeout_s": timeout} if timeout is not None else {}
-        return export_controller_fk_calibration(robot_ip, output_dir, suffix=suffix, force=force, **fk_kwargs)
+        return export_controller_fk_calibration(robot_ip, output_dir, **fk_kwargs)
     if source == "register8":
         raise ValueError(
             "online source='register8' was removed because port-502 register 0x08 is inaccurate on "

@@ -558,8 +558,6 @@ def _run_hardware_manipulation(command: str, args, config) -> tuple[int, dict]:
     ip = resolve_xarm_ip(args.ip)
     if not ip:
         raise SafetyError(f"mode={mode!r} requires --ip or XARM_IP")
-    if not args.calibration:
-        raise SafetyError(f"mode={mode!r} requires --calibration YAML")
     if mode == "real" and not args.confirm_real:
         raise SafetyError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
@@ -693,7 +691,10 @@ def manipulation_main(command, argv=None):
     parser.add_argument("--mode", choices=MODES, default=None,
                         help="execution mode: sim (default), dry-run, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
-    parser.add_argument("--calibration", help="robot-bound kinematic calibration YAML")
+    parser.add_argument(
+        "--calibration",
+        help="optional robot-bound kinematic calibration YAML (auto-synced from controller FK in sdk-sim/real)",
+    )
     parser.add_argument(
         "--joint-friction", choices=JOINT_FRICTION_MODES, default=None,
         help=(
@@ -777,13 +778,15 @@ def manipulation_main(command, argv=None):
         resolved_collision_sensitivity = (
             0 if args.collision_sensitivity is None else args.collision_sensitivity
         )
+        offline_calib = None
         offline_sn: str | None = None
         if effective_mode not in ("sdk-sim", "real") and args.calibration:
             from ..calibration import load_kinematics_calibration
 
-            offline_sn = load_kinematics_calibration(
+            offline_calib = load_kinematics_calibration(
                 args.calibration, robot=config.robot
-            ).serial_number
+            )
+            offline_sn = offline_calib.serial_number
         joint_dynamics = (
             None
             if effective_mode in ("sdk-sim", "real")
@@ -819,13 +822,18 @@ def manipulation_main(command, argv=None):
                 report_data = {"error": f"{type(exc).__name__}: {exc}"}
         else:
             try:
+                sim_kwargs: dict[str, Any] = {
+                    "viewer": not args.headless and not args.dry_run,
+                    "start": TASK_START,
+                    "joint_dynamics": joint_dynamics,
+                    "collision_sensitivity": resolved_collision_sensitivity,
+                    "collision_rebound": bool(args.collision_rebound),
+                }
+                if offline_calib is not None:
+                    sim_kwargs["calibration"] = offline_calib
                 with task.SimRobot(
                     config.scene_spec(),
-                    viewer=not args.headless and not args.dry_run,
-                    start=TASK_START,
-                    joint_dynamics=joint_dynamics,
-                    collision_sensitivity=resolved_collision_sensitivity,
-                    collision_rebound=bool(args.collision_rebound),
+                    **sim_kwargs,
                 ) as robot:
                     run = task.run_pick_place if command == "pick-place" else task.run_box_pack
                     outcome = run(robot, config, cycles=args.cycles,

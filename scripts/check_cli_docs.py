@@ -28,7 +28,21 @@ CONTROLLED_CLI_DOCS = (
 
 # Retired flags that must never appear in active fenced-code CLI examples.
 RETIRED_CLI_SNIPPETS: tuple[tuple[str, str], ...] = (
-    ("--nominal-urdf", "removed in 0.3.0; use --no-calibration or --nominal-model"),
+    (
+        "--nominal-urdf",
+        "removed in 0.3.0; offline simulation uses nominal MJCF and hardware auto-syncs from controller FK",
+    ),
+    (
+        "--no-calibration",
+        "removed; offline simulation defaults to nominal MJCF and hardware auto-syncs from controller FK",
+    ),
+    (
+        "--nominal-model",
+        "removed; offline simulation defaults to nominal MJCF and hardware auto-syncs from controller FK",
+    ),
+    ("--force-kinematics", "removed; unsupported SN batches are strictly rejected"),
+    ("--kinematics-suffix", "removed; calibrations use full SN filenames (<robot>_kinematics_<SN>.yaml)"),
+    ("--kinematics-yaml-dir", "removed; calibrations use only the project calibrations/ directory"),
     ("--source register8", "removed in 0.3.0; online export uses --source fk"),
     ("--urdf-path", "removed after dropping Pinocchio backend"),
     ("--reference-backend pinocchio", "removed after dropping Pinocchio backend"),

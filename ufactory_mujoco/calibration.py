@@ -27,6 +27,7 @@ import yaml
 
 from ._rotations import matrix_to_rpy as matrix_to_rpy, pose_to_se3, rpy_to_matrix as rpy_to_matrix, se3_to_pose
 from ._sdk import open_xarm_sdk, parse_tcp_load, strict_int as _strict_int
+from .joint_dynamics import arm_for_model_name, model_name
 from .robots import ARMS, ConfigError, is_valid_serial_number, resolve_robot_alias
 
 _CALIBRATION_ROOT_KEYS = frozenset({"robot_key", "serial_number", "units", "joints"})
@@ -34,8 +35,8 @@ _CALIBRATION_IGNORED_VERSION_KEYS = frozenset({"schema_version", "format_version
 _JOINT_AXIS_KEYS = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
 
 # SN positions 3-6 (1-based) = four-digit model code, e.g. XI130505L56A01 -> 1305
-XARM_KINEMATICS_MIN_SN_MODEL_CODE = 1304
-LITE6_KINEMATICS_MIN_SN_MODEL_CODE = 1006
+XARM_MIN_SN_MODEL_CODE = 1305
+LITE6_MIN_SN_MODEL_CODE = 1006
 
 
 class CalibrationError(ConfigError):
@@ -74,26 +75,71 @@ def parse_sn_model_code(sn: str) -> int | None:
     return None
 
 
-def has_per_unit_kinematics_calibration(sn: str, robot_name: str) -> bool:
-    """Whether factory firmware stores per-unit kinematic compensation for this SN."""
+def is_supported_hardware_sn(sn: str, robot_name: str) -> bool:
+    """Whether ``sn`` belongs to a supported hardware batch for ``robot_name``.
+
+    * ``xarm5`` / ``xarm6`` / ``xarm7``: SN model code ``SN[2:6] >= 1305``
+    * ``lite6``: SN model code ``SN[2:6] >= 1006``
+    * ``uf850``: all valid SNs supported (no SN batch limit)
+    """
     key = normalize_robot_key(robot_name)
+    sn_text = (sn or "").strip()
+    if not is_valid_serial_number(sn_text):
+        return False
     if key == "uf850":
         return True
-    code = parse_sn_model_code(sn)
+    code = parse_sn_model_code(sn_text)
     if code is None:
         return False
     if key == "lite6":
-        return code >= LITE6_KINEMATICS_MIN_SN_MODEL_CODE
+        return code >= LITE6_MIN_SN_MODEL_CODE
     if key in ("xarm5", "xarm6", "xarm7"):
-        return code >= XARM_KINEMATICS_MIN_SN_MODEL_CODE
+        return code >= XARM_MIN_SN_MODEL_CODE
     return False
 
 
-def kinematics_suffix_from_sn(sn: str) -> str:
-    """Return the last 6 characters of a valid robot serial number."""
-    if not is_valid_serial_number(sn):
-        raise CalibrationError(f"invalid or incomplete serial number: {sn!r}")
-    return sn.strip()[-6:]
+def validate_supported_hardware_sn(
+    sn: str,
+    robot_name: str,
+    *,
+    error_cls: type[Exception] = CalibrationError,
+) -> str:
+    """Validate SN format and supported hardware batch; return stripped SN or raise ``error_cls``."""
+    key = normalize_robot_key(robot_name)
+    sn_text = (sn or "").strip()
+    if not is_valid_serial_number(sn_text):
+        raise error_cls(f"invalid or incomplete serial number for {key}: {sn!r}")
+    if is_supported_hardware_sn(sn_text, key):
+        return sn_text
+    code = parse_sn_model_code(sn_text)
+    if key == "lite6":
+        raise error_cls(
+            f"unsupported {key} hardware SN {sn_text!r} (model code={code!r}); "
+            f"requires SN model code >= {LITE6_MIN_SN_MODEL_CODE}"
+        )
+    if key in ("xarm5", "xarm6", "xarm7"):
+        raise error_cls(
+            f"unsupported {key} hardware SN {sn_text!r} (model code={code!r}); "
+            f"requires SN model code >= {XARM_MIN_SN_MODEL_CODE}"
+        )
+    raise error_cls(f"unsupported robot {key!r} for hardware SN {sn_text!r}")
+
+
+def default_calibrations_dir() -> Path:
+    """Return the project ``calibrations/`` directory (repo root in a source checkout, else cwd)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    if (repo_root / "pyproject.toml").is_file():
+        return repo_root / "calibrations"
+    return Path.cwd() / "calibrations"
+
+
+def calibration_filename(robot_key: str, serial_number: str) -> str:
+    """Return canonical full-SN calibration filename ``<robot>_kinematics_<SN>.yaml``."""
+    key = normalize_robot_key(robot_key)
+    sn_text = (serial_number or "").strip()
+    if not is_valid_serial_number(sn_text):
+        raise CalibrationError(f"invalid or incomplete serial number: {serial_number!r}")
+    return f"{key}_kinematics_{sn_text}.yaml"
 
 
 def get_robot_sn(arm: Any) -> str:
@@ -381,9 +427,7 @@ def load_kinematics_calibration(
                 f"{path}: calibration robot_key {robot_key!r} does not match requested {expected_robot!r}"
             )
 
-    file_sn = str(data["serial_number"]).strip()
-    if file_sn != "NOMINAL" and not is_valid_serial_number(file_sn):
-        raise CalibrationError(f"{path}: serial_number must be complete (>= 8 chars), got {file_sn!r}")
+    file_sn = validate_supported_hardware_sn(str(data["serial_number"]).strip(), robot_key)
     if serial_number is not None:
         expected_sn = str(serial_number).strip()
         if file_sn != expected_sn:
@@ -435,6 +479,14 @@ def quat_wxyz_to_rpy(quat: Sequence[float] | np.ndarray) -> np.ndarray:
     return matrix_to_rpy(mat.reshape(3, 3))
 
 
+def _se3_inv(mat: np.ndarray) -> np.ndarray:
+    inv = np.eye(4, dtype=np.float64)
+    r_t = mat[:3, :3].T
+    inv[:3, :3] = r_t
+    inv[:3, 3] = -r_t @ mat[:3, 3]
+    return inv
+
+
 def pose_flange_to_tcp(
     flange_pose_mm_rad: Sequence[float] | np.ndarray,
     tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
@@ -452,33 +504,50 @@ def pose_tcp_to_flange(
     """Transform controller TCP pose ``[x_mm, y_mm, z_mm, r, p, y]`` back to flange frame."""
     if tcp_offset_mm_rad is None:
         return np.asarray(tcp_pose_mm_rad, dtype=np.float64).reshape(6).copy()
-    t_tcp = pose_to_se3(tcp_pose_mm_rad)
-    t_offset = pose_to_se3(tcp_offset_mm_rad)
-    t_offset_inv = np.eye(4, dtype=np.float64)
-    r_T = t_offset[:3, :3].T
-    t_offset_inv[:3, :3] = r_T
-    t_offset_inv[:3, 3] = -r_T @ t_offset[:3, 3]
-    return se3_to_pose(t_tcp @ t_offset_inv)
+    return se3_to_pose(pose_to_se3(tcp_pose_mm_rad) @ _se3_inv(pose_to_se3(tcp_offset_mm_rad)))
 
 
 def flange_m_quat_to_tcp_mm_rpy(
     pos_m: Sequence[float] | np.ndarray,
     quat_wxyz: Sequence[float] | np.ndarray,
     tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
+    world_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> np.ndarray:
-    """Convert MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)`` to controller TCP ``[mm, rad]``."""
+    """Convert MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)`` to controller SDK ``[mm, rad]``.
+
+    Applies ``T_sdk = T_world @ T_flange @ T_tcp`` using extrinsic XYZ Euler angles.
+    """
     pos_mm = np.asarray(pos_m, dtype=np.float64).reshape(3) * 1000.0
     rpy = quat_wxyz_to_rpy(quat_wxyz)
     flange = np.concatenate([pos_mm, rpy])
-    return pose_flange_to_tcp(flange, tcp_offset_mm_rad)
+    if tcp_offset_mm_rad is None and world_offset_mm_rad is None:
+        return flange
+    t_pose = pose_to_se3(flange)
+    if tcp_offset_mm_rad is not None:
+        t_pose = t_pose @ pose_to_se3(tcp_offset_mm_rad)
+    if world_offset_mm_rad is not None:
+        t_pose = pose_to_se3(world_offset_mm_rad) @ t_pose
+    return se3_to_pose(t_pose)
 
 
 def tcp_mm_rpy_to_flange_m_quat(
     tcp_pose_mm_rad: Sequence[float] | np.ndarray,
     tcp_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
+    world_offset_mm_rad: Sequence[float] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Convert controller TCP ``[mm, rad]`` to MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)``."""
-    flange = pose_tcp_to_flange(tcp_pose_mm_rad, tcp_offset_mm_rad)
+    """Convert controller SDK pose ``[mm, rad]`` to MuJoCo ``attachment_site`` ``(pos_m, quat_wxyz)``.
+
+    Applies ``T_flange = inv(T_world) @ T_sdk @ inv(T_tcp)`` using extrinsic XYZ Euler angles.
+    """
+    if tcp_offset_mm_rad is None and world_offset_mm_rad is None:
+        flange = np.asarray(tcp_pose_mm_rad, dtype=np.float64).reshape(6).copy()
+    else:
+        t_pose = pose_to_se3(tcp_pose_mm_rad)
+        if world_offset_mm_rad is not None:
+            t_pose = _se3_inv(pose_to_se3(world_offset_mm_rad)) @ t_pose
+        if tcp_offset_mm_rad is not None:
+            t_pose = t_pose @ _se3_inv(pose_to_se3(tcp_offset_mm_rad))
+        flange = se3_to_pose(t_pose)
     pos_m = flange[:3] / 1000.0
     quat = rpy_to_quat_wxyz(float(flange[3]), float(flange[4]), float(flange[5]))
     return pos_m, quat
@@ -490,14 +559,33 @@ def apply_calibration_to_model(
     data: mujoco.MjData | None = None,
 ) -> None:
     """Patch a MuJoCo model in-place with per-unit joint origin calibration."""
-    dof = ARMS[calibration.robot_key].dof
+    key = normalize_robot_key(calibration.robot_key)
+    mname = model_name(model)
+    target_arm = arm_for_model_name(mname)
+    if target_arm != key:
+        raise CalibrationError(
+            f"calibration robot_key {key!r} does not match MuJoCo model {mname!r} "
+            f"(detected arm {target_arm!r})"
+        )
+    dof = ARMS[key].dof
+    extra_joint = f"joint{dof + 1}"
+    if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, extra_joint) >= 0:
+        raise CalibrationError(
+            f"MuJoCo model {mname!r} has unexpected joint {extra_joint!r} for {key} (dof={dof})"
+        )
+    joint_targets: list[tuple[int, dict[str, float]]] = []
     for idx in range(1, dof + 1):
         joint_name = f"joint{idx}"
         joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
         if joint_id < 0:
             raise CalibrationError(f"MuJoCo model is missing calibrated joint {joint_name!r}")
-        body_id = int(model.jnt_bodyid[joint_id])
-        params = calibration.joints[joint_name]
+        if int(model.jnt_type[joint_id]) != int(mujoco.mjtJoint.mjJNT_HINGE):
+            raise CalibrationError(
+                f"MuJoCo model joint {joint_name!r} is not a hinge joint "
+                f"(type={int(model.jnt_type[joint_id])})"
+            )
+        joint_targets.append((int(model.jnt_bodyid[joint_id]), calibration.joints[joint_name]))
+    for body_id, params in joint_targets:
         model.body_pos[body_id] = (params["x"], params["y"], params["z"])
         model.body_quat[body_id] = rpy_to_quat_wxyz(
             params["roll"], params["pitch"], params["yaw"]

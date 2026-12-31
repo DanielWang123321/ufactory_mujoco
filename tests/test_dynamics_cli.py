@@ -8,11 +8,13 @@ import numpy as np
 import pytest
 from _helpers import (
     SYNTHETIC_XARM6_SN,
+    FakeXArmAPI,
     init_manual_real_session as _init_manual_session,
     load_jsonl_records as _load_jsonl,
     make_mock_arm_api,
     make_mock_real_session,
     make_sim_session_mock_arm as _make_sim_session_mock_arm,
+    synthetic_calibration_path,
     wire_fake_sdk_session as _wire_fake_sdk_session,
     write_synthetic_calibration_yaml,
 )
@@ -33,6 +35,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ALL_ROBOTS = ("xarm5", "xarm6", "xarm7", "lite6", "uf850")
 
 
+def _calib(sn: str = "XI130505L56A01") -> str:
+    return str(synthetic_calibration_path("xarm6", serial_number=sn, perturb=False))
+
+
 def test_cli_hardware_check_rejects_retired_clear_flags_and_nonzero_tcp_offset(monkeypatch, tmp_path, capsys):
     for retired_args in (
         ["--clear-tcp-offset"],
@@ -48,7 +54,6 @@ def test_cli_hardware_check_rejects_retired_clear_flags_and_nonzero_tcp_offset(m
         assert "never modifies controller settings" in capsys.readouterr().err
 
     # Even when SDK FK reports safe EE z > 0 (+300 mm), any non-zero tcp_offset is refused read-only.
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
     fake_session.arm.get_forward_kinematics.return_value = (0, [207.0, 0.0, 300.0, 3.14, 0.0, 0.0])
@@ -62,7 +67,8 @@ def test_cli_hardware_check_rejects_retired_clear_flags_and_nonzero_tcp_offset(m
             "--ip",
             "192.168.1.60",
             "--confirm-real",
-            "--nominal-model",
+            "--calibration",
+            _calib(),
             "--poses",
             "0,9",
             "--report",
@@ -108,7 +114,6 @@ def test_hold_current_only_is_strictly_read_only_and_prints_non_bare_notes(monke
         )
     assert exc_clear.value.code == 2
 
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.is_simulation_robot = True
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 48.0]]  # zero mass but non-zero CoM
@@ -121,7 +126,7 @@ def test_hold_current_only_is_strictly_read_only_and_prints_non_bare_notes(monke
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--calibration", _calib(), "--poses", "0"]
     )
     out = capsys.readouterr().out
     assert rc == 0
@@ -141,7 +146,6 @@ def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeyp
     monkeypatch.setattr("ufactory_mujoco.safety.READY_SETTLE_S", 0.0)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
     def _run_rejected(configure_fn, expected_msg: str, extra_cli: list[str] | None = None) -> None:
         sess = make_mock_real_session()
@@ -152,7 +156,7 @@ def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeyp
             rc = dyn_cli.cli_hardware_check(
                 [
                     "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-                    "--nominal-model", "--poses", "0",
+                    "--calibration", _calib(), "--poses", "0",
                     "--report", str(tmp_path / "rejected.csv"),
                     *(extra_cli or []),
                 ]
@@ -230,7 +234,7 @@ def test_cli_hardware_check_precheck_matrix_and_zero_write_sim_collision(monkeyp
         rc_cur = dyn_cli.cli_hardware_check(
             [
                 "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-                "--nominal-model", "--torque-source", "current", "--poses", "0",
+                "--calibration", _calib(), "--torque-source", "current", "--poses", "0",
                 "--no-return-home", "--report", str(tmp_path / "cur_tau1_ok.csv"),
             ]
         )
@@ -276,7 +280,6 @@ def test_cli_hardware_check_verifies_before_enabling_motion(monkeypatch, tmp_pat
     calib_path = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: SYNTHETIC_XARM6_SN)
 
     bad_session = make_mock_real_session()
     bad_session.arm.get_robot_sn.return_value = (0, "XI130505OTHER1")
@@ -304,7 +307,7 @@ def test_cli_hardware_check_verifies_before_enabling_motion(monkeypatch, tmp_pat
         dyn_cli.cli_hardware_check(
             [
                 "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-                "--nominal-model", "--poses", "0",
+                "--calibration", _calib(), "--poses", "0",
                 "--report", str(tmp_path / "err_bad.csv"),
             ]
         )
@@ -319,7 +322,6 @@ def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(
 
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     fake_session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
@@ -345,7 +347,7 @@ def test_cli_hardware_check_ctrl_c_stops_without_return_home_and_writes_partial(
     jsonl_path = tmp_path / "partial.jsonl"
     rc = dyn_cli.cli_hardware_check(
         [
-            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model",
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
             "--poses", "0,1", "--report", str(csv_path), "--jsonl-report", str(jsonl_path),
         ]
     )
@@ -463,7 +465,6 @@ def test_sim_collision_check_decouples_confirm_real_checks_stillness_and_faults(
 
 
 def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.tcp_offset = [0.0] * 6
@@ -485,7 +486,7 @@ def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monk
 
     # Hold-current-only succeeds strictly read-only and prints F/T telemetry
     rc_hold = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--calibration", _calib(), "--poses", "0"]
     )
     assert rc_hold == 0
     out_hold = capsys.readouterr().out
@@ -501,7 +502,8 @@ def test_cli_hardware_check_blocks_enabled_ft_sensor_and_hold_only_reads_ft(monk
             "--ip",
             "192.0.2.1",
             "--confirm-real",
-            "--nominal-model",
+            "--calibration",
+            _calib(),
             "--poses",
             "0",
             "--report",
@@ -521,7 +523,6 @@ def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, 
 
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     fake_session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
@@ -535,7 +536,7 @@ def test_cli_hardware_check_fails_when_return_home_fails(monkeypatch, tmp_path, 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
         [
-            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model",
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
             "--poses", "0", "--report", str(tmp_path / "rh_fail.csv"),
         ]
     )
@@ -567,13 +568,12 @@ def test_ctrl_c_preserves_stop_with_zero_config_writes(monkeypatch, tmp_path, ca
     arm.set_servo_angle.side_effect = interrupt_on_move
     _wire_fake_sdk_session(monkeypatch, arm)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-            "--nominal-model", "--poses", "0",
+            "--calibration", _calib(), "--poses", "0",
             "--report", str(tmp_path / "ctrl_c_real_session.csv"),
         ]
     )
@@ -595,7 +595,6 @@ def test_ctrl_c_preserves_stop_with_zero_config_writes(monkeypatch, tmp_path, ca
 def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_check(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("ufactory_mujoco.calibration.time.sleep", lambda *_a: None)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.get_robot_sn.return_value = (0, "XI130505L56A01")
     fake_session.arm.get_forward_kinematics.return_value = (0, [300.0, 0.0, 300.0, 3.14, 0.0, 0.0])
@@ -634,7 +633,7 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_check(mo
         capsys.readouterr()
         rc = dyn_cli.cli_hardware_check(
             [
-                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model",
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
                 "--poses", "0,1", "--report", str(tmp_path / f"pd_abort_{expected_status}.csv"),
                 "--jsonl-report", str(jsonl_path),
             ]
@@ -676,7 +675,7 @@ def test_cli_hardware_check_aborts_immediately_when_first_pose_fails_pd_check(mo
     capsys.readouterr()
     rc2 = dyn_cli.cli_hardware_check(
         [
-            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model",
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
             "--poses", "0,1", "--report", str(tmp_path / "pd_second_blocked.csv"),
         ]
     )
@@ -791,13 +790,12 @@ def test_r02_cli_hardware_check_ctrl_c_during_return_home_preserves_stop(monkeyp
     arm.set_servo_angle.side_effect = servo_move
     _wire_fake_sdk_session(monkeypatch, arm)
     monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
     capsys.readouterr()
     rc = dyn_cli.cli_hardware_check(
         [
             "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-            "--nominal-model", "--sample-duration", "0.05",
+            "--calibration", _calib(), "--sample-duration", "0.05",
             "--poses", "0", "--report", str(tmp_path / "r02_return_home_ctrl_c.csv"),
         ]
     )
@@ -920,13 +918,12 @@ def test_r08_ctrl_c_disconnects_cleanly_when_status_reads_raise(monkeypatch, tmp
         arm.set_servo_angle.side_effect = interrupt_move
         _wire_fake_sdk_session(monkeypatch, arm)
         monkeypatch.setattr("ufactory_mujoco.controller_fk.time.sleep", lambda *_a: None)
-        monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
 
         capsys.readouterr()
         rc = dyn_cli.cli_hardware_check(
             [
                 "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-                "--nominal-model", "--poses", "0",
+                "--calibration", _calib(), "--poses", "0",
                 "--report", str(tmp_path / f"r08_{label}.csv"),
             ]
         )
@@ -1027,7 +1024,6 @@ def test_p0_read_err_warn_and_settings_drop_non_finite_fields():
 def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
     from ufactory_mujoco.dynamics import ArmDynamics
 
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: "XI130505L56A01")
     fake_session = make_mock_real_session()
     fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
     fake_session.arm.get_report_tau_or_i.return_value = (0, 1)
@@ -1043,7 +1039,7 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--calibration", _calib(), "--poses", "0"]
     )
     assert rc == 0
     out1 = capsys.readouterr().out
@@ -1052,7 +1048,7 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
 
     fake_session.get_joints_torque.return_value = None
     rc2 = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--calibration", _calib(), "--poses", "0"]
     )
     assert rc2 == 0
     out2 = capsys.readouterr().out
@@ -1060,7 +1056,6 @@ def test_hold_current_only_respects_report_tau_or_i_units(monkeypatch, capsys):
 
 
 def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
     monkeypatch.setattr(
         dyn_cli,
         "_run_sim_samples",
@@ -1072,54 +1067,62 @@ def test_m3_hold_current_only_skips_sim_samples(monkeypatch):
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--nominal-model", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--calibration", _calib(), "--poses", "0"]
     )
     assert rc == 0
     fake_session.disconnect.assert_called_once()
 
 
 
-def test_dynamics_cli_no_calibration_alias_and_mutual_exclusion(monkeypatch, tmp_path):
-    """dynamics-hardware-check and dynamics-sim-check accept --no-calibration and reject conflicts."""
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
+def test_dynamics_cli_auto_sync_and_retired_flags(monkeypatch, tmp_path):
+    """dynamics-hardware-check auto-syncs, sim-check defaults nominal, and retired flags exit 2."""
+    calib_dir = tmp_path / "calibs"
+    monkeypatch.setattr("ufactory_mujoco.controller_fk.default_calibrations_dir", lambda: calib_dir)
+    monkeypatch.setattr("time.sleep", lambda *_a: None)
+
+    fake_arm = FakeXArmAPI(sn=SYNTHETIC_XARM6_SN)
+    fake_arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
+    fake_arm.tcp_offset = [0.0] * 6
     fake_session = make_mock_real_session()
-    fake_session.arm.tcp_load = [0.0, [0.0, 0.0, 0.0]]
-    fake_session.arm.get_report_tau_or_i.return_value = (0, 0)
+    fake_session.arm = fake_arm
     fake_session.get_joint_states.return_value = (np.zeros(6), np.zeros(6), np.zeros(6))
     fake_session.get_joints_torque.return_value = np.zeros(6)
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
 
     rc_hw = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--no-calibration", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", "--poses", "0"]
     )
     assert rc_hw == 0
+    assert (calib_dir / f"xarm6_kinematics_{SYNTHETIC_XARM6_SN}.yaml").is_file()
 
     rc_sim = dyn_cli.cli_sim_check(
-        ["--robot", "xarm6", "--no-calibration", "--random-count", "0", "--report", str(tmp_path / "sim.csv")]
+        ["--robot", "xarm6", "--random-count", "0", "--report", str(tmp_path / "sim.csv")]
     )
     assert rc_sim == 0
     assert (tmp_path / "sim.csv").is_file()
 
-    calib_yaml = write_synthetic_calibration_yaml(tmp_path, "xarm6", serial_number=SYNTHETIC_XARM6_SN)
-    for bad_flag in ("--no-calibration", "--nominal-model"):
-        for conflict_args in (["--kinematics-yaml", str(calib_yaml)], ["--kinematics-suffix", "TEST06"]):
-            with pytest.raises(SystemExit) as exc_hw:
-                dyn_cli.cli_hardware_check(
-                    [
-                        "--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only",
-                        bad_flag, *conflict_args, "--poses", "0",
-                    ]
-                )
-            assert exc_hw.value.code == 2
+    for bad_flag in (
+        ["--no-calibration"],
+        ["--nominal-model"],
+        ["--kinematics-suffix", "TEST06"],
+        ["--kinematics-yaml-dir", str(tmp_path)],
+        ["--force-kinematics"],
+        ["--nominal-urdf"],
+    ):
+        with pytest.raises(SystemExit) as exc_hw:
+            dyn_cli.cli_hardware_check(
+                ["--robot", "xarm6", "--ip", "192.0.2.1", "--hold-current-only", *bad_flag, "--poses", "0"]
+            )
+        assert exc_hw.value.code == 2
 
-            with pytest.raises(SystemExit) as exc_sim:
-                dyn_cli.cli_sim_check(["--robot", "xarm6", bad_flag, *conflict_args, "--random-count", "0"])
-            assert exc_sim.value.code == 2
+        with pytest.raises(SystemExit) as exc_sim:
+            dyn_cli.cli_sim_check(["--robot", "xarm6", *bad_flag, "--random-count", "0"])
+        assert exc_sim.value.code == 2
 
-    # F1: removed --nominal-urdf alias fails with exit code 2.
-    with pytest.raises(SystemExit) as exc_removed:
-        dyn_cli.cli_sim_check(["--robot", "xarm6", "--nominal-urdf", "--random-count", "0"])
-    assert exc_removed.value.code == 2
+    for bad_export_flag in (["--suffix", "TEST06"], ["--force"]):
+        with pytest.raises(SystemExit) as exc_exp:
+            dyn_cli.cli_export_calibration(["192.0.2.1", *bad_export_flag])
+        assert exc_exp.value.code == 2
 
     # Removed Pinocchio CLI flags and conflicting --require-reference + --reference-backend none fail with exit 2.
     for bad_args in (
@@ -1177,7 +1180,6 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
     fake_session._stopped = False
     fake_session.sample_at_hold.side_effect = PreMotionCheckError("drift wp1", step_index=1)
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *a, **kw: fake_session)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
     monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", tmp_path / "reports")
     monkeypatch.setattr(dyn_cli, "_hardware_path_reasons_by_waypoint", lambda **kw: [])
     monkeypatch.setattr(dyn_cli, "_validate_hardware_preconditions", lambda *a, **kw: True)
@@ -1190,7 +1192,7 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
     capsys.readouterr()
     rc_drift = dyn_cli.cli_hardware_check(
         [
-            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--no-calibration",
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
             "--poses", "0", "--sample-duration", "0.05", "--sample-poll", "0.05",
             "--no-return-home",
         ]
@@ -1236,7 +1238,7 @@ def test_m02_waypoint1_drift_stops_and_exit_config_drift_fails_cli(monkeypatch, 
         capsys.readouterr()
         rc_cfg = dyn_cli.cli_hardware_check(
             [
-                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--no-calibration",
+                "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", _calib(),
                 "--poses", "0", "--sample-duration", "0.05", "--sample-poll", "0.05",
                 "--no-return-home",
             ]
@@ -1253,18 +1255,22 @@ def test_m09_dry_run_skips_sn_and_monkeypatch_binds_and_l04_l05_session(monkeypa
     """M09-1/M09-4/L04/L05: dry-run skips SN fetch; monkeypatching cli globals works; init KI & print_config."""
     from ufactory_mujoco.dynamics.connection import XArmConnection
 
-    # M09-1: --ip with --dry-run must NOT call fetch_robot_sn_from_ip.
+    # M09-1: --ip with --dry-run must NOT open an SDK connection or XArmConnection.
     monkeypatch.setattr(
         dyn_cli,
-        "fetch_robot_sn_from_ip",
-        lambda _ip: (_ for _ in ()).throw(AssertionError("dry-run must not connect for SN")),
+        "open_xarm_sdk",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("dry-run must not connect for SN")),
+    )
+    monkeypatch.setattr(
+        "ufactory_mujoco.dynamics.connection.XArmConnection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("dry-run must not connect")),
     )
     custom_root = tmp_path / "mp_reports"
     plot_calls: list[Path] = []
     monkeypatch.setattr(dyn_cli, "DEFAULT_REPORT_ROOT", custom_root)
     monkeypatch.setattr(dyn_cli, "write_torque_plot", lambda _res, p, **_kw: (plot_calls.append(Path(p)), True)[1])
     rc = dyn_cli.cli_hardware_check(
-        ["--robot", "xarm6", "--ip", "192.0.2.99", "--dry-run", "--no-calibration", "--poses", "0"]
+        ["--robot", "xarm6", "--ip", "192.0.2.99", "--dry-run", "--poses", "0"]
     )
     assert rc == 0
     assert plot_calls and custom_root in plot_calls[0].parents
@@ -1411,13 +1417,13 @@ def test_bare_arm_precheck_waits_for_initial_report_and_blocks_late_changes(monk
     arm_mid.set_state.side_effect = _enable_then_external_change
     arm_mid.get_state.side_effect = lambda: (0, arm_mid.state)
     _wire_fake_sdk_session(monkeypatch, arm_mid)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda _ip: SYNTHETIC_XARM6_SN)
 
     with pytest.raises(SafetyError, match="controller settings changed before motion start.*gravity_direction"):
         dyn_cli.cli_hardware_check(
             [
                 "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real",
-                "--no-calibration", "--poses", "0", "--report", str(tmp_path / "mid_enable_drift.csv"),
+                "--calibration", _calib(SYNTHETIC_XARM6_SN), "--poses", "0",
+                "--report", str(tmp_path / "mid_enable_drift.csv"),
             ]
         )
     arm_mid.set_servo_angle.assert_not_called()

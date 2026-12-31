@@ -35,6 +35,7 @@ from .calibration import (
     read_tcp_offset,
     read_tcp_offset_settled,
     rpy_to_matrix,
+    validate_supported_hardware_sn,
 )
 from .kinematics import fk_pose
 from .planning import CollisionChecker
@@ -420,7 +421,7 @@ def verify_controller_robot(arm: Any, robot: str) -> str:
 
 
 def verify_controller_identity(arm: Any, robot: str) -> str:
-    """Verify controller health, device type, and return its serial number."""
+    """Verify controller health, device type, SN batch support, and return its serial number."""
     robot_key = normalize_robot_key(robot)
     assert_controller_healthy(arm)
     try:
@@ -428,7 +429,10 @@ def verify_controller_identity(arm: Any, robot: str) -> str:
     except CalibrationError as exc:
         raise SafetyError(str(exc)) from exc
     verify_controller_robot(arm, robot_key)
-    return sn
+    try:
+        return validate_supported_hardware_sn(sn, robot_key, error_cls=SafetyError)
+    except CalibrationError as exc:
+        raise SafetyError(str(exc)) from exc
 
 
 def verify_hardware_identity_and_calibration(

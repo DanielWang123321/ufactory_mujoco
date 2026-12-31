@@ -510,7 +510,9 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
     sample_at_hold = session.sample_at_hold.side_effect
     measured_offset = np.array([0.0, 0.001, 0.0, 0.0, 0.0, 0.0])
     session.sample_at_hold.side_effect = lambda q, **kw: sample_at_hold(np.asarray(q) + measured_offset, **kw)
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A01")
+    from _helpers import synthetic_calibration_path
+
+    calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A01", perturb=False)
     monkeypatch.setattr(
         dyn_cli,
         "RT30000Client",
@@ -519,7 +521,7 @@ def test_hardware_check_current_source_uses_the_friction_band(monkeypatch, tmp_p
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: session)
     jsonl = tmp_path / "check.jsonl"
     rc = dyn_cli.cli_hardware_check([
-        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0,1",
+        "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", str(calib_path), "--poses", "0,1",
         "--torque-source", "current", "--report", str(tmp_path / "check.csv"), "--jsonl-report", str(jsonl),
     ])
     assert rc == expect_rc
@@ -592,12 +594,14 @@ def test_hardware_check_rejects_a_calibration_for_another_unit(monkeypatch, tmp_
     data["joints"].pop("joint7")
     good = _write_yaml(tmp_path / "unit_xarm6.yaml", data)
     session = fake_hardware_session(lambda q: np.zeros(6))
+    from _helpers import synthetic_calibration_path
+
+    calib_path = synthetic_calibration_path("xarm6", serial_number="XI130505L56A99", perturb=False)
     session.arm.get_robot_sn.return_value = (0, "XI130505L56A99")
-    monkeypatch.setattr(dyn_cli, "fetch_robot_sn_from_ip", lambda ip: "XI130505L56A99")
     monkeypatch.setattr("ufactory_mujoco.dynamics.connection.XArmConnection", lambda *args, **kwargs: session)
     with pytest.raises(jd.JointDynamicsError, match="SN|serial_number"):
         dyn_cli.cli_hardware_check([
-            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--nominal-model", "--poses", "0",
+            "--robot", "xarm6", "--ip", "192.0.2.1", "--confirm-real", "--calibration", str(calib_path), "--poses", "0",
             "--dynamics-calibration", str(good), "--report", str(tmp_path / "c.csv"),
             "--jsonl-report", str(tmp_path / "c.jsonl"),
         ])

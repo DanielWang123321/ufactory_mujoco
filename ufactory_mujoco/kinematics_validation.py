@@ -13,17 +13,17 @@ import mujoco
 import numpy as np
 
 from ._rotations import rotation_angle
-from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk
+from ._sdk import connect_xarm_sdk, disconnect_xarm_sdk, is_xarm_sdk_instance
 from .calibration import (
     KinematicsCalibration,
-    apply_calibration_to_model,
     flange_m_quat_to_tcp_mm_rpy,
-    has_per_unit_kinematics_calibration,
     normalize_robot_key,
     read_tcp_offset_settled,
     rpy_to_matrix,
     tcp_mm_rpy_to_flange_m_quat,
 )
+from .compose import load_model
+from .controller_fk import read_world_offset, sync_controller_calibration
 from .kinematics import fk_pose, solve_ik
 from .robots import ARMS, model_dir
 from .safety import (
@@ -86,62 +86,31 @@ def _rpy_geodesic_diff_deg(rpy_a_rad: np.ndarray, rpy_b_rad: np.ndarray) -> floa
     return math.degrees(rotation_angle(rpy_to_matrix(*rpy_a_rad), rpy_to_matrix(*rpy_b_rad)))
 
 
-def validate_fk_ik_with_controller(
+def _evaluate_model_fk_ik(
     arm: Any,
+    model: mujoco.MjModel,
     *,
-    robot: str = "xarm6",
-    calibration: KinematicsCalibration | str | Path | None = None,
-    pos_tol_mm: float = PASS_POS_MM,
-    rpy_tol_deg: float = PASS_RPY_DEG,
-    settle_timeout_s: float = 2.0,
-) -> dict[str, Any]:
-    """Compare calibrated (or standard default) MuJoCo FK/IK against controller SDK FK/IK (read-only)."""
-    robot_key = normalize_robot_key(robot)
-    calib: KinematicsCalibration | None
-    if calibration is not None:
-        sn, calib = verify_hardware_identity_and_calibration(
-            arm, robot=robot_key, calibration_path=calibration
-        )
-    else:
-        sn = verify_controller_identity(arm, robot_key)
-        calib = None
-        if has_per_unit_kinematics_calibration(sn, robot_key):
-            print(
-                f"[WARN] SN {sn} usually has factory kinematics compensation; checking against the "
-                "standard uncalibrated model (expect ~2-4 mm FK/IK difference). "
-                "Run: ufactory-mujoco export-calibration <IP> --output-dir calibrations",
-                file=sys.stderr,
-            )
-
-    dof = ARMS[robot_key].dof
-    site_name = ARMS[robot_key].tcp_site
-    xml_path = model_dir(robot_key) / f"{robot_key}.xml"
-    model = mujoco.MjModel.from_xml_path(str(xml_path))
+    site_name: str,
+    dof: int,
+    poses_and_sdk: list[tuple[str, np.ndarray, np.ndarray]],
+    tcp_offset: np.ndarray,
+    world_offset: np.ndarray,
+    pos_tol_mm: float,
+    rpy_tol_deg: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     data = mujoco.MjData(model)
-    if calib is not None:
-        apply_calibration_to_model(model, calib, data)
-    else:
-        mujoco.mj_forward(model, data)
     eval_data = data
-
-    tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
-    current_q = read_measured_arm_joint_positions(arm, dof)
-    poses = default_validation_poses(robot_key, current_q=current_q)
+    mujoco.mj_forward(model, data)
 
     fk_results: list[dict[str, Any]] = []
     ik_results: list[dict[str, Any]] = []
     failures: list[str] = []
 
-    for name, q in poses:
-        code_fk, sdk_pose_raw = arm.get_forward_kinematics(
-            q.tolist(), input_is_radian=True, return_is_radian=True
-        )
-        if int(code_fk) != 0:
-            raise SafetyError(f"controller get_forward_kinematics({name}) failed: code={code_fk}")
-        sdk_tcp = np.asarray(sdk_pose_raw[:6], dtype=np.float64)
-
+    for name, q, sdk_tcp in poses_and_sdk:
         mj_pos_m, mj_quat = fk_pose(model, data, site_name, q)
-        mj_tcp = flange_m_quat_to_tcp_mm_rpy(mj_pos_m, mj_quat, tcp_offset)
+        mj_tcp = flange_m_quat_to_tcp_mm_rpy(
+            mj_pos_m, mj_quat, tcp_offset, world_offset_mm_rad=world_offset
+        )
 
         pos_err_mm = float(np.linalg.norm(mj_tcp[:3] - sdk_tcp[:3]))
         rpy_err_deg = _rpy_geodesic_diff_deg(mj_tcp[3:6], sdk_tcp[3:6])
@@ -162,14 +131,18 @@ def validate_fk_ik_with_controller(
         })
 
         # IK cross-check around each pose (perturbed seed)
-        target_flange_m, target_quat = tcp_mm_rpy_to_flange_m_quat(sdk_tcp, tcp_offset)
+        target_flange_m, target_quat = tcp_mm_rpy_to_flange_m_quat(
+            sdk_tcp, tcp_offset, world_offset_mm_rad=world_offset
+        )
         seed_q = np.clip(q + 0.05, model.jnt_range[:dof, 0], model.jnt_range[:dof, 1])
         q_ik, ik_converged = solve_ik(
             model, eval_data, site_name, target_flange_m, target_quat, q_init=seed_q
         )
         q_ik = np.asarray(q_ik[:dof], dtype=np.float64)
         ik_pos_m, ik_quat = fk_pose(model, data, site_name, q_ik)
-        ik_mj_tcp = flange_m_quat_to_tcp_mm_rpy(ik_pos_m, ik_quat, tcp_offset)
+        ik_mj_tcp = flange_m_quat_to_tcp_mm_rpy(
+            ik_pos_m, ik_quat, tcp_offset, world_offset_mm_rad=world_offset
+        )
 
         code_fk2, ik_sdk_raw = arm.get_forward_kinematics(
             q_ik.tolist(), input_is_radian=True, return_is_radian=True
@@ -212,22 +185,91 @@ def validate_fk_ik_with_controller(
             "passed": ik_ok,
         })
 
+    return fk_results, ik_results, failures
+
+
+def validate_fk_ik_with_controller(
+    arm: Any,
+    *,
+    robot: str = "xarm6",
+    calibration: KinematicsCalibration | str | Path | None = None,
+    compare_nominal: bool = False,
+    pos_tol_mm: float = PASS_POS_MM,
+    rpy_tol_deg: float = PASS_RPY_DEG,
+    settle_timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Compare calibrated MuJoCo FK/IK against controller SDK FK/IK (read-only).
+
+    When ``calibration`` is omitted, per-unit joint origins are automatically identified and
+    synced from controller FK into the project ``calibrations/`` directory. When
+    ``compare_nominal=True``, the uncalibrated nominal MJCF model is also evaluated on the same
+    poses and recorded under ``"nominal_comparison"``.
+    """
+    robot_key = normalize_robot_key(robot)
+    if calibration is not None:
+        sn, calib = verify_hardware_identity_and_calibration(
+            arm, robot=robot_key, calibration_path=calibration
+        )
+        calib_status = "explicit"
+    else:
+        verify_controller_identity(arm, robot_key)
+        sn, calib, calib_status = sync_controller_calibration(
+            arm, robot=robot_key, settle_timeout_s=settle_timeout_s
+        )
+
+    dof = ARMS[robot_key].dof
+    site_name = ARMS[robot_key].tcp_site
+    xml_path = model_dir(robot_key) / f"{robot_key}.xml"
+    model = load_model(xml_path, joint_dynamics=None, calibration=calib)
+
+    tcp_offset = read_tcp_offset_settled(arm, timeout_s=settle_timeout_s)
+    if is_xarm_sdk_instance(arm) or hasattr(arm, "world_offset") or hasattr(arm, "_world_offset"):
+        world_offset = read_world_offset(arm, timeout_s=settle_timeout_s)
+    else:
+        world_offset = np.zeros(6, dtype=np.float64)
+    current_q = read_measured_arm_joint_positions(arm, dof)
+    poses = default_validation_poses(robot_key, current_q=current_q)
+
+    poses_and_sdk: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for name, q in poses:
+        code_fk, sdk_pose_raw = arm.get_forward_kinematics(
+            q.tolist(), input_is_radian=True, return_is_radian=True
+        )
+        if int(code_fk) != 0:
+            raise SafetyError(f"controller get_forward_kinematics({name}) failed: code={code_fk}")
+        poses_and_sdk.append((name, q, np.asarray(sdk_pose_raw[:6], dtype=np.float64)))
+
+    fk_results, ik_results, failures = _evaluate_model_fk_ik(
+        arm,
+        model,
+        site_name=site_name,
+        dof=dof,
+        poses_and_sdk=poses_and_sdk,
+        tcp_offset=tcp_offset,
+        world_offset=world_offset,
+        pos_tol_mm=pos_tol_mm,
+        rpy_tol_deg=rpy_tol_deg,
+    )
+
     max_fk_pos = max((r["pos_error_mm"] for r in fk_results), default=0.0)
     max_fk_rpy = max((r["rpy_error_deg"] for r in fk_results), default=0.0)
     max_ik_pos = max((r["pos_error_mm"] for r in ik_results), default=0.0)
     max_ik_rpy = max((r["rpy_error_deg"] for r in ik_results), default=0.0)
     passed = not failures
 
-    return {
+    report: dict[str, Any] = {
         "mode": "read-only-fk-ik",
         "passed": passed,
         "success": passed,
         "completed": True,
         "robot": robot_key,
         "serial_number": sn,
-        "calibration_sha256": None if calib is None else calib.sha256,
-        "calibration_mode": "default" if calib is None else "calibrated",
+        "calibration_sha256": calib.sha256,
+        "calibration_path": str(calib.source_path),
+        "calibration_status": calib_status,
+        "calibration_mode": "calibrated",
         "tcp_offset_mm_rad": tcp_offset.tolist(),
+        "world_offset_mm_rad": world_offset.tolist(),
         "thresholds": {
             "pos_tol_mm": pos_tol_mm,
             "rpy_tol_deg": rpy_tol_deg,
@@ -241,6 +283,32 @@ def validate_fk_ik_with_controller(
         "failures": failures,
     }
 
+    if compare_nominal:
+        nominal_model = load_model(xml_path, joint_dynamics=None, calibration=None)
+        nom_fk, nom_ik, nom_failures = _evaluate_model_fk_ik(
+            arm,
+            nominal_model,
+            site_name=site_name,
+            dof=dof,
+            poses_and_sdk=poses_and_sdk,
+            tcp_offset=tcp_offset,
+            world_offset=world_offset,
+            pos_tol_mm=pos_tol_mm,
+            rpy_tol_deg=rpy_tol_deg,
+        )
+        report["nominal_comparison"] = {
+            "passed": not nom_failures,
+            "max_fk_pos_error_mm": max((r["pos_error_mm"] for r in nom_fk), default=0.0),
+            "max_fk_rpy_error_deg": max((r["rpy_error_deg"] for r in nom_fk), default=0.0),
+            "max_ik_pos_error_mm": max((r["pos_error_mm"] for r in nom_ik), default=0.0),
+            "max_ik_rpy_error_deg": max((r["rpy_error_deg"] for r in nom_ik), default=0.0),
+            "fk": nom_fk,
+            "ik": nom_ik,
+            "failures": nom_failures,
+        }
+
+    return report
+
 
 def main(argv: list[str] | None = None) -> int:
     """Command line entry point; returns 0 when every FK/IK check passes."""
@@ -250,32 +318,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--robot", choices=tuple(ARMS), default="xarm6")
     parser.add_argument("--ip", default=None, help="controller IPv4 address (or XARM_IP)")
-    parser.add_argument("--calibration", type=Path, help="robot-bound calibration YAML")
     parser.add_argument(
-        "--no-calibration",
-        "--nominal-model",
-        dest="no_calibration",
-        action="store_true",
-        help="skip per-unit calibration YAML and check against the standard uncalibrated MJCF model",
+        "--calibration",
+        type=Path,
+        default=None,
+        help="optional robot-bound calibration YAML (default: auto-sync from controller FK)",
     )
+    parser.add_argument("--compare-nominal", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="output JSON report path")
     args = parser.parse_args(argv)
     args.ip = resolve_xarm_ip(args.ip)
 
     if not args.ip:
         print("Error: --ip or XARM_IP is required", file=sys.stderr)
-        return 2
-    if args.calibration is not None and args.no_calibration:
-        print(
-            "Error: --calibration and --no-calibration/--nominal-model are mutually exclusive",
-            file=sys.stderr,
-        )
-        return 2
-    if args.calibration is None and not args.no_calibration:
-        print(
-            "Error: --calibration is required (or pass --no-calibration to check the standard default model)",
-            file=sys.stderr,
-        )
         return 2
 
     arm = None
@@ -284,14 +339,31 @@ def main(argv: list[str] | None = None) -> int:
         report = validate_fk_ik_with_controller(
             arm,
             robot=args.robot,
-            calibration=None if args.no_calibration else args.calibration,
+            calibration=args.calibration,
+            compare_nominal=args.compare_nominal,
         )
-        for fk_row, ik_row in zip(report["fk"], report["ik"], strict=True):
-            print(
-                f"  [{fk_row['pose']:<7}] FK err: {fk_row['pos_error_mm']:.4f} mm / "
-                f"{fk_row['rpy_error_deg']:.4f} deg | "
-                f"IK err: {ik_row['pos_error_mm']:.4f} mm / {ik_row['rpy_error_deg']:.4f} deg"
-            )
+        print(
+            f"calibration: {report['calibration_path']} ({report['calibration_status']})"
+        )
+        if "nominal_comparison" in report:
+            nom = report["nominal_comparison"]
+            for fk_row, ik_row, nfk, nik in zip(
+                report["fk"], report["ik"], nom["fk"], nom["ik"], strict=True
+            ):
+                print(
+                    f"  [{fk_row['pose']:<7}] "
+                    f"CAL FK: {fk_row['pos_error_mm']:.4f} mm / {fk_row['rpy_error_deg']:.4f} deg | "
+                    f"IK: {ik_row['pos_error_mm']:.4f} mm / {ik_row['rpy_error_deg']:.4f} deg  ||  "
+                    f"NOM FK: {nfk['pos_error_mm']:.4f} mm / {nfk['rpy_error_deg']:.4f} deg | "
+                    f"IK: {nik['pos_error_mm']:.4f} mm / {nik['rpy_error_deg']:.4f} deg"
+                )
+        else:
+            for fk_row, ik_row in zip(report["fk"], report["ik"], strict=True):
+                print(
+                    f"  [{fk_row['pose']:<7}] FK err: {fk_row['pos_error_mm']:.4f} mm / "
+                    f"{fk_row['rpy_error_deg']:.4f} deg | "
+                    f"IK err: {ik_row['pos_error_mm']:.4f} mm / {ik_row['rpy_error_deg']:.4f} deg"
+                )
         print(
             f"FK/IK validation ({report['robot']} {report['serial_number']}): "
             f"{'PASS' if report['passed'] else 'FAIL'}"

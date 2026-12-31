@@ -59,27 +59,27 @@ python examples/simulation/linear_motor.py --model xarm6_with_al0700 --round-tri
 
 ## 真机
 
-真机模式需要 `pip install "xarm-python-sdk>=1.18.20"`（或 `pip install "ufactory_mujoco[real]"`），其中 `sdk-sim` 与 `real` 任务还需先从本机导出标定文件到本地 `calibrations/`（已 `.gitignore` 忽略）。各入口的标定查找顺序、TCP 偏移校验与安全检查规则见[真机模式与安全检查](../../ufactory_mujoco/README_zh.md#真机模式与安全检查)。请将下方 IP 替换为自己的控制器地址。
+真机模式需要 `pip install "xarm-python-sdk>=1.18.20"`（或 `pip install "ufactory_mujoco[real]"`）。真机命令省略 `--calibration` 时会自动执行只读控制器 FK 同步（自动剥离 `world_offset` 与 `tcp_offset`），并写入已 `.gitignore` 忽略的项目目录 `calibrations/<arm>_kinematics_<SN>.yaml`。各入口的标定规则、TCP 偏移校验与安全检查详见[真机模式与安全检查](../../ufactory_mujoco/README_zh.md#真机模式与安全检查)。请将下方 IP 替换为自己的控制器地址。
 
 ```bash
-# 1. 导出本机标定，写入 calibrations/<arm>_kinematics_<SN后6位>.yaml
-ufactory-mujoco export-calibration 192.168.1.60 --output-dir calibrations
+# 1. 可选：显式导出/刷新本机标定至 calibrations/<arm>_kinematics_<SN>.yaml
+ufactory-mujoco export-calibration 192.168.1.60
 
-# 2. 只读检查：机械臂不动（也可传 --no-calibration 使用标准未标定模型）
-ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
-python examples/simulation/dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+# 2. 只读检查：机械臂不动（省略 --calibration 时自动同步控制器 FK 标定）
+ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60
+python examples/simulation/dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60
 python examples/simulation/force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor   # 标定可选
 
 # 3. 在控制器内置仿真中重放：机械臂不动
-python examples/simulation/pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+python examples/simulation/pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60
 
 # 4. 真机运动：清空工作区，确保急停可用
-python examples/simulation/pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
+python examples/simulation/pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 
 - `--mode real` 只运行一个周期，并且要同时满足三个条件才会启动：传入 `--confirm-real`、控制器没有报错、从实测关节角出发的轨迹检查通过。`pick_place.py` 与 `box_pack.py` 还会驱动夹爪开合。
-- 真机动力学检查把关节速度限制在 40 °/s 以内。导出标定时被跳过的机械臂（老序列号）用 `--no-calibration`（兼容 `--nominal-model`）运行这些检查。
+- 真机动力学检查把关节速度限制在 40 °/s 以内。真机连接严格限定 `xarm5`/`xarm6`/`xarm7` 的 `SN[2:6] >= 1305`、`lite6` 的 `SN[2:6] >= 1006`，`uf850` 全部合法 SN 放行。
 - 装有工具时，给 `dynamics.py` 传 `--gripper <名称>`，让轨迹检查把工具考虑进去。
 
 ## 视窗操作

@@ -223,7 +223,8 @@ def synthetic_calibration_path(
     if _SYNTHETIC_CALIB_DIR is None:
         _SYNTHETIC_CALIB_DIR = Path(tempfile.mkdtemp(prefix="ufactory_mujoco_test_calibs_"))
         atexit.register(shutil.rmtree, _SYNTHETIC_CALIB_DIR, ignore_errors=True)
-    path = write_synthetic_calibration_yaml(_SYNTHETIC_CALIB_DIR, robot, serial_number=sn, perturb=perturb)
+    subdir = _SYNTHETIC_CALIB_DIR / ("perturbed" if perturb else "nominal")
+    path = write_synthetic_calibration_yaml(subdir, robot, serial_number=sn, perturb=perturb)
     _SYNTHETIC_CALIB_CACHE[key] = path
     return path
 
@@ -336,24 +337,33 @@ class FakeXArmAPI:
     """Deterministic fake xArm SDK controller for offline safety and sdk-sim tests."""
 
     _CACHED_MODEL: mujoco.MjModel | None = None
+    _CACHED_MODELS_BY_DOF: dict[int, mujoco.MjModel] = {}
 
     @classmethod
     def clear_shared_model_cache(cls) -> None:
         cls._CACHED_MODEL = None
+        cls._CACHED_MODELS_BY_DOF.clear()
 
     @classmethod
-    def _shared_model(cls) -> mujoco.MjModel:
-        if cls._CACHED_MODEL is None:
-            from ufactory_mujoco.calibration import apply_calibration_to_model, load_kinematics_calibration
+    def _shared_model(cls, dof: int = 6) -> mujoco.MjModel:
+        if dof == 6:
+            if cls._CACHED_MODEL is None:
+                from ufactory_mujoco.calibration import apply_calibration_to_model, load_kinematics_calibration
+                from ufactory_mujoco.robots import model_dir
+
+                calib_path = synthetic_calibration_path("xarm6", serial_number=SYNTHETIC_XARM6_SN)
+                model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
+                if calib_path.is_file():
+                    calib = load_kinematics_calibration(calib_path, robot="xarm6", serial_number=SYNTHETIC_XARM6_SN)
+                    apply_calibration_to_model(model, calib, mujoco.MjData(model))
+                cls._CACHED_MODEL = model
+            return cls._CACHED_MODEL
+        if dof not in cls._CACHED_MODELS_BY_DOF:
             from ufactory_mujoco.robots import model_dir
 
-            calib_path = synthetic_calibration_path("xarm6", serial_number=SYNTHETIC_XARM6_SN)
-            model = mujoco.MjModel.from_xml_path(str(model_dir("xarm6") / "xarm6.xml"))
-            if calib_path.is_file():
-                calib = load_kinematics_calibration(calib_path, robot="xarm6", serial_number=SYNTHETIC_XARM6_SN)
-                apply_calibration_to_model(model, calib, mujoco.MjData(model))
-            cls._CACHED_MODEL = model
-        return cls._CACHED_MODEL
+            robot = {5: "xarm5", 7: "xarm7"}.get(dof, "xarm6")
+            cls._CACHED_MODELS_BY_DOF[dof] = mujoco.MjModel.from_xml_path(str(model_dir(robot) / f"{robot}.xml"))
+        return cls._CACHED_MODELS_BY_DOF[dof]
 
     def __init__(self, ip: str = "192.168.1.60", *, dof: int = 6, sn: str = SYNTHETIC_XARM6_SN):
         self.ip = ip
@@ -368,6 +378,7 @@ class FakeXArmAPI:
         self.is_simulation_robot = False
         self.tcp_load = [0.82, [0.0, 0.0, 48.0]]
         self.tcp_offset = [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]
+        self.world_offset = [0.0] * 6
         self.ft_sensor_is_enable = False
         self.ft_sensor_config = [0, 0, 1, 1, 200, 0.17, 0.0, [0.0, 0.0, 0.0042], [0.0] * 6]
         self.ft_raw = [0.0, 0.0, 1.4715, 0.0, 0.0, 0.0]
@@ -380,7 +391,7 @@ class FakeXArmAPI:
         self.robotiq_commands: list[tuple[int, dict[str, Any]]] = []
         self.calls: list[tuple[str, tuple]] = []
 
-        self._model = self._shared_model()
+        self._model = self._shared_model(dof)
         self._data = mujoco.MjData(self._model)
 
     @property
@@ -440,9 +451,11 @@ class FakeXArmAPI:
 
         del input_is_radian, return_is_radian
         self.calls.append(("get_forward_kinematics", (tuple(angles),)))
-        q = np.asarray(angles[:6], dtype=float)
+        q = np.asarray(angles[: self.axis], dtype=float)
         pos_m, quat = fk_pose(self._model, self._data, "attachment_site", q)
-        tcp_pose = flange_m_quat_to_tcp_mm_rpy(pos_m, quat, self.tcp_offset)
+        tcp_pose = flange_m_quat_to_tcp_mm_rpy(
+            pos_m, quat, self.tcp_offset, world_offset_mm_rad=self.world_offset
+        )
         return 0, tcp_pose.tolist()
 
     def get_inverse_kinematics(self, pose, input_is_radian: bool = True, return_is_radian: bool = True):

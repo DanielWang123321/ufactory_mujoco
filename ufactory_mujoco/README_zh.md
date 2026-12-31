@@ -23,9 +23,9 @@ ufactory-mujoco pick-place --robot xarm6
 ufactory-mujoco box-pack --robot lite6 --cycles 3
 ufactory-mujoco dynamics --robot all --headless --report reports/dynamics.json
 ufactory-mujoco export-model xarm6_with_ft_sensor_and_gripper --out-dir exported/xarm6_ft_g2
-ufactory-mujoco export-calibration <ROBOT_IP> --output-dir calibrations
-ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --calibration calibrations/xarm6_kinematics_<SN后6位>.yaml
-ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --no-calibration
+ufactory-mujoco export-calibration <ROBOT_IP>
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP>
+ufactory-mujoco kinematics-check --robot xarm6 --ip <ROBOT_IP> --calibration calibrations/xarm6_kinematics_<SN>.yaml
 ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 ```
 
@@ -33,7 +33,7 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 - **关节动力学配置**：`--joint-friction {compensated,coulomb}`、`--dynamics-calibration <YAML|auto>` 与 `--dynamics-calibration-dir <目录>` 适用于 `pick-place` / `box-pack`（`sim` 与 `dry-run`）、`dynamics`（`sim`）及 `export-model`（`auto` 需已知序列号：任务须同时传 `--calibration <运动学YAML>`，或用于 `dynamics-{sim,hardware}-check`；`export-model` 仅接受显式路径或纯文件名；默认不隐式加载，可由 `XARM_DYNAMICS_CALIBRATION` / `XARM_DYNAMICS_CALIBRATION_DIR` 显式指定，硬件模式 `sdk-sim` / `real` / `real-read-only` 拒绝传入；详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)与 [dynamics/README_zh.md](dynamics/README_zh.md#运行时关节动力学注入)）。
 - **C31 碰撞检测（仅仿真）**：`pick-place`、`box-pack` 与 `dynamics` 仅在 `--mode sim` 下接收 `--collision-sensitivity {0..5}`（`sim` 默认 `0` 关闭）与 `--collision-rebound`；在非 `sim` 模式（`dry-run`、`sdk-sim`、`real`、`real-read-only`）显式传入任一参数（含 `--collision-sensitivity 0`）直接报退出码 `2`（详见[运行时监测与伺服滞后](#运行时监测与伺服滞后)）。触发 C31 中断时仍保留含 `error_code: 31` 与 `collision_event` 的完整 JSON 报告。
 - **`export-model`**：为命名模型或自定义组合（`--arm`、`--linear-motor`、`--base-plate`、`--ft-sensor`、`--gripper`、`--camera`、`--camera-stand`）导出独立 MJCF 与 `scene.xml`；`--list` 列出全部模型名。默认省略 `<compiler meshdir>` 并写入本机绝对网格文件路径，跨机器复制需加 `--copy-meshes`。
-- **`export-calibration` 与 `kinematics-check`**：`export-calibration` 按控制器自身的正运动学识别单机关节原点（`--source fk`，只读，约 140 次 FK 查询，机械臂不动），在 100 个留出姿态上校验（1 mm / 0.5°），并写出 `calibrations/<arm>_kinematics_<后缀>.yaml`（`calibrations/` 已被 `.gitignore` 忽略且不随仓库/发行包分发；后缀默认取序列号后 6 位，可用 `--suffix` 覆盖，YAML 内保存完整序列号；在线 502 端口 `register8` 导出已在 0.3.0 下线，因该数据在 xArm 5、UF850 与 Lite 6 上有误）。只读检查（`kinematics-check`、`dynamics --mode real-read-only`）也支持传入 `--no-calibration`（兼容别名 `--nominal-model`）改用标准未标定 MJCF 模型。
+- **`export-calibration` 与 `kinematics-check`**：`export-calibration` 按控制器自身的正运动学识别单机关节原点（`--source fk`，只读，约 140 次 FK 查询，机械臂不动，自动剥离 `world_offset` 与 `tcp_offset`），在 100 个留出姿态上校验（1 mm / 0.5°），并使用完整序列号写入/同步项目目录 `calibrations/<arm>_kinematics_<SN>.yaml`（仅用项目 `calibrations/` 目录，已被 `.gitignore` 忽略且不随仓库/发行包分发；在线 502 端口 `register8` 导出已在 0.3.0 下线，因该数据在 xArm 5、UF850 与 Lite 6 上有误）。真机入口省略 `--calibration` 时自动执行该只读 FK 同步，并与已有 `<arm>_kinematics_<SN>.yaml` 逐关节比对，仅在变化或文件损坏时原子覆盖。真机准入严格限定 `xarm5`/`xarm6`/`xarm7` 的 `SN[2:6] >= 1305`、`lite6` 的 `SN[2:6] >= 1006`，`uf850` 全部合法 SN 放行。
 - **`ft-sensor`**：读取并控制真机 AI1500：`status` 只读；`enable`、`disable`、`zero` 无需 `--confirm-real` 即会写入控制器状态；会让机械臂运动的 `identify-load`、`admittance-test`、`force-test` 须加 `--confirm-real`（不经过单机运动学标定与 `sdk-sim` 重放）。导纳和力控的控制回路在控制器里运行，仅 `disable`、`admittance-test` 与 `force-test` 在结束时切回传感器 mode 0（`enable`、`zero` 与 `identify-load` 保持当前模式）。`force-test --fz` 是机械臂沿工具 Z 向外施加的力：默认 −2 N 时工具在空中向法兰方向后退，正值时压向前方表面。
 
 ## 任务夹爪
@@ -55,11 +55,11 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 
 | 命令入口 | 机型校验（`device_type`） | 标定查找规则 | 控制器 TCP 偏移校验 | 运动确认门 |
 | :--- | :--- | :--- | :--- | :--- |
-| `pick-place`、`box-pack`（`--mode sdk-sim` / `real`） | 校验 | 必须显式传 `--calibration`（不读 `XARM_KINEMATICS_SUFFIX` 或自动匹配 SN） | 比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警 | `real` 须 `--confirm-real` |
-| `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 显式传 `--calibration`（`real-read-only` 也可传 `--no-calibration` / `--nominal-model`；不做环境变量/SN 自动匹配） | 传入 `--gripper` 时比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
-| `kinematics-check` | 校验 | 显式传 `--calibration` 或 `--no-calibration`（`--nominal-model`） | 不校验 | 无（只读） |
+| `pick-place`、`box-pack`（`--mode sdk-sim` / `real`） | 校验 | 省略时自动只读同步控制器 FK 至 `calibrations/<arm>_kinematics_<SN>.yaml`（可显式传 `--calibration` 覆盖） | 比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警 | `real` 须 `--confirm-real` |
+| `ufactory-mujoco dynamics`（`--mode real-read-only` / `sdk-sim` / `real`） | 校验 | 省略时自动只读同步控制器 FK 至 `calibrations/<arm>_kinematics_<SN>.yaml`（可显式传 `--calibration` 覆盖） | 传入 `--gripper` 时比对所选工具（10 mm / 2°）：`real` 不符拒绝，`sdk-sim` 告警；未传 `--gripper` 时若控制器报工具或已启用力矩传感器则拒绝 | `real` 须 `--confirm-real` |
+| `kinematics-check` | 校验 | 省略时自动只读同步控制器 FK（可显式传 `--calibration` 覆盖） | 不校验（同时补偿 `world_offset` 与 `tcp_offset`） | 无（只读） |
 | `ft-sensor` | 校验 | 无需 | 不校验 | 运动子命令须 `--confirm-real` |
-| `dynamics-*-check` | 校验 | `--kinematics-yaml` → `--kinematics-suffix` → `XARM_KINEMATICS_SUFFIX` → SN 后 6 位自动匹配（或 `--no-calibration`） | `dynamics-hardware-check` 只读校验正装裸臂配置（`tcp_offset=0`、`world_offset=0`、`tcp_load=0`、`gravity_direction=[0, 0, -1]`、F/T 关闭、非仿真模式；不改写控制器设置） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |
+| `dynamics-*-check` | 校验 | 传入 `--ip` 时自动只读同步控制器 FK（可显式传 `--calibration` / `--kinematics-yaml` 覆盖） | `dynamics-hardware-check` 只读校验正装裸臂配置（`tcp_offset=0`、`world_offset=0`、`tcp_load=0`、`gravity_direction=[0, 0, -1]`、F/T 关闭、非仿真模式；不改写控制器设置） | `--confirm-real`（`hardware-check`）/ `--confirm-controller-sim`（`sim-collision-check`） |
 
 - 真机模式（`--mode sdk-sim` / `real`，`dynamics` 另有 `real-read-only`）需传入 `--ip`（或设置 `XARM_IP`）。`sdk-sim` 与 `real` 每次只运行一个周期。
 - 在 `sdk-sim` 与 `real` 模式下，`pick-place` 与 `box-pack` 的 TCP 走直线（`dynamics` 运行预设关节轨迹）：`sdk-sim` 重放 50 Hz `set_servo_angle_j` 关节流（任务前有一段点到点起始部署）后即返回，记录 `executor: servo_j`、`hardware_program` 与 `sdk_sim`；`real` 在重放通过后下发同一已验证序列到真机，并追加记录 `hardware_execution`、`gripper_status` 与 `object_detected` / `object_held_until_release`（`dynamics --mode real` 记录 `sdk_sim` 与 `real_motion.stream`）。
@@ -87,7 +87,6 @@ ufactory-mujoco ft-sensor status --robot xarm6 --ip <ROBOT_IP>
 | :--- | :--- |
 | `UFACTORY_MUJOCO_MODELS` | 使用指定的模型目录，替代包内或仓库中的模型 |
 | `XARM_IP` | 真机模式的默认控制器 IP |
-| `XARM_KINEMATICS_SUFFIX` | 未传 `--kinematics-yaml` 与 `--kinematics-suffix` 时供 `dynamics-*-check` 使用的默认标定文件名后缀 |
 | `XARM_DYNAMICS_CALIBRATION` | 未传 `--dynamics-calibration` 时显式指定的单机动力学标定路径或文件名（`auto` 仅限具备已知 SN 来源的命令；未设置时绝不隐式加载） |
 | `XARM_DYNAMICS_CALIBRATION_DIR` | 解析 `--dynamics-calibration auto` 或纯文件名时的默认检索目录（优先于 `./calibrations`） |
 | `MUJOCO_GL` | Linux OpenGL 后端（`egl`、`osmesa`）；`--headless` 不需要 |

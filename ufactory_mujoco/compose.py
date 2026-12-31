@@ -25,6 +25,11 @@ import mujoco
 import numpy as np
 
 from . import robots
+from .calibration import (
+    KinematicsCalibration,
+    apply_calibration_to_model,
+    load_kinematics_calibration,
+)
 from .joint_dynamics import (
     DEFAULT_JOINT_DYNAMICS,
     JointDynamicsSelection,
@@ -497,20 +502,36 @@ def compose_spec(
     return mujoco.MjSpec.from_string(xml)
 
 
+def _resolve_calibration_arg(
+    calibration: KinematicsCalibration | str | Path | None,
+) -> KinematicsCalibration | None:
+    if calibration is None:
+        return None
+    if isinstance(calibration, KinematicsCalibration):
+        return calibration
+    return load_kinematics_calibration(calibration)
+
+
 def compose_model(
     name: str | None = None,
     *,
     scene: bool = True,
     joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+    calibration: KinematicsCalibration | str | Path | None = None,
     **components,
 ) -> mujoco.MjModel:
-    """Compile ``compose_spec(name, ...)`` into an ``MjModel`` with the arm joint dynamics injected.
+    """Compile ``compose_spec(name, ...)`` into an ``MjModel`` with dynamics and optional calibration.
 
     ``joint_dynamics`` selects the joint friction mode and optional per-unit calibration
-    (``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint values.
+    (``ufactory_mujoco.joint_dynamics``); None keeps the MJCF joint values. ``calibration``
+    optionally patches ``joint1..N`` origins from a per-unit kinematics calibration YAML or
+    :class:`~ufactory_mujoco.calibration.KinematicsCalibration`.
     """
+    calib = _resolve_calibration_arg(calibration)
     model = compose_spec(name, scene=scene, **components).compile()
     inject_joint_dynamics(model, joint_dynamics)
+    if calib is not None:
+        apply_calibration_to_model(model, calib)
     return model
 
 
@@ -738,27 +759,37 @@ def load_model(
     *,
     scene: bool = True,
     joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+    calibration: KinematicsCalibration | str | Path | None = None,
 ) -> mujoco.MjModel:
     """Compile a model given by name, MJCF path, ``MjSpec`` or ``MjModel`` (returned as is).
 
     Names, paths and specs get the arm joint dynamics of ``joint_dynamics`` (default: the
     ``compensated`` joint friction) when the model name identifies a package arm; None keeps the MJCF
-    joint values. An ``MjModel`` is never modified.
+    joint values. ``calibration`` optionally patches ``joint1..N`` origins on compiled names, paths
+    and specs. An ``MjModel`` is never modified.
     """
+    calib = _resolve_calibration_arg(calibration)
     if isinstance(model, mujoco.MjModel):
         if joint_dynamics is not None and not joint_dynamics.is_default:
             raise ValueError(
                 "joint_dynamics cannot be applied to a compiled MjModel; pass a model name, path or "
                 "MjSpec, or call ufactory_mujoco.joint_dynamics.inject_joint_dynamics on the model"
             )
+        if calib is not None:
+            raise ValueError(
+                "calibration cannot be applied to a compiled MjModel; pass a model name, path or "
+                "MjSpec, or call ufactory_mujoco.calibration.apply_calibration_to_model on the model"
+            )
         return model
     if isinstance(model, str) and is_composed_model(model) and not Path(model).is_file():
-        return compose_model(model, scene=scene, joint_dynamics=joint_dynamics)
+        return compose_model(model, scene=scene, joint_dynamics=joint_dynamics, calibration=calib)
     if isinstance(model, mujoco.MjSpec):
         compiled = model.compile()
     else:
         compiled = mujoco.MjModel.from_xml_path(str(resolve_model_path(model, scene=scene)))
     inject_joint_dynamics(compiled, joint_dynamics)
+    if calib is not None:
+        apply_calibration_to_model(compiled, calib)
     return compiled
 
 

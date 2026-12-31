@@ -11,6 +11,7 @@ import mujoco
 import numpy as np
 
 from ..calibration import KinematicsCalibration, apply_calibration_to_model
+from ..compose import load_model
 from ..joint_dynamics import DEFAULT_JOINT_DYNAMICS, JointDynamicsSelection, apply_joint_dynamics
 from ..planning import CollisionChecker
 from ..robots import model_dir
@@ -44,12 +45,7 @@ class MujocoRneaReference:
         calibration: KinematicsCalibration | None = None,
         gravity_vector: Sequence[float] | None = None,
     ) -> None:
-        model = mujoco.MjModel.from_xml_path(str(Path(model_path).resolve()))
-        if calibration is not None:
-            data = mujoco.MjData(model)
-            apply_calibration_to_model(model, calibration, data)
-            mujoco.mj_setConst(model, data)
-            mujoco.mj_forward(model, data)
+        model = load_model(Path(model_path).resolve(), joint_dynamics=None, calibration=calibration)
         model.dof_armature[:] = 0.0
         model.dof_damping[:] = 0.0
         model.dof_frictionloss[:] = 0.0
@@ -147,19 +143,14 @@ def build_mujoco_scene(
     """
     runtime = robot_spec or get_robot_dynamics_spec(robot_key)
     resolved_scene = Path(scene_path) if scene_path is not None else runtime.model.scene_path
-    model = mujoco.MjModel.from_xml_path(str(resolved_scene))
+    model = load_model(resolved_scene, joint_dynamics=None, calibration=calibration)
     data = mujoco.MjData(model)
     mass_data = mujoco.MjData(model)
     fk_data = mujoco.MjData(model)
     checker = CollisionChecker(resolved_scene, ignore_pairs=[("link_base", "world")])
 
     if calibration is not None:
-        for m, d in ((model, data), (checker.model, checker.data)):
-            apply_calibration_to_model(m, calibration, d)
-            mujoco.mj_setConst(m, d)
-            mujoco.mj_forward(m, d)
-        mujoco.mj_setConst(model, mass_data)
-        mujoco.mj_setConst(model, fk_data)
+        apply_calibration_to_model(checker.model, calibration, checker.data)
 
     dof = runtime.model.dof
     if joint_dynamics is not None:

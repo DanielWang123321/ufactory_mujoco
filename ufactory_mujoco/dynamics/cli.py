@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -13,23 +12,23 @@ from typing import Any
 
 import numpy as np
 
-from .._sdk import parse_tcp_load, strict_int as _strict_int
+from .._sdk import open_xarm_sdk, parse_tcp_load, strict_int as _strict_int
 from ..calibration import (
     CalibrationError,
     KinematicsCalibration,
-    fetch_robot_sn_from_ip,
-    has_per_unit_kinematics_calibration,
-    kinematics_suffix_from_sn,
+    default_calibrations_dir,
+    get_robot_sn,
     load_kinematics_calibration,
-    parse_sn_model_code,
     read_tcp_load_settled,
     read_tcp_offset_settled,
+    validate_supported_hardware_sn,
     wait_for_report_ready,
 )
 from ..controller_fk import (
     _WORLD_OFFSET_UNREPORTED_ERROR_CODES,
     export_kinematics_calibration,
     read_world_offset,
+    sync_controller_calibration,
 )
 from ..ft_sensor import is_hardware_ft_sensor_enabled, read_hardware_ft_sensor
 from ..joint_dynamics import (
@@ -47,6 +46,7 @@ from ..safety import (
     read_err_warn_code,
     read_simulation_robot_flag,
     resolve_xarm_ip,
+    verify_controller_robot,
     verify_controller_sim,
     verify_dynamics_hardware_check,
 )
@@ -124,109 +124,53 @@ from .specs import (
     validate_dynamics_move_speed,
 )
 
-DEFAULT_CALIBRATIONS_DIR = Path("calibrations")
-# Local per-unit calibrations at the repository root (source checkouts only, gitignored).
-REPO_CALIBRATIONS_DIR = Path(__file__).resolve().parents[2] / "calibrations"
-DEFAULT_KINEMATICS_SUFFIX_ENV = "XARM_KINEMATICS_SUFFIX"
-
-
-def _find_kinematics_yaml(
-    suffix: str,
-    robot_name: str,
-    kinematics_yaml_dir: str | None = None,
-) -> Path | None:
-    candidates: list[Path] = []
-    if kinematics_yaml_dir:
-        candidates.append(Path(kinematics_yaml_dir).expanduser())
-    candidates.extend([DEFAULT_CALIBRATIONS_DIR, REPO_CALIBRATIONS_DIR])
-    filename = f"{robot_name}_kinematics_{suffix}.yaml"
-    seen: set[Path] = set()
-    for root in candidates:
-        resolved_root = root.resolve()
-        if resolved_root in seen:
-            continue
-        seen.add(resolved_root)
-        candidate = resolved_root / filename
-        if candidate.is_file():
-            return candidate
-    return None
-
 
 def _resolve_calibration(
     *,
     runtime: RobotDynamicsSpec,
+    arm: Any | None = None,
     ip: str | None = None,
-    kinematics_yaml: str | None = None,
-    kinematics_suffix: str | None = None,
-    kinematics_yaml_dir: str | None = None,
-    nominal_model: bool = False,
-    force_kinematics: bool = False,
+    calibration_path: str | None = None,
 ) -> tuple[KinematicsCalibration | None, str | None, str | None]:
-    """Resolve optional per-unit kinematics calibration and SN."""
+    """Resolve kinematics calibration: explicit YAML, live controller FK auto-sync, or offline nominal."""
     robot_name = runtime.model.robot_name
-    resolved_sn: str | None = None
-    if nominal_model:
-        if ip:
-            resolved_sn = fetch_robot_sn_from_ip(ip)
-        return None, None, resolved_sn
+    if arm is not None:
+        verify_controller_robot(arm, robot_name)
+        try:
+            sn = validate_supported_hardware_sn(get_robot_sn(arm), robot_name, error_cls=SafetyError)
+            if calibration_path is not None:
+                yaml_path = Path(calibration_path).expanduser().resolve()
+                calib = load_kinematics_calibration(yaml_path, robot=robot_name, serial_number=sn)
+                return calib, str(calib.source_path), sn
+            sn, calib, status = sync_controller_calibration(arm, robot=robot_name)
+        except CalibrationError as exc:
+            raise SafetyError(f"calibration check failed: {exc}") from exc
+        print(f"calibration      : {calib.source_path} ({status}, SN={sn})")
+        return calib, str(calib.source_path), sn
 
-    if kinematics_yaml is not None:
-        yaml_path = Path(kinematics_yaml).expanduser().resolve()
-        if ip:
-            resolved_sn = fetch_robot_sn_from_ip(ip)
-            _validate_sn_calibration(resolved_sn, robot_name, yaml_path, None, force_kinematics)
-        calib = load_kinematics_calibration(yaml_path, robot=robot_name, serial_number=resolved_sn)
-        return calib, str(yaml_path), resolved_sn
-
-    suffix = (kinematics_suffix or "").strip() or (os.environ.get(DEFAULT_KINEMATICS_SUFFIX_ENV) or "").strip() or None
     if ip:
-        resolved_sn = fetch_robot_sn_from_ip(ip)
-        if suffix is None:
-            sn_suffix = kinematics_suffix_from_sn(resolved_sn)
-            if has_per_unit_kinematics_calibration(resolved_sn, robot_name) or _find_kinematics_yaml(
-                sn_suffix, robot_name, kinematics_yaml_dir
-            ):
-                suffix = sn_suffix
-                print(f"kinematics_suffix: {suffix} (auto from SN {resolved_sn})")
+        with open_xarm_sdk(
+            ip,
+            is_radian=True,
+            retry_connect=True,
+            import_error_cls=ImportError,
+            import_error_msg="No module named 'xarm'",
+            connect_error_cls=ConnectionError,
+            connect_error_msg=f"cannot connect to {ip}",
+        ) as tmp_arm:
+            return _resolve_calibration(
+                runtime=runtime,
+                arm=tmp_arm,
+                ip=None,
+                calibration_path=calibration_path,
+            )
 
-    if suffix is None:
-        return None, None, resolved_sn
+    if calibration_path is not None:
+        yaml_path = Path(calibration_path).expanduser().resolve()
+        calib = load_kinematics_calibration(yaml_path, robot=robot_name)
+        return calib, str(calib.source_path), calib.serial_number
 
-    yaml_path = _find_kinematics_yaml(suffix, robot_name, kinematics_yaml_dir)
-    if yaml_path is None:
-        raise FileNotFoundError(
-            f"Cannot find kinematics YAML '{robot_name}_kinematics_{suffix}.yaml'. "
-            f"Run: python -m ufactory_mujoco.dynamics export-calibration {ip or '<robot_ip>'} --output-dir calibrations"
-        )
-    if resolved_sn is not None:
-        _validate_sn_calibration(resolved_sn, robot_name, yaml_path, suffix, force_kinematics)
-    calib = load_kinematics_calibration(yaml_path, robot=robot_name, serial_number=resolved_sn)
-    return calib, str(yaml_path), resolved_sn
-
-
-def _validate_sn_calibration(
-    sn: str,
-    robot_name: str,
-    yaml_path: Path | None,
-    suffix: str | None,
-    allow_sn_override: bool,
-) -> None:
-    if has_per_unit_kinematics_calibration(sn, robot_name):
-        return
-    code = parse_sn_model_code(sn)
-    if allow_sn_override:
-        print(
-            f"[WARN] SN model code {code} normally has no factory compensation; "
-            f"using {yaml_path} via --force-kinematics"
-        )
-        return
-    if suffix and suffix == kinematics_suffix_from_sn(sn) and yaml_path and yaml_path.is_file():
-        print(f"[WARN] SN model code {code} normally has no factory compensation; using user YAML {yaml_path}")
-        return
-    raise ValueError(
-        f"SN {sn} (model code {code}) has no factory kinematics compensation; "
-        "pass --no-calibration (alias --nominal-model) or --force-kinematics"
-    )
+    return None, None, None
 
 
 def _run_sim_samples(
@@ -1230,28 +1174,6 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         argv, MOVE_STRATEGIES, MOVE_STRATEGY_DIRECT
     )
 
-    calibration, kinematics_yaml_path, resolved_sn = _resolve_calibration(
-        runtime=runtime,
-        ip=None if args.dry_run else args.ip,
-        kinematics_yaml=args.kinematics_yaml,
-        kinematics_suffix=args.kinematics_suffix,
-        kinematics_yaml_dir=args.kinematics_yaml_dir,
-        nominal_model=args.nominal_model,
-        force_kinematics=args.force_kinematics,
-    )
-
-    prepared = _prepare_hardware_check_scene(
-        args,
-        runtime,
-        calibration,
-        kinematics_yaml_path,
-        resolved_sn,
-        run_sim_samples=not args.hold_current_only,
-    )
-    if prepared is None:
-        return 1
-    ctx, model_issues, safe_poses, reference, sim_data = prepared
-
     session: XArmConnection | None = None
     settings_before: ControllerSettings | None = None
     rt_stream: RT30000Client | None = None
@@ -1267,20 +1189,47 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
     joint_lower: np.ndarray | None = None
     joint_upper: np.ndarray | None = None
     results: list[DynamicsSample] = []
-    run_config = _make_run_config(
-        runtime=runtime,
-        ctx=ctx,
-        kinematics_yaml_path=kinematics_yaml_path,
-        reference=reference,
-        mode="dry-run" if args.dry_run else ("hold-current-only" if args.hold_current_only else "hardware"),
-        robot_sn=resolved_sn,
-    )
+    ctx: Any = None
+    model_issues: list[Any] = []
+    run_config: Any = None
 
     try:
-        if args.hold_current_only:
+        if not args.dry_run:
             session = XArmConnection(
                 args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
             )
+            calibration, kinematics_yaml_path, resolved_sn = _resolve_calibration(
+                runtime=runtime,
+                arm=session.arm,
+                calibration_path=args.calibration,
+            )
+        else:
+            calibration, kinematics_yaml_path, resolved_sn = _resolve_calibration(
+                runtime=runtime,
+                calibration_path=args.calibration,
+            )
+
+        prepared = _prepare_hardware_check_scene(
+            args,
+            runtime,
+            calibration,
+            kinematics_yaml_path,
+            resolved_sn,
+            run_sim_samples=not args.hold_current_only,
+        )
+        if prepared is None:
+            return 1
+        ctx, model_issues, safe_poses, reference, sim_data = prepared
+        run_config = _make_run_config(
+            runtime=runtime,
+            ctx=ctx,
+            kinematics_yaml_path=kinematics_yaml_path,
+            reference=reference,
+            mode="dry-run" if args.dry_run else ("hold-current-only" if args.hold_current_only else "hardware"),
+            robot_sn=resolved_sn,
+        )
+
+        if args.hold_current_only:
             return _run_hold_current_only(
                 session,
                 reference,
@@ -1304,9 +1253,6 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
                 )
             completed_without_interrupt = True
         else:
-            session = XArmConnection(
-                args.ip, dof=runtime.model.dof, home_qpos=runtime.arm.home_qpos, robot_key=runtime.model.key
-            )
             if not _validate_hardware_preconditions(session, args, safe_poses, runtime.arm.home_qpos):
                 return 1
             settings_before = read_controller_settings(session.arm)
@@ -1406,6 +1352,9 @@ def cli_hardware_check(argv: Sequence[str] | None = None) -> int:
         )
         interrupted = interrupted or finalize_interrupted
 
+    if ctx is None or run_config is None:
+        return 130 if interrupted else 1
+
     if (
         not interrupted
         and not args.dry_run
@@ -1457,10 +1406,6 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--random-count", type=int, default=100)
     args = parser.parse_args(argv)
-    if args.nominal_model and (args.kinematics_yaml or args.kinematics_suffix):
-        parser.error(
-            "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
-        )
     if args.require_reference and args.reference_backend == "none":
         parser.error("--require-reference cannot be combined with --reference-backend none")
 
@@ -1472,11 +1417,7 @@ def cli_sim_check(argv: Sequence[str] | None = None) -> int:
     calibration, kinematics_yaml_path, resolved_sn = _resolve_calibration(
         runtime=runtime,
         ip=args.ip,
-        kinematics_yaml=args.kinematics_yaml,
-        kinematics_suffix=args.kinematics_suffix,
-        kinematics_yaml_dir=args.kinematics_yaml_dir,
-        nominal_model=args.nominal_model,
-        force_kinematics=args.force_kinematics,
+        calibration_path=args.calibration,
     )
 
     probe = _build_probe(args, runtime, calibration, resolved_sn)
@@ -2004,9 +1945,11 @@ def cli_export_calibration(argv: Sequence[str] | None = None) -> int:
         description="Export per-robot kinematics YAML from an xArm controller (read-only; the arm does not move)"
     )
     parser.add_argument("robot_ip", type=_parse_ipv4, help="xArm controller IPv4 address")
-    parser.add_argument("--suffix", default=None, help="Filename suffix (default: last 6 chars of SN)")
-    parser.add_argument("--output-dir", default=str(DEFAULT_CALIBRATIONS_DIR), help="Target directory")
-    parser.add_argument("--force", action="store_true", help="Export even if SN has nominal kinematics")
+    parser.add_argument(
+        "--output-dir",
+        default=str(default_calibrations_dir()),
+        help="Target directory (default: project calibrations/)",
+    )
     parser.add_argument(
         "--source", choices=("fk",), default="fk",
         help="fk (default): identify joint origins from controller forward kinematics",
@@ -2015,8 +1958,6 @@ def cli_export_calibration(argv: Sequence[str] | None = None) -> int:
     return export_kinematics_calibration(
         args.robot_ip,
         args.output_dir,
-        suffix=args.suffix,
-        force=args.force,
         source=args.source,
     )
 

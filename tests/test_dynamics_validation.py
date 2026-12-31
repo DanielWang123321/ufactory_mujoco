@@ -663,10 +663,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
         for bad_load in (None, [float("nan"), [0.0, 0.0, 0.0]], [-0.5, [0.0, 0.0, 0.0]], [0.5, [0.0, 0.0]]):
             with patch.object(
-                tasks_dyn, "XArmRobot", return_value=self._make_fake_hw([[0.0] * 6], [bad_load], sn="XI100000TEST01")
+                tasks_dyn, "XArmRobot", return_value=self._make_fake_hw([[0.0] * 6], [bad_load], sn="XI130500TEST01")
             ):
                 rep = tasks_dyn.run_hardware_dynamics_validation(
-                    "xarm6", mode="real-read-only", ip="192.0.2.1", no_calibration=True
+                    "xarm6", mode="real-read-only", ip="192.0.2.1"
                 )
             self.assertFalse(rep["success"])
             self.assertTrue(any("tcp_load" in f for f in rep["failures"]), rep["failures"])
@@ -675,7 +675,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         hw_settled = self._make_fake_hw(
             [[0.0] * 6, [0.0, 0.0, 172.0, 0.0, 0.0, 0.0], [0.0, 0.0, 172.0, 0.0, 0.0, 0.0]],
             [[0.0, [0.0, 0.0, 0.0]]],
-            sn="XI100000TEST01",
+            sn="XI130500TEST01",
         )
         with patch.object(tasks_dyn, "XArmRobot", return_value=hw_settled), patch.object(
             tasks_dyn, "is_hardware_ft_sensor_enabled", return_value=False
@@ -747,7 +747,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             "ufactory_mujoco.calibration.time.sleep", return_value=None
         ):
             rep_ok = tasks_dyn.run_hardware_dynamics_validation(
-                "xarm6", mode="real-read-only", ip="192.0.2.1", no_calibration=True
+                "xarm6", mode="real-read-only", ip="192.0.2.1"
             )
         self.assertTrue(rep_ok["success"], rep_ok["failures"])
 

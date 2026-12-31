@@ -26,6 +26,7 @@ from ._sim_step import (
     update_ft_sensor_with_gravity_compensation,
 )
 from .bio_g2 import BioG2ControlOutput, BioGripperG2Controller
+from .calibration import KinematicsCalibration
 from .collision_monitor import (
     ArmCollisionMonitor,
     ArmCollisionMonitorConfig,
@@ -107,6 +108,7 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
                  low_power_rendering: bool = False,
                  start: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
                  joint_dynamics: JointDynamicsSelection | None = DEFAULT_JOINT_DYNAMICS,
+                 calibration: KinematicsCalibration | str | Path | None = None,
                  overload_mode: OverloadMode = "warn",
                  overload_min_steps: int = 1,
                  collision_sensitivity: int = 0,
@@ -140,11 +142,11 @@ class SimRobot(_ArmMonitorsMixin, RobotInterface):
             if arm_acts:
                 lag_pre = resolve_servo_lag_config(lag_requested, robot_key=arm_guess, dof=len(arm_acts))
                 apply_mujoco_actuator_delay(spec, arm_acts, lag_pre, dt_s=float(spec.option.timestep))
-            loaded_model = load_model(spec, joint_dynamics=joint_dynamics)
+            loaded_model = load_model(spec, joint_dynamics=joint_dynamics, calibration=calibration)
             arm = arm_for_model_name(model_name(loaded_model))
             self.model = loaded_model
         else:
-            loaded_model = load_model(model_path, joint_dynamics=joint_dynamics)
+            loaded_model = load_model(model_path, joint_dynamics=joint_dynamics, calibration=calibration)
             self.model = copy.deepcopy(loaded_model) if isinstance(model_path, mujoco.MjModel) else loaded_model
             arm = arm_for_model_name(model_name(self.model))
         #: JSON-ready record of the injected joint dynamics, None when the MJCF values are used

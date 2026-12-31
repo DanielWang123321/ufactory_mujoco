@@ -22,7 +22,6 @@ import numpy as np
 from ufactory_mujoco._sdk import parse_tcp_load
 from ufactory_mujoco.calibration import (
     apply_calibration_to_model,
-    has_per_unit_kinematics_calibration,
     read_tcp_offset_settled,
 )
 from ufactory_mujoco.collision_monitor import CollisionMonitorError
@@ -662,7 +661,6 @@ def run_hardware_dynamics_validation(
     mode: str,
     ip: str | None = None,
     calibration: str | Path | None = None,
-    no_calibration: bool = False,
     confirm_real: bool = False,
     gripper: str | None = None,
 ) -> dict:
@@ -682,20 +680,6 @@ def run_hardware_dynamics_validation(
             raise SafetyError(f"hardware dynamics mode={mode!r} requires a single robot key, got {robot!r}")
         if not resolved_ip:
             raise SafetyError(f"dynamics mode={mode!r} requires --ip or XARM_IP")
-        if calibration and no_calibration:
-            raise SafetyError("--calibration and --no-calibration/--nominal-model are mutually exclusive")
-        if no_calibration and mode != "real-read-only":
-            raise SafetyError(
-                f"dynamics mode={mode!r} requires --calibration YAML "
-                "(--no-calibration is only allowed in real-read-only mode)"
-            )
-        if not calibration and not no_calibration:
-            if mode == "real-read-only":
-                raise SafetyError(
-                    "dynamics mode='real-read-only' requires --calibration YAML "
-                    "(or pass --no-calibration to use the standard default model)"
-                )
-            raise SafetyError(f"dynamics mode={mode!r} requires --calibration YAML")
         if mode == "real" and not confirm_real:
             raise SafetyError("real motion requires explicit confirmation (--confirm-real); refusing to move")
 
@@ -709,18 +693,11 @@ def run_hardware_dynamics_validation(
             gripper=gripper,
             scene="scene",
             model_path=scene_spec(),
-            calibration=None if no_calibration else calibration,
+            calibration=calibration,
             read_only=True,
             max_joint_speed_rad_s=MAX_DYNAMICS_MOVE_SPEED_RAD_S,
         ) as hw_robot:
             calib = hw_robot.calibration
-            if calib is None and has_per_unit_kinematics_calibration(hw_robot.serial_number, robot):
-                print(
-                    f"[WARN] SN {hw_robot.serial_number} usually has factory kinematics compensation; "
-                    "running real-read-only dynamics with the standard uncalibrated model "
-                    "(expect ~2-4 mm kinematic offset).",
-                    file=sys.stderr,
-                )
             settled_tcp_offset = read_tcp_offset_settled(hw_robot._arm)
             state = hw_robot.read_state()
             q_now, _qd_now, tau_real = hw_robot.get_joint_states()
@@ -784,6 +761,7 @@ def run_hardware_dynamics_validation(
             report.update(
                 serial_number=hw_robot.serial_number,
                 calibration_sha256=None if calib is None else calib.sha256,
+                calibration_path=None if calib is None else str(calib.source_path),
                 calibration_mode="default" if calib is None else "calibrated",
                 tcp_load=tcp_load_info,
                 ft_sensor_enabled=ft_enabled,
@@ -901,14 +879,11 @@ def main(argv=None) -> None:
     parser.add_argument("--mode", choices=("sim", "real-read-only", "sdk-sim", "real"), default="sim",
                         help="execution mode: sim (default), real-read-only, sdk-sim, or real")
     parser.add_argument("--ip", default=None, help="xArm controller IPv4 address (or XARM_IP)")
-    calib_group = parser.add_mutually_exclusive_group()
-    calib_group.add_argument("--calibration", type=Path, help="robot-bound kinematic calibration YAML")
-    calib_group.add_argument(
-        "--no-calibration",
-        "--nominal-model",
-        dest="no_calibration",
-        action="store_true",
-        help="skip per-unit calibration YAML in --mode real-read-only (use standard uncalibrated MJCF model)",
+    parser.add_argument(
+        "--calibration",
+        type=Path,
+        default=None,
+        help="optional robot-bound kinematic calibration YAML (auto-synced from controller FK in hardware modes)",
     )
     parser.add_argument("--confirm-real", action="store_true",
                         help="explicitly confirm single-cycle real robot motion")
@@ -945,10 +920,6 @@ def main(argv=None) -> None:
     resolved_collision_sensitivity = (
         0 if args.collision_sensitivity is None else args.collision_sensitivity
     )
-    if args.no_calibration and args.mode != "real-read-only":
-        parser.error(
-            "--no-calibration is only supported in --mode real-read-only (sdk-sim and real require --calibration)"
-        )
     if args.mode == "sim" and args.gripper is not None:
         parser.error("--gripper is only supported in hardware modes (--mode real-read-only, sdk-sim, real)")
     if args.mode != "sim" and args.robot == "all":
@@ -959,7 +930,6 @@ def main(argv=None) -> None:
             mode=args.mode,
             ip=args.ip,
             calibration=args.calibration,
-            no_calibration=args.no_calibration,
             confirm_real=args.confirm_real,
             gripper=args.gripper,
         )

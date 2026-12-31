@@ -59,27 +59,27 @@ For standalone parts (grippers, `robotiq_mounting`, depth cameras, `camera_stand
 
 ## Real Robot
 
-Hardware modes need `pip install "xarm-python-sdk>=1.18.20"` (or `pip install "ufactory_mujoco[real]"`) and (for `sdk-sim` / `real` tasks) a per-unit calibration exported into gitignored `calibrations/`. For full calibration lookup order, TCP offset checks, and safety checks across every entry point, see [Real-Robot Modes and Safety Checks](../../ufactory_mujoco/README.md#real-robot-modes-and-safety-checks). Replace the IP below with your controller's.
+Hardware modes need `pip install "xarm-python-sdk>=1.18.20"` (or `pip install "ufactory_mujoco[real]"`). Connected hardware commands automatically run read-only controller FK calibration sync into gitignored `calibrations/<arm>_kinematics_<SN>.yaml` when `--calibration` is omitted (removing both `world_offset` and `tcp_offset`). For full calibration rules, TCP offset checks, and safety checks across every entry point, see [Real-Robot Modes and Safety Checks](../../ufactory_mujoco/README.md#real-robot-modes-and-safety-checks). Replace the IP below with your controller's.
 
 ```bash
-# 1. Export this arm's calibration to calibrations/<arm>_kinematics_<SN_LAST6>.yaml
-ufactory-mujoco export-calibration 192.168.1.60 --output-dir calibrations
+# 1. Optional: explicitly export/refresh this arm's calibration to calibrations/<arm>_kinematics_<SN>.yaml
+ufactory-mujoco export-calibration 192.168.1.60
 
-# 2. Read-only checks: the arm does not move (or pass --no-calibration to use the standard uncalibrated model)
-ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
-python examples/simulation/dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+# 2. Read-only checks: the arm does not move (auto-syncs calibration when --calibration is omitted)
+ufactory-mujoco kinematics-check --robot xarm6 --ip 192.168.1.60
+python examples/simulation/dynamics.py --robot xarm6 --mode real-read-only --ip 192.168.1.60
 python examples/simulation/force_torque_sensor.py --ip 192.168.1.60 --robot xarm6 --gripper ft_sensor   # calibration optional
 
 # 3. Replay in the controller's built-in simulator: the arm does not move
-python examples/simulation/pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+python examples/simulation/pick_place.py --robot xarm6 --mode sdk-sim --ip 192.168.1.60
 
 # 4. Real motion: clear the workspace and keep the E-stop within reach
-python examples/simulation/pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60 --calibration calibrations/xarm6_kinematics_<SN_LAST6>.yaml
+python examples/simulation/pick_place.py --robot xarm6 --mode real --confirm-real --ip 192.168.1.60
 dynamics-hardware-check --robot xarm6 --ip 192.168.1.60 --confirm-real --require-reference
 ```
 
 - `--mode real` runs a single cycle. It starts only with `--confirm-real`, a controller without errors, and a trajectory check that passes from the measured joint pose. In `pick_place.py` and `box_pack.py` it also drives the gripper.
-- The hardware dynamics checks limit joint speed to 40 °/s. Arms whose calibration export is skipped (older serial numbers) run them with `--no-calibration` (alias `--nominal-model`).
+- The hardware dynamics checks limit joint speed to 40 °/s. Hardware connections strictly admit `xarm5`/`xarm6`/`xarm7` with `SN[2:6] >= 1305`, `lite6` with `SN[2:6] >= 1006`, and all valid `uf850` SNs.
 - When a tool is mounted, pass `--gripper <name>` to `dynamics.py` so that its trajectory check includes the tool.
 
 ## Viewer Controls

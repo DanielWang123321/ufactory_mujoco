@@ -47,20 +47,16 @@ def _shared_model_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--robot", default="xarm6", choices=supported_robot_choices())
     parser.add_argument("--ip", type=str, default=None, help="xArm IP")
-    parser.add_argument("--kinematics-suffix", type=str, default=None)
-    parser.add_argument("--kinematics-yaml", type=str, default=None)
-    parser.add_argument("--kinematics-yaml-dir", type=str, default=None)
     parser.add_argument(
-        "--force-kinematics",
-        action="store_true",
-        help="Use kinematics YAML even when SN rules out factory compensation",
-    )
-    parser.add_argument(
-        "--no-calibration",
-        "--nominal-model",
-        dest="nominal_model",
-        action="store_true",
-        help="Skip per-unit kinematics YAML and use the standard uncalibrated MJCF model",
+        "--calibration",
+        "--kinematics-yaml",
+        dest="calibration",
+        type=str,
+        default=None,
+        help=(
+            "Optional robot-bound kinematics calibration YAML "
+            "(default: auto-sync from controller FK when --ip is set)"
+        ),
     )
     parser.add_argument("--z-min-mm", type=float, default=None, help="Minimum EE z (mm)")
     parser.add_argument(
@@ -182,10 +178,6 @@ def _parse_hardware_check_args(
         help="Optional .npz output path for the raw port-30000 stream (--torque-source current hardware runs only)",
     )
     args = parser.parse_args(argv)
-    if args.nominal_model and (args.kinematics_yaml or args.kinematics_suffix):
-        parser.error(
-            "--no-calibration/--nominal-model cannot be combined with --kinematics-yaml or --kinematics-suffix"
-        )
     if args.require_reference and args.reference_backend == "none":
         parser.error("--require-reference cannot be combined with --reference-backend none")
 
